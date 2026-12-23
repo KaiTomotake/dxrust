@@ -1186,19 +1186,64 @@ fn 実際のタッチ操作を取得する() {
     // SAFETY: タッチを送る準備をするだけで、前提条件はない。
     unsafe { InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE) }.unwrap();
     let down = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-    inject_touch(position, down).unwrap();
-    // 触れたままにするには、同じ位置の情報を送り続ける。送らないと、OSが操作を取り消す。
     let hold = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-    wait_until(&dx, "触れた", |dx| {
-        inject_touch(position, hold).unwrap();
-        dx.touch_input_num().unwrap() == 1
+    use dxrust::windows::Win32::UI::{
+        Input::Touch::{REGISTER_TOUCH_WINDOW_FLAGS, RegisterTouchWindow},
+        WindowsAndMessaging::{GetSystemMetrics, SM_DIGITIZER, SM_MAXIMUMTOUCHES, WindowFromPoint},
+    };
+    // 調査用。届いたメッセージを、条件を変えて表示する。
+    let mut report = String::new();
+    // SAFETY: 状態を調べるだけである。
+    unsafe {
+        let point = POINT {
+            x: position.0,
+            y: position.1,
+        };
+        report += &format!(
+            "digitizer={:#x} touches={} over={}\n",
+            GetSystemMetrics(SM_DIGITIZER),
+            GetSystemMetrics(SM_MAXIMUMTOUCHES),
+            WindowFromPoint(point) == hwnd(&dx)
+        );
+    }
+    let log = Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::<
+        u32,
+        usize,
+    >::new()));
+    let sink = Rc::clone(&log);
+    set_message_hook(&dx, move |message, _| {
+        *sink.borrow_mut().entry(message).or_default() += 1;
     });
-    let touched = dx.touch_input(0).unwrap().unwrap();
-    assert_eq!(touched.position, (30, 40));
-    inject_touch(position, POINTER_FLAG_UP).unwrap();
-    wait_until(&dx, "離した", |dx| dx.touch_input_num().unwrap() == 0);
-    assert_eq!(dx.touch_input_down_log(9, true).unwrap(), [touched]);
-    assert_eq!(dx.touch_input_up_log(9, true).unwrap(), [touched]);
+    for flags in [0, 2, 1, 3] {
+        // SAFETY: このスレッドのウィンドウである。
+        let registered =
+            unsafe { RegisterTouchWindow(hwnd(&dx), REGISTER_TOUCH_WINDOW_FLAGS(flags)) };
+        for moves in [false, true] {
+            log.borrow_mut().clear();
+            let first = inject_touch(position, down);
+            let mut last = position;
+            let mut failures = 0;
+            for step in 0..40 {
+                if moves {
+                    last = (position.0 + step * 2, position.1 + step);
+                }
+                failures += usize::from(inject_touch(last, hold).is_err());
+                process(&dx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let up = inject_touch(last, POINTER_FLAG_UP);
+            for _ in 0..20 {
+                process(&dx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            report += &format!(
+                "flags={flags} moves={moves} {registered:?} {first:?} failures={failures} {up:?} logs={} {:x?}\n",
+                dx.touch_input_log_num().unwrap(),
+                log.borrow()
+            );
+        }
+    }
+    panic!("{report}");
 }
 
 // ---- DirectInput ----
