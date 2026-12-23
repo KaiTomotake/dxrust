@@ -1975,8 +1975,8 @@ GetOggCommentNum,DxLib.h,4990,1,実装,u48-vorbis
 GetOggCommentNumWithStrLen,DxLib.h,4991,1,統合,u48-vorbis
 GetOggComment,DxLib.h,4992,1,実装,u48-vorbis
 GetOggCommentWithStrLen,DxLib.h,4993,1,統合,u48-vorbis
-SetCreateSoundDataType,DxLib.h,4998,1,実装,u44-sound
-GetCreateSoundDataType,DxLib.h,4999,1,実装,u44-sound
+SetCreateSoundDataType,DxLib.h,4998,1,実装,u46-sound-stream
+GetCreateSoundDataType,DxLib.h,4999,1,実装,u46-sound-stream
 SetCreateSoundPitchRate,DxLib.h,5000,1,実装,u47-sound-3d
 GetCreateSoundPitchRate,DxLib.h,5001,1,実装,u47-sound-3d
 SetCreateSoundTimeStretchRate,DxLib.h,5002,1,実装,u47-sound-3d

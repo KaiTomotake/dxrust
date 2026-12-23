@@ -1,0 +1,184 @@
+//! 再生と停止。
+
+use std::{path::Path, time::Duration};
+
+use dxrust_core::PlayType;
+
+use super::Sound;
+use crate::{Dx, Error};
+
+/// 音の再生の関数です。
+impl Dx {
+    /// 音を再生します。`PlaySoundMem`に当たります。
+    ///
+    /// すでに再生中の音は、読み込むときに指定した数まで重ねて再生します。使い切ると、最も古い再生を止めて
+    /// 使います。ループ範囲を設定した音は、重ねずに、前の再生を止めます。
+    ///
+    /// `top_position_flag`を`false`にすると、直前の再生の位置の続きから始めます。終わりまで再生していれば、
+    /// 先頭から始めます。次に使う分がまだ再生中なら、何もしません。
+    ///
+    /// ループ範囲の戻る位置を設定した音は、`play_type`にかかわらず、止めるまで繰り返します。
+    ///
+    /// [`PlayType::Normal`]では、[`Dx::process_message`]を呼びながら、終わるまで待ちます。
+    /// 待つ間に`process_message`が`false`を返したときは、再生を続けたまま戻ります。
+    ///
+    /// # Errors
+    ///
+    /// - 音を出力できないときは[`SoundError::OutputUnavailable`](crate::SoundError::OutputUnavailable)。
+    ///   [`PlayType::Normal`]では、待つ間に出力できなくなったときも返します。
+    /// - 待つ間に`process_message`が失敗したときは、その原因。
+    pub fn play_sound_mem(
+        &self,
+        sound: &Sound,
+        play_type: PlayType,
+        top_position_flag: bool,
+    ) -> Result<(), Error> {
+        let inner = self.enter();
+        sound.0.get(inner)?;
+        inner.sound.shared.check_output()?;
+        let looping = play_type == PlayType::Loop;
+        sound.with_mixer(inner, |mixer, id| {
+            mixer.play(id, looping, top_position_flag);
+        })?;
+        if play_type == PlayType::Normal {
+            while self.check_sound_mem(sound)? {
+                self.enter().sound.shared.check_output()?;
+                if !self.process_message()? {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    /// 音の再生を止めます。`StopSoundMem`に当たります。
+    ///
+    /// `is_next_loop_end`を`true`にすると、すぐには止めず、今の周回をループの終わりまで再生してから止めます。
+    ///
+    /// # Errors
+    ///
+    /// 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
+    pub fn stop_sound_mem(&self, sound: &Sound, is_next_loop_end: bool) -> Result<(), Error> {
+        sound.with_mixer(self.enter(), |mixer, id| mixer.stop(id, is_next_loop_end))
+    }
+
+    /// 音が再生中かを返します。`CheckSoundMem`に当たります。
+    ///
+    /// ウィンドウが非アクティブで一時的に止まっている音も、再生中とします。
+    ///
+    /// # Errors
+    ///
+    /// 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
+    pub fn check_sound_mem(&self, sound: &Sound) -> Result<bool, Error> {
+        let inner = self.enter();
+        sound.with_mixer(inner, |mixer, id| {
+            mixer.is_audible(id, inner.sound.shared.played(mixer))
+        })
+    }
+
+    /// 再生が終わるまで、音を破棄しないようにします。`SetPlayFinishDeleteSoundMem`に当たります。
+    ///
+    /// 通常は、最後の[`Sound`]を破棄すると再生を止めます。`true`にすると、再生中に破棄しても、
+    /// 終わるまで再生を続けてから解放します。繰り返す音は、[`Dx::init_sound_mem`]を呼ぶか、
+    /// [`Dx`]を終了するまで鳴り続けます。
+    ///
+    /// ```no_run
+    /// use dxrust::PlayType;
+    ///
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// let voice = dx.load_sound_mem("voice.wav")?;
+    /// dx.set_play_finish_delete_sound_mem(true, &voice)?;
+    /// dx.play_sound_mem(&voice, PlayType::Back, true)?;
+    /// // ここで`voice`を破棄しても、最後まで鳴る。
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
+    pub fn set_play_finish_delete_sound_mem(
+        &self,
+        delete_flag: bool,
+        sound: &Sound,
+    ) -> Result<(), Error> {
+        sound.with(self.enter(), |sound| {
+            sound.set_delete_on_finish(delete_flag)
+        })
+    }
+
+    /// すべての音の再生を止めます。`InitSoundMem`に当たります。
+    ///
+    /// [`Dx::play_sound_file`]で再生した音は解放します。ほかの音は、[`Sound`]を破棄したときに解放します。
+    pub fn init_sound_mem(&self) {
+        let sound = &self.enter().sound;
+        sound.file_sound.take();
+        sound.shared.mixer().stop_all();
+    }
+}
+
+/// 1つだけの音を、ハンドルなしで再生する関数です。
+impl Dx {
+    /// 音声ファイルを読み込んで再生します。`PlaySoundFile`、`PlaySound`、`PlaySoundDX`に当たります。
+    ///
+    /// 前にこの関数で再生した音は、止めて解放します。ほかの音には影響しません。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::load_sound_mem`]と[`Dx::play_sound_mem`]のエラー。
+    pub fn play_sound_file(
+        &self,
+        path: impl AsRef<Path>,
+        play_type: PlayType,
+    ) -> Result<(), Error> {
+        self.enter().sound.file_sound.take();
+        let sound = self.load_sound_mem_base(path, 1)?;
+        self.enter().sound.file_sound.replace(Some(sound.clone()));
+        self.play_sound_mem(&sound, play_type, true)
+    }
+
+    /// [`Dx::play_sound_file`]の音が再生中かを返します。`CheckSoundFile`と`CheckSound`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::check_sound_mem`]と同じです。
+    pub fn check_sound_file(&self) -> Result<bool, Error> {
+        match self.file_sound() {
+            Some(sound) => self.check_sound_mem(&sound),
+            None => Ok(false),
+        }
+    }
+
+    /// [`Dx::play_sound_file`]の音を止めます。`StopSoundFile`と`StopSound`に当たります。
+    ///
+    /// 再生した音がなければ、何もしません。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::stop_sound_mem`]と同じです。
+    pub fn stop_sound_file(&self) -> Result<(), Error> {
+        match self.file_sound() {
+            Some(sound) => self.stop_sound_mem(&sound, false),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Dx::play_sound_file`]の音の音量を設定します。`SetVolumeSoundFile`と`SetVolumeSound`に当たります。
+    ///
+    /// 値の意味は[`Dx::set_volume_sound_mem`]と同じです。再生した音がなければ、何もしません。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::set_volume_sound_mem`]と同じです。
+    pub fn set_volume_sound_file(&self, volume: u32) -> Result<(), Error> {
+        match self.file_sound() {
+            Some(sound) => self.set_volume_sound_mem(volume, &sound),
+            None => Ok(()),
+        }
+    }
+
+    fn file_sound(&self) -> Option<Sound> {
+        self.enter().sound.file_sound.borrow().clone()
+    }
+}

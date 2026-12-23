@@ -47,12 +47,18 @@ pub enum Error {
     /// 画像ファイルの読み込みと保存のエラーです。
     #[error(transparent)]
     ImageFile(#[from] dxrust_codec::image::ImageFileError),
+    /// OSの画像コーデック(WIC)が、対応する形式の画像を読めません。
+    #[error("OSの画像コーデックで画像を読めません")]
+    Wic(#[source] OsError),
     /// GDIのビットマップを作れません。
     #[error("ビットマップを作れません")]
     Dib(#[source] OsError),
     /// 時刻、クリップボード、リソースなど、OSの情報と機能のエラーです。
     #[error(transparent)]
     System(#[from] SystemError),
+    /// 音の出力のエラーです。
+    #[error(transparent)]
+    Sound(#[from] SoundError),
     /// 日時を変換できません。
     #[error("日時を変換できません")]
     DateTime(#[source] OsError),
@@ -72,6 +78,12 @@ impl From<dxrust_core::CharCodeError> for Error {
 
 impl From<dxrust_core::FileError> for Error {
     fn from(error: dxrust_core::FileError) -> Self {
+        Self::Core(error.into())
+    }
+}
+
+impl From<dxrust_core::SoundDataError> for Error {
+    fn from(error: dxrust_core::SoundDataError) -> Self {
         Self::Core(error.into())
     }
 }
@@ -145,6 +157,22 @@ pub enum SystemError {
     /// OSの機能が失敗しました。
     #[error(transparent)]
     Os(#[from] OsError),
+}
+
+/// 音の出力で起きるエラーです。
+///
+/// 音のデータのエラーは[`SoundDataError`](crate::SoundDataError)で、[`Error::Core`]が包みます。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SoundError {
+    /// 音を出力できません。出力機器がないときや、取り外されたときに起きます。
+    ///
+    /// 機器は約1秒ごとに探し直します。使えるようになった後は、再び再生できます。
+    #[error("音を出力できません")]
+    OutputUnavailable(#[source] OsError),
+    /// 音を出力するスレッドを作れません。
+    #[error("音を出力するスレッドを作れません")]
+    CreateThread(#[source] OsError),
 }
 
 /// ログの出力で起きるエラーです。

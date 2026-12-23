@@ -9,6 +9,7 @@
 | `crates/dxrust-core` | OSに依存しない型と処理。`Rect`、文字コードの変換、乱数、iniファイルの解析、ファイルの読み取り、共通の`Error` |
 | `crates/dxrust-core/src/color/` | 画素の形式`ColorData`、色、パレット。成分の変換は`component.rs`にまとめる |
 | `crates/dxrust-core/src/image/` | 画素を操作できる`BaseImage`と、圧縮形式などの`TextureImage` |
+| `crates/dxrust-core/src/sound/` | 音のデータの読み取りと、音を混ぜる`Mixer` |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
 | `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
@@ -21,6 +22,7 @@
 | `crates/dxrust/src/log.rs` | ログファイルとデバッガーへの出力 |
 | `crates/dxrust/src/file.rs` | OSのファイルを開く処理と検索、読み込み方法の変更 |
 | `crates/dxrust/src/image.rs` | 画像ファイルの読み込みと保存、読み込み関数の登録 |
+| `crates/dxrust/src/image_wic.rs` | 組み込みの処理が対応しない画像の、OSの画像コーデック(WIC)による読み込み |
 | `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
@@ -31,6 +33,7 @@
 | `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
 | `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示に使う |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
+| `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
 `Dx`は`Rc<Inner>`を持ちます。`Inner`は機能ごとの状態(`WindowState`、`GraphicsState`など)を持ち、
@@ -112,6 +115,9 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 データは`Reader`で読み、足りなければ`Truncated`になるようにします。大きさは`check_size`で確かめ、
 入力から決まる量のメモリは`reserve`か`BaseImage::new`で確保します。
 
+正しいデータでも対応していない機能を使う場合は、`Unsupported`を返します。`dxrust`は、このエラーと`UnknownFormat`の
+ときだけ、OSの画像コーデックで読めるかを試します。壊れたデータには`Truncated`か`InvalidData`を返します。
+
 ### 描画
 
 `Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::device`がデバイスとコンテキストです。
@@ -129,6 +135,19 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 `Batch`は、描くたびに必要な状態をすべて設定し、ほかの処理が設定した状態に頼りません。
 `screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。コンテキストを直接使う側も、必要な状態をすべて設定します。
 
+### 音
+
+音は、すべて`Mixer`が44100Hzのステレオの`f32`に混ぜます。`Shared`が`Mixer`を持ち、`Dx`のスレッドと、
+音を出力するスレッドの両方から使います。`Shared::mixer`のロックを持ったまま、待つ処理、ファイルの読み込み、
+利用者のコールバックの呼び出しをしません。出力が途切れるためです。
+
+- 新しい音声形式: 標本をすべて展開するなら、`PcmSound`を作る関数を`Dx::read_sound`に加え、`ReadSoundFunction`に
+  列挙子を加えます。少しずつ展開するなら、`SampleSource`を実装した型を`Mixer::add`に渡します。
+  `SampleSource`は、音を出力するスレッドから、`Mixer`のロックを持ったまま呼ばれます。時間のかかる処理は
+  別のスレッドで済ませておきます。
+- 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundConfig::backend`に設定します。
+  機器の探し直しと、機器がない間の再生位置の更新は、`Shared::run`が共通に行います。
+
 ## 試験
 
 `Dx`を使う試験は`crates/dxrust/tests/`に置き、最初に`let _lock = common::lock();`を書きます。
@@ -136,6 +155,8 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 ログは出力しません。`Dx::builder()`から始める試験では、`out_application_log_valid_flag(false)`を設定するか、
 一時フォルダーに出力します。
 画素は、`dxrust::testing::read_back_screen`と`read_back_graph`で読み戻し、`common::assert_pixels`で比べます。
+
+音の試験では、`dxrust::testing::ManualSoundOutput`を機器の代わりに使い、出力された標本を比べます。
 
 `testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。
 
