@@ -8,14 +8,11 @@ use std::{
     fs,
     io::{self, Cursor, ErrorKind},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use common::TempDir;
 use dxrust::{
     CoreError,
     DateData,
@@ -27,42 +24,6 @@ use dxrust::{
     Stream,
     StreamFunction,
 };
-
-/// 破棄すると削除する、試験ごとのフォルダー。
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "dxrust-試験-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            COUNT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn write(&self, name: &str, data: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.0.join(name);
-        fs::write(&path, data).unwrap();
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let result = fs::remove_dir_all(&self.0);
-        if !std::thread::panicking() {
-            result.unwrap();
-        }
-    }
-}
 
 /// 破棄すると元に戻す、カレントディレクトリの変更。
 struct CurrentDir(PathBuf);

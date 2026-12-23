@@ -42,10 +42,12 @@ mod app;
 mod callback;
 mod com;
 mod date;
+mod dib;
 mod error;
 mod file;
 mod graphics;
 mod handle;
+mod image;
 mod instance;
 mod log;
 mod sound;
@@ -60,6 +62,19 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use app::{Dx, DxBuilder};
 pub use date::DateData;
+pub use dib::{
+    BmpInfo,
+    DibGraph,
+    DibGraphOptions,
+    conv_bitmap_to_graph_image,
+    conv_graph_image_to_bitmap,
+};
+pub use dxrust_codec::image::{
+    GraphImage,
+    ImageFileError,
+    LoadImageOptions,
+    UserGraphLoadFunction,
+};
 /// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
 pub use dxrust_core::Error as CoreError;
 pub use dxrust_core::{
@@ -104,6 +119,7 @@ pub use dxrust_core::{
     TextureFormat,
     TextureImage,
     convert_string_char_code_format,
+    geometry,
     get_color,
     math::{
         self,
@@ -147,5 +163,6 @@ pub use system::{
     use_sse2_flag,
     window_os_version,
 };
+pub use window::{DefaultState, WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder};
 /// [`Dx::main_window_handle`]などが返す型の定義元です。
 pub use windows;

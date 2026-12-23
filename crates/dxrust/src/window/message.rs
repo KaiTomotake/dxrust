@@ -47,6 +47,8 @@ pub(crate) struct Message {
     pub(crate) hwnd: HWND,
     pub(crate) id: u32,
     pub(crate) wparam: WPARAM,
+    /// 指す先の型と有効性は、`id`ごとにWin32が決めている。
+    pub(crate) lparam: LPARAM,
 }
 
 /// メッセージを処理する関数。`Some`を返すと、その値を結果とし、残りの関数と既定の処理を呼ばない。
@@ -59,6 +61,9 @@ const HANDLERS: &[Handler] = &[
     handle_lifecycle,
     handle_activation,
     handle_power,
+    super::sizing::handle_sizing,
+    super::sizing::handle_frame,
+    super::basic::handle_command,
 ];
 
 impl Inner {
@@ -84,6 +89,7 @@ impl Inner {
                 return Ok(true);
             }
             self.sound.set_paused(true);
+            self.window.paused.set(true);
             // SAFETY: ハンドルを渡さず、このスレッドのメッセージだけを待つ。
             let waited = unsafe {
                 MsgWaitForMultipleObjectsEx(None, PAUSE_INTERVAL, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
@@ -150,7 +156,12 @@ pub(super) unsafe extern "system" fn window_proc(
         if creating {
             inner.window.hwnd.set(Some(hwnd));
         }
-        let message = Message { hwnd, id, wparam };
+        let message = Message {
+            hwnd,
+            id,
+            wparam,
+            lparam,
+        };
         // FFI境界を越えて巻き戻さないように、panicをここで止める。利用者のコールバックがpanicしても、
         // 残りの処理は行う。
         result = HANDLERS
@@ -191,11 +202,14 @@ fn handle_lifecycle(inner: &Inner, message: &Message) -> Option<LRESULT> {
 fn handle_activation(inner: &Inner, message: &Message) -> Option<LRESULT> {
     let low = message.wparam.0 & 0xFFFF;
     let high = (message.wparam.0 >> 16) & 0xFFFF;
-    match message.id {
+    let active = match message.id {
         // 上位16ビットが0でなければ、最小化されている。
-        WM_ACTIVATE => inner.window.active.set(low != 0 && high == 0),
-        WM_ACTIVATEAPP if message.wparam.0 == 0 => inner.window.active.set(false),
-        _ => {}
+        WM_ACTIVATE => low != 0 && high == 0,
+        WM_ACTIVATEAPP if message.wparam.0 == 0 => false,
+        _ => return None,
+    };
+    if inner.window.active.replace(active) != active {
+        inner.active_state_changed(active);
     }
     None
 }

@@ -3,10 +3,17 @@
 //! ウィンドウの機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
 //! ウィンドウメッセージを扱う場合は、`message::HANDLERS`に関数を1つ登録する。
 
+mod basic;
+mod desktop;
 mod message;
 mod placement;
+mod sizing;
+mod task_switch;
 
-use std::cell::Cell;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use dxrust_core::Error as CoreError;
 use windows::{
@@ -29,6 +36,7 @@ use windows::{
             BringWindowToTop,
             CreateWindowExW,
             DestroyWindow,
+            GWL_EXSTYLE,
             GWL_STYLE,
             GWLP_USERDATA,
             GetClientRect,
@@ -38,12 +46,18 @@ use windows::{
             IDC_ARROW,
             IsIconic,
             IsWindowVisible,
+            IsZoomed,
             LoadCursorW,
             PostQuitMessage,
             RegisterClassExW,
+            SHOW_WINDOW_CMD,
             SW_HIDE,
+            SW_MINIMIZE,
+            SW_RESTORE,
             SW_SHOW,
+            SW_SHOWMAXIMIZED,
             SW_SHOWMINNOACTIVE,
+            SW_SHOWNOACTIVATE,
             SWP_FRAMECHANGED,
             SWP_NOACTIVATE,
             SWP_NOZORDER,
@@ -55,8 +69,12 @@ use windows::{
             ShowWindow,
             UnregisterClassW,
             WINDOW_EX_STYLE,
+            WINDOW_LONG_PTR_INDEX,
             WINDOWPLACEMENT,
             WNDCLASSEXW,
+            WPF_RESTORETOMAXIMIZED,
+            WS_EX_TOOLWINDOW,
+            WS_MAXIMIZE,
             WS_MINIMIZE,
             WS_VISIBLE,
         },
@@ -66,7 +84,15 @@ use windows::{
 
 #[cfg(feature = "testing")]
 pub(crate) use self::message::Message;
-use self::placement::Placement;
+use self::{
+    basic::WindowIcon,
+    placement::{Layout, Placement, Position},
+    task_switch::TaskSwitchBlock,
+};
+pub use self::{
+    basic::{WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder},
+    desktop::DefaultState,
+};
 use crate::{
     Dx,
     DxBuilder,
@@ -82,8 +108,11 @@ const MAX_SCREEN_SIZE: u32 = 16384;
 /// 終端を除いたウィンドウクラス名の最大の長さ。UTF-16の要素数で数える。
 const MAX_CLASS_NAME: usize = 255;
 
-/// 配置のたびに設定を変えるコールバックがあっても、終わるようにするための回数の上限。
-const MAX_PLACEMENTS: u32 = 8;
+/// 配置や表示のたびに設定を変えるコールバックがあっても、終わるようにするための回数の上限。
+const MAX_ATTEMPTS: u32 = 8;
+
+/// アクティブになったかを渡す、利用者のコールバック。
+type ActiveCallback = Rc<dyn Fn(bool)>;
 
 /// 初期化前の、ウィンドウとメッセージ処理の設定。
 #[derive(Debug, Clone)]
@@ -96,6 +125,19 @@ pub(crate) struct WindowConfig {
     always_run: bool,
     user_close_enabled: bool,
     end_post_quit_message: bool,
+    style: WindowStyleMode,
+    z_order: WindowZOrder,
+    resizable: bool,
+    fit_screen: bool,
+    extend_rate: Option<(f64, f64)>,
+    client_size: Option<(u32, u32)>,
+    min_size: Option<(u32, u32)>,
+    max_size: Option<(u32, u32)>,
+    position: Option<(i32, i32)>,
+    borderless: bool,
+    visible: bool,
+    minimized: bool,
+    icon: WindowIcon,
 }
 
 impl Default for WindowConfig {
@@ -109,6 +151,19 @@ impl Default for WindowConfig {
             always_run: false,
             user_close_enabled: true,
             end_post_quit_message: false,
+            style: WindowStyleMode::default(),
+            z_order: WindowZOrder::default(),
+            resizable: false,
+            fit_screen: true,
+            extend_rate: None,
+            client_size: None,
+            min_size: None,
+            max_size: None,
+            position: None,
+            borderless: false,
+            visible: true,
+            minimized: false,
+            icon: WindowIcon::default(),
         }
     }
 }
@@ -129,8 +184,50 @@ impl WindowConfig {
             )
             .into());
         }
+        if let Some((x, y)) = self.extend_rate {
+            validate_extend_rate(x, y)?;
+        }
+        for (width, height) in [self.client_size, self.min_size, self.max_size]
+            .into_iter()
+            .flatten()
+        {
+            validate_screen_size(width, height)?;
+        }
+        self.icon.validate()?;
         Ok(())
     }
+
+    fn layout(&self) -> Layout {
+        let mut layout = Layout {
+            window_mode: self.window_mode,
+            screen_size: self.screen_size,
+            style: self.style,
+            resizable: self.resizable,
+            fit_screen: self.fit_screen,
+            extend_rate: self.extend_rate.unwrap_or((1.0, 1.0)),
+            client_size: self.screen_size,
+            borderless: self.borderless,
+            min_size: self.min_size,
+            max_size: self.max_size,
+        };
+        layout.client_size = layout.image_size();
+        if let Some(size) = self.client_size {
+            layout.resize(size);
+        }
+        layout
+    }
+}
+
+fn validate_extend_rate(x: f64, y: f64) -> Result<(), CoreError> {
+    for (name, value) in [("ex_rate_x", x), ("ex_rate_y", y)] {
+        if !(value.is_finite() && value > 0.0) {
+            return Err(CoreError::invalid_argument(
+                name,
+                "0より大きい有限の値にしてください",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_screen_size(width: u32, height: u32) -> Result<(), CoreError> {
@@ -156,16 +253,43 @@ pub(crate) fn wide(name: &'static str, text: &str) -> Result<Vec<u16>, CoreError
     Ok(text.encode_utf16().chain([0]).collect())
 }
 
+/// 最小化と最大化の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShowState {
+    minimized: bool,
+    /// 最小化しているときは、元に戻すと最大化するか。
+    maximized: bool,
+}
+
 /// 初期化後の、ウィンドウとメッセージ処理の状態。
 pub(crate) struct WindowState {
     hwnd: Cell<Option<HWND>>,
     /// 登録したウィンドウクラスの名前。登録していない間は`None`。
     class_name: Cell<Option<Vec<u16>>>,
     not_win: bool,
-    screen_size: Cell<(u32, u32)>,
-    window_mode: Cell<bool>,
+    layout: Cell<Layout>,
+    /// 次にウィンドウモードで配置するときの位置。
+    position: Cell<Position>,
+    /// 利用者が`layout`か`position`を変えるたびに増える番号。
+    revision: Cell<u32>,
+    /// ライブラリがウィンドウを配置している深さ。
+    placing: Cell<u32>,
+    /// 枠をつかんで大きさを変えている間の、最後に許した大きさと比率。
+    dragged: Cell<Option<((u32, u32), f64)>>,
+    z_order: Cell<WindowZOrder>,
+    visible: Cell<bool>,
+    /// 隠れている間に変えた、次に表示するときの状態。変えていなければ`None`。
+    pending_show: Cell<Option<ShowState>>,
+    /// 隠れたウィンドウを表示している途中か。
+    revealing: Cell<bool>,
+    maximize_button: Cell<WindowMaximizeButtonBehavior>,
+    maximize_button_pressed: Cell<bool>,
     always_run: Cell<bool>,
     active: Cell<bool>,
+    /// 非アクティブか最小化で、メインループが止まったことがあるか。
+    paused: Cell<bool>,
+    active_callback: RefCell<Option<ActiveCallback>>,
+    task_switch: RefCell<Option<TaskSwitchBlock>>,
     /// メインループの終了が決まったか。
     quit: Cell<bool>,
     user_close_enabled: Cell<bool>,
@@ -179,10 +303,25 @@ impl WindowState {
             hwnd: Cell::new(None),
             class_name: Cell::new(None),
             not_win: config.not_win,
-            screen_size: Cell::new(config.screen_size),
-            window_mode: Cell::new(config.window_mode),
+            layout: Cell::new(config.layout()),
+            position: Cell::new(match config.position {
+                Some((x, y)) => Position::At(x, y),
+                None => Position::Center,
+            }),
+            revision: Cell::new(0),
+            placing: Cell::new(0),
+            dragged: Cell::new(None),
+            z_order: Cell::new(config.z_order),
+            visible: Cell::new(config.visible),
+            pending_show: Cell::new(None),
+            revealing: Cell::new(false),
+            maximize_button: Cell::default(),
+            maximize_button_pressed: Cell::new(false),
             always_run: Cell::new(config.always_run),
             active: Cell::new(true),
+            paused: Cell::new(false),
+            active_callback: RefCell::new(None),
+            task_switch: RefCell::new(None),
             quit: Cell::new(false),
             user_close_enabled: Cell::new(config.user_close_enabled),
             user_close_requested: Cell::new(false),
@@ -201,12 +340,12 @@ impl WindowState {
 
     /// 描画画面の大きさを返す。
     pub(crate) fn screen_size(&self) -> (u32, u32) {
-        self.screen_size.get()
+        self.layout.get().screen_size
     }
 
     /// ウィンドウモードなら`true`、フルスクリーンなら`false`を返す。
     pub(crate) fn window_mode(&self) -> bool {
-        self.window_mode.get()
+        self.layout.get().window_mode
     }
 
     /// メインウィンドウが最小化されているかを返す。
@@ -217,12 +356,104 @@ impl WindowState {
             .is_some_and(|hwnd| unsafe { IsIconic(hwnd) }.as_bool())
     }
 
+    fn is_zoomed(&self) -> bool {
+        // SAFETY: ハンドルの状態を調べるだけで、無効なハンドルではFALSEが返る。
+        self.hwnd
+            .get()
+            .is_some_and(|hwnd| unsafe { IsZoomed(hwnd) }.as_bool())
+    }
+
+    /// 表示の状態を変えるのを、後で行うか。隠れている間と、表示している途中では、目標の状態だけを変える。
+    fn is_show_deferred(&self) -> bool {
+        self.revealing.get() || !self.is_visible()
+    }
+
+    /// 今すぐ状態を変えられなければ、次に表示するときの状態を変えて`true`を返す。
+    fn defer_show(&self, change: impl FnOnce(&mut ShowState)) -> Result<bool, WindowError> {
+        if !self.is_show_deferred() {
+            return Ok(false);
+        }
+        let mut state = self.target_show_state()?;
+        change(&mut state);
+        self.pending_show.set(Some(state));
+        Ok(true)
+    }
+
+    fn target_show_state(&self) -> Result<ShowState, WindowError> {
+        match self.pending_show.get() {
+            Some(state) => Ok(state),
+            None => self.show_state(),
+        }
+    }
+
+    /// ウィンドウの今の状態を返す。
+    fn show_state(&self) -> Result<ShowState, WindowError> {
+        let minimized = self.is_minimized();
+        let maximized = if minimized {
+            window_placement(self.hwnd()?)?
+                .flags
+                .contains(WPF_RESTORETOMAXIMIZED)
+        } else {
+            self.is_zoomed()
+        };
+        Ok(ShowState {
+            minimized,
+            maximized,
+        })
+    }
+
+    /// ウィンドウを表示し、目標の状態になるまで変える。
+    ///
+    /// 1回の`ShowWindow`では、目標の状態にならないことがある。途中で呼ばれたコールバックが、目標を変えることも、
+    /// ウィンドウを隠すこともあるため、1回ごとに今の状態と目標を比べる。隠した場合は、目標を次の表示まで残す。
+    fn show_until_settled(&self) -> Result<(), WindowError> {
+        self.pending_show.set(Some(self.target_show_state()?));
+        for _ in 0..MAX_ATTEMPTS {
+            let hwnd = self.hwnd()?;
+            if !self.visible.get() || self.quit.get() {
+                // `ShowWindow`の途中で隠すと、続きの処理で表示されることがある。
+                if self.is_visible() {
+                    show_window(hwnd, SW_HIDE);
+                }
+                return Ok(());
+            }
+            let (current, target) = (self.show_state()?, self.target_show_state()?);
+            let command = if current.maximized != target.maximized {
+                if target.maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    // 最小化しているときは、最大化した状態に戻る。次の`SW_RESTORE`で、最大化を解除する。
+                    SW_RESTORE
+                }
+            } else if current.minimized != target.minimized {
+                if target.minimized {
+                    SW_MINIMIZE
+                } else {
+                    SW_RESTORE
+                }
+            } else if !self.is_visible() {
+                SW_SHOW
+            } else {
+                break;
+            };
+            show_window(hwnd, command);
+        }
+        self.pending_show.set(None);
+        Ok(())
+    }
+
+    fn update_layout(&self, change: impl FnOnce(&mut Layout)) {
+        let mut layout = self.layout.get();
+        change(&mut layout);
+        self.layout.set(layout);
+    }
+
     /// クライアント領域の大きさを返す。
     pub(crate) fn client_size(&self) -> Result<(u32, u32), WindowError> {
         let mut rect = RECT::default();
         // SAFETY: `rect`は書き込み可能で、呼び出しの間だけ使われる。
         unsafe { GetClientRect(self.hwnd()?, &mut rect) }.os("GetClientRect")?;
-        let rect = Rect::new(rect.left, rect.top, rect.right, rect.bottom);
+        let rect = to_rect(rect);
         Ok((rect.width(), rect.height()))
     }
 }
@@ -233,7 +464,7 @@ impl WindowState {
         let mut rect = RECT::default();
         // SAFETY: `rect`は書き込み可能で、呼び出しの間だけ使われる。
         unsafe { GetWindowRect(self.hwnd()?, &mut rect) }.os("GetWindowRect")?;
-        Ok(Rect::new(rect.left, rect.top, rect.right, rect.bottom))
+        Ok(to_rect(rect))
     }
 }
 
@@ -250,6 +481,7 @@ impl Inner {
         let class_name = wide("class_name", &config.class_name)?;
         let class_name_ptr = PCWSTR(class_name.as_ptr());
         let instance = instance()?;
+        let icon = config.icon.load(instance).map_err(WindowError::from)?;
 
         // SAFETY: OSが用意している共有のカーソルとブラシを得るだけで、解放は不要。
         let (cursor, brush) =
@@ -258,6 +490,7 @@ impl Inner {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(message::window_proc),
             hInstance: instance,
+            hIcon: icon,
             hCursor: cursor.os("LoadCursorW").map_err(WindowError::from)?,
             hbrBackground: HBRUSH(brush.0),
             lpszClassName: class_name_ptr,
@@ -272,16 +505,34 @@ impl Inner {
 
         // SAFETY: 座標を調べるだけで、必ずプライマリモニターが返る。
         let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
-        let place = self.window.placement(monitor)?;
+        if config.extend_rate.is_none() && config.client_size.is_none() {
+            // 原典と同じく、大きさの指定がなければ、ディスプレイの拡大率に合わせる。
+            let dpi = desktop::monitor_dpi(monitor).map_err(WindowError::from)?;
+            self.window.update_layout(|layout| {
+                layout.extend_rate = desktop::dpi_scale(dpi);
+                layout.client_size = layout.image_size();
+            });
+        }
+        let layout = self.window.layout.get();
+        let origin = match self.window.position.get() {
+            Position::At(x, y) => Some((x, y)),
+            Position::Center | Position::Keep => None,
+        };
+        let (area, work) = monitor_areas(monitor)?;
+        let place = Placement::new(&layout, origin, area, work).map_err(WindowError::from)?;
+        let mut style = place.style;
+        if layout.window_mode && layout.style == WindowStyleMode::StartMaximized {
+            style |= WS_MAXIMIZE;
+        }
         // SAFETY: クラスは登録済みで、文字列は呼び出しの間有効である。
         // `lpparam`は`Rc`が指すアドレスで、`destroy_window`がウィンドウとの対応を消すまで有効である。
         // ハンドルは、`window_proc`が`WM_NCCREATE`で`self.window.hwnd`に記録する。
         unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                place.ex_style,
                 class_name_ptr,
                 PCWSTR(text.as_ptr()),
-                place.style,
+                style,
                 place.rect.left,
                 place.rect.top,
                 place.rect.width() as i32,
@@ -298,8 +549,12 @@ impl Inner {
     }
 
     /// 描画の準備ができたウィンドウを表示する。
-    pub(crate) fn finish_window_init(&self, config: &WindowConfig) {
-        if let Some(hwnd) = self.window.hwnd.get() {
+    pub(crate) fn finish_window_init(&self, config: &WindowConfig) -> Result<(), Error> {
+        let hwnd = self.window.hwnd.get();
+        if let Some(hwnd) = hwnd.filter(|_| config.visible && config.minimized) {
+            // SAFETY: このスレッドが作ったウィンドウである。戻り値は以前の表示状態で、失敗ではない。
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        } else if let Some(hwnd) = hwnd.filter(|_| config.visible) {
             // SAFETY: このスレッドが作ったウィンドウである。
             // 前面に出せるかはOSが決めるため、`SetForegroundWindow`と`BringWindowToTop`の失敗は、
             // 初期化の失敗ではない。`ShowWindow`の戻り値は、以前の表示状態である。
@@ -310,12 +565,27 @@ impl Inner {
                     let _ = SetForegroundWindow(hwnd);
                 }
             }
+        } else if config.minimized {
+            self.window.defer_show(|state| state.minimized = true)?;
         }
+        if hwnd.is_some() && config.z_order != WindowZOrder::Normal {
+            self.apply_z_order(config.z_order, false)?;
+        }
+        // 初期位置は、作成したときだけ使う。
+        self.window.position.set(Position::Center);
         // 原典と同じく、作成した直後はアクティブとして扱う。
         self.window.active.set(true);
         self.window
             .end_post_quit_message
             .set(config.end_post_quit_message && !config.not_win);
+        Ok(())
+    }
+
+    /// 利用者のコールバックとフックを手放す。
+    pub(crate) fn release_window_hooks(&self) {
+        self.window.task_switch.replace(None);
+        let callback = self.window.active_callback.replace(None);
+        self.panics.catch(|| drop(callback));
     }
 
     /// ウィンドウを破棄し、クラスの登録を消す。2回目以降は何もしない。
@@ -345,34 +615,104 @@ impl Inner {
         result.map_err(|error| WindowError::from(error).into())
     }
 
-    /// 現在の画面の大きさとモードに合わせて、ウィンドウの様式、位置、大きさを変える。
-    ///
-    /// 途中で呼ばれたコールバックが設定を変えると、古い設定で上書きしてしまうため、やり直す。
-    fn apply_placement(&self) -> Result<(), WindowError> {
-        for _ in 0..MAX_PLACEMENTS {
-            let target = (self.window.window_mode(), self.window.screen_size());
-            self.place_window()?;
-            if target == (self.window.window_mode(), self.window.screen_size()) {
-                break;
+    /// 設定を変え、ウィンドウモードなら反映する。失敗したときは元の設定に戻す。
+    fn relayout(
+        &self,
+        position: Position,
+        change: impl FnOnce(&mut Layout),
+    ) -> Result<(), WindowError> {
+        self.window.hwnd()?;
+        let old = self.window.layout.get();
+        self.window.update_layout(change);
+        let revision = self.window.revision.get().wrapping_add(1);
+        self.window.revision.set(revision);
+        // フルスクリーンの間は、ウィンドウモードに戻すときの位置だけを覚える。
+        if old.window_mode || matches!(position, Position::At(..)) {
+            self.window.position.set(position);
+        }
+        if old.window_mode
+            && let Err(error) = self.apply_placement()
+        {
+            // 途中で呼ばれたコールバックが設定を変えていれば、その設定を消さないように、戻さない。
+            if self.window.revision.get() == revision {
+                self.window.layout.set(old);
             }
+            return Err(error);
         }
         Ok(())
     }
 
+    /// 現在の設定に合わせて、ウィンドウの様式、位置、大きさを変える。
+    ///
+    /// 途中で呼ばれたコールバックが設定を変えると、古い設定で上書きしてしまうため、やり直す。
+    fn apply_placement(&self) -> Result<(), WindowError> {
+        self.window.placing.update(|depth| depth + 1);
+        let mut result = Ok(());
+        for _ in 0..MAX_ATTEMPTS {
+            let revision = self.window.revision.get();
+            result = self.place_window();
+            if result.is_err() || revision == self.window.revision.get() {
+                break;
+            }
+        }
+        self.window.placing.update(|depth| depth - 1);
+        result
+    }
+
     fn place_window(&self) -> Result<(), WindowError> {
         let hwnd = self.window.hwnd()?;
+        let layout = self.window.layout.get();
         // SAFETY: ウィンドウの位置を調べるだけで、必ずいずれかのモニターが返る。
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let place = self.window.placement(monitor)?;
-
+        let (area, work) = monitor_areas(monitor)?;
+        let zoomed = self.window.is_zoomed();
+        let minimized = self.window.is_minimized();
         // SAFETY: 様式を読むだけである。
-        let old_style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        let (old_style, old_ex_style) = unsafe {
+            (
+                GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+            )
+        };
+        let origin = match self.window.position.get() {
+            Position::Center => None,
+            Position::At(x, y) => Some((x, y)),
+            Position::Keep if zoomed || minimized => {
+                let normal = window_placement(hwnd)?.rcNormalPosition;
+                let (x, y) = placement::workspace_offset(WINDOW_EX_STYLE(old_ex_style), area, work);
+                Some((normal.left + x, normal.top + y))
+            }
+            Position::Keep => {
+                let rect = self.window.window_rect()?;
+                Some((rect.left, rect.top))
+            }
+        };
+        let place = Placement::new(&layout, origin, area, work)?;
+        if layout.window_mode {
+            // 画面を合わせない設定に変えたときと、次に配置するときは、この大きさから始める。
+            self.window
+                .update_layout(|current| current.client_size = layout.target_client());
+        }
+        let maximize = zoomed && layout.keeps_maximized();
+        if !layout.keeps_maximized() {
+            self.window.defer_show(|state| state.maximized = false)?;
+        }
+
+        let ex_style = place.ex_style.0 | (old_ex_style & !WS_EX_TOOLWINDOW.0);
+        if ex_style != old_ex_style {
+            set_window_long(hwnd, GWL_EXSTYLE, ex_style)?;
+        }
         // 表示と最小化の状態は、OSが様式に記録しているため、そのまま残す。
         let kept = old_style & (WS_VISIBLE.0 | WS_MINIMIZE.0);
-        set_style(hwnd, place.style.0 | kept)?;
-        let moved = if self.window.is_minimized() {
-            set_restored_rect(hwnd, &place)
-        } else {
+        let moved = set_window_long(hwnd, GWL_STYLE, place.style.0 | kept).and_then(|()| {
+            if minimized {
+                return set_restored_rect(
+                    hwnd,
+                    &place,
+                    layout.keeps_maximized(),
+                    self.window.is_show_deferred(),
+                );
+            }
             // SAFETY: このスレッドが作ったウィンドウである。
             unsafe {
                 SetWindowPos(
@@ -386,22 +726,71 @@ impl Inner {
                 )
             }
             .os("SetWindowPos")
-        };
+        });
         if moved.is_err() {
             // 返すのは最初の原因なので、様式を戻せなかったことは伝えない。
-            let _ = set_style(hwnd, old_style);
+            let _ = set_window_long(hwnd, GWL_STYLE, old_style);
+            let _ = set_window_long(hwnd, GWL_EXSTYLE, old_ex_style);
+        } else if maximize {
+            self.maximize()?;
         }
         Ok(moved?)
     }
 
+    /// ウィンドウを最大化する。最小化しているときは元に戻したとき、隠れているときは次に表示したときに
+    /// 反映する。
+    fn maximize(&self) -> Result<(), WindowError> {
+        let hwnd = self.window.hwnd()?;
+        if self.window.defer_show(|state| state.maximized = true)? {
+            return Ok(());
+        }
+        if self.window.is_minimized() {
+            let mut placement = window_placement(hwnd)?;
+            placement.flags |= WPF_RESTORETOMAXIMIZED;
+            placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+            // SAFETY: `placement`は、上で取得した値の一部を変えたものである。
+            unsafe { SetWindowPlacement(hwnd, &placement) }.os("SetWindowPlacement")?;
+        } else {
+            show_window(hwnd, SW_SHOWMAXIMIZED);
+        }
+        Ok(())
+    }
+
+    /// 隠れているウィンドウを、`pending_show`の状態で表示する。
+    fn reveal(&self) -> Result<(), WindowError> {
+        // 途中のコールバックから呼ばれた場合は、呼び出し元が続きを行う。
+        if self.window.revealing.replace(true) {
+            return Ok(());
+        }
+        let result = self.window.show_until_settled();
+        self.window.revealing.set(false);
+        result
+    }
+
     fn change_window_mode(&self, window_mode: bool) -> Result<(), Error> {
         self.window.hwnd()?;
-        let old = self.window.window_mode.replace(window_mode);
-        if old != window_mode
-            && let Err(error) = self.apply_placement()
-        {
-            self.window.window_mode.set(old);
+        let old = self.window.layout.get();
+        if old.window_mode == window_mode {
+            return Ok(());
+        }
+        self.window
+            .update_layout(|layout| layout.window_mode = window_mode);
+        self.window.revision.update(|value| value.wrapping_add(1));
+        if !window_mode {
+            self.window.position.set(Position::Center);
+        }
+        if let Err(error) = self.apply_placement() {
+            self.window
+                .update_layout(|layout| layout.window_mode = old.window_mode);
             return Err(error.into());
+        }
+        // フルスクリーンでは、奥行きの設定によらず手前に出す。
+        let order = self.window.z_order.get();
+        if order != WindowZOrder::Normal {
+            self.apply_z_order(order, false)?;
+        }
+        if self.window.layout.get().keeps_maximized() {
+            self.maximize()?;
         }
         Ok(())
     }
@@ -414,27 +803,30 @@ impl Inner {
             return Ok(());
         }
         let screen = self.graphics.prepare_screen(width, height)?;
-        self.window.screen_size.set((width, height));
-        let applied = self.apply_placement();
+        let applied = self.relayout(Position::Center, |layout| {
+            layout.screen_size = (width, height);
+        });
         // 途中で呼ばれたコールバックが大きさを変えていれば、後から設定された方を残す。
-        if self.window.screen_size() != (width, height) {
-            return Ok(applied?);
+        // 失敗したときは、設定が元に戻っていなければ、画面も合わせる。
+        if self.window.screen_size() == (width, height) {
+            self.graphics.replace_screen(screen);
         }
-        if let Err(error) = applied {
-            self.window.screen_size.set(old);
-            return Err(error.into());
-        }
-        self.graphics.replace_screen(screen);
-        Ok(())
+        Ok(applied?)
     }
 }
 
-fn set_style(hwnd: HWND, style: u32) -> Result<(), OsError> {
+fn show_window(hwnd: HWND, command: SHOW_WINDOW_CMD) {
+    // SAFETY: 表示状態を変えるだけで、無効なハンドルでは何もしない。戻り値は以前の表示状態で、
+    // 失敗ではない。
+    let _ = unsafe { ShowWindow(hwnd, command) };
+}
+
+fn set_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: u32) -> Result<(), OsError> {
     // SAFETY: 様式を設定するだけで、ポインターを渡さない。
     unsafe {
         // 以前の値が0の場合と失敗を区別するため、先にエラーを消す。
         SetLastError(WIN32_ERROR(0));
-        if SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize) == 0 {
+        if SetWindowLongPtrW(hwnd, index, value as isize) == 0 {
             let error = OsError::last("SetWindowLongPtrW");
             if error.code() != 0 {
                 return Err(error);
@@ -444,49 +836,80 @@ fn set_style(hwnd: HWND, style: u32) -> Result<(), OsError> {
     Ok(())
 }
 
-/// 最小化しているウィンドウの、元に戻したときの矩形を設定する。
-///
-/// 最小化中の`SetWindowPos`は、元に戻したときの矩形を変えない。
-fn set_restored_rect(hwnd: HWND, place: &Placement) -> Result<(), OsError> {
+fn window_placement(hwnd: HWND) -> Result<WINDOWPLACEMENT, OsError> {
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
     // SAFETY: `placement`は大きさを設定済みで、読み書き可能である。
     unsafe { GetWindowPlacement(hwnd, &mut placement) }.os("GetWindowPlacement")?;
-    // 閉じるボタンで隠したウィンドウを、表示しないようにする。
-    // SAFETY: 表示状態を調べるだけである。
-    let show = if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        SW_SHOWMINNOACTIVE
-    } else {
-        SW_HIDE
-    };
-    placement.showCmd = show.0 as u32;
+    Ok(placement)
+}
+
+/// 最小化しているウィンドウの、元に戻したときの矩形を設定する。
+///
+/// 最小化中の`SetWindowPos`は、元に戻したときの矩形を変えない。
+///
+/// `deferred`なら、最大化に戻る状態は変えない。次に表示するときに解除する。
+fn set_restored_rect(
+    hwnd: HWND,
+    place: &Placement,
+    keeps_maximized: bool,
+    deferred: bool,
+) -> Result<(), OsError> {
+    let mut placement = window_placement(hwnd)?;
+    if !keeps_maximized {
+        // 最大化した状態から最小化したウィンドウも、設定した矩形に戻るようにする。
+        placement.flags &= !WPF_RESTORETOMAXIMIZED;
+    }
     placement.rcNormalPosition = RECT {
         left: place.workspace_rect.left,
         top: place.workspace_rect.top,
         right: place.workspace_rect.right,
         bottom: place.workspace_rect.bottom,
     };
-    // SAFETY: `placement`は、上で取得した値の一部を変えたものである。
-    unsafe { SetWindowPlacement(hwnd, &placement) }.os("SetWindowPlacement")
+    let set = |show: SHOW_WINDOW_CMD| {
+        let placement = WINDOWPLACEMENT {
+            showCmd: show.0 as u32,
+            ..placement
+        };
+        // SAFETY: `placement`は、上で取得した値の一部を変えたものである。
+        unsafe { SetWindowPlacement(hwnd, &placement) }.os("SetWindowPlacement")
+    };
+    // 閉じるボタンで隠したウィンドウを、表示しないようにする。
+    // SAFETY: 表示状態を調べるだけである。
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    set(if visible { SW_SHOWMINNOACTIVE } else { SW_HIDE })?;
+    if keeps_maximized
+        || deferred
+        || !window_placement(hwnd)?
+            .flags
+            .contains(WPF_RESTORETOMAXIMIZED)
+    {
+        return Ok(());
+    }
+    // フラグを外しても、最大化に戻る状態が残ることがある。その場合は、いったん最大化に戻し、
+    // 最大化を解除してから、もう一度最小化する。
+    set(SW_SHOWNOACTIVATE)?;
+    set(SW_SHOWNOACTIVATE)?;
+    set(SW_SHOWMINNOACTIVE)
 }
 
-impl WindowState {
-    fn placement(&self, monitor: HMONITOR) -> Result<Placement, WindowError> {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `info`は大きさを設定済みで、書き込み可能である。
-        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            return Err(OsError::last("GetMonitorInfoW").into());
-        }
-        let [area, work] = [info.rcMonitor, info.rcWork]
-            .map(|rect| Rect::new(rect.left, rect.top, rect.right, rect.bottom));
-        let place = Placement::new(self.window_mode(), self.screen_size(), area, work)?;
-        Ok(place)
+/// モニターの全体と、タスクバーなどを除いた領域を返す。
+fn monitor_areas(monitor: HMONITOR) -> Result<(Rect, Rect), WindowError> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info`は大きさを設定済みで、書き込み可能である。
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return Err(OsError::last("GetMonitorInfoW").into());
     }
+    Ok((to_rect(info.rcMonitor), to_rect(info.rcWork)))
+}
+
+fn to_rect(rect: RECT) -> Rect {
+    Rect::new(rect.left, rect.top, rect.right, rect.bottom)
 }
 
 pub(crate) fn instance() -> Result<HINSTANCE, WindowError> {
@@ -612,6 +1035,7 @@ impl Dx {
     /// # Errors
     ///
     /// ウィンドウがないときと、変更に失敗したときは[`Error::Window`]を返します。失敗したときは元のモードのままです。
+    /// ただし、奥行きや最大化だけを反映できなかったときは、新しいモードになっています。
     pub fn change_window_mode(&self, window_mode: bool) -> Result<(), Error> {
         let result = self.enter().change_window_mode(window_mode);
         self.enter();

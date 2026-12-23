@@ -6,6 +6,7 @@ use crate::{
     com::Com,
     file::{FileConfig, FileState},
     graphics::{GraphicsConfig, GraphicsState},
+    image::ImageState,
     instance::{self, InstanceId, InstanceSlot},
     log::{LogConfig, LogState},
     sound::{SoundConfig, SoundState},
@@ -56,6 +57,7 @@ impl DxBuilder {
                 log,
                 file: FileState::new(&self.file),
                 sound: SoundState::new(&self.sound),
+                image: ImageState::default(),
                 system: SystemState::new(),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
@@ -73,7 +75,7 @@ impl DxBuilder {
     fn prepare(&self, inner: &Rc<Inner>) -> Result<(), Error> {
         inner.create_window(&self.window)?;
         inner.create_graphics(&self.window, &self.graphics)?;
-        inner.finish_window_init(&self.window);
+        inner.finish_window_init(&self.window)?;
         inner.log_initialized()
     }
 }
@@ -152,6 +154,7 @@ pub(crate) struct Inner {
     pub(crate) log: LogState,
     pub(crate) file: FileState,
     pub(crate) sound: SoundState,
+    pub(crate) image: ImageState,
     pub(crate) system: SystemState,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
@@ -172,10 +175,12 @@ impl Inner {
     /// 終了処理。2回目以降は何もしない。
     fn shut_down(&self) -> Result<(), Error> {
         self.sound.shut_down();
+        self.release_window_hooks();
         self.graphics.release();
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。
         self.release_stream_function();
+        self.release_user_graph_load_functions();
         #[cfg(feature = "testing")]
         {
             let hook = self.message_hook.borrow_mut().take();

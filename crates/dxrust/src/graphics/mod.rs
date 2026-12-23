@@ -131,18 +131,19 @@ impl Graphics {
         self.screen.borrow().clone()
     }
 
-    /// 描画画面を`client`の大きさの`target`へ転送する。
+    /// 描画画面を`target`へ転送する。
+    ///
+    /// `image`があれば、その大きさにして左上に合わせる。なければ、縦横比を保って収まる大きさにし、中央に置く。
     pub(crate) fn compose(
         &self,
         target: &Screen,
-        window_mode: bool,
+        image: Option<(u32, u32)>,
         background: &[f32; 4],
     ) -> Result<(), GraphicsError> {
         let screen = self.screen();
-        let layout = if window_mode {
-            layout::unscaled(screen.size())
-        } else {
-            layout::fit(screen.size(), target.size())
+        let layout = match image {
+            Some(image) => layout::top_left(image),
+            None => layout::fit(screen.size(), target.size()),
         };
         self.presenter
             .draw(&self.device, &screen, target, layout, background)
@@ -235,7 +236,7 @@ impl Inner {
         let target = graphics.swap_chain.buffer(&graphics.device, client)?;
         graphics.compose(
             &target,
-            self.window.window_mode(),
+            self.window.fixed_image_size(target.size()),
             &self.graphics.background_color(),
         )?;
         drop(target);
@@ -394,7 +395,7 @@ impl Dx {
 
     /// 背景色を設定します。`SetBackgroundColor`に当たります。既定値はすべて0です。
     ///
-    /// [`Dx::clear_draw_screen`]で塗る色と、フルスクリーンで画面の外側に出る色になります。
+    /// [`Dx::clear_draw_screen`]で塗る色と、ウィンドウやディスプレイのうち画面の外側に出る色になります。
     pub fn set_background_color(&self, red: u8, green: u8, blue: u8, alpha: u8) {
         self.enter()
             .graphics

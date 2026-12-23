@@ -47,6 +47,22 @@ impl Rect {
         self.right <= self.left || self.bottom <= self.top
     }
 
+    /// 左右か上下が逆転していれば、入れ替えた矩形を返します。
+    ///
+    /// ```
+    /// use dxrust_core::Rect;
+    ///
+    /// assert_eq!(Rect::new(30, 5, 10, 8).adjust(), Rect::new(10, 5, 30, 8));
+    /// ```
+    pub fn adjust(self) -> Self {
+        Self {
+            left: self.left.min(self.right),
+            top: self.top.min(self.bottom),
+            right: self.left.max(self.right),
+            bottom: self.top.max(self.bottom),
+        }
+    }
+
     /// `other`を完全に含むかを返します。どちらかが空なら`false`です。
     pub const fn contains_rect(self, other: Self) -> bool {
         !self.is_empty()
@@ -101,6 +117,25 @@ mod tests {
     }
 
     #[test]
+    fn 逆転した辺だけを入れ替える() {
+        let expected = Rect::new(-10, 5, 20, 8);
+        for rect in [
+            expected,
+            Rect::new(20, 5, -10, 8),
+            Rect::new(-10, 8, 20, 5),
+            Rect::new(20, 8, -10, 5),
+        ] {
+            assert_eq!(rect.adjust(), expected, "{rect:?}");
+        }
+        let empty = Rect::new(3, 4, 3, 4);
+        assert_eq!(empty.adjust(), empty);
+        assert_eq!(
+            Rect::new(i32::MAX, i32::MIN, i32::MIN, i32::MAX).adjust(),
+            Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX)
+        );
+    }
+
+    #[test]
     fn 辺を共有する矩形も内側に含む() {
         let outer = Rect::new(0, 0, 10, 10);
         assert!(outer.contains_rect(outer));
@@ -126,5 +161,6 @@ mod tests {
         assert_eq!(a.intersect(Rect::new(10, 0, 20, 10)), None);
         assert_eq!(a.intersect(Rect::new(0, 10, 10, 20)), None);
         assert_eq!(a.intersect(Rect::new(20, 20, 30, 30)), None);
+        assert_eq!(a.intersect(Rect::new(8, 2, 3, 6)), None);
     }
 }

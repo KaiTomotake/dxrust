@@ -11,6 +11,8 @@
 | `crates/dxrust-core/src/image/` | 画素を操作できる`BaseImage`と、圧縮形式などの`TextureImage` |
 | `crates/dxrust-core/src/sound/` | 音のデータの読み取りと、音を混ぜる`Mixer` |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
+| `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
+| `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
 | `crates/dxrust/src/com.rs` | COMの寿命 |
@@ -19,6 +21,8 @@
 | `crates/dxrust/src/error.rs` | `Error`と、OSのエラーを包む`OsError` |
 | `crates/dxrust/src/log.rs` | ログファイルとデバッガーへの出力 |
 | `crates/dxrust/src/file.rs` | OSのファイルを開く処理と検索、読み込み方法の変更 |
+| `crates/dxrust/src/image.rs` | 画像ファイルの読み込みと保存、読み込み関数の登録 |
+| `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示 |
@@ -62,6 +66,16 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 利用者のコールバックを保持する状態は、`Inner::shut_down`の中で、`panics.catch`で囲んで手放します。
 `Inner`の最後の解放は、ウィンドウプロシージャの中で起きることがあるためです。
 
+### ウィンドウの大きさと位置
+
+大きさ、様式、比率などの設定は`window/placement.rs`の`Layout`に集めています。変えるときは
+`Inner::relayout`に、変更する関数と置き方(`Position`)を渡します。ウィンドウの矩形と様式を`Placement`が計算し、
+最小化や最大化も考慮して反映します。失敗すると、設定を元に戻します。
+反映中のコールバックで設定が変わると、最新の設定で反映し直します。
+
+表示する画像の大きさは、`WindowState::fixed_image_size`が決めます。`None`のときは、縦横比を保って中央に表示します。
+マウスの座標を描画画面の座標に直すときも、同じ計算(`graphics/layout.rs`)を使います。
+
 ### ハンドル
 
 `pub struct Graph(Handle<GraphResource>);`のように、資源ごとの型で包みます。作成には`Handle::new`、
@@ -86,6 +100,14 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 利用者が`change_stream_function`で変えた読み込み方法を、すべての機能に適用するためです。
 別のスレッドで開くときは、`Dx::stream_function`が返す`Arc<dyn StreamFunction>`を渡します。
 OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け取ります。
+
+### 画像の形式
+
+`dxrust-codec`の`image/`に形式のファイルを作り、`mod.rs`の`FORMATS`に1つの要素を追加します。判定、大きさの取得、読み込みの3つの関数を書きます。
+識別用の文字列がないTGAは、最後に置きます。
+
+データは`Reader`で読み、足りなければ`Truncated`になるようにします。大きさは`check_size`で確かめ、
+入力から決まる量のメモリは`reserve`か`BaseImage::new`で確保します。
 
 ### 描画
 
@@ -121,7 +143,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 Linuxでは、次のように検査します。
 
 ```sh
-cargo test -p dxrust-core
+cargo test -p dxrust-core -p dxrust-codec
 cargo clippy --tests --workspace --locked --target x86_64-pc-windows-msvc -- --deny warnings
 cargo clippy --workspace --locked --target x86_64-pc-windows-msvc -- --deny warnings
 ```
