@@ -446,6 +446,10 @@ fn 読み込み方法の破棄がpanicしても終了処理を終える() {
         Ok(PathBuf::from(r"C:\a"))
     );
     assert_eq!(
+        dx.convert_full_path("D:a", None),
+        Ok(PathBuf::from(r"D:\a"))
+    );
+    assert_eq!(
         dx.end(),
         Err(Error::CallbackPanicked {
             message: "破棄".to_owned()
@@ -481,6 +485,10 @@ fn フルパスに変換する() {
     assert_eq!(
         dx.convert_full_path("a", None),
         Ok(PathBuf::from(r"V:\root\a"))
+    );
+    assert_eq!(
+        dx.convert_full_path(r"\a", None),
+        Ok(PathBuf::from(r"V:\a"))
     );
 }
 

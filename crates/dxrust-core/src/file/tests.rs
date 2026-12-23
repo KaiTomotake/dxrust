@@ -158,7 +158,9 @@ fn トレイトのシークは先頭より前をエラーにする() {
         assert_eq!(error.kind(), ErrorKind::InvalidInput, "{position:?}");
         assert_eq!(file.tell(), 4);
     }
-    assert_eq!(Seek::seek(&mut file, SeekFrom::Current(-4)).unwrap(), 0);
+    assert_eq!(Seek::seek(&mut file, SeekFrom::Current(5)).unwrap(), 9);
+    assert_eq!(Seek::seek(&mut file, SeekFrom::End(1)).unwrap(), 10);
+    assert_eq!(Seek::seek(&mut file, SeekFrom::Current(-10)).unwrap(), 0);
     assert_eq!(Seek::seek(&mut file, SeekFrom::End(-10)).unwrap(), 0);
     assert_eq!(Seek::seek(&mut file, SeekFrom::Start(11)).unwrap(), 10);
 }
@@ -252,10 +254,66 @@ fn 失敗した位置から読み直しても正しいデータを返す() {
     assert_eq!(file.read(&mut buffer[..10]), Ok(10));
     file.seek(SeekFrom::Start(20_000));
     should_fail.store(true, Ordering::Relaxed);
-    assert!(file.read(&mut buffer[..10]).is_err());
+    assert!(file.read(&mut buffer[..200]).is_err());
     should_fail.store(false, Ordering::Relaxed);
-    assert_eq!(file.read(&mut buffer[..10]), Ok(10));
-    assert_eq!(buffer[..10], data[20_000..20_010]);
+    // 失敗するまでに読めた100バイトより後も正しい。
+    assert_eq!(file.read(&mut buffer[..200]), Ok(200));
+    assert_eq!(buffer[..200], data[20_000..20_200]);
+}
+
+#[test]
+fn 文字を読むときの失敗でも位置が変わらず再試行できる() {
+    let should_fail = Arc::new(AtomicBool::new(false));
+    let open = |data: Vec<u8>| {
+        open_with_hook(data, {
+            let should_fail = Arc::clone(&should_fail);
+            move |data, buffer| {
+                if should_fail.load(Ordering::Relaxed) {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                data.read(buffer)
+            }
+        })
+    };
+    type Action = fn(&mut FileRead) -> Result<Option<String>, FileError>;
+    let actions: [Action; 3] = [
+        |file| file.gets(),
+        |file| Ok(file.getc()?.map(String::from)),
+        |file| {
+            let mut text = String::new();
+            let count = file.scanf("%s", &mut [&mut text])?;
+            Ok(count.map(|_| text))
+        },
+    ];
+    // 途中からでは、BOMを調べずに形式の判定だけを行う。
+    for (format, start) in [(Some(Utf8), 0), (Some(Utf8), 1), (None, 0), (None, 1)] {
+        for action in actions {
+            let mut file = open(b"xy".to_vec());
+            file.set_format(format);
+            file.seek(SeekFrom::Start(start));
+            should_fail.store(true, Ordering::Relaxed);
+            let error = action(&mut file).unwrap_err();
+            assert_eq!(io_kind(error), ErrorKind::PermissionDenied);
+            assert_eq!(file.tell(), start);
+            should_fail.store(false, Ordering::Relaxed);
+            let text = action(&mut file).unwrap().unwrap();
+            assert!("xy"[start as usize..].starts_with(&text) && !text.is_empty());
+        }
+    }
+
+    // `\r`が8KiBのバッファの最後にあり、続きを読めない。
+    let mut data = vec![b'a'; 8191];
+    data.extend(b"\r\nb");
+    let mut file = open(data);
+    file.set_format(Some(Utf8));
+    assert_eq!(file.getc(), Ok(Some('a')));
+    should_fail.store(true, Ordering::Relaxed);
+    let error = file.gets().unwrap_err();
+    assert_eq!(io_kind(error), ErrorKind::PermissionDenied);
+    assert_eq!(file.tell(), 1);
+    should_fail.store(false, Ordering::Relaxed);
+    assert_eq!(file.gets().unwrap().map(|line| line.len()), Some(8190));
+    assert_eq!(file.gets().unwrap().as_deref(), Some("b"));
 }
 
 #[test]
@@ -1114,6 +1172,15 @@ fn windowsのパスをフルパスに変換する() {
                 })
             ),
             "{src} {current_dir}"
+        );
+    }
+    for src in [r"\\server", "//server", r"\\", "//"] {
+        assert!(
+            matches!(
+                convert_full_path(src, r"C:\game"),
+                Err(crate::Error::InvalidArgument { name: "src", .. })
+            ),
+            "{src}"
         );
     }
 }

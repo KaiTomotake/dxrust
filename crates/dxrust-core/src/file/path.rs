@@ -11,14 +11,26 @@ use crate::Error;
 ///
 /// # Errors
 ///
-/// 結果がフルパスにならないとき、つまり`src`と`current_dir`がどちらもフルパスでないときは、
-/// [`Error::InvalidArgument`]を返します。
+/// 次のときに[`Error::InvalidArgument`]を返します。
+///
+/// - 結果がフルパスにならないとき。つまり、`src`と`current_dir`がどちらもフルパスでないとき。
+/// - Windowsで、`src`が`\\server`のように、共有名のないネットワークのパスのとき。
 pub fn convert_full_path(
     src: impl AsRef<Path>,
     current_dir: impl AsRef<Path>,
 ) -> Result<PathBuf, Error> {
     let (src, current_dir) = (src.as_ref(), current_dir.as_ref());
     let src_prefix = prefix(src);
+
+    // 標準ライブラリは、共有名のない`\\server`を、`\`で始まるパスとみなす。
+    let mut head = src.as_os_str().as_encoded_bytes().iter().take(2);
+    let is_double_separator = head.len() == 2 && head.all(|byte| matches!(byte, b'\\' | b'/'));
+    if cfg!(windows) && src_prefix.is_none() && is_double_separator {
+        return Err(Error::invalid_argument(
+            "src",
+            "ネットワークのパスには、サーバー名と共有名が必要です",
+        ));
+    }
 
     let base = src_prefix.clone().or_else(|| prefix(current_dir));
     let is_absolute = src_prefix.is_some() || src.has_root() || current_dir.is_absolute();
