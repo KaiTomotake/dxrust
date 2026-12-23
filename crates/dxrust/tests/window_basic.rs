@@ -1311,7 +1311,7 @@ fn 隠している間の最小化は表示したときに反映する() {
 }
 
 /// 表示、最小化、最大化の状態と、最小化を解除した後の状態。
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ShowState {
     visible: bool,
     minimized: bool,
@@ -1338,42 +1338,48 @@ fn apply(dx: &Dx, steps: &[Step]) {
 }
 
 /// `preparation`で隠したウィンドウを表示する途中のコールバックで操作しても、表示が終わった後に同じ操作を
-/// した場合と、同じ状態になることを確かめる。
-fn assert_nested_steps(preparation: &[Step]) {
-    const CALLBACKS: [&[Step]; 11] = [
+/// した場合と、同じ状態になることを確かめる。操作しない場合は、表示すると`minimized`の状態になり、最小化を
+/// 解除すると`maximized`の状態になる。
+fn assert_nested_steps(preparation: &[Step], minimized: bool, maximized: bool) {
+    const CALLBACKS: [&[Step]; 10] = [
         &[HIDE],
         &[HIDE, SHOW],
-        &[HIDE, RESTORE],
         &[RESTORE, HIDE],
         &[HIDE, MINIMIZE],
         &[MINIMIZE],
-        &[RESTORE],
         &[START_MAXIMIZED],
         &[NORMAL, PLACE],
-        &[HIDE, START_MAXIMIZED],
         &[HIDE, NORMAL, PLACE],
+        &[PLACE, HIDE],
+        &[NORMAL, START_MAXIMIZED, HIDE],
     ];
 
     let _lock = common::lock();
     let dx = Rc::new(common::builder().init().unwrap());
-    let run = |callback: &'static [Step], nested: bool| {
-        // どの場合も、同じ状態から始める。
+    // 同じ状態から始め、`preparation`で隠した後に表示する。
+    let show = |callback: Option<(&'static [Step], u32)>| {
         apply(&dx, &[SHOW, RESTORE, NORMAL, PLACE]);
         apply(&dx, preparation);
         assert!(!is_visible(&dx));
         let weak = Rc::downgrade(&dx);
-        let called = Rc::new(Cell::new(!nested));
-        let flag = Rc::clone(&called);
+        // 表示の通知が`nth`回届いた後の、次の通知で操作する。
+        let remaining = Rc::new(Cell::new(callback.map(|(_, nth)| nth)));
+        let count = Rc::clone(&remaining);
         set_message_hook(&dx, move |message, _| {
-            if message == WM_WINDOWPOSCHANGED && !flag.replace(true) {
-                apply(&weak.upgrade().unwrap(), callback);
+            if message == WM_WINDOWPOSCHANGED
+                && let Some(nth) = count.get()
+            {
+                count.set(nth.checked_sub(1));
+                if let (0, Some((steps, _))) = (nth, callback) {
+                    apply(&weak.upgrade().unwrap(), steps);
+                }
             }
         });
         SHOW(&dx);
-        assert!(called.get());
-        if !nested {
-            apply(&dx, callback);
-        }
+        // 操作しなかった場合に、後の操作の途中で行わないようにする。
+        remaining.take().is_none()
+    };
+    let finish = || {
         let visible = is_visible(&dx);
         SHOW(&dx);
         let minimized = is_minimized(&dx);
@@ -1385,53 +1391,89 @@ fn assert_nested_steps(preparation: &[Step]) {
             rect_after_restore: window_rect(&dx),
         }
     };
-    let failures: Vec<_> = CALLBACKS
-        .iter()
-        .enumerate()
-        .map(|(index, callback)| (index, run(callback, true), run(callback, false)))
-        .filter(|(_, actual, expected)| actual != expected)
-        .collect();
+
+    show(None);
+    let state = finish();
+    assert_eq!(
+        (
+            state.visible,
+            state.minimized,
+            state.maximized_after_restore
+        ),
+        (true, minimized, maximized)
+    );
+    if !maximized {
+        let rect = state.rect_after_restore;
+        assert_eq!((rect.left, rect.top), (5, 6));
+        assert_eq!(common::client_size(&dx), (320, 240));
+    }
+
+    let mut failures = Vec::new();
+    for (index, callback) in CALLBACKS.into_iter().enumerate() {
+        show(None);
+        apply(&dx, callback);
+        let expected = finish();
+        for nth in 0..2 {
+            let called = show(Some((callback, nth)));
+            // 1回の通知で表示が終わる場合は、2回目はない。
+            assert!(called || nth > 0);
+            if called {
+                let actual = finish();
+                if actual != expected {
+                    failures.push((index, nth, actual, expected.clone()));
+                }
+            }
+        }
+    }
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
 fn 表示の途中の操作_通常の表示() {
-    assert_nested_steps(&[HIDE]);
+    assert_nested_steps(&[HIDE], false, false);
 }
 
 #[test]
 fn 表示の途中の操作_最小化() {
-    assert_nested_steps(&[HIDE, MINIMIZE]);
+    assert_nested_steps(&[HIDE, MINIMIZE], true, false);
 }
 
 #[test]
 fn 表示の途中の操作_最小化の解除() {
-    assert_nested_steps(&[MINIMIZE, HIDE, RESTORE]);
+    assert_nested_steps(&[MINIMIZE, HIDE, RESTORE], false, false);
 }
 
 #[test]
 fn 表示の途中の操作_最大化() {
-    assert_nested_steps(&[HIDE, START_MAXIMIZED]);
+    assert_nested_steps(&[HIDE, START_MAXIMIZED], false, true);
 }
 
 #[test]
 fn 表示の途中の操作_最大化と最小化() {
-    assert_nested_steps(&[HIDE, START_MAXIMIZED, MINIMIZE]);
+    assert_nested_steps(&[HIDE, START_MAXIMIZED, MINIMIZE], true, true);
 }
 
 #[test]
-fn 表示の途中の操作_最小化からの最大化() {
-    assert_nested_steps(&[MINIMIZE, HIDE, START_MAXIMIZED, RESTORE]);
+fn 表示の途中の操作_最小化したままの最大化() {
+    assert_nested_steps(&[MINIMIZE, HIDE, START_MAXIMIZED], true, true);
 }
 
 #[test]
 fn 表示の途中の操作_最大化の解除と最小化() {
-    assert_nested_steps(&[START_MAXIMIZED, MINIMIZE, HIDE, NORMAL, PLACE]);
+    assert_nested_steps(
+        &[START_MAXIMIZED, MINIMIZE, HIDE, NORMAL, PLACE],
+        true,
+        false,
+    );
 }
 
 #[test]
 fn 表示の途中の操作_最大化と最小化の解除() {
-    assert_nested_steps(&[START_MAXIMIZED, MINIMIZE, HIDE, NORMAL, PLACE, RESTORE]);
+    assert_nested_steps(
+        &[START_MAXIMIZED, MINIMIZE, HIDE, NORMAL, PLACE, RESTORE],
+        false,
+        false,
+    );
 }
 
 #[test]

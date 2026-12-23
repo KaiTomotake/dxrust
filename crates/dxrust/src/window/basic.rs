@@ -328,6 +328,9 @@ impl Inner {
             return Ok(());
         }
         if !visible {
+            if !self.window.revealing.get() {
+                self.window.pending_show.set(None);
+            }
             show_window(hwnd, SW_HIDE);
         } else if !self.window.quit.get() {
             // 閉じて隠したウィンドウは、表示し直さない。
@@ -338,14 +341,9 @@ impl Inner {
 
     fn set_window_minimized(&self, minimize: bool) -> Result<(), WindowError> {
         let hwnd = self.window.hwnd()?;
-        let change = (self.window.is_minimized() != minimize).then_some(minimize);
-        if !self.window.is_visible() {
-            self.window.pending_minimize.set(change);
-            return Ok(());
-        }
-        // 表示している途中のコールバックから呼ばれた場合は、残っている最小化を取り消す。
-        self.window.pending_minimize.set(None);
-        if let Some(minimize) = change {
+        if !self.window.defer_show(|state| state.minimized = minimize)?
+            && self.window.is_minimized() != minimize
+        {
             show_window(hwnd, if minimize { SW_MINIMIZE } else { SW_RESTORE });
         }
         Ok(())

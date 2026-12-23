@@ -253,6 +253,14 @@ pub(crate) fn wide(name: &'static str, text: &str) -> Result<Vec<u16>, CoreError
     Ok(text.encode_utf16().chain([0]).collect())
 }
 
+/// 最小化と最大化の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShowState {
+    minimized: bool,
+    /// 最小化しているときは、元に戻すと最大化するか。
+    maximized: bool,
+}
+
 /// 初期化後の、ウィンドウとメッセージ処理の状態。
 pub(crate) struct WindowState {
     hwnd: Cell<Option<HWND>>,
@@ -270,10 +278,10 @@ pub(crate) struct WindowState {
     dragged: Cell<Option<((u32, u32), f64)>>,
     z_order: Cell<WindowZOrder>,
     visible: Cell<bool>,
-    /// 隠れている間に決まった、次に表示するときに最小化するか。
-    pending_minimize: Cell<Option<bool>>,
-    /// 隠れている間に決まった、次に表示するときに最大化するか。
-    pending_maximize: Cell<Option<bool>>,
+    /// 隠れている間に変えた、次に表示するときの状態。変えていなければ`None`。
+    pending_show: Cell<Option<ShowState>>,
+    /// 隠れたウィンドウを表示している途中か。
+    revealing: Cell<bool>,
     maximize_button: Cell<WindowMaximizeButtonBehavior>,
     maximize_button_pressed: Cell<bool>,
     always_run: Cell<bool>,
@@ -305,8 +313,8 @@ impl WindowState {
             dragged: Cell::new(None),
             z_order: Cell::new(config.z_order),
             visible: Cell::new(config.visible),
-            pending_minimize: Cell::new(None),
-            pending_maximize: Cell::new(None),
+            pending_show: Cell::new(None),
+            revealing: Cell::new(false),
             maximize_button: Cell::default(),
             maximize_button_pressed: Cell::new(false),
             always_run: Cell::new(config.always_run),
@@ -353,6 +361,85 @@ impl WindowState {
         self.hwnd
             .get()
             .is_some_and(|hwnd| unsafe { IsZoomed(hwnd) }.as_bool())
+    }
+
+    /// 表示の状態を変えるのを、後で行うか。隠れている間と、表示している途中では、目標の状態だけを変える。
+    fn is_show_deferred(&self) -> bool {
+        self.revealing.get() || !self.is_visible()
+    }
+
+    /// 今すぐ状態を変えられなければ、次に表示するときの状態を変えて`true`を返す。
+    fn defer_show(&self, change: impl FnOnce(&mut ShowState)) -> Result<bool, WindowError> {
+        if !self.is_show_deferred() {
+            return Ok(false);
+        }
+        let mut state = self.target_show_state()?;
+        change(&mut state);
+        self.pending_show.set(Some(state));
+        Ok(true)
+    }
+
+    fn target_show_state(&self) -> Result<ShowState, WindowError> {
+        match self.pending_show.get() {
+            Some(state) => Ok(state),
+            None => self.show_state(),
+        }
+    }
+
+    /// ウィンドウの今の状態を返す。
+    fn show_state(&self) -> Result<ShowState, WindowError> {
+        let minimized = self.is_minimized();
+        let maximized = if minimized {
+            window_placement(self.hwnd()?)?
+                .flags
+                .contains(WPF_RESTORETOMAXIMIZED)
+        } else {
+            self.is_zoomed()
+        };
+        Ok(ShowState {
+            minimized,
+            maximized,
+        })
+    }
+
+    /// ウィンドウを表示し、目標の状態になるまで変える。
+    ///
+    /// 1回の`ShowWindow`では、目標の状態にならないことがある。途中で呼ばれたコールバックが、目標を変えることも、
+    /// ウィンドウを隠すこともあるため、1回ごとに今の状態と目標を比べる。隠した場合は、目標を次の表示まで残す。
+    fn show_until_settled(&self) -> Result<(), WindowError> {
+        self.pending_show.set(Some(self.target_show_state()?));
+        for _ in 0..MAX_PLACEMENTS {
+            let hwnd = self.hwnd()?;
+            if !self.visible.get() || self.quit.get() {
+                // `ShowWindow`の途中で隠すと、続きの処理で表示されることがある。
+                if self.is_visible() {
+                    show_window(hwnd, SW_HIDE);
+                }
+                return Ok(());
+            }
+            let (current, target) = (self.show_state()?, self.target_show_state()?);
+            let command = if current.maximized != target.maximized {
+                if target.maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    // 最小化しているときは、最大化した状態に戻る。次の`SW_RESTORE`で、最大化を解除する。
+                    SW_RESTORE
+                }
+            } else if current.minimized != target.minimized {
+                if target.minimized {
+                    SW_MINIMIZE
+                } else {
+                    SW_RESTORE
+                }
+            } else if !self.is_visible() {
+                SW_SHOW
+            } else {
+                break;
+            };
+            show_window(hwnd, command);
+        }
+        self.pending_show.set(None);
+        Ok(())
     }
 
     fn update_layout(&self, change: impl FnOnce(&mut Layout)) {
@@ -479,7 +566,7 @@ impl Inner {
                 }
             }
         } else if config.minimized {
-            self.window.pending_minimize.set(Some(true));
+            self.window.defer_show(|state| state.minimized = true)?;
         }
         if hwnd.is_some() && config.z_order != WindowZOrder::Normal {
             self.apply_z_order(config.z_order, false)?;
@@ -608,7 +695,7 @@ impl Inner {
         }
         let maximize = zoomed && layout.keeps_maximized();
         if !layout.keeps_maximized() {
-            self.window.pending_maximize.set(None);
+            self.window.defer_show(|state| state.maximized = false)?;
         }
 
         let ex_style = place.ex_style.0 | (old_ex_style & !WS_EX_TOOLWINDOW.0);
@@ -619,10 +706,12 @@ impl Inner {
         let kept = old_style & (WS_VISIBLE.0 | WS_MINIMIZE.0);
         let moved = set_window_long(hwnd, GWL_STYLE, place.style.0 | kept).and_then(|()| {
             if minimized {
-                if !set_restored_rect(hwnd, &place, layout.keeps_maximized())? {
-                    self.window.pending_maximize.set(Some(false));
-                }
-                return Ok(());
+                return set_restored_rect(
+                    hwnd,
+                    &place,
+                    layout.keeps_maximized(),
+                    self.window.is_show_deferred(),
+                );
             }
             // SAFETY: このスレッドが作ったウィンドウである。
             unsafe {
@@ -652,12 +741,9 @@ impl Inner {
     /// 反映する。
     fn maximize(&self) -> Result<(), WindowError> {
         let hwnd = self.window.hwnd()?;
-        if !self.window.is_visible() {
-            self.window.pending_maximize.set(Some(true));
+        if self.window.defer_show(|state| state.maximized = true)? {
             return Ok(());
         }
-        // 表示している途中のコールバックから呼ばれた場合は、残っている記録より優先する。
-        self.window.pending_maximize.set(None);
         if self.window.is_minimized() {
             let mut placement = window_placement(hwnd)?;
             placement.flags |= WPF_RESTORETOMAXIMIZED;
@@ -670,54 +756,15 @@ impl Inner {
         Ok(())
     }
 
-    /// 隠れているウィンドウを、隠れている間に決まった状態で表示する。
-    ///
-    /// 最大化とその解除には、`ShowWindow`を何度か呼ぶ必要がある。途中で呼ばれたコールバックが、隠すことも、
-    /// 状態を変えることもあるため、決まった状態の記録は、反映し終えるまで消さない。コールバックが状態を変えると、
-    /// 変えた関数が記録を書き換えるか消すので、残っている記録だけを反映する。
+    /// 隠れているウィンドウを、`pending_show`の状態で表示する。
     fn reveal(&self) -> Result<(), WindowError> {
-        let hwnd = self.window.hwnd()?;
-        let window = &self.window;
-        // コールバックが隠したときは、残りの記録を、次に表示するときに反映する。
-        let is_wanted = || window.visible.get() && !window.quit.get();
-
-        let Some(maximize) = window.pending_maximize.get() else {
-            let command = match window.pending_minimize.take() {
-                Some(true) => SW_MINIMIZE,
-                Some(false) => SW_RESTORE,
-                None => SW_SHOW,
-            };
-            show_window(hwnd, command);
+        // 途中のコールバックから呼ばれた場合は、呼び出し元が続きを行う。
+        if self.window.revealing.replace(true) {
             return Ok(());
-        };
-
-        let minimize = window.pending_minimize.get();
-        window
-            .pending_minimize
-            .set(minimize.or(Some(window.is_minimized())));
-        // 最大化を解除するときも、最初の`SW_RESTORE`では、最小化する前の最大化した状態に戻ることがある。
-        show_window(
-            hwnd,
-            if maximize {
-                SW_SHOWMAXIMIZED
-            } else {
-                SW_RESTORE
-            },
-        );
-        if is_wanted() && window.pending_maximize.take() == Some(false) {
-            if window.is_minimized() {
-                // コールバックが最小化した場合も、元に戻したときに最大化しないようにする。
-                window.pending_minimize.set(Some(true));
-                show_window(hwnd, SW_RESTORE);
-            }
-            if is_wanted() && window.is_zoomed() {
-                show_window(hwnd, SW_RESTORE);
-            }
         }
-        if is_wanted() && window.pending_minimize.take() == Some(true) {
-            show_window(hwnd, SW_MINIMIZE);
-        }
-        Ok(())
+        let result = self.window.show_until_settled();
+        self.window.revealing.set(false);
+        result
     }
 
     fn change_window_mode(&self, window_mode: bool) -> Result<(), Error> {
@@ -803,12 +850,13 @@ fn window_placement(hwnd: HWND) -> Result<WINDOWPLACEMENT, OsError> {
 ///
 /// 最小化中の`SetWindowPos`は、元に戻したときの矩形を変えない。
 ///
-/// 隠れているために、最大化に戻る状態を解除できなければ`false`を返す。
+/// `deferred`なら、最大化に戻る状態は変えない。次に表示するときに解除する。
 fn set_restored_rect(
     hwnd: HWND,
     place: &Placement,
     keeps_maximized: bool,
-) -> Result<bool, OsError> {
+    deferred: bool,
+) -> Result<(), OsError> {
     let mut placement = window_placement(hwnd)?;
     if !keeps_maximized {
         // 最大化した状態から最小化したウィンドウも、設定した矩形に戻るようにする。
@@ -833,20 +881,18 @@ fn set_restored_rect(
     let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
     set(if visible { SW_SHOWMINNOACTIVE } else { SW_HIDE })?;
     if keeps_maximized
+        || deferred
         || !window_placement(hwnd)?
             .flags
             .contains(WPF_RESTORETOMAXIMIZED)
     {
-        return Ok(true);
+        return Ok(());
     }
     // フラグを外しても、最大化に戻る状態が残ることがある。その場合は、いったん最大化に戻し、
     // 最大化を解除してから、もう一度最小化する。
-    if visible {
-        set(SW_SHOWNOACTIVATE)?;
-        set(SW_SHOWNOACTIVATE)?;
-        set(SW_SHOWMINNOACTIVE)?;
-    }
-    Ok(visible)
+    set(SW_SHOWNOACTIVATE)?;
+    set(SW_SHOWNOACTIVATE)?;
+    set(SW_SHOWMINNOACTIVE)
 }
 
 /// モニターの全体と、タスクバーなどを除いた領域を返す。
