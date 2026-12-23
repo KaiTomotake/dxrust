@@ -75,6 +75,24 @@ fn dxt3を展開する() {
     assert_eq!(decode(CompressedFormat::Dxt3, &block), expected);
 }
 
+/// 色の大小で透明を使うのは、DXT1だけ。
+#[test]
+fn dxt1以外は色の大小によらず4色になる() {
+    let explicit = [0xff; 8];
+    // 2つのアルファが255で、番号は全て0。
+    let interpolated = [255, 255, 0, 0, 0, 0, 0, 0];
+    let expected = by_index([0xff00_8100, 0xff41_00ff, 0xff15_5655, 0xff2b_2baa]);
+    for (format, alpha) in [
+        (CompressedFormat::Dxt2, explicit),
+        (CompressedFormat::Dxt3, explicit),
+        (CompressedFormat::Dxt4, interpolated),
+        (CompressedFormat::Dxt5, interpolated),
+    ] {
+        let block = [alpha, color_block(SECOND, FIRST)].concat();
+        assert_eq!(decode(format, &block), expected, "{format:?}");
+    }
+}
+
 #[test]
 fn dxt2はアルファを掛ける前の色に戻す() {
     // 全ての画素が番号0の色(赤65、緑0、青255)。
@@ -197,6 +215,7 @@ fn キューブマップとミップマップの位置を求める() {
     let expected = [Some((8, 4)), Some((4, 2)), Some((2, 1)), Some((1, 1)), None];
     assert_eq!(sizes, expected);
 
+    assert_eq!(image.clone().into_data(), image.data());
     assert_eq!(image.surface_data(0, 0).unwrap(), [[0; 8], [1; 8]].concat());
     assert_eq!(image.surface_data(0, 3).unwrap(), [4; 8]);
     assert_eq!(image.surface_data(5, 1).unwrap(), [82; 8]);
@@ -292,5 +311,11 @@ fn 不正な引数を拒否する() {
     // バイト数が`usize`に収まらない大きさ。
     let max = i32::MAX as u32;
     let result = new(ColorData::ARGBF32.into(), max, max, 1, 0);
-    assert!(result.is_err());
+    assert_eq!(
+        result,
+        Err(ImageError::InvalidSize {
+            width: max,
+            height: max
+        })
+    );
 }

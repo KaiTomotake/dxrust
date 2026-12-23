@@ -381,3 +381,32 @@ fn 最も近いパレットの色を選ぶ() {
     // 距離が同じなら、小さい番号を選ぶ。
     assert_eq!(palette.nearest(rgba(50, 50, 50, 255)), 0);
 }
+
+#[test]
+fn 距離は成分の差の2乗の和になる() {
+    let gray = rgba(100, 100, 100, 255);
+    let mut palette = Palette::new([rgba(0, 0, 0, 255); 256]);
+    // 6 * 6 = 36と、4 * 4 * 2 = 32。差の和は6と8で、大小が逆になる。
+    palette[1] = rgba(106, 100, 100, 255);
+    palette[2] = rgba(104, 104, 100, 255);
+    assert_eq!(palette.nearest(gray), 2);
+    // 成分によって重みは変わらない。
+    let near = [
+        rgba(106, 100, 100, 255),
+        rgba(100, 106, 100, 255),
+        rgba(100, 100, 106, 255),
+    ];
+    let far = [
+        rgba(107, 100, 100, 255),
+        rgba(100, 107, 100, 255),
+        rgba(100, 100, 107, 255),
+    ];
+    for near in near {
+        let mut palette = Palette::new([rgba(0, 0, 0, 255); 256]);
+        for (index, far) in (1..).zip(far) {
+            palette[index] = far;
+        }
+        palette[9] = near;
+        assert_eq!(palette.nearest(gray), 9, "{near:?}");
+    }
+}

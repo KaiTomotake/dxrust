@@ -283,6 +283,7 @@ impl<S: ImageData> BaseImage<S> {
     ///
     /// [`AlphaSource::Mask`]のイメージに、転送する画素と同じ座標がないときは、
     /// 何も転送せずに[`ImageError::AlphaMaskTooSmall`]を返します。
+    /// [`keep_pal_code`](ColorMatchBltOptions::keep_pal_code)によってマスクを使わないときは、調べません。
     #[doc(alias = "GraphColorMatchBltVer2")]
     pub fn color_match_blt<D: ImageDataMut>(
         &self,
@@ -292,7 +293,8 @@ impl<S: ImageData> BaseImage<S> {
         y: i32,
         options: &ColorMatchBltOptions<'_>,
     ) -> Result<(), ImageError> {
-        if let AlphaSource::Mask(mask) = options.alpha
+        if !self.is_raw_copy(dest, options)
+            && let AlphaSource::Mask(mask) = options.alpha
             && let Some((columns, rows)) = self.clip(src_rect, dest, (x, y), options.reverse)
             && (columns.src + columns.len > mask.width as usize
                 || rows.src + rows.len > mask.height as usize)

@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use super::{BaseImage, ImageDataMut, ImageError, no_shave};
 use crate::{ColorU8, Rect, color::Component};
 
@@ -88,46 +90,36 @@ impl<D: ImageDataMut> BaseImage<D> {
     pub fn draw_circle(&mut self, x: i32, y: i32, radius: u32, color: ColorU8, fill: bool) {
         let (bytes, len) = self.pixel_bytes(color);
         let bytes = &bytes[..len];
-        let (x, y, radius) = (i64::from(x), i64::from(y), i64::from(radius));
-        let outside =
-            |center: i64, size: u32| center + radius < 0 || center - radius >= i64::from(size);
-        if outside(x, self.width) || outside(y, self.height) {
-            return;
-        }
-        // 円周の8分の1をたどる。dxは中心から離れた軸、dyは中心に近い軸の距離。
-        let (mut dx, mut dy) = (radius, 0);
-        let mut error = 3 - 2 * radius;
-        while dx >= dy {
-            self.put_circle_rows(x, y, dx, dy, bytes, fill);
-            // 内側を塗るとき、dxの行は、次に狭くなる直前の最も広い幅で1回だけ塗る。
-            if !fill || error >= 0 {
-                self.put_circle_rows(x, y, dy, dx, bytes, fill);
+        let circle = Circle(radius);
+        let (x, y) = (i64::from(x), i64::from(y));
+        // 半径が大きくても時間がかからないように、イメージの中にある行と列だけを調べる。
+        for row in visible(y, radius, self.height) {
+            let height = row.abs_diff(y);
+            let wide = circle.wide(height);
+            if height > wide {
+                if fill {
+                    let half = circle.narrow(height) as i64;
+                    self.put_span(x - half, x + half, row, bytes);
+                }
+                continue;
             }
-            if error >= 0 {
-                dx -= 1;
-                error -= 4 * dx;
-            }
-            dy += 1;
-            error += 4 * dy + 2;
-        }
-    }
-
-    /// 中心から上下に`height`離れた2つの行に、中心から左右に`half`離れた点か、その間を描く。
-    fn put_circle_rows(
-        &mut self,
-        x: i64,
-        y: i64,
-        half: i64,
-        height: i64,
-        bytes: &[u8],
-        fill: bool,
-    ) {
-        for row in [y - height, y + height] {
+            let half = wide as i64;
             if fill {
                 self.put_span(x - half, x + half, row, bytes);
             } else {
                 self.put(x - half, row, bytes);
                 self.put(x + half, row, bytes);
+            }
+        }
+        if fill {
+            return;
+        }
+        for column in visible(x, radius, self.width) {
+            let height = column.abs_diff(x);
+            let wide = circle.wide(height);
+            if height <= wide {
+                self.put(column, y - wide as i64, bytes);
+                self.put(column, y + wide as i64, bytes);
             }
         }
     }
@@ -177,5 +169,44 @@ impl<D: ImageDataMut> BaseImage<D> {
         for pixel in self.data.as_mut()[start..end].chunks_exact_mut(bytes.len()) {
             pixel.copy_from_slice(bytes);
         }
+    }
+}
+
+/// 中心から`radius`以内の座標のうち、イメージの中にある範囲。
+fn visible(center: i64, radius: u32, size: u32) -> Range<i64> {
+    let radius = i64::from(radius);
+    (center - radius).max(0)..(center + radius + 1).min(size.into())
+}
+
+/// 指定した半径の円周の位置。
+///
+/// 原典は、円周の8分の1を、軸の上の点`(radius, 0)`から1画素ずつたどる。中心に近い軸の距離がnのとき、
+/// 離れた軸の距離は`k * (k - 1) < radius^2 - n^2`となる最大のkになる。これを直接求める。
+struct Circle(u32);
+
+impl Circle {
+    /// 中心に近い軸の距離が`near`の点の、離れた軸の距離。
+    ///
+    /// `near`は半径以下とする。結果が`near`より小さければ、たどる8分の1の外にある。
+    fn wide(&self, near: u64) -> u64 {
+        let radius = u64::from(self.0);
+        let Some(rest) = (radius * radius - near * near).checked_sub(1) else {
+            return 0;
+        };
+        // rootは2の32乗未満なので、積はあふれない。
+        let root = rest.isqrt();
+        if root * (root + 1) <= rest {
+            root + 1
+        } else {
+            root
+        }
+    }
+
+    /// 離れた軸の距離が`far`になる点のうち、最も遠いものの、近い軸の距離。
+    ///
+    /// `far`は1以上、半径以下とする。
+    fn narrow(&self, far: u64) -> u64 {
+        let radius = u64::from(self.0);
+        (radius * radius - far * (far - 1) - 1).isqrt()
     }
 }

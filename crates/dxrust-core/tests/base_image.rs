@@ -709,6 +709,30 @@ fn 遠くにある円と大きな円でもあふれない() {
     }
 }
 
+/// 円周を1画素ずつたどると、数十秒以上かかる半径。
+#[test]
+fn 極端に大きな円を描く() {
+    let white = rgba(255, 255, 255, 255);
+    let all = (0..4).flat_map(|y| (0..4).map(move |x| (x, y))).collect();
+    let circle = |x, y, radius, fill| {
+        let mut image = BaseImage::new(4, 4, ColorData::ARGB8).unwrap();
+        image.draw_circle(x, y, radius, white, fill);
+        drawn(&image)
+    };
+    for radius in [i32::MAX as u32, u32::MAX] {
+        assert_eq!(circle(0, 0, radius, true), all);
+        assert_eq!(circle(0, 0, radius, false), BTreeSet::new());
+    }
+    // 右端の点が(0, 2)にある円。半径に比べて狭い範囲なので、円周は縦の直線になる。
+    let column = BTreeSet::from([(0, 0), (0, 1), (0, 2), (0, 3)]);
+    // 上端の点が(2, 0)にある円。円周は横の直線になる。
+    let row = BTreeSet::from([(0, 0), (1, 0), (2, 0), (3, 0)]);
+    assert_eq!(circle(-i32::MAX, 2, i32::MAX as u32, false), column);
+    assert_eq!(circle(-i32::MAX, 2, i32::MAX as u32, true), column);
+    assert_eq!(circle(2, i32::MAX, i32::MAX as u32, false), row);
+    assert_eq!(circle(2, i32::MAX, i32::MAX as u32, true), all);
+}
+
 #[test]
 fn 線と円を各形式で描く() {
     for color_data in ALL_FORMATS {
@@ -831,6 +855,9 @@ fn アルファの使われ方を調べる() {
         (0.999, PixelAlpha::Translucent),
         (0.001, PixelAlpha::Translucent),
         (0.0, PixelAlpha::Binary),
+        (-0.5, PixelAlpha::Binary),
+        (f32::NAN, PixelAlpha::Binary),
+        (1.5, PixelAlpha::Opaque),
     ] {
         float
             .set_pixel_f(0, 0, ColorF::new(0.0, 0.0, 0.0, alpha))

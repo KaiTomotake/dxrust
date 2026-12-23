@@ -170,6 +170,11 @@ impl TextureImage {
         &self.data
     }
 
+    /// 全ての面とミップマップのデータを取り出します。
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
     /// `mip_map`番目のミップマップの幅と高さを返します。
     ///
     /// ミップマップがなければ`None`です。

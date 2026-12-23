@@ -850,3 +850,151 @@ fn 独自の形式に変換する() {
     let expected: u32 = (3 << 30) | (511 << 20) | (1023 << 10);
     assert_eq!(convert(&src, a2r10g10b10.into()), expected.to_le_bytes());
 }
+
+/// 原典の`DitherTable`。
+const DITHER_TABLE: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+#[test]
+fn ディザリングの表が原典と一致する() {
+    let options = ColorMatchBltOptions {
+        shaved_mode: ShavedMode::Dither,
+        ..Default::default()
+    };
+    // 4ビット減らすので、余りは0から15、しきい値は表の値そのものになる。
+    for rest in 0..16 {
+        let src = argb_image(4, &[0xff80_0000 | (rest << 16); 16]);
+        let dest = color_match(&src, ColorData::ARGB4, &options);
+        for (y, row) in (0..).zip(DITHER_TABLE) {
+            for (x, threshold) in (0..).zip(row) {
+                let expected = if rest > threshold { 9 * 17 } else { 8 * 17 };
+                let color = dest.get_pixel(x, y).unwrap();
+                assert_eq!(color, rgba(expected, 0, 0, 255), "{rest} ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn ディザリングの模様は転送した範囲の左上から始まる() {
+    let options = ColorMatchBltOptions {
+        shaved_mode: ShavedMode::Dither,
+        ..Default::default()
+    };
+    // 余りが1なので、表の値が0になる、4×4の模様の左上だけを切り上げる。
+    let src = argb_image(6, &[0xff81_0000; 36]);
+    let raised = |rect, x, y| {
+        let mut dest = BaseImage::new(6, 6, ColorData::ARGB4).unwrap();
+        src.color_match_blt(rect, &mut dest, x, y, &options)
+            .unwrap();
+        (0..6)
+            .flat_map(|y| (0..6).map(move |x| (x, y)))
+            .filter(|&(x, y)| dest.get_pixel(x, y).unwrap().r == 9 * 17)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(raised(Rect::new(1, 2, 5, 6), 2, 1), [(2, 1)]);
+    // 切り抜いた後の左上から始まる。
+    assert_eq!(raised(Rect::new(-1, 0, 3, 3), 0, -1), [(1, 0)]);
+}
+
+#[test]
+fn マスクの大きさを切り抜いた後の範囲で確かめる() {
+    let mask = argb_image(2, &[0x0010_0000, 0x0020_0000]);
+    let mask = mask.as_image_ref();
+    let src = argb_image(3, &[1, 2, 3]);
+    let transfer = |rect, x, reverse| {
+        let options = ColorMatchBltOptions {
+            alpha: AlphaSource::Mask(&mask),
+            reverse,
+            ..Default::default()
+        };
+        let mut dest = argb_image(1, &[7]);
+        src.color_match_blt(rect, &mut dest, x, 0, &options)
+            .map(|()| argb_pixels(&dest)[0])
+            .inspect_err(|_| assert_eq!(argb_pixels(&dest), [7]))
+    };
+    let error = Err(ImageError::AlphaMaskTooSmall);
+    // 反転すると、転送先の左端には転送元の右端が来る。
+    assert_eq!(transfer(src.rect(), 0, true), error);
+    assert_eq!(transfer(src.rect(), -1, true), Ok(0x2000_0002));
+    assert_eq!(transfer(src.rect(), -2, true), Ok(0x1000_0001));
+    assert_eq!(transfer(src.rect(), 0, false), Ok(0x1000_0001));
+    assert_eq!(transfer(src.rect(), -2, false), error);
+    // 転送する幅がマスクより小さくても、位置が外にあれば足りない。
+    assert_eq!(transfer(Rect::new(2, 0, 3, 1), 0, false), error);
+    assert_eq!(transfer(Rect::new(1, 0, 2, 1), 0, false), Ok(0x2000_0002));
+
+    let mask = argb_image(1, &[0x0010_0000, 0x0020_0000]);
+    let mask = mask.as_image_ref();
+    let options = ColorMatchBltOptions {
+        alpha: AlphaSource::Mask(&mask),
+        ..Default::default()
+    };
+    let src = argb_image(1, &[1, 2, 3]);
+    let mut dest = argb_image(1, &[7]);
+    let result = src.color_match_blt(Rect::new(0, 2, 1, 3), &mut dest, 0, 0, &options);
+    assert_eq!(result, Err(ImageError::AlphaMaskTooSmall));
+    assert_eq!(argb_pixels(&dest), [7]);
+    let result = src.color_match_blt(Rect::new(0, 1, 1, 2), &mut dest, 0, 0, &options);
+    assert_eq!(result, Ok(()));
+    assert_eq!(argb_pixels(&dest), [0x2000_0002]);
+}
+
+#[test]
+fn 番号を保つ設定ではアルファの設定を無視する() {
+    let mut src = BaseImage::new(2, 1, ColorData::PAL8).unwrap();
+    src.set_palette(3, rgba(77, 77, 77, 255)).unwrap();
+    src.set_pixel_pal_code(0, 0, 3).unwrap();
+    src.set_pixel_pal_code(1, 0, 200).unwrap();
+    // 小さいマスクも、使わないので問題にならない。
+    let mask = argb_image(1, &[0]);
+    let mask = mask.as_image_ref();
+    for alpha in [
+        AlphaSource::Red,
+        AlphaSource::Mask(&mask),
+        AlphaSource::TransColor(rgba(77, 77, 77, 255)),
+    ] {
+        let options = ColorMatchBltOptions {
+            alpha,
+            alpha_only: true,
+            keep_pal_code: true,
+            ..Default::default()
+        };
+        let dest = color_match(&src, ColorData::PAL8_ALPHA, &options);
+        assert_eq!(dest.data(), [3, 200, 0, 0], "{alpha:?}");
+    }
+}
+
+#[test]
+fn 十六ビットの整数は上位の8ビットで透過色と比べる() {
+    let src = pixel_image(
+        channels(4, ChannelType::U16),
+        &u16_bytes(&[0x12ff, 0xb400, 0x5e01, 0x8009]),
+    );
+    for (color, skipped) in [
+        (rgba(0x12, 0xb4, 0x5e, 0x80), true),
+        (rgba(0x13, 0xb4, 0x5e, 0x80), false),
+        (rgba(0x12, 0xb4, 0x5e, 0x81), false),
+    ] {
+        let mut dest = argb_image(1, &[7]);
+        src.blt_with_trans_color(src.rect(), &mut dest, 0, 0, color);
+        let expected = if skipped { 7 } else { 0x8012_b45e };
+        assert_eq!(argb_pixels(&dest), [expected], "{color:?}");
+    }
+}
+
+#[test]
+fn 十六ビットの整数は8ビットに切り捨ててから劣化を緩和する() {
+    let options = ColorMatchBltOptions {
+        shaved_mode: ShavedMode::Dither,
+        ..Default::default()
+    };
+    // 0x10ffは8ビットで0x10になり、5ビットへの余りは0。0x11ffは余りが1になる。
+    for (red, expected) in [(0x10ff, 2), (0x11ff, 3)] {
+        let src = pixel_image(
+            channels(4, ChannelType::U16),
+            &u16_bytes(&[red, 0, 0, 0xffff]),
+        );
+        let dest = color_match(&src, ColorData::R5G6B5, &options);
+        assert_eq!(red5(&dest)[0], expected, "{red:#x}");
+    }
+}

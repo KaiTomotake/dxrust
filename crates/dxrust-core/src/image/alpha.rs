@@ -45,11 +45,14 @@ impl<D: ImageData> BaseImage<D> {
         for y in 0..self.height as usize {
             for x in 0..self.width as usize {
                 let alpha = self.components(x, y)[3].unwrap_or(Component::MAX).to_f32();
-                if alpha <= 0.0 {
-                    result = PixelAlpha::Binary;
-                } else if alpha < 1.0 {
+                if alpha >= 1.0 {
+                    continue;
+                }
+                if alpha > 0.0 {
                     return PixelAlpha::Translucent;
                 }
+                // 負の値と非数は、整数にすると0になる。
+                result = PixelAlpha::Binary;
             }
         }
         result
