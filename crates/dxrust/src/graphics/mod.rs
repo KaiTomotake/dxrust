@@ -14,9 +14,10 @@ mod swap_chain;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 
-use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext1;
+use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11DeviceContext1};
 
 pub(crate) use self::screen::Screen;
 #[cfg(feature = "testing")]
@@ -27,6 +28,9 @@ pub use self::{
     swap_chain::SwapEffect,
 };
 use crate::{Dx, DxBuilder, Error, GraphicsError, Rect, app::Inner, window::WindowConfig};
+
+/// 最小化中に垂直同期を待てないとき、代わりに待つ時間。60Hzの1周期に近い値。
+const MINIMIZED_WAIT: Duration = Duration::from_millis(16);
 
 /// 初期化前の、描画の設定。
 #[derive(Debug, Clone)]
@@ -96,6 +100,7 @@ impl GraphicsState {
     pub(crate) fn replace_screen(&self, screen: Option<Screen>) {
         if let (Ok(graphics), Some(screen)) = (self.get(), screen) {
             graphics.screen.replace(screen);
+            graphics.fill.replace(None);
         }
     }
 
@@ -114,6 +119,8 @@ impl GraphicsState {
 pub(crate) struct Graphics {
     pub(crate) device: Device,
     screen: RefCell<Screen>,
+    /// 矩形を塗るときの複製元。最初に使うときに、画面と同じ大きさで作る。
+    fill: RefCell<Option<Screen>>,
     presenter: Presenter,
     swap_chain: SwapChain,
 }
@@ -141,6 +148,53 @@ impl Graphics {
             .draw(&self.device, &screen, target, layout, background)
     }
 
+    /// 描画画面の`rect`を`color`で塗る。`rect`は画面の内側になければならない。
+    ///
+    /// `ClearView`は、対応していないドライバーでは失敗を知らせずに何もしないため、使わない。
+    fn fill_rect(&self, rect: Rect, color: &[f32; 4]) -> Result<(), GraphicsError> {
+        let screen = self.screen();
+        let cached = self.fill.borrow().clone();
+        let fill = match cached {
+            Some(fill) => fill,
+            None => {
+                let (width, height) = screen.size();
+                let fill = Screen::new(&self.device, width, height)?;
+                self.fill.replace(Some(fill.clone()));
+                fill
+            }
+        };
+        let region = D3D11_BOX {
+            left: rect.left as u32,
+            top: rect.top as u32,
+            front: 0,
+            right: rect.right as u32,
+            bottom: rect.bottom as u32,
+            back: 1,
+        };
+        // SAFETY: 2つのテクスチャは、同じデバイスで作った、同じ大きさと形式の別のものである。
+        // 複製する領域は、両方の内側にある。
+        unsafe {
+            let context = self.context();
+            context.ClearRenderTargetView(&fill.target_view, color);
+            context.CopySubresourceRegion(
+                &screen.texture,
+                0,
+                region.left,
+                region.top,
+                0,
+                &fill.texture,
+                0,
+                Some(&region),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn swap_chain(&self) -> &windows::Win32::Graphics::Dxgi::IDXGISwapChain1 {
+        self.swap_chain.raw()
+    }
+
     fn context(&self) -> &ID3D11DeviceContext1 {
         &self.device.context
     }
@@ -165,6 +219,7 @@ impl Inner {
         *self.graphics.graphics.borrow_mut() = Some(Rc::new(Graphics {
             device,
             screen: RefCell::new(screen),
+            fill: RefCell::new(None),
             presenter,
             swap_chain,
         }));
@@ -184,11 +239,15 @@ impl Inner {
             &self.graphics.background_color(),
         )?;
         drop(target);
-        graphics.swap_chain.present(&graphics.device, wait_vsync)?;
+        graphics.swap_chain.present(wait_vsync)?;
 
         // 最小化中は表示が垂直同期を待たないため、メインループが空回りしないように待つ。
-        if wait_vsync && self.window.is_minimized() {
-            graphics.swap_chain.wait_vblank(&graphics.device)?;
+        // 表示はできているので、ディスプレイがないなどの理由で待てなくても失敗にしない。
+        if wait_vsync
+            && self.window.is_minimized()
+            && graphics.swap_chain.wait_vblank(&graphics.device).is_err()
+        {
+            std::thread::sleep(MINIMIZED_WAIT);
         }
         Ok(())
     }
@@ -322,27 +381,13 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 描画を使わない設定のときは[`Error::Graphics`]を返します。
+    /// 描画を使わない設定のときと、塗るための領域を作れないときは[`Error::Graphics`]を返します。
     pub fn clear_draw_screen_rect(&self, rect: Rect) -> Result<(), Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
-        let screen = graphics.screen();
-        let (width, height) = screen.size();
+        let (width, height) = graphics.screen().size();
         if let Some(rect) = rect.intersect(Rect::new(0, 0, width as i32, height as i32)) {
-            let rect = windows::Win32::Foundation::RECT {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            };
-            // SAFETY: ビューは、このコンテキストと同じデバイスで作った。矩形は画面の内側にある。
-            unsafe {
-                graphics.context().ClearView(
-                    &screen.target_view,
-                    &inner.graphics.background_color(),
-                    Some(&[rect]),
-                );
-            }
+            graphics.fill_rect(rect, &inner.graphics.background_color())?;
         }
         Ok(())
     }
@@ -402,8 +447,8 @@ impl Dx {
 
     /// WARPで描画しているかを返します。
     ///
-    /// [`DxBuilder::use_direct3d11_warp_driver`]で指定した場合と、使えるアダプターがないために
-    /// 自動で切り替わった場合に`true`です。
+    /// [`DxBuilder::use_direct3d11_warp_driver`]で指定した場合と、GPUがないなどの理由で自動で
+    /// 選ばれた場合に`true`です。WARPで動くアダプターを番号やLUIDで指定した場合も`true`です。
     ///
     /// # Errors
     ///
@@ -420,5 +465,25 @@ impl Dx {
     /// 描画を使わない設定のときは[`Error::Graphics`]を返します。
     pub fn direct3d11_bgra_support(&self) -> Result<bool, Error> {
         Ok(self.enter().graphics.get()?.device.bgra)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 設定をデバイスの作成に渡す() {
+        let config = DxBuilder::default().graphics;
+        assert_eq!(config.device.min_feature_level, None);
+        assert_eq!(config.swap_effect, SwapEffect::Discard);
+
+        let config = DxBuilder::default()
+            .use_direct3d11_min_feature_level(FeatureLevel::Level10_1)
+            .graphics;
+        assert_eq!(
+            config.device.min_feature_level,
+            Some(FeatureLevel::Level10_1)
+        );
     }
 }

@@ -4,19 +4,26 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use windows::Win32::{
-    Foundation::LRESULT,
-    Graphics::Direct3D11::{
-        D3D11_BIND_VERTEX_BUFFER,
-        D3D11_BUFFER_DESC,
-        D3D11_CPU_ACCESS_READ,
-        D3D11_MAP_READ,
-        D3D11_MAPPED_SUBRESOURCE,
-        D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT,
-        D3D11_USAGE_STAGING,
-        ID3D11Buffer,
+use windows::{
+    Win32::{
+        Foundation::LRESULT,
+        Graphics::{
+            Direct3D11::{
+                D3D11_BIND_VERTEX_BUFFER,
+                D3D11_BUFFER_DESC,
+                D3D11_CPU_ACCESS_READ,
+                D3D11_MAP_READ,
+                D3D11_MAPPED_SUBRESOURCE,
+                D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_STAGING,
+                ID3D11Buffer,
+                ID3D11Texture2D,
+            },
+            Dxgi::IDXGIDevice1,
+        },
     },
+    core::Interface as _,
 };
 
 use crate::{
@@ -52,7 +59,7 @@ impl Image {
 /// 裏画面を読み戻します。
 pub fn read_back_screen(dx: &Dx) -> Result<Image, Error> {
     let graphics = dx.enter().graphics.get()?;
-    Ok(read_back(&graphics, &graphics.screen())?)
+    Ok(read_back(&graphics, &graphics.screen().texture)?)
 }
 
 /// 裏画面を、`width`×`height`のウィンドウに表示するときの画像にします。
@@ -61,7 +68,7 @@ pub fn compose(dx: &Dx, width: u32, height: u32, window_mode: bool) -> Result<Im
     let graphics = inner.graphics.get()?;
     let target = Screen::new(&graphics.device, width, height)?;
     graphics.compose(&target, window_mode, &inner.graphics.background_color())?;
-    Ok(read_back(&graphics, &target)?)
+    Ok(read_back(&graphics, &target.texture)?)
 }
 
 /// 表示用のシェーダーを、指定した機能レベル向けにコンパイルします。
@@ -69,11 +76,54 @@ pub fn compile_shaders(level: FeatureLevel) -> Result<(), Error> {
     Ok(compile_present_shaders(level)?)
 }
 
-fn read_back(graphics: &Graphics, screen: &Screen) -> Result<Image, GraphicsError> {
-    let (width, height) = screen.size();
+/// スワップチェインとデバイスの実際の状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presentation {
+    /// 次に表示するバッファの内容。
+    pub image: Image,
+    /// これまでに表示した回数。
+    pub present_count: u32,
+    /// `DXGI_SWAP_EFFECT`の値。
+    pub swap_effect: i32,
+    /// デバイスの作成に使った`D3D11_CREATE_DEVICE_FLAG`の値。
+    pub creation_flags: u32,
+    /// 先に進められる画面の数。
+    pub maximum_frame_latency: u32,
+}
+
+/// スワップチェインとデバイスの状態を調べます。
+///
+/// バッファは2枚あるため、表示した画像を調べるときは、[`SwapEffect::Sequential`](crate::SwapEffect)で
+/// 同じ内容を2回表示しておきます。
+pub fn presentation(dx: &Dx) -> Result<Presentation, Error> {
+    let graphics = dx.enter().graphics.get()?;
+    Ok(inspect(&graphics)?)
+}
+
+fn inspect(graphics: &Graphics) -> Result<Presentation, GraphicsError> {
+    let swap_chain = graphics.swap_chain();
+    let device = &graphics.device.device;
+    // SAFETY: どれも状態の取得だけで、取得したオブジェクトの参照数は`windows`クレートが管理する。
+    unsafe {
+        let texture: ID3D11Texture2D = swap_chain.GetBuffer(0).os("GetBuffer")?;
+        let dxgi_device: IDXGIDevice1 = device.cast().os("IDXGIDevice1の取得")?;
+        Ok(Presentation {
+            image: read_back(graphics, &texture)?,
+            present_count: swap_chain.GetLastPresentCount().os("GetLastPresentCount")?,
+            swap_effect: swap_chain.GetDesc1().os("GetDesc1")?.SwapEffect.0,
+            creation_flags: device.GetCreationFlags(),
+            maximum_frame_latency: dxgi_device
+                .GetMaximumFrameLatency()
+                .os("GetMaximumFrameLatency")?,
+        })
+    }
+}
+
+fn read_back(graphics: &Graphics, texture: &ID3D11Texture2D) -> Result<Image, GraphicsError> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `desc`は書き込み可能である。
-    unsafe { screen.texture.GetDesc(&mut desc) };
+    unsafe { texture.GetDesc(&mut desc) };
+    let (width, height) = (desc.Width, desc.Height);
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -95,7 +145,7 @@ fn read_back(graphics: &Graphics, screen: &Screen) -> Result<Image, GraphicsErro
     // SAFETY: 2つのテクスチャは、同じデバイスで作った、同じ大きさと形式である。
     // `Map`が成功してから`Unmap`まで、`pData`から`RowPitch`ごとに各行の画素を読める。
     unsafe {
-        device.context.CopyResource(&staging, &screen.texture);
+        device.context.CopyResource(&staging, texture);
         device
             .context
             .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))

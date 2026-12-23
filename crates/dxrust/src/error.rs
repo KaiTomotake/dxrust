@@ -1,4 +1,12 @@
-use windows::core::HRESULT;
+use windows::{
+    Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG,
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    },
+    core::HRESULT,
+};
 
 /// dxrustの処理で起きるエラーです。
 ///
@@ -71,7 +79,24 @@ pub enum GraphicsError {
     },
     /// OSの機能が失敗しました。
     #[error(transparent)]
-    Os(#[from] OsError),
+    Os(OsError),
+}
+
+impl From<OsError> for GraphicsError {
+    /// デバイスが失われたことを示すコードは`DeviceLost`に、ほかは`Os`にする。
+    fn from(error: OsError) -> Self {
+        let lost = [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ];
+        if lost.contains(&HRESULT(error.code)) {
+            Self::DeviceLost(error)
+        } else {
+            Self::Os(error)
+        }
+    }
 }
 
 /// OSの機能が返したエラーです。
@@ -163,6 +188,25 @@ mod tests {
             required::<i32>(None, "f").unwrap_err().code() as u32,
             0x8000_4003
         );
+    }
+
+    #[test]
+    fn デバイスが失われたことを区別する() {
+        let error = |code: u32| OsError::new("Present", HRESULT(code as i32));
+        // DEVICE_REMOVED、DEVICE_HUNG、DEVICE_RESET、DRIVER_INTERNAL_ERROR
+        for code in [0x887A_0005, 0x887A_0006, 0x887A_0007, 0x887A_0020] {
+            assert_eq!(
+                GraphicsError::from(error(code)),
+                GraphicsError::DeviceLost(error(code))
+            );
+        }
+        // INVALID_CALL、NOT_FOUND、E_INVALIDARG
+        for code in [0x887A_0001, 0x887A_0002, 0x8007_0057] {
+            assert_eq!(
+                GraphicsError::from(error(code)),
+                GraphicsError::Os(error(code))
+            );
+        }
     }
 
     #[test]

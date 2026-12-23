@@ -13,8 +13,15 @@ use dxrust::{
     DxBuilder,
     testing::Image,
     windows::Win32::{
-        Foundation::{LPARAM, WPARAM},
-        UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_QUIT},
+        Foundation::{LPARAM, RECT, WPARAM},
+        UI::WindowsAndMessaging::{
+            GetClientRect,
+            MSG,
+            PM_REMOVE,
+            PeekMessageW,
+            PostMessageW,
+            WM_QUIT,
+        },
     },
 };
 
@@ -49,6 +56,14 @@ pub fn assert_pixels(image: &Image, expected: impl Fn(u32, u32) -> [u8; 4]) {
             assert_eq!(image.pixel(x, y), expected(x, y), "画素({x}, {y})");
         }
     }
+}
+
+/// クライアント領域の大きさを返す。
+pub fn client_size(dx: &dxrust::Dx) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: `rect`は書き込み可能である。
+    unsafe { GetClientRect(dx.main_window_handle().unwrap(), &mut rect) }.unwrap();
+    (rect.right, rect.bottom)
 }
 
 /// `dx`のウィンドウのキューにメッセージを入れる。

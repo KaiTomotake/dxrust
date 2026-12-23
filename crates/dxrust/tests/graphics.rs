@@ -12,7 +12,8 @@ use dxrust::{
     GraphicsError,
     Rect,
     SwapEffect,
-    testing::{compile_shaders, compose, read_back_screen},
+    testing::{compile_shaders, compose, presentation, read_back_screen},
+    windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
 };
 
 const BLUE: [u8; 4] = [10, 20, 200, 255];
@@ -130,6 +131,72 @@ fn 反転した後も裏画面の内容が残る() {
     }
 }
 
+/// 直前の内容をバッファに残すため、2枚のバッファの両方に表示する。
+fn flip_twice(dx: &dxrust::Dx) {
+    for _ in 0..2 {
+        assert_eq!(dx.screen_flip(), Ok(()));
+    }
+}
+
+#[test]
+fn 反転で裏画面をスワップチェインに転送する() {
+    let _lock = common::lock();
+    let dx = common::builder()
+        .graph_mode(200, 100)
+        .use_direct3d11_swap_effect(SwapEffect::Sequential)
+        .init()
+        .unwrap();
+    split_screen(&dx, 200, 100, [1, 2, 3, 4]);
+    let half = |x| if x < 100 { BLUE } else { RED };
+
+    let before = presentation(&dx).unwrap().present_count;
+    flip_twice(&dx);
+    let shown = presentation(&dx).unwrap();
+    assert_eq!(shown.present_count - before, 2);
+    assert_eq!((shown.image.width, shown.image.height), (200, 100));
+    assert_pixels(&shown.image, |x, _| half(x));
+
+    // フルスクリーンでは、モニターの大きさに合わせて拡大する。拡大の結果は`compose`の試験で確かめる。
+    dx.change_window_mode(false).unwrap();
+    let (width, height) = common::client_size(&dx);
+    assert_ne!((width, height), (200, 100));
+    flip_twice(&dx);
+    let shown = presentation(&dx).unwrap().image;
+    assert_eq!((shown.width, shown.height), (width as u32, height as u32));
+    assert!(shown == compose(&dx, shown.width, shown.height, false).unwrap());
+    assert!(shown != compose(&dx, shown.width, shown.height, true).unwrap());
+
+    // 大きさを変えると、バッファの大きさも変わる。
+    dx.change_window_mode(true).unwrap();
+    dx.set_graph_mode(300, 150).unwrap();
+    split_screen(&dx, 300, 150, [0; 4]);
+    flip_twice(&dx);
+    let shown = presentation(&dx).unwrap().image;
+    assert_eq!((shown.width, shown.height), (300, 150));
+    assert_pixels(&shown, |x, _| if x < 150 { BLUE } else { RED });
+}
+
+#[test]
+fn 表示の方式と先に進む画面の数() {
+    let _lock = common::lock();
+    // DXGI_SWAP_EFFECTの値。
+    for (effect, value) in [
+        (None, 0),
+        (Some(SwapEffect::Discard), 0),
+        (Some(SwapEffect::Sequential), 1),
+        (Some(SwapEffect::FlipSequential), 3),
+        (Some(SwapEffect::FlipDiscard), 4),
+    ] {
+        let mut builder = common::builder();
+        if let Some(effect) = effect {
+            builder = builder.use_direct3d11_swap_effect(effect);
+        }
+        let state = presentation(&builder.init().unwrap()).unwrap();
+        assert_eq!(state.swap_effect, value, "{effect:?}");
+        assert_eq!(state.maximum_frame_latency, 1);
+    }
+}
+
 #[test]
 fn 垂直同期を待つ反転() {
     let _lock = common::lock();
@@ -150,11 +217,40 @@ fn 画面の大きさを変える() {
         assert_eq!(dx.set_graph_mode(width, height), Ok(()));
         let image = read_back_screen(&dx).unwrap();
         assert_eq!((image.width, image.height), (width, height));
+        assert_eq!(common::client_size(&dx), (width as i32, height as i32));
         assert_pixels(&image, |_, _| [0; 4]);
         dx.clear_draw_screen().unwrap();
         assert_pixels(&read_back_screen(&dx).unwrap(), |_, _| BLUE);
         assert_eq!(dx.screen_flip(), Ok(()));
     }
+}
+
+#[test]
+fn 大きさを変えた後も矩形を塗れる() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    set_background(&dx, RED);
+    for (width, height) in [(320, 240), (400, 300), (100, 50)] {
+        dx.set_graph_mode(width, height).unwrap();
+        dx.clear_draw_screen_rect(Rect::new(10, 20, i32::MAX, i32::MAX))
+            .unwrap();
+        assert_pixels(&read_back_screen(&dx).unwrap(), |x, y| {
+            if x >= 10 && y >= 20 { RED } else { [0; 4] }
+        });
+    }
+}
+
+#[test]
+fn 最も小さい画面() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    assert_eq!(common::client_size(&dx), (1, 1));
+    set_background(&dx, BLUE);
+    dx.clear_draw_screen_rect(Rect::new(0, 0, 1, 1)).unwrap();
+    assert_pixels(&read_back_screen(&dx).unwrap(), |_, _| BLUE);
+    assert_eq!(dx.screen_flip(), Ok(()));
+    dx.set_graph_mode(2, 1).unwrap();
+    assert_eq!(common::client_size(&dx), (2, 1));
 }
 
 #[test]
@@ -278,10 +374,26 @@ fn warpの機能レベルと設定を取得する() {
     assert_eq!(dx.direct3d11_feature_level(), Ok(FeatureLevel::Level11_1));
     assert_eq!(dx.direct3d11_warp_driver(), Ok(true));
     assert_eq!(dx.direct3d11_bgra_support(), Ok(true));
+    // D3D11_CREATE_DEVICE_BGRA_SUPPORT
+    assert_eq!(presentation(&dx).unwrap().creation_flags & 0x20, 0x20);
     drop(dx);
 
     let dx = common::builder().init().unwrap();
     assert_eq!(dx.direct3d11_bgra_support(), Ok(false));
+    assert_eq!(presentation(&dx).unwrap().creation_flags & 0x20, 0);
+}
+
+/// アダプターが、WARPで動く「Microsoft Basic Render Driver」かを調べる。
+fn is_basic_render_driver(luid: AdapterLuid) -> bool {
+    // SAFETY: 引数は番号だけで、範囲外なら`Err`が返る。
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+        (0..)
+            .map_while(|index| factory.EnumAdapters(index).ok())
+            .map(|adapter| adapter.GetDesc().unwrap())
+            .find(|desc| AdapterLuid::from(desc.AdapterLuid) == luid)
+            .is_some_and(|desc| (desc.VendorId, desc.DeviceId) == (0x1414, 0x8C))
+    }
 }
 
 #[test]
@@ -308,6 +420,11 @@ fn アダプターを指定しなければ自動で選ぶ() {
         .init()
         .unwrap();
     assert!(dx.direct3d11_feature_level().unwrap() >= FeatureLevel::Level11_0);
+    let luid = dx.direct3d11_adapter_luid().unwrap();
+    assert_eq!(
+        dx.direct3d11_warp_driver(),
+        Ok(is_basic_render_driver(luid))
+    );
     set_background(&dx, BLUE);
     dx.clear_draw_screen().unwrap();
     assert_eq!(dx.screen_flip(), Ok(()));
@@ -325,7 +442,10 @@ fn アダプターを番号とluidで指定する() {
     };
     let dx = builder().use_direct3d11_adapter_index(0).init().unwrap();
     let luid = dx.direct3d11_adapter_luid().unwrap();
-    assert_eq!(dx.direct3d11_warp_driver(), Ok(false));
+    assert_eq!(
+        dx.direct3d11_warp_driver(),
+        Ok(is_basic_render_driver(luid))
+    );
     drop(dx);
 
     let dx = builder().use_direct3d11_adapter_luid(luid).init().unwrap();

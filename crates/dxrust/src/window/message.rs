@@ -108,14 +108,17 @@ impl Inner {
 ///
 /// # Safety
 ///
-/// `create_window`が作ったウィンドウに対して、OSだけが呼ぶ。
+/// `create_window`が作ったウィンドウに対して、OSだけが呼ぶ。`WM_NCCREATE`の`lparam`は正しくなければならない。
 pub(super) unsafe extern "system" fn window_proc(
     hwnd: HWND,
     id: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if id == WM_NCCREATE {
+    // 作成後に偽の`WM_NCCREATE`が届いても、対応を書き換えない。
+    // SAFETY: ユーザーデータを読むだけである。
+    let creating = id == WM_NCCREATE && unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } == 0;
+    if creating {
         // SAFETY: `WM_NCCREATE`の`lparam`は、有効な`CREATESTRUCTW`を指す。
         // `lpCreateParams`は、`create_window`が渡した`Inner`のアドレスである。
         unsafe {
@@ -135,19 +138,15 @@ pub(super) unsafe extern "system" fn window_proc(
             Rc::increment_strong_count(inner);
             Rc::from_raw(inner)
         };
-        if id == WM_NCCREATE {
+        if creating {
             inner.window.hwnd.set(Some(hwnd));
         }
         let message = Message { hwnd, id, wparam };
-        // FFI境界を越えて巻き戻さないように、panicをここで止める。
-        result = inner
-            .panics
-            .catch(|| {
-                HANDLERS
-                    .iter()
-                    .find_map(|handler| handler(&inner, &message))
-            })
-            .flatten();
+        // FFI境界を越えて巻き戻さないように、panicをここで止める。利用者のコールバックがpanicしても、
+        // 残りの処理は行う。
+        result = HANDLERS
+            .iter()
+            .find_map(|handler| inner.panics.catch(|| handler(&inner, &message)).flatten());
         if id == WM_NCDESTROY {
             inner.window.hwnd.set(None);
             // SAFETY: 破棄されるウィンドウとの対応を消すだけである。
@@ -194,8 +193,31 @@ fn handle_activation(inner: &Inner, message: &Message) -> Option<LRESULT> {
 
 /// 実行中は、スクリーンセーバーと画面の省電力を始めない。
 fn handle_power(_: &Inner, message: &Message) -> Option<LRESULT> {
+    starts_power_saving(message.id, message.wparam.0).then_some(LRESULT(0))
+}
+
+/// スクリーンセーバーか画面の省電力を始めるメッセージかを調べる。
+fn starts_power_saving(id: u32, wparam: usize) -> bool {
     // 下位4ビットはOSが内部で使う。
-    let command = (message.wparam.0 & 0xFFF0) as u32;
-    (message.id == WM_SYSCOMMAND && matches!(command, SC_SCREENSAVE | SC_MONITORPOWER))
-        .then_some(LRESULT(0))
+    let command = (wparam & 0xFFF0) as u32;
+    id == WM_SYSCOMMAND && matches!(command, SC_SCREENSAVE | SC_MONITORPOWER)
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{SC_CLOSE, WM_COMMAND};
+
+    use super::*;
+
+    #[test]
+    fn 省電力を始めるメッセージを見分ける() {
+        // SC_SCREENSAVE、下位4ビットを使ったSC_SCREENSAVE、SC_MONITORPOWER
+        for wparam in [0xF140, 0xF14F, 0xF170] {
+            assert!(starts_power_saving(WM_SYSCOMMAND, wparam), "{wparam:#X}");
+            assert!(!starts_power_saving(WM_COMMAND, wparam), "{wparam:#X}");
+        }
+        for wparam in [SC_CLOSE as usize, 0xF130, 0xF150, 0] {
+            assert!(!starts_power_saving(WM_SYSCOMMAND, wparam), "{wparam:#X}");
+        }
+    }
 }

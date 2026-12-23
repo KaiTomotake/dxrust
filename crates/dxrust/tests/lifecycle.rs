@@ -115,6 +115,25 @@ fn 初期化に失敗しても再初期化できる() {
 }
 
 #[test]
+fn 初期化に失敗したときはpostquitmessageを呼ばない() {
+    let _lock = common::lock();
+    let result = common::builder()
+        .end_post_quit_message_flag(true)
+        .use_direct3d11_warp_driver(false)
+        .use_direct3d11_adapter_index(u32::MAX)
+        .init();
+    assert!(result.is_err());
+    assert!(!common::take_quit_message());
+}
+
+#[test]
+fn 最も長いクラス名を使える() {
+    let _lock = common::lock();
+    let builder = common::builder().main_window_class_name("a".repeat(255));
+    assert_eq!(builder.init().unwrap().end(), Ok(()));
+}
+
+#[test]
 fn 不正な設定はエラーになる() {
     let _lock = common::lock();
     let builders = [
@@ -130,7 +149,7 @@ fn 不正な設定はエラーになる() {
         ),
         (
             "class_name",
-            common::builder().main_window_class_name("a".repeat(257)),
+            common::builder().main_window_class_name("a".repeat(256)),
         ),
         (
             "use_direct3d11_warp_driver",

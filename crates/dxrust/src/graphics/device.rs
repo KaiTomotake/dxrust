@@ -201,7 +201,7 @@ impl Device {
                     None => Err(GraphicsError::AdapterNotFound),
                 };
                 // 使えるアダプターがなければWARPを使う。WARPも使えなければ、最初の原因を返す。
-                created.or_else(|error| Self::create(config, None).map_err(|_| error))
+                or_fallback(created, || Self::create(config, None))
             }
         }
     }
@@ -211,10 +211,11 @@ impl Device {
         config: &DeviceConfig,
         adapter: Option<&IDXGIAdapter>,
     ) -> Result<Self, GraphicsError> {
-        let driver_type: D3D_DRIVER_TYPE = if adapter.is_some() {
-            D3D_DRIVER_TYPE_UNKNOWN
-        } else {
+        let use_warp = adapter.is_none();
+        let driver_type: D3D_DRIVER_TYPE = if use_warp {
             D3D_DRIVER_TYPE_WARP
+        } else {
+            D3D_DRIVER_TYPE_UNKNOWN
         };
         // 原典は`D3D11_CREATE_DEVICE_SINGLETHREADED`を指定するが、`windows`クレートのCOMの型は
         // 別のスレッドで解放できるため、安全のために指定しない。
@@ -250,7 +251,7 @@ impl Device {
 
         let dxgi_device: IDXGIDevice1 = device.cast().os("IDXGIDevice1の取得")?;
         // SAFETY: 引数は数値だけか、なしである。取得したオブジェクトの参照数は`windows`クレートが管理する。
-        let (factory, luid) = unsafe {
+        let (factory, luid, warp) = unsafe {
             // 入力の遅れを減らすため、先に進める画面を1つに制限する。
             dxgi_device
                 .SetMaximumFrameLatency(1)
@@ -258,7 +259,9 @@ impl Device {
             let adapter = dxgi_device.GetAdapter().os("IDXGIDevice::GetAdapter")?;
             let factory = adapter.GetParent().os("IDXGIAdapter::GetParent")?;
             let desc = adapter.GetDesc().os("IDXGIAdapter::GetDesc")?;
-            (factory, desc.AdapterLuid.into())
+            // GPUのない環境では、WARPで動くアダプターが列挙され、自動でも選ばれる。
+            let warp = use_warp || is_warp_adapter(desc.VendorId, desc.DeviceId);
+            (factory, desc.AdapterLuid.into(), warp)
         };
         Ok(Self {
             device,
@@ -266,7 +269,7 @@ impl Device {
             factory,
             feature_level,
             luid,
-            warp: adapter.is_none(),
+            warp,
             bgra: config.bgra,
         })
     }
@@ -287,6 +290,16 @@ impl Device {
         }
         Ok(None)
     }
+}
+
+/// WARPで動く「Microsoft Basic Render Driver」かを調べる。値はDXGIの文書で定められている。
+fn is_warp_adapter(vendor_id: u32, device_id: u32) -> bool {
+    (vendor_id, device_id) == (0x1414, 0x8C)
+}
+
+/// `first`が失敗していれば`fallback`を試す。両方が失敗したら、最初の原因を返す。
+fn or_fallback<T, E>(first: Result<T, E>, fallback: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    first.or_else(|error| fallback().map_err(|_| error))
 }
 
 /// アダプターを、原典と同じく性能の高い順に列挙する。
@@ -369,8 +382,9 @@ fn select_adapter(
 
 /// ウィンドウの表示に適したアダプターの番号を返す。`areas`は、アダプターごとの出力の領域。
 ///
-/// 原典と同じく、ウィンドウの全体を1つの出力に収められる最初のアダプターを選ぶ。なければ、
+/// ウィンドウの全体を1つの出力に収められる最初のアダプターを選ぶ。なければ、
 /// すべての出力を囲む矩形とウィンドウの重なりが最も広いものを選び、どれとも重ならなければ先頭にする。
+/// 原典の意図に合わせたもので、最後の出力の重なりだけを使う原典の不具合は踏襲しない。
 fn choose_adapter(areas: &[Vec<Rect>], window: Rect) -> usize {
     if let Some(index) = areas
         .iter()
@@ -465,6 +479,23 @@ mod tests {
         let outside = Rect::new(500, 500, 600, 600);
         assert_eq!(choose_adapter(&[vec![LEFT], vec![RIGHT]], outside), 0);
         assert_eq!(choose_adapter(&[], outside), 0);
+    }
+
+    #[test]
+    fn warpのアダプターを見分ける() {
+        assert!(is_warp_adapter(0x1414, 0x8C));
+        assert!(!is_warp_adapter(0x1414, 0x8D));
+        assert!(!is_warp_adapter(0x10DE, 0x8C));
+    }
+
+    #[test]
+    fn 使えるアダプターがなければ代わりを使う() {
+        assert_eq!(or_fallback(Ok::<_, &str>(1), || panic!("不要")), Ok(1));
+        assert_eq!(or_fallback(Err("最初"), || Ok(2)), Ok(2));
+        assert_eq!(
+            or_fallback::<i32, _>(Err("最初"), || Err("次")),
+            Err("最初")
+        );
     }
 
     #[test]

@@ -7,9 +7,6 @@ use windows::Win32::{
     Graphics::{
         Dxgi::{
             Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
-            DXGI_ERROR_DEVICE_HUNG,
-            DXGI_ERROR_DEVICE_REMOVED,
-            DXGI_ERROR_DEVICE_RESET,
             DXGI_MWA_NO_ALT_ENTER,
             DXGI_MWA_NO_WINDOW_CHANGES,
             DXGI_PRESENT,
@@ -33,10 +30,7 @@ use super::{
     device::Device,
     screen::{SCREEN_FORMAT, Screen},
 };
-use crate::{
-    GraphicsError,
-    error::{OsError, OsResultExt as _},
-};
+use crate::{GraphicsError, error::OsResultExt as _};
 
 /// 裏画面を表示する方式です。DxLibの`DX_SWAP_EFFECT_…`に当たります。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -129,7 +123,7 @@ impl SwapChain {
             // SAFETY: 引数はない。バッファを参照しているビューを、パイプラインから外す。
             unsafe { device.context.ClearState() };
             // SAFETY: バッファへの参照は、上で手放した。枚数と形式は変えない。
-            let resized = unsafe {
+            unsafe {
                 self.swap_chain.ResizeBuffers(
                     0,
                     client.0,
@@ -137,8 +131,8 @@ impl SwapChain {
                     DXGI_FORMAT_UNKNOWN,
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )
-            };
-            resized.map_err(|error| device_error(device, "ResizeBuffers", error.code()))?;
+            }
+            .os("ResizeBuffers")?;
             size = client;
         }
 
@@ -153,17 +147,21 @@ impl SwapChain {
         Ok(buffer)
     }
 
-    pub(super) fn present(&self, device: &Device, wait_vsync: bool) -> Result<(), GraphicsError> {
+    pub(super) fn present(&self, wait_vsync: bool) -> Result<(), GraphicsError> {
         // SAFETY: このスレッドが所有するスワップチェインを、即時コンテキストのスレッドから表示する。
-        let result = unsafe {
+        // ウィンドウが隠れていることなどを示す`DXGI_STATUS_…`は、成功に含まれる。
+        unsafe {
             self.swap_chain
                 .Present(u32::from(wait_vsync), DXGI_PRESENT(0))
-        };
-        // ウィンドウが隠れていることなどを示す`DXGI_STATUS_…`は、成功に含まれる。
-        if result.is_err() {
-            return Err(device_error(device, "Present", result));
         }
+        .ok()
+        .os("Present")?;
         Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    pub(super) fn raw(&self) -> &IDXGISwapChain1 {
+        &self.swap_chain
     }
 
     /// ウィンドウを表示しているディスプレイの垂直同期を待つ。
@@ -185,27 +183,5 @@ impl SwapChain {
         device
             .find_output(monitor)?
             .ok_or(GraphicsError::OutputNotFound)
-    }
-}
-
-/// デバイスが失われたことによる失敗を、ほかの失敗と区別する。
-fn device_error(
-    device: &Device,
-    operation: &'static str,
-    code: windows::core::HRESULT,
-) -> GraphicsError {
-    if [
-        DXGI_ERROR_DEVICE_REMOVED,
-        DXGI_ERROR_DEVICE_RESET,
-        DXGI_ERROR_DEVICE_HUNG,
-    ]
-    .contains(&code)
-    {
-        // SAFETY: 引数はなく、デバイスが失われた後も呼べる。
-        let reason = unsafe { device.device.GetDeviceRemovedReason() };
-        let code = reason.err().map_or(code, |error| error.code());
-        GraphicsError::DeviceLost(OsError::new(operation, code))
-    } else {
-        OsError::new(operation, code).into()
     }
 }

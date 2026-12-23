@@ -40,7 +40,7 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 ### ウィンドウメッセージ
 
 `fn(&Inner, &Message) -> Option<LRESULT>`の関数を書き、`window/message.rs`の`HANDLERS`に1行を追加します。
-`Some`を返すと、残りの処理と`DefWindowProcW`を呼びません。
+`Some`を返すと、残りの処理と`DefWindowProcW`を呼びません。panicした場合は、残りの処理を続けます。
 
 利用者のコールバックは、この関数の中から呼べます。panicは`window_proc`が捕捉します。
 呼ぶ前に`inner.panics.is_pending()`を調べ、再開していないpanicがあれば呼ばないようにします。
@@ -48,6 +48,9 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 
 メインループのたびに行う処理は、`Inner::process_message`のループに追加します。非アクティブで待っている間も、
 `PAUSE_INTERVAL`の間隔で繰り返します。
+
+利用者のコールバックを保持する状態は、`Inner::shut_down`の中で、`panics.catch`で囲んで手放します。
+`Inner`の最後の解放は、ウィンドウプロシージャの中で起きることがあるためです。
 
 ### ハンドル
 
@@ -62,6 +65,7 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 
 分野ごとに`#[non_exhaustive]`な`enum`を作り、`Error`に1つの列挙子を追加します。
 `windows`クレートの`Result`は、`.os("失敗した操作の名前")`で`OsError`に変換します。
+`GraphicsError`への変換では、デバイスが失われたことを示すコードが`DeviceLost`になります。
 
 ### 描画
 

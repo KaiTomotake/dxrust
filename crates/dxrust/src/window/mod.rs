@@ -33,25 +33,32 @@ use windows::{
             GWLP_USERDATA,
             GetClientRect,
             GetWindowLongPtrW,
+            GetWindowPlacement,
             GetWindowRect,
             IDC_ARROW,
             IsIconic,
+            IsWindowVisible,
             LoadCursorW,
             PostQuitMessage,
             RegisterClassExW,
+            SW_HIDE,
             SW_SHOW,
+            SW_SHOWMINNOACTIVE,
             SWP_FRAMECHANGED,
             SWP_NOACTIVATE,
             SWP_NOZORDER,
             SetForegroundWindow,
             SetWindowLongPtrW,
+            SetWindowPlacement,
             SetWindowPos,
             SetWindowTextW,
             ShowWindow,
             UnregisterClassW,
             WINDOW_EX_STYLE,
             WINDOW_STYLE,
+            WINDOWPLACEMENT,
             WNDCLASSEXW,
+            WS_MINIMIZE,
             WS_VISIBLE,
         },
     },
@@ -73,7 +80,7 @@ use crate::{
 /// Direct3D 11が扱えるテクスチャの最大の大きさ(`D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION`)。
 const MAX_SCREEN_SIZE: u32 = 16384;
 /// 終端を除いたウィンドウクラス名の最大の長さ。UTF-16の要素数で数える。
-const MAX_CLASS_NAME: usize = 256;
+const MAX_CLASS_NAME: usize = 255;
 
 /// 初期化前の、ウィンドウとメッセージ処理の設定。
 #[derive(Debug, Clone)]
@@ -115,7 +122,7 @@ impl WindowConfig {
         if class_name.len() - 1 > MAX_CLASS_NAME {
             return Err(CoreError::invalid_argument(
                 "class_name",
-                "UTF-16で256要素以下にしてください",
+                "UTF-16で255要素以下にしてください",
             )
             .into());
         }
@@ -342,38 +349,120 @@ impl Inner {
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let place = self.window.placement(monitor)?;
 
-        // SAFETY: 様式の取得と設定だけで、ポインターを渡さない。
-        unsafe {
-            let visible = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0;
-            // 以前の値が0の場合と失敗を区別するため、先にエラーを消す。
-            SetLastError(WIN32_ERROR(0));
-            if SetWindowLongPtrW(hwnd, GWL_STYLE, (place.style.0 | visible) as isize) == 0 {
-                let error = OsError::last("SetWindowLongPtrW");
-                if error.code() != 0 {
-                    return Err(error.into());
-                }
+        // SAFETY: 様式を読むだけである。
+        let old_style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        // 表示と最小化の状態は、OSが様式に記録しているため、そのまま残す。
+        let kept = old_style & (WS_VISIBLE.0 | WS_MINIMIZE.0);
+        set_style(hwnd, place.style.0 | kept)?;
+        let moved = if self.window.is_minimized() {
+            set_restored_rect(hwnd, &place)
+        } else {
+            // SAFETY: このスレッドが作ったウィンドウである。
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    place.rect.left,
+                    place.rect.top,
+                    place.rect.width() as i32,
+                    place.rect.height() as i32,
+                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
             }
+            .os("SetWindowPos")
+        };
+        if moved.is_err() {
+            // 返すのは最初の原因なので、様式を戻せなかったことは伝えない。
+            let _ = set_style(hwnd, old_style);
         }
-        // SAFETY: このスレッドが作ったウィンドウである。
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                place.rect.left,
-                place.rect.top,
-                place.rect.width() as i32,
-                place.rect.height() as i32,
-                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
-            )
+        Ok(moved?)
+    }
+
+    fn change_window_mode(&self, window_mode: bool) -> Result<(), Error> {
+        self.window.hwnd()?;
+        let old = self.window.window_mode.replace(window_mode);
+        if old != window_mode
+            && let Err(error) = self.apply_placement()
+        {
+            self.window.window_mode.set(old);
+            return Err(error.into());
         }
-        .os("SetWindowPos")?;
         Ok(())
     }
+
+    fn set_graph_mode(&self, width: u32, height: u32) -> Result<(), Error> {
+        validate_screen_size(width, height)?;
+        self.window.hwnd()?;
+        let old = self.window.screen_size();
+        if old == (width, height) {
+            return Ok(());
+        }
+        let screen = self.graphics.prepare_screen(width, height)?;
+        self.window.screen_size.set((width, height));
+        let applied = self.apply_placement();
+        // 途中で呼ばれたコールバックが大きさを変えていれば、後から設定された方を残す。
+        if self.window.screen_size() != (width, height) {
+            return Ok(applied?);
+        }
+        if let Err(error) = applied {
+            self.window.screen_size.set(old);
+            return Err(error.into());
+        }
+        self.graphics.replace_screen(screen);
+        Ok(())
+    }
+}
+
+fn set_style(hwnd: HWND, style: u32) -> Result<(), OsError> {
+    // SAFETY: 様式を設定するだけで、ポインターを渡さない。
+    unsafe {
+        // 以前の値が0の場合と失敗を区別するため、先にエラーを消す。
+        SetLastError(WIN32_ERROR(0));
+        if SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize) == 0 {
+            let error = OsError::last("SetWindowLongPtrW");
+            if error.code() != 0 {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 最小化しているウィンドウの、元に戻したときの矩形を設定する。
+///
+/// 最小化中の`SetWindowPos`は、元に戻したときの矩形を変えない。
+fn set_restored_rect(hwnd: HWND, place: &Placement) -> Result<(), OsError> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `placement`は大きさを設定済みで、読み書き可能である。
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.os("GetWindowPlacement")?;
+    // 閉じるボタンで隠したウィンドウを、表示しないようにする。
+    // SAFETY: 表示状態を調べるだけである。
+    let show = if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        SW_SHOWMINNOACTIVE
+    } else {
+        SW_HIDE
+    };
+    placement.showCmd = show.0 as u32;
+    // この矩形だけは、タスクバーなどを除いた領域の左上を原点とする。
+    let (x, y) = place.workspace_origin;
+    placement.rcNormalPosition = RECT {
+        left: place.rect.left - x,
+        top: place.rect.top - y,
+        right: place.rect.right - x,
+        bottom: place.rect.bottom - y,
+    };
+    // SAFETY: `placement`は、上で取得した値の一部を変えたものである。
+    unsafe { SetWindowPlacement(hwnd, &placement) }.os("SetWindowPlacement")
 }
 
 struct Placement {
     style: WINDOW_STYLE,
     rect: Rect,
+    /// モニターの左上から見た、作業領域の左上の位置。
+    workspace_origin: (i32, i32),
 }
 
 impl WindowState {
@@ -386,7 +475,8 @@ impl WindowState {
         if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
             return Err(OsError::last("GetMonitorInfoW").into());
         }
-        let area = info.rcMonitor;
+        let (area, work) = (info.rcMonitor, info.rcWork);
+        let workspace_origin = (work.left - area.left, work.top - area.top);
         let area = Rect::new(area.left, area.top, area.right, area.bottom);
         if self.window_mode() {
             let style = placement::WINDOW_MODE_STYLE;
@@ -395,11 +485,13 @@ impl WindowState {
             Ok(Placement {
                 style,
                 rect: placement::center(frame, area),
+                workspace_origin,
             })
         } else {
             Ok(Placement {
                 style: placement::FULL_SCREEN_STYLE,
                 rect: area,
+                workspace_origin,
             })
         }
     }
@@ -441,7 +533,7 @@ impl DxBuilder {
 
     /// メインウィンドウのクラス名を設定します。`SetMainWindowClassName`に当たります。
     ///
-    /// 空の名前、ヌル文字を含む名前、UTF-16で256要素を超える名前では、
+    /// 空の名前、ヌル文字を含む名前、UTF-16で255要素を超える名前では、
     /// [`DxBuilder::init`]が`Error`を返します。
     pub fn main_window_class_name(mut self, class_name: impl Into<String>) -> Self {
         self.window.class_name = class_name.into();
@@ -514,11 +606,11 @@ impl Dx {
     pub fn set_main_window_text(&self, text: &str) -> Result<(), Error> {
         let inner = self.enter();
         let text = wide("text", text)?;
+        let hwnd = inner.window.hwnd()?;
         // SAFETY: `text`は終端付きで、呼び出しの間有効である。
-        unsafe { SetWindowTextW(inner.window.hwnd()?, PCWSTR(text.as_ptr())) }
-            .os("SetWindowTextW")
-            .map_err(WindowError::from)?;
-        Ok(())
+        let result = unsafe { SetWindowTextW(hwnd, PCWSTR(text.as_ptr())) }.os("SetWindowTextW");
+        self.enter();
+        Ok(result.map_err(WindowError::from)?)
     }
 
     /// ウィンドウモードとフルスクリーンを切り替えます。`ChangeWindowMode`に当たります。
@@ -529,21 +621,15 @@ impl Dx {
     ///
     /// ウィンドウがないときと、変更に失敗したときは[`Error::Window`]を返します。失敗したときは元のモードのままです。
     pub fn change_window_mode(&self, window_mode: bool) -> Result<(), Error> {
-        let inner = self.enter();
-        inner.window.hwnd()?;
-        let old = inner.window.window_mode.replace(window_mode);
-        if old != window_mode
-            && let Err(error) = inner.apply_placement()
-        {
-            inner.window.window_mode.set(old);
-            return Err(error.into());
-        }
-        Ok(())
+        let result = self.enter().change_window_mode(window_mode);
+        self.enter();
+        result
     }
 
     /// 描画画面の大きさを変えます。`SetGraphMode`に当たります。
     ///
-    /// 画面の内容は消え、透明な黒になります。DxLibと異なり、作成済みの画像などのハンドルはそのまま使えます。
+    /// 今と同じ大きさなら何もしません。異なる大きさにすると、画面の内容は消え、透明な黒になります。
+    /// ウィンドウは画面の中央に移ります。DxLibと異なり、作成済みの画像などのハンドルはそのまま使えます。
     ///
     /// # Errors
     ///
@@ -553,17 +639,9 @@ impl Dx {
     ///
     /// 失敗したときは元の大きさのままです。
     pub fn set_graph_mode(&self, width: u32, height: u32) -> Result<(), Error> {
-        let inner = self.enter();
-        validate_screen_size(width, height)?;
-        inner.window.hwnd()?;
-        let screen = inner.graphics.prepare_screen(width, height)?;
-        let old = inner.window.screen_size.replace((width, height));
-        if let Err(error) = inner.apply_placement() {
-            inner.window.screen_size.set(old);
-            return Err(error.into());
-        }
-        inner.graphics.replace_screen(screen);
-        Ok(())
+        let result = self.enter().set_graph_mode(width, height);
+        self.enter();
+        result
     }
 
     /// ウィンドウモードかを返します。`GetWindowModeFlag`に当たります。
@@ -664,8 +742,8 @@ mod tests {
             class_name,
             ..Default::default()
         };
-        assert_eq!(config("a".repeat(256)).validate(), Ok(()));
-        for name in [String::new(), "a".repeat(257), "a\0".to_owned()] {
+        assert_eq!(config("a".repeat(255)).validate(), Ok(()));
+        for name in [String::new(), "a".repeat(256), "a\0".to_owned()] {
             assert_eq!(argument_name(config(name).validate()), Some("class_name"));
         }
     }

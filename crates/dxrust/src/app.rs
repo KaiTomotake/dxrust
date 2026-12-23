@@ -142,6 +142,13 @@ impl Inner {
     /// 終了処理。2回目以降は何もしない。
     fn shut_down(&self) -> Result<(), Error> {
         self.graphics.release();
-        self.destroy_window()
+        let result = self.destroy_window();
+        // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。
+        #[cfg(feature = "testing")]
+        {
+            let hook = self.message_hook.borrow_mut().take();
+            self.panics.catch(|| drop(hook));
+        }
+        result
     }
 }

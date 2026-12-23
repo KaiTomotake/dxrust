@@ -11,12 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use common::assert_pixels;
 use dxrust::{
     Dx,
     Error,
     Rect,
     WindowError,
-    testing::set_message_hook,
+    testing::{read_back_screen, set_message_hook},
     windows::Win32::{
         Foundation::{LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::{
@@ -30,10 +31,10 @@ use dxrust::{
             DestroyWindow,
             GWL_STYLE,
             GetClassNameW,
-            GetClientRect,
             GetWindowLongPtrW,
             GetWindowRect,
             GetWindowTextW,
+            IsIconic,
             IsWindow,
             IsWindowVisible,
             PostQuitMessage,
@@ -41,13 +42,18 @@ use dxrust::{
             SC_MONITORPOWER,
             SW_MINIMIZE,
             SW_RESTORE,
+            SWP_NOSIZE,
+            SWP_NOZORDER,
             SendMessageW,
+            SetWindowPos,
             ShowWindow,
             WM_ACTIVATE,
             WM_ACTIVATEAPP,
             WM_APP,
             WM_CLOSE,
+            WM_SETTEXT,
             WM_SYSCOMMAND,
+            WM_WINDOWPOSCHANGED,
             WS_CAPTION,
             WS_VISIBLE,
         },
@@ -55,13 +61,6 @@ use dxrust::{
 };
 
 const PAUSE: Duration = Duration::from_millis(150);
-
-fn client_size(dx: &Dx) -> (i32, i32) {
-    let mut rect = RECT::default();
-    // SAFETY: `rect`は書き込み可能である。
-    unsafe { GetClientRect(dx.main_window_handle().unwrap(), &mut rect) }.unwrap();
-    (rect.right, rect.bottom)
-}
 
 fn window_rect(dx: &Dx) -> Rect {
     let mut rect = RECT::default();
@@ -96,6 +95,13 @@ fn text(dx: &Dx) -> String {
     String::from_utf16(&buffer[..length as usize]).unwrap()
 }
 
+fn class_name(dx: &Dx) -> String {
+    let mut buffer = [0; 256];
+    // SAFETY: バッファの長さはスライスから渡る。
+    let length = unsafe { GetClassNameW(dx.main_window_handle().unwrap(), &mut buffer) };
+    String::from_utf16(&buffer[..length as usize]).unwrap()
+}
+
 fn send(dx: &Dx, message: u32, wparam: usize) -> isize {
     let hwnd = dx.main_window_handle().unwrap();
     // SAFETY: ポインターを含まないメッセージだけを送る。
@@ -112,7 +118,7 @@ fn ウィンドウモードの大きさと位置() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
     assert!(dx.window_mode_flag());
-    assert_eq!(client_size(&dx), (320, 240));
+    assert_eq!(common::client_size(&dx), (320, 240));
     assert_eq!(style(&dx) & WS_CAPTION.0, WS_CAPTION.0);
     assert!(is_visible(&dx));
 
@@ -152,12 +158,70 @@ fn 起動後にウィンドウモードを切り替える() {
     assert_eq!(dx.change_window_mode(true), Ok(()));
     assert!(dx.window_mode_flag());
     assert_eq!(window_rect(&dx), windowed);
-    assert_eq!(client_size(&dx), (320, 240));
+    assert_eq!(common::client_size(&dx), (320, 240));
     assert_eq!(dx.screen_flip(), Ok(()));
 
-    // 同じモードなら何もしない。
+    // 同じモードと同じ大きさなら、動かしたウィンドウも画面の内容もそのまま残る。
+    // SAFETY: このスレッドが作ったウィンドウである。
+    unsafe {
+        let hwnd = dx.main_window_handle().unwrap();
+        SetWindowPos(hwnd, None, 5, 6, 0, 0, SWP_NOSIZE | SWP_NOZORDER).unwrap();
+    }
+    let moved = window_rect(&dx);
+    assert_ne!(moved, windowed);
+    dx.set_background_color(1, 2, 3, 4);
+    dx.clear_draw_screen().unwrap();
     assert_eq!(dx.change_window_mode(true), Ok(()));
-    assert_eq!(window_rect(&dx), windowed);
+    assert_eq!(dx.set_graph_mode(320, 240), Ok(()));
+    assert_eq!(window_rect(&dx), moved);
+    assert_pixels(&read_back_screen(&dx).unwrap(), |_, _| [1, 2, 3, 4]);
+}
+
+#[test]
+fn 最小化中の変更を元に戻したときに反映する() {
+    let _lock = common::lock();
+    let show = |dx: &Dx, command| {
+        // SAFETY: このスレッドが作ったウィンドウである。
+        let _ = unsafe { ShowWindow(dx.main_window_handle().unwrap(), command) };
+        dx.process_message().unwrap();
+    };
+    let is_minimized = |dx: &Dx| {
+        // SAFETY: 状態を調べるだけである。
+        unsafe { IsIconic(dx.main_window_handle().unwrap()) }.as_bool()
+    };
+    let dx = common::builder().init().unwrap();
+    let expected = {
+        dx.set_graph_mode(400, 300).unwrap();
+        window_rect(&dx)
+    };
+    dx.set_graph_mode(320, 240).unwrap();
+
+    show(&dx, SW_MINIMIZE);
+    assert_eq!(dx.set_graph_mode(400, 300), Ok(()));
+    assert!(is_minimized(&dx));
+    show(&dx, SW_RESTORE);
+    assert_eq!(common::client_size(&dx), (400, 300));
+    assert_eq!(window_rect(&dx), expected);
+
+    show(&dx, SW_MINIMIZE);
+    assert_eq!(dx.change_window_mode(false), Ok(()));
+    assert!(is_minimized(&dx));
+    show(&dx, SW_RESTORE);
+    assert_eq!(window_rect(&dx), primary_monitor());
+    let (monitor, client) = (primary_monitor(), common::client_size(&dx));
+    assert_eq!(client, (monitor.right, monitor.bottom));
+
+    show(&dx, SW_MINIMIZE);
+    assert_eq!(dx.change_window_mode(true), Ok(()));
+    show(&dx, SW_RESTORE);
+    assert_eq!(window_rect(&dx), expected);
+    assert_eq!(dx.screen_flip(), Ok(()));
+
+    // 閉じて隠したウィンドウは、大きさを変えても表示しない。
+    show(&dx, SW_MINIMIZE);
+    send(&dx, WM_CLOSE, 0);
+    assert_eq!(dx.set_graph_mode(320, 240), Ok(()));
+    assert!(!is_visible(&dx));
 }
 
 #[test]
@@ -165,6 +229,8 @@ fn 既定の設定() {
     let _lock = common::lock();
     // 描画だけは環境に依存しないように止める。
     let dx = Dx::builder().not_draw(true).init().unwrap();
+    assert_eq!(text(&dx), "dxrust");
+    assert_eq!(class_name(&dx), "dxrust");
     assert!(!dx.window_mode_flag());
     assert!(!dx.always_run_flag());
     assert!(dx.wait_vsync_flag());
@@ -172,7 +238,7 @@ fn 既定の設定() {
     assert!(!dx.window_close_flag());
     assert!(!dx.window_user_close_flag(false));
     dx.change_window_mode(true).unwrap();
-    assert_eq!(client_size(&dx), (640, 480));
+    assert_eq!(common::client_size(&dx), (640, 480));
 }
 
 #[test]
@@ -196,13 +262,7 @@ fn タイトルとクラス名() {
         .init()
         .unwrap();
     assert_eq!(text(&dx), "題名𠮷");
-    let mut buffer = [0; 256];
-    // SAFETY: バッファの長さはスライスから渡る。
-    let length = unsafe { GetClassNameW(dx.main_window_handle().unwrap(), &mut buffer) };
-    assert_eq!(
-        String::from_utf16(&buffer[..length as usize]).unwrap(),
-        "dxrust-試験"
-    );
+    assert_eq!(class_name(&dx), "dxrust-試験");
 
     assert_eq!(dx.set_main_window_text("変更後"), Ok(()));
     assert_eq!(text(&dx), "変更後");
@@ -337,6 +397,11 @@ fn 非アクティブの間は待つ() {
     send(&dx, WM_ACTIVATEAPP, 0);
     assert_waits(&dx, (WM_ACTIVATE, 2), true);
 
+    // ほかのアプリから切り替わった通知だけでは戻らない。
+    send(&dx, WM_ACTIVATE, 0);
+    send(&dx, WM_ACTIVATEAPP, 1);
+    assert_waits(&dx, (WM_ACTIVATE, 1), true);
+
     // 上位16ビットが0でなければ、最小化されているため非アクティブとして扱う。
     send(&dx, WM_ACTIVATE, 0x0001_0001);
     assert_waits(&dx, (WM_ACTIVATE, 1), true);
@@ -382,7 +447,7 @@ fn 最小化から戻した後も表示できる() {
         assert_eq!(dx.process_message(), Ok(true));
         assert_eq!(dx.screen_flip(), Ok(()));
     }
-    assert_eq!(client_size(&dx), (320, 240));
+    assert_eq!(common::client_size(&dx), (320, 240));
 }
 
 #[test]
@@ -476,6 +541,111 @@ fn コールバックのpanicを次の関数で再開する() {
 }
 
 #[test]
+fn 関数の中で起きたpanicをその関数で再開する() {
+    let _lock = common::lock();
+    type Call = (u32, fn(&Dx));
+    let calls: [Call; 3] = [
+        (WM_SETTEXT, |dx| drop(dx.set_main_window_text("a"))),
+        (WM_WINDOWPOSCHANGED, |dx| drop(dx.change_window_mode(false))),
+        (WM_WINDOWPOSCHANGED, |dx| drop(dx.set_graph_mode(200, 150))),
+    ];
+    for (target, call) in calls {
+        let dx = common::builder().init().unwrap();
+        set_message_hook(&dx, move |message, _| {
+            if message == target {
+                panic!("処理中");
+            }
+        });
+        assert_eq!(panic_message(|| call(&dx)), "処理中");
+    }
+}
+
+#[test]
+fn コールバックがpanicしてもライブラリの処理は行う() {
+    let _lock = common::lock();
+    let dx = common::builder()
+        .window_user_close_enable_flag(false)
+        .init()
+        .unwrap();
+    set_message_hook(&dx, |message, _| {
+        if message == WM_CLOSE {
+            panic!("閉じる");
+        }
+    });
+    common::post(&dx, WM_CLOSE, 0);
+    let message = panic_message(|| drop(dx.process_message()));
+    assert_eq!(message, "閉じる");
+    // 既定の処理に渡ると、ウィンドウが破棄される。
+    assert!(is_visible(&dx));
+    assert!(dx.window_user_close_flag(false));
+    assert_eq!(dx.process_message(), Ok(true));
+}
+
+#[test]
+fn コールバックの中でdxを破棄できる() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let hwnd = dx.main_window_handle().unwrap();
+    let holder = Rc::new(RefCell::new(None));
+    let alive_in_callback = Rc::new(Cell::new(false));
+    let (slot, alive) = (Rc::clone(&holder), Rc::clone(&alive_in_callback));
+    set_message_hook(&dx, move |message, _| {
+        if message == WM_APP {
+            let dx: Option<Dx> = slot.borrow_mut().take();
+            drop(dx);
+            // ウィンドウプロシージャが使っている間は、中身が残る。
+            alive.set(Dx::is_init());
+        }
+    });
+    *holder.borrow_mut() = Some(dx);
+    // SAFETY: ポインターを含まないメッセージだけを送る。
+    unsafe { SendMessageW(hwnd, WM_APP, None, None) };
+    assert!(alive_in_callback.get());
+    assert!(!Dx::is_init());
+}
+
+#[test]
+fn コールバックの破棄で起きたpanicもエラーにする() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("コールバックの破棄");
+        }
+    }
+
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let guard = PanicOnDrop;
+    set_message_hook(&dx, move |_, _| {
+        let _ = &guard;
+    });
+    assert_eq!(
+        dx.end(),
+        Err(Error::CallbackPanicked {
+            message: "コールバックの破棄".to_owned()
+        })
+    );
+    assert!(!Dx::is_init());
+}
+
+#[test]
+fn コールバックの中で大きさを変えると後の指定が残る() {
+    let _lock = common::lock();
+    let dx = Rc::new(common::builder().init().unwrap());
+    let inner = Rc::downgrade(&dx);
+    let called = Cell::new(false);
+    set_message_hook(&dx, move |message, _| {
+        if message == WM_WINDOWPOSCHANGED && !called.replace(true) {
+            inner.upgrade().unwrap().set_graph_mode(200, 150).unwrap();
+        }
+    });
+    assert_eq!(dx.set_graph_mode(400, 300), Ok(()));
+    assert_eq!(common::client_size(&dx), (200, 150));
+    let image = read_back_screen(&dx).unwrap();
+    assert_eq!((image.width, image.height), (200, 150));
+}
+
+#[test]
 fn 再開していないpanicは終了関数がエラーにする() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
@@ -501,6 +671,28 @@ fn 破棄ではpanicを再開しない() {
     send(&dx, WM_APP, 4);
     drop(dx);
     assert!(!Dx::is_init());
+}
+
+#[test]
+fn 破棄で捨てたpanicを標準エラーに出力する() {
+    const CHILD: &str = "DXRUST_TEST_REPORT_PANIC";
+    if std::env::var_os(CHILD).is_some() {
+        let dx = common::builder().init().unwrap();
+        panic_on_app_message(&dx);
+        send(&dx, WM_APP, 7);
+        return;
+    }
+    let _lock = common::lock();
+    let name = "破棄で捨てたpanicを標準エラーに出力する";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let expected = "dxrust: コールバックのpanicが再開されないまま終了しました: コールバック7";
+    assert!(stderr.contains(expected), "{stderr}");
 }
 
 #[test]
