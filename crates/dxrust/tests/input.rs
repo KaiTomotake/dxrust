@@ -30,92 +30,101 @@ use dxrust::{
     TouchInputPoint,
     WindowError,
     testing::{record_touch, set_message_hook},
-    windows::Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
-        Graphics::Gdi::ClientToScreen,
-        UI::{
-            Input::{
-                KeyboardAndMouse::{
-                    INPUT,
-                    INPUT_0,
-                    INPUT_KEYBOARD,
-                    INPUT_MOUSE,
-                    KEYBD_EVENT_FLAGS,
-                    KEYBDINPUT,
-                    KEYEVENTF_EXTENDEDKEY,
-                    KEYEVENTF_KEYUP,
-                    MOUSE_EVENT_FLAGS,
-                    MOUSEEVENTF_LEFTDOWN,
-                    MOUSEEVENTF_LEFTUP,
-                    MOUSEEVENTF_WHEEL,
-                    MOUSEINPUT,
-                    SendInput,
-                    SetKeyboardState,
-                    VIRTUAL_KEY,
-                    VK_CAPITAL,
-                    VK_KANA,
-                    VK_KANJI,
-                    VK_LBUTTON,
-                    VK_LCONTROL,
-                    VK_LEFT,
-                    VK_MBUTTON,
-                    VK_RBUTTON,
-                    VK_RCONTROL,
-                    VK_RETURN,
-                    VK_RSHIFT,
-                    VK_X,
-                    VK_XBUTTON1,
-                    VK_XBUTTON2,
-                    VK_Z,
+    windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+            Graphics::Gdi::ClientToScreen,
+            UI::{
+                Input::{
+                    KeyboardAndMouse::{
+                        INPUT,
+                        INPUT_0,
+                        INPUT_KEYBOARD,
+                        INPUT_MOUSE,
+                        KEYBD_EVENT_FLAGS,
+                        KEYBDINPUT,
+                        KEYEVENTF_EXTENDEDKEY,
+                        KEYEVENTF_KEYUP,
+                        MOUSE_EVENT_FLAGS,
+                        MOUSEEVENTF_LEFTDOWN,
+                        MOUSEEVENTF_LEFTUP,
+                        MOUSEEVENTF_WHEEL,
+                        MOUSEINPUT,
+                        SendInput,
+                        SetKeyboardState,
+                        VIRTUAL_KEY,
+                        VK_CAPITAL,
+                        VK_LBUTTON,
+                        VK_LCONTROL,
+                        VK_LEFT,
+                        VK_MBUTTON,
+                        VK_OEM_COPY,
+                        VK_OEM_ENLW,
+                        VK_RBUTTON,
+                        VK_RCONTROL,
+                        VK_RETURN,
+                        VK_RSHIFT,
+                        VK_X,
+                        VK_XBUTTON1,
+                        VK_XBUTTON2,
+                        VK_Z,
+                    },
+                    Pointer::{
+                        InitializeTouchInjection,
+                        InjectTouchInput,
+                        POINTER_FLAG_DOWN,
+                        POINTER_FLAG_INCONTACT,
+                        POINTER_FLAG_INRANGE,
+                        POINTER_FLAG_UP,
+                        POINTER_FLAGS,
+                        POINTER_INFO,
+                        POINTER_TOUCH_INFO,
+                        TOUCH_FEEDBACK_NONE,
+                    },
+                    Touch::{
+                        IsTouchWindow,
+                        TOUCHEVENTF_DOWN,
+                        TOUCHEVENTF_FLAGS,
+                        TOUCHEVENTF_MOVE,
+                        TOUCHEVENTF_UP,
+                        TOUCHINPUT,
+                    },
                 },
-                Pointer::{
-                    InitializeTouchInjection,
-                    InjectTouchInput,
-                    POINTER_FLAG_DOWN,
-                    POINTER_FLAG_INCONTACT,
-                    POINTER_FLAG_INRANGE,
-                    POINTER_FLAG_UP,
-                    POINTER_FLAGS,
-                    POINTER_INFO,
-                    POINTER_TOUCH_INFO,
-                    TOUCH_FEEDBACK_NONE,
+                WindowsAndMessaging::{
+                    ClipCursor,
+                    CreateWindowExW,
+                    DestroyWindow,
+                    GetClientRect,
+                    GetClipCursor,
+                    GetCursor,
+                    GetCursorPos,
+                    GetForegroundWindow,
+                    HTBOTTOMRIGHT,
+                    HTCLIENT,
+                    PT_TOUCH,
+                    PostMessageW,
+                    SendMessageW,
+                    SetCursorPos,
+                    SetForegroundWindow,
+                    WINDOW_EX_STYLE,
+                    WM_ACTIVATE,
+                    WM_APP,
+                    WM_CLOSE,
+                    WM_LBUTTONDOWN,
+                    WM_LBUTTONUP,
+                    WM_MBUTTONDOWN,
+                    WM_MBUTTONUP,
+                    WM_MOUSEHWHEEL,
+                    WM_MOUSEWHEEL,
+                    WM_RBUTTONDOWN,
+                    WM_RBUTTONUP,
+                    WM_SETCURSOR,
+                    WS_POPUP,
+                    WS_VISIBLE,
                 },
-                Touch::{
-                    IsTouchWindow,
-                    TOUCHEVENTF_DOWN,
-                    TOUCHEVENTF_FLAGS,
-                    TOUCHEVENTF_MOVE,
-                    TOUCHEVENTF_UP,
-                    TOUCHINPUT,
-                },
-            },
-            WindowsAndMessaging::{
-                ClipCursor,
-                GetClientRect,
-                GetClipCursor,
-                GetCursor,
-                GetCursorPos,
-                GetForegroundWindow,
-                HTBOTTOMRIGHT,
-                HTCLIENT,
-                PT_TOUCH,
-                SendMessageW,
-                SetCursorPos,
-                SetForegroundWindow,
-                WM_ACTIVATE,
-                WM_APP,
-                WM_CLOSE,
-                WM_LBUTTONDOWN,
-                WM_LBUTTONUP,
-                WM_MBUTTONDOWN,
-                WM_MBUTTONUP,
-                WM_MOUSEHWHEEL,
-                WM_MOUSEWHEEL,
-                WM_RBUTTONDOWN,
-                WM_RBUTTONUP,
-                WM_SETCURSOR,
             },
         },
+        core::w,
     },
 };
 
@@ -268,15 +277,19 @@ fn send_mouse(flags: MOUSE_EVENT_FLAGS, data: i32) {
 
 /// ウィンドウを前面に出す。
 fn bring_to_front(dx: &Dx) {
+    foreground(hwnd(dx));
+    // フォーカスが移ってから、入力を送れるようにする。
+    process(dx);
+}
+
+fn foreground(window: HWND) {
     // OSは、最後に入力を送ったプロセスに、前面のウィンドウの変更を許す。
     send_mouse(MOUSE_EVENT_FLAGS(0), 0);
     // SAFETY: このスレッドのウィンドウを前面に出すだけである。
     unsafe {
-        let _ = SetForegroundWindow(hwnd(dx));
-        assert_eq!(GetForegroundWindow(), hwnd(dx));
+        let _ = SetForegroundWindow(window);
+        assert_eq!(GetForegroundWindow(), window);
     }
-    // フォーカスが移ってから、入力を送れるようにする。
-    process(dx);
 }
 
 fn cursor() -> (i32, i32) {
@@ -383,10 +396,13 @@ fn 何か入力されているかを調べる() {
     let dx = active();
     let client = client_rect(&dx);
     move_cursor(client.left, client.top);
-    let keyboard = Keyboard::new(&[VK_KANJI, VK_CAPITAL, VK_KANA]);
+    let keyboard = Keyboard::new(&[VK_OEM_ENLW, VK_CAPITAL, VK_OEM_COPY]);
     process(&dx);
     // 押されたままの状態になりうるキーは調べない。
-    assert!(dx.check_hit_key(KeyInput::CapsLock).unwrap());
+    let ignored = [KeyInput::Kana, KeyInput::CapsLock, KeyInput::Kanji];
+    for key in ignored {
+        assert!(dx.check_hit_key(key).unwrap(), "{key:?}");
+    }
     assert_eq!(dx.check_hit_key_all(CheckInput::ALL).unwrap(), None);
 
     keyboard.set(&[VK_CAPITAL, VK_X, VK_Z, VK_LBUTTON]);
@@ -426,23 +442,26 @@ fn 一度離されてから次の入力を待つ() {
     process(&dx);
     let released = Rc::new(Cell::new(false));
     let flag = Rc::clone(&released);
+    // 離した状態を取得してから次のキーを押すように、離した後に時間を数え始める。
+    let window = hwnd(&dx).0 as usize;
     set_message_hook(&dx, move |message, _| match message {
         RELEASE => {
             flag.set(true);
             press_keys(&[]);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let window = HWND(window as *mut _);
+                // SAFETY: ポインターを含まないメッセージだけを送る。
+                unsafe { PostMessageW(Some(window), PRESS, WPARAM(0), LPARAM(0)) }.unwrap();
+            });
         }
         PRESS => press_keys(&[VK_X]),
         _ => {}
     });
-    let threads = [
-        common::post_later(&dx, Duration::from_millis(100), RELEASE, 0),
-        common::post_later(&dx, Duration::from_millis(400), PRESS, 0),
-    ];
+    let thread = common::post_later(&dx, Duration::from_millis(100), RELEASE, 0);
     assert_eq!(dx.wait_key().unwrap(), Some(HitInput::Key(KeyInput::X)));
     assert!(released.get());
-    for thread in threads {
-        thread.join().unwrap();
-    }
+    thread.join().unwrap();
 }
 
 #[test]
@@ -618,6 +637,18 @@ fn ウィンドウの外で離したことを状態から補う() {
     assert_eq!(dx.mouse_input_log2(true).unwrap(), None);
     assert!(dx.mouse_input_log(true).unwrap().is_some());
     assert_eq!(dx.mouse_input_log(true).unwrap(), None);
+}
+
+#[test]
+fn 最小化している間のクリックは記録しない() {
+    let _lock = common::lock();
+    let dx = active();
+    dx.set_window_minimize_flag(true).unwrap();
+    process(&dx);
+    click(&dx, WM_LBUTTONDOWN, 1, 1);
+    click(&dx, WM_LBUTTONUP, 1, 1);
+    assert_eq!(dx.mouse_input_log(true).unwrap(), None);
+    assert_eq!(dx.mouse_input_log2(true).unwrap(), None);
 }
 
 #[test]
@@ -855,6 +886,86 @@ fn カーソルをクライアント領域に閉じ込める() {
     assert_eq!(clip(), free);
 }
 
+/// 破棄すると消える、ほかのアプリの代わりのウィンドウ。
+struct OtherWindow(HWND);
+
+impl OtherWindow {
+    fn new() -> Self {
+        // SAFETY: OSに登録済みのクラスで、ウィンドウを作るだけである。
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("ほかのウィンドウ"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        Self(window.unwrap())
+    }
+}
+
+impl Drop for OtherWindow {
+    fn drop(&mut self) {
+        // SAFETY: このスレッドが作ったウィンドウを1回だけ破棄する。
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+#[test]
+fn ほかのウィンドウに切り替えるとカーソルを閉じ込めない() {
+    let _lock = common::lock();
+    // SAFETY: 制限を解除するだけで、前提条件はない。
+    unsafe { ClipCursor(None) }.unwrap();
+    let free = clip();
+    let dx = active();
+    bring_to_front(&dx);
+    let client = client_rect(&dx);
+    move_cursor(client.left + 10, client.top + 10);
+    dx.set_valid_mouse_pointer_window_out_client_area_move_flag(false)
+        .unwrap();
+    assert_eq!(clip(), client);
+
+    let other = OtherWindow::new();
+    foreground(other.0);
+    process(&dx);
+    assert_eq!(clip(), free);
+    bring_to_front(&dx);
+    assert_eq!(clip(), client);
+}
+
+#[test]
+fn フルスクリーンでもカーソルを閉じ込める() {
+    let _lock = common::lock();
+    let dx = common::builder()
+        .window_mode(false)
+        .valid_mouse_pointer_window_out_client_area_move_flag(false)
+        .init()
+        .unwrap();
+    bring_to_front(&dx);
+    let client = client_rect(&dx);
+    move_cursor(client.left + 10, client.top + 10);
+    process(&dx);
+    // ディスプレイが1つだと、解除した状態と区別できない。別の制限を設定し、設定し直されることで確かめる。
+    let other = RECT {
+        left: client.left,
+        top: client.top,
+        right: client.left + 50,
+        bottom: client.top + 50,
+    };
+    // SAFETY: `other`は、呼び出しの間有効である。
+    unsafe { ClipCursor(Some(&other)) }.unwrap();
+    process(&dx);
+    assert_eq!(clip(), client);
+}
+
 #[test]
 fn 終了するとカーソルの制限を解除する() {
     let _lock = common::lock();
@@ -1018,6 +1129,17 @@ fn タッチの履歴を別々に消す() {
 }
 
 #[test]
+fn 画面の左上の外側に触れると負の座標になる() {
+    let _lock = common::lock();
+    let dx = active();
+    let client = client_rect(&dx);
+    // 仮想画面の原点より100分の1画素だけ外側は、-1の画素にある。
+    record_touch(&dx, &[touch(1, (-1, -101), TOUCHEVENTF_DOWN, 1)]);
+    let expected = point(1, -1 - client.left, -2 - client.top);
+    assert_eq!(dx.touch_input(0).unwrap(), Some(expected));
+}
+
+#[test]
 fn 最小化するとタッチはすべて離されたものとする() {
     let _lock = common::lock();
     let dx = active();
@@ -1177,10 +1299,17 @@ fn マウスにdirect_inputを使う() {
     dx.set_use_direct_input_flag(true).unwrap();
     process(&dx);
     assert!(sees_left_button(&dx));
-    // 1つの操作を2回記録しない。
-    let types: Vec<_> = std::iter::from_fn(|| dx.mouse_input_log2(true).unwrap())
-        .map(|log| log.log_type)
-        .collect();
+    // メッセージは、DirectInputの状態より遅れて届くことがある。それでも、1つの操作を2回記録しない。
+    let mut types = Vec::new();
+    wait_until(&dx, "記録", |dx| {
+        types.extend(dx.mouse_input_log2(true).unwrap().map(|log| log.log_type));
+        types.contains(&MouseLogType::Up)
+    });
+    for _ in 0..20 {
+        process(&dx);
+        types.extend(dx.mouse_input_log2(true).unwrap().map(|log| log.log_type));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(types, [MouseLogType::Down, MouseLogType::Up]);
 
     // ホイールは、メッセージではなくDirectInputの値を数える。
@@ -1220,7 +1349,68 @@ fn direct_inputのマウスを非アクティブの間に使うかを選ぶ() {
         }
         assert!(sees_left_button(&dx));
         assert!(!dx.window_active_flag());
+
+        // ボタンを取得できても、非アクティブの間は、入力の有無としては調べない。
+        send_mouse(MOUSEEVENTF_LEFTDOWN, 0);
+        wait_until(&dx, "押した", |dx| {
+            dx.mouse_input().unwrap().is_pressed(MouseButton::Left)
+        });
+        let hit = dx.check_hit_key_all(CheckInput::MOUSE).unwrap();
+        send_mouse(MOUSEEVENTF_LEFTUP, 0);
+        wait_until(&dx, "離した", |dx| dx.mouse_input().unwrap().is_empty());
+        assert_eq!(hit, None);
     }
+}
+
+#[test]
+fn 非アクティブで止まっている間のdirect_inputのホイール() {
+    let _lock = common::lock();
+    for (mode, expected) in [
+        (DirectInputMouseMode::ActiveOnly, 0),
+        (DirectInputMouseMode::Always, 5),
+    ] {
+        let dx = common::builder()
+            .always_run_flag(false)
+            .use_direct_input_flag(true)
+            .direct_input_mouse_mode(mode)
+            .init()
+            .unwrap();
+        bring_to_front(&dx);
+        send(&dx, WM_ACTIVATE, 1, 0);
+        process(&dx);
+        assert_eq!(dx.mouse_wheel_rot_vol(true).unwrap(), 0);
+
+        // 止まっている間に別のスレッドで回し、その後でアクティブに戻す。
+        send(&dx, WM_ACTIVATE, 0, 0);
+        let thread = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            send_mouse(MOUSEEVENTF_WHEEL, 600);
+        });
+        let resume = common::post_later(&dx, Duration::from_millis(500), WM_ACTIVATE, 1);
+        process(&dx);
+        thread.join().unwrap();
+        resume.join().unwrap();
+        assert_eq!(dx.mouse_wheel_rot_vol(true).unwrap(), expected, "{mode:?}");
+
+        // 再開した後の回転は、どちらでも加わる。
+        send_mouse(MOUSEEVENTF_WHEEL, 240);
+        wait_until(&dx, "ホイール", |dx| {
+            dx.mouse_wheel_rot_vol(false).unwrap() == 2
+        });
+    }
+}
+
+#[test]
+fn 右shiftはosの状態も使う() {
+    let _lock = common::lock();
+    let dx = active();
+    bring_to_front(&dx);
+    dx.set_use_direct_input_flag(true).unwrap();
+    // DirectInputには届かない操作を、OSの状態だけで作る。
+    let _keyboard = Keyboard::new(&[VK_RSHIFT, VK_Z]);
+    process(&dx);
+    let expected = [KeyInput::RShift];
+    assert!(dx.hit_key_state_all().unwrap().iter().eq(expected));
 }
 
 // ---- 全体 ----

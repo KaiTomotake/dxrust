@@ -92,18 +92,13 @@ impl DirectInput {
         let keyboard = if config.exclude_keyboard {
             None
         } else {
-            let level = if config.exclusive_keyboard {
-                DISCL_EXCLUSIVE | DISCL_FOREGROUND
-            } else {
-                DISCL_NONEXCLUSIVE | DISCL_BACKGROUND
-            };
             let mut format = keyboard_format();
             let device = Device::new::<[u8; 256]>(
                 &direct_input,
                 &GUID_SysKeyboard,
                 &mut format,
                 window,
-                level,
+                cooperative_level(config.exclusive_keyboard),
             );
             Some(Rc::new(device.map_err(InputError::from)?))
         };
@@ -113,7 +108,7 @@ impl DirectInput {
             &GUID_SysMouse,
             &mut format,
             window,
-            DISCL_NONEXCLUSIVE | DISCL_BACKGROUND,
+            cooperative_level(false),
         );
         Ok(Self {
             keyboard,
@@ -145,6 +140,15 @@ impl DirectInput {
         // SAFETY: `DIMOUSESTATE2`は、`mouse_format`で設定した形式と一致し、どのビット列も有効である。
         unsafe { device.read(&mut state) }?;
         Ok(Some(state))
+    }
+}
+
+/// 装置を、ほかのアプリと共有する方法を返す。`exclusive`なら、前面にある間だけ占有する。
+fn cooperative_level(exclusive: bool) -> u32 {
+    if exclusive {
+        DISCL_EXCLUSIVE | DISCL_FOREGROUND
+    } else {
+        DISCL_NONEXCLUSIVE | DISCL_BACKGROUND
     }
 }
 
@@ -336,6 +340,9 @@ impl Dx {
     ///
     /// [`Dx::set_use_direct_input_flag`]で`true`を設定していなければ、効果がありません。
     ///
+    /// [`Dx::process_message`]が非アクティブの間に止まっているときに回したホイールは、`Always`なら
+    /// 再開した後に加わり、`ActiveOnly`なら加わりません。
+    ///
     /// # Errors
     ///
     /// 入力かウィンドウを使わない設定のときに`Error`を返します。
@@ -397,6 +404,13 @@ mod tests {
         let axes = unsafe { [*mouse[0].pguid, *mouse[1].pguid, *mouse[2].pguid] };
         assert_eq!(axes, [GUID_XAxis, GUID_YAxis, GUID_ZAxis]);
         assert!(mouse[3..].iter().all(|object| object.pguid.is_null()));
+    }
+
+    // 値は、DirectInputの仕様による。1は占有、2は共有、4は前面だけ、8は背面でも使うことを表す。
+    #[test]
+    fn 占有するのは前面にある間だけ() {
+        assert_eq!(cooperative_level(true), 1 | 4);
+        assert_eq!(cooperative_level(false), 2 | 8);
     }
 
     #[test]

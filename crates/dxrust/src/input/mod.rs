@@ -18,7 +18,10 @@ use std::{
 
 use windows::Win32::{
     Foundation::LRESULT,
-    UI::{Input::KeyboardAndMouse::GetKeyboardState, WindowsAndMessaging::WM_TOUCH},
+    UI::{
+        Input::KeyboardAndMouse::GetKeyboardState,
+        WindowsAndMessaging::{WM_ACTIVATE, WM_ACTIVATEAPP, WM_TOUCH},
+    },
 };
 
 use self::{
@@ -65,6 +68,8 @@ pub(crate) struct InputState {
     keys: Cell<HitKeys>,
     buttons: Cell<MouseButtons>,
     wheel: Cell<Wheel>,
+    /// アクティブ状態が変わった後、DirectInputのホイールをまだ取得していないか。
+    is_activation_changed: Cell<bool>,
     horizontal_wheel: Cell<Wheel>,
     clicks: RefCell<VecDeque<MouseInputLog>>,
     button_history: RefCell<ButtonHistory>,
@@ -88,6 +93,7 @@ impl InputState {
             keys: Cell::default(),
             buttons: Cell::default(),
             wheel: Cell::default(),
+            is_activation_changed: Cell::default(),
             horizontal_wheel: Cell::default(),
             clicks: RefCell::default(),
             button_history: RefCell::default(),
@@ -151,28 +157,36 @@ impl Inner {
                 .map_err(InputError::from)?;
         }
         let mut keys = HitKeys::from_keyboard_state(&state);
-        let mut buttons = MouseButtons::from_keyboard_state(&state);
+        // OSの状態は、メッセージを受け取ると変わる。DirectInputの状態はそれより先に変わることがあるため、
+        // 履歴には使わない。
+        let message_buttons = MouseButtons::from_keyboard_state(&state);
+        let mut buttons = message_buttons;
 
         // 装置を操作する間は、借用を残さない。
         let direct_input = input.direct_input.borrow().clone();
         if let Some(direct) = direct_input.keyboard().map_err(InputError::from)? {
             let right_shift = keys.is_hit(KeyInput::RShift);
             keys = HitKeys::from_direct_input(&direct);
-            // 原典と同じく、右ShiftはOSの状態も使う。
+            // 右Shiftは、装置によって別の番号で届くため、OSの状態も使う。
             if right_shift {
                 keys.insert(KeyInput::RShift);
             }
         }
-        if let Some(direct) = direct_input.mouse().map_err(InputError::from)?
-            && (active || input.mouse_mode.get() == DirectInputMouseMode::Always)
-        {
-            buttons = MouseButtons::from_direct_input(&direct.rgbButtons);
-            input.wheel.update_with(|wheel| wheel.add(direct.lZ));
+        if let Some(direct) = direct_input.mouse().map_err(InputError::from)? {
+            let always = input.mouse_mode.get() == DirectInputMouseMode::Always;
+            if active || always {
+                buttons = MouseButtons::from_direct_input(&direct.rgbButtons);
+            }
+            // 移動量には、非アクティブで待っていた間の分も含まれる。
+            let is_changed = input.is_activation_changed.take();
+            if always || active && !is_changed {
+                input.wheel.update_with(|wheel| wheel.add(direct.lZ));
+            }
         }
 
         input.keys.set(keys);
         input.buttons.set(buttons);
-        self.complete_button_history(buttons)
+        self.complete_button_history(message_buttons)
     }
 
     fn check_hit_key_all(&self, check: CheckInput) -> Result<Option<HitInput>, Error> {
@@ -212,10 +226,11 @@ pub(crate) fn handle_message(inner: &Inner, message: &Message) -> Option<LRESULT
         return Some(result);
     }
     let input = inner.input().ok()?;
-    if message.id == WM_TOUCH {
-        return inner.handle_touch(message);
+    match message.id {
+        WM_TOUCH => return inner.handle_touch(message),
+        WM_ACTIVATE | WM_ACTIVATEAPP => input.is_activation_changed.set(true),
+        _ => inner.handle_mouse(input, message),
     }
-    inner.handle_mouse(input, message);
     None
 }
 
@@ -230,7 +245,7 @@ impl CheckInput {
     pub const KEY: Self = Self(1);
     /// マウスのボタンを調べます。
     pub const MOUSE: Self = Self(4);
-    /// すべての入力を調べます。
+    /// すべての入力を調べます。対応する入力の種類が増えると、それも含みます。
     pub const ALL: Self = Self(Self::KEY.0 | Self::MOUSE.0);
 
     fn contains(self, other: Self) -> bool {
@@ -321,7 +336,7 @@ impl Dx {
     /// # Errors
     ///
     /// - 入力を使わない設定のときは[`Error::Input`]。
-    /// - ウィンドウがないときは[`Error::Window`]。
+    /// - ウィンドウを使わない設定のときと、マウスを調べるときにウィンドウがなければ[`Error::Window`]。
     pub fn check_hit_key_all(&self, check: CheckInput) -> Result<Option<HitInput>, Error> {
         self.enter().check_hit_key_all(check)
     }

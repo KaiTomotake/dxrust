@@ -192,7 +192,7 @@ impl Inner {
 
 /// マウスカーソルの関数です。
 ///
-/// どの関数も、ウィンドウを使わない設定のときは
+/// [`Dx::mouse_disp_flag`]のほかは、ウィンドウを使わない設定のときに
 /// [`WindowError::Disabled`](crate::WindowError::Disabled)を返します。
 impl Dx {
     /// マウスカーソルの位置(x, y)を、描画画面の座標で返します。`GetMousePoint`に当たります。
@@ -263,5 +263,25 @@ impl Dx {
         inner.input.confine_mouse.set(!valid);
         inner.update_clip();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::core::{Error, HRESULT};
+
+    use super::*;
+
+    #[test]
+    fn 画面に触れられない失敗だけを無視する() {
+        assert_eq!(accessible(Ok(3), "操作"), Ok(Some(3)));
+        // ERROR_ACCESS_DENIED
+        let denied = Error::from_hresult(HRESULT(0x8007_0005_u32 as i32));
+        assert_eq!(accessible::<()>(Err(denied), "操作"), Ok(None));
+        // ERROR_INVALID_PARAMETER
+        let code = 0x8007_0057_u32 as i32;
+        let invalid = Error::from_hresult(HRESULT(code));
+        let error = accessible::<()>(Err(invalid), "操作").unwrap_err();
+        assert_eq!(error.code(), code);
     }
 }

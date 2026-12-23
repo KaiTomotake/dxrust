@@ -35,7 +35,7 @@ impl DxBuilder {
     /// - すでに初期化されているときは[`Error::AlreadyInitialized`]。
     /// - 設定の値が不正なときは[`Error::Core`]。
     /// - ログファイルを作れないときは[`Error::Log`]。
-    /// - ウィンドウや描画の準備に失敗したときは、その原因。途中まで準備したものは解放します。
+    /// - ウィンドウ、描画、入力の準備に失敗したときは、その原因。途中まで準備したものは解放します。
     pub fn init(self) -> Result<Dx, Error> {
         self.window.validate()?;
         self.graphics.validate()?;
