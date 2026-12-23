@@ -172,9 +172,9 @@ pub(crate) struct Device {
     pub(crate) context: ID3D11DeviceContext1,
     /// デバイスのアダプターを列挙したファクトリー。スワップチェインの作成に使う。
     pub(super) factory: IDXGIFactory2,
-    pub(super) feature_level: FeatureLevel,
+    pub(crate) feature_level: FeatureLevel,
     pub(super) luid: AdapterLuid,
-    pub(super) warp: bool,
+    pub(crate) warp: bool,
     pub(super) bgra: bool,
 }
 

@@ -47,6 +47,7 @@ mod file;
 mod graphics;
 mod handle;
 mod instance;
+mod log;
 mod system;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -110,7 +111,7 @@ pub use dxrust_core::{
         VectorD,
     },
 };
-pub use error::{Error, GraphicsError, OsError, SystemError, WindowError};
+pub use error::{Error, GraphicsError, LogError, OsError, SystemError, WindowError};
 pub use file::FindFiles;
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
 pub use system::{
