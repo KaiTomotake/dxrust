@@ -827,6 +827,12 @@ fn ファクスの圧縮を展開する() {
             assert_image(&tiff, (8, rows as u32), &gray(&padded));
         }
     }
+    // 黒を含む行の後の行を省いた場合も、白とみなす。
+    let mut omitted = BitWriter::default();
+    omitted.put_str("001 0111 10 1 000000000001 000000000001");
+    let mut padded = expected[..8].to_vec();
+    padded.resize(32, 255);
+    assert_image(&tiff(4, &omitted.bytes), (8, 4), &gray(&padded));
     // 2次元の符号を混ぜたG3。
     let tiff = Tiff::new(8, 3, 0, &[1], &g3.bytes)
         .with(COMPRESSION, &[3])
@@ -897,11 +903,23 @@ fn g4の全ての符号を読む() {
     writer.put_str("001 11011 00110101 0000001111 010 1");
     // 右端を超える長さは、右端までとみなす。白128と0、黒64と0。
     writer.put_str("001 10010 00110101 0000001111 0000110111");
-    let tiff = Tiff::new(130, 2, 0, &[1], &writer.bytes).with(COMPRESSION, &[4]);
-    let mut expected = vec![255; 260];
+    // 右端を超えた位置は、次の行の基準にならない。128だけを黒にする。
+    writer.put_str("1 010 1");
+    // 1つ目の長さだけで右端を超える。白128と63。
+    writer.put_str("001 10010 00110100 0000110111");
+    let tiff = Tiff::new(130, 4, 0, &[1], &writer.bytes).with(COMPRESSION, &[4]);
+    let mut expected = vec![255; 520];
     expected[64..129].fill(0);
-    expected[130 + 128..].fill(0);
-    assert_image(&tiff, (130, 2), &gray(&expected));
+    expected[130 + 128..260].fill(0);
+    expected[260 + 128] = 0;
+    assert_image(&tiff, (130, 4), &gray(&expected));
+    // 63は、1つの符号で表す最も長い長さ。
+    let mut writer = BitWriter::default();
+    writer.put_str("001 00110100 010 1");
+    let tiff = Tiff::new(70, 1, 0, &[1], &writer.bytes).with(COMPRESSION, &[4]);
+    let mut expected = vec![255; 70];
+    expected[63] = 0;
+    assert_image(&tiff, (70, 1), &gray(&expected));
 
     // 位置が後ろに戻る符号は、展開に長い時間がかかるデータを作れるため、読まない。
     let first = "001 1011 011 1";
