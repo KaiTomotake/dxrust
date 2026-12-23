@@ -154,5 +154,6 @@ pub use system::{
     use_sse2_flag,
     window_os_version,
 };
+pub use window::{DefaultState, WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder};
 /// [`Dx::main_window_handle`]などが返す型の定義元です。
 pub use windows;
