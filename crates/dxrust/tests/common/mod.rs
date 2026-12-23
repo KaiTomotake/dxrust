@@ -5,8 +5,15 @@
 #![allow(dead_code, reason = "試験の実行ファイルごとに、使う関数が異なるため")]
 
 use std::{
-    sync::{Mutex, MutexGuard, PoisonError},
-    time::Duration,
+    fs,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        MutexGuard,
+        PoisonError,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use dxrust::{
@@ -96,4 +103,40 @@ pub fn take_quit_message() -> bool {
     let mut message = MSG::default();
     // SAFETY: `message`は書き込み可能である。
     unsafe { PeekMessageW(&mut message, None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool()
+}
+
+/// 破棄すると削除する、試験ごとのフォルダー。
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new() -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "dxrust-試験-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(name);
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    pub fn write(&self, name: &str, data: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, data).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let result = fs::remove_dir_all(&self.0);
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
 }

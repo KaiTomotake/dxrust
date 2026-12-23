@@ -9,6 +9,8 @@ mod file;
 pub mod geometry;
 mod image;
 pub mod math;
+mod private_profile;
+mod random;
 mod rect;
 
 pub use charcode::{CharCodeError, CharCodeFormat, convert_string_char_code_format};
@@ -50,4 +52,6 @@ pub use image::{
     TextureFormat,
     TextureImage,
 };
+pub use private_profile::PrivateProfile;
+pub use random::RandHandle;
 pub use rect::Rect;

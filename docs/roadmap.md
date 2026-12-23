@@ -312,7 +312,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 - 対象機能: `SetUserScreenImage`、`SetFullScreenResolutionMode`、`GetFullScreenResolutionMode`、`GetUseFullScreenResolutionMode`、`SetFullScreenScalingMode`、`SetEmulation320x240`など。全体は割り当て表の`u16-display`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsWin.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/display.rs`
-- 完了条件: 列挙した情報をWin32・DXGIの値と照合する。拡大方式の座標計算は純粋関数にして試験する。全画面の切り替えは手動確認の手順をPRに書く。
+- 完了条件: 列挙した情報をWin32・DXGIの値と照合する。拡大方式の座標計算は純粋関数にして試験する。全画面の切り替えは手動確認の手順をPRに書く。プロセスのDPI対応を初期化時に設定するかを決め、`monitor_dpi`とウィンドウの大きさへの影響を試験する。
 
 ### u17-input
 
@@ -813,7 +813,7 @@ PMX
 | libpng、zlib | PNG | 各ライブラリ独自の寛容な条件 | 使わない。`png`を使う |
 | libtiff | TIFF | 寛容な独自の条件 | 使わない。`tiff`を使う |
 | libogg、libvorbis、libtheora | 音声と動画 | 3条項BSD | 使わない。公開仕様からデコーダーを書く |
-| Mersenne Twister | 乱数 | 3条項BSDに相当 | 公開された漸化式から書く。`u06-system`で表示を追加する |
+| Mersenne Twister | 乱数 | 3条項BSDに相当 | 公開された漸化式から書いた。表示は`THIRD_PARTY_NOTICES.md`にある |
 | Bullet | 物理演算 | zlibライセンス | 使わない。`rapier3d`を使う予定。`u68-physics`で再判断する |
 | DirectShow基底クラス | 動画 | Microsoftの著作権表示がある | 使わない。Media Foundationを使う |
 | ASIO | 音声出力 | 下の説明を参照 | 保留 |

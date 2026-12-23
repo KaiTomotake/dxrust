@@ -19,9 +19,18 @@ name = "dxrust"
 version = "0.1.0"
 dependencies = [
  "dxrust",
+ "dxrust-codec",
  "dxrust-core",
  "thiserror",
  "windows",
+]
+
+[[package]]
+name = "dxrust-codec"
+version = "0.1.0"
+dependencies = [
+ "dxrust-core",
+ "thiserror",
 ]
 
 [[package]]
