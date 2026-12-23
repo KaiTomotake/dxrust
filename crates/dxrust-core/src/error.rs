@@ -1,3 +1,5 @@
+use crate::CharCodeError;
+
 /// OSに依存しない処理で起きるエラーです。
 ///
 /// 分野ごとのエラーは、対応する機能とともに追加します。
@@ -18,6 +20,9 @@ pub enum Error {
         /// 計算しようとした値の名前。
         value: &'static str,
     },
+    /// 文字コードの変換のエラーです。
+    #[error(transparent)]
+    CharCode(#[from] CharCodeError),
 }
 
 impl Error {

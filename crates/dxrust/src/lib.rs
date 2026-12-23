@@ -54,7 +54,10 @@ pub use app::{Dx, DxBuilder};
 /// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
 pub use dxrust_core::Error as CoreError;
 pub use dxrust_core::{
+    CharCodeError,
+    CharCodeFormat,
     Rect,
+    convert_string_char_code_format,
     math::{
         self,
         Double4,
