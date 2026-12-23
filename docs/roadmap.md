@@ -617,7 +617,7 @@ MP3などOSのコーデック
 
 - 対象機能: `LoadSoundMemFromSoftSound`、`InitSoftSound`、`LoadSoftSound`、`LoadSoftSoundFromMemImage`、`MakeSoftSound`、`MakeSoftSound2Ch16Bit44KHz`など。全体は割り当て表の`u50-soft-sound`を参照
 - 原典: `DxSound.cpp`
-- 主なファイル: `crates/dxrust/src/sound/{soft_sound,soft_player,fft}.rs`
+- 主なファイル: `crates/dxrust-core/src/sound/{soft_sound,player,fft,stretch,resample}.rs`、`crates/dxrust/src/sound/{soft_sound,soft_player}.rs`
 - 完了条件: 標本の読み書き、保存、周波数解析、逐次供給の再生を試験する。FFTは既知の正弦波と、定義どおりのDFTの値で照合する。
 
 ### u51-music

@@ -53,6 +53,67 @@ impl SampleFormat {
             Self::F64 => each(bytes, samples, |b| finite(f64::from_le_bytes(b) as f32)),
         }
     }
+
+    /// -1から1までを基準とする値を変換し、`bytes`に書き込みます。長さは`samples`に合わせてください。
+    ///
+    /// 整数の形式では、最も近い値に丸め、表せる範囲に収めます。
+    pub(crate) fn encode(self, samples: &[f32], bytes: &mut [u8]) {
+        for (&sample, bytes) in samples.iter().zip(bytes.chunks_exact_mut(self.bytes())) {
+            self.write_f32(bytes, sample);
+        }
+    }
+
+    /// 標本1つを書き込む。`bytes`の長さは[`Self::bytes`]でなければならない。
+    pub(crate) fn write_f32(self, bytes: &mut [u8], sample: f32) {
+        // 2のべき乗を掛けるため、`f64`では誤差がない。非数は、整数への変換で0になる。
+        let scaled = |scale: f64| (f64::from(sample) * scale).round() as i32;
+        match self {
+            Self::U8 => self.write_i32(bytes, scaled(128.0).saturating_add(128)),
+            Self::I16 => self.write_i32(bytes, scaled(32768.0)),
+            Self::I24 => self.write_i32(bytes, scaled(8_388_608.0)),
+            Self::I32 => self.write_i32(bytes, scaled(2_147_483_648.0)),
+            Self::F32 => bytes.copy_from_slice(&sample.to_le_bytes()),
+            Self::F64 => bytes.copy_from_slice(&f64::from(sample).to_le_bytes()),
+        }
+    }
+
+    /// 標本1つを、形式ごとの整数の単位で書き込む。浮動小数点数の形式では、32768を1とする。
+    pub(crate) fn write_i32(self, bytes: &mut [u8], value: i32) {
+        match self {
+            Self::U8 => bytes[0] = value.clamp(0, 0xFF) as u8,
+            Self::I16 => {
+                let value = value.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+                bytes.copy_from_slice(&value.to_le_bytes());
+            }
+            Self::I24 => {
+                let value = value.clamp(-0x80_0000, 0x7F_FFFF);
+                bytes.copy_from_slice(&value.to_le_bytes()[..3]);
+            }
+            Self::I32 => bytes.copy_from_slice(&value.to_le_bytes()),
+            Self::F32 => bytes.copy_from_slice(&(value as f32 / 32768.0).to_le_bytes()),
+            Self::F64 => bytes.copy_from_slice(&(f64::from(value) / 32768.0).to_le_bytes()),
+        }
+    }
+
+    /// 標本1つを、[`Self::write_i32`]と同じ単位で読む。
+    pub(crate) fn read_i32(self, bytes: &[u8]) -> i32 {
+        match (self, bytes) {
+            (Self::U8, &[a]) => a.into(),
+            (Self::I16, &[a, b]) => i16::from_le_bytes([a, b]).into(),
+            (Self::I24, &[a, b, c]) => i32::from_le_bytes([0, a, b, c]) >> 8,
+            (Self::I32, &[a, b, c, d]) => i32::from_le_bytes([a, b, c, d]),
+            (Self::F32, &[a, b, c, d]) => {
+                (f64::from(f32::from_le_bytes([a, b, c, d])) * 32768.0).round() as i32
+            }
+            (Self::F64, &[a, b, c, d, e, f, g, h]) => {
+                (f64::from_le_bytes([a, b, c, d, e, f, g, h]) * 32768.0).round() as i32
+            }
+            _ => {
+                debug_assert!(false, "標本の大きさが形式と異なる");
+                0
+            }
+        }
+    }
 }
 
 /// 無限大と非数が、混ぜた音の全体に広がるのを防ぐ。
@@ -89,6 +150,24 @@ impl SoundFormat {
     /// 同時に鳴る標本の1組のバイト数を返します。
     pub fn block_align(&self) -> usize {
         self.sample.bytes() * usize::from(self.channels)
+    }
+
+    /// 標本をそのまま渡し合える形式かを返します。2チャンネルまでの音では、スピーカーの位置の違いを無視します。
+    pub fn is_compatible(&self, other: &Self) -> bool {
+        let mask = |format: &Self| {
+            if format.channels > 2 {
+                format.channel_mask
+            } else {
+                0
+            }
+        };
+        Self {
+            channel_mask: mask(self),
+            ..*self
+        } == Self {
+            channel_mask: mask(other),
+            ..*other
+        }
     }
 
     pub(crate) fn validate(&self) -> Result<(), SoundDataError> {

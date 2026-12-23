@@ -70,16 +70,7 @@ impl PcmSound {
     ///
     /// 2つの形式が異なるときは[`SoundDataError::FormatMismatch`]。
     pub fn with_intro(intro: Self, repeat: Self) -> Result<Self, SoundDataError> {
-        // 2チャンネルまでの音では、配置の指定を使わない。
-        let effective = |format: SoundFormat| SoundFormat {
-            channel_mask: if format.channels > 2 {
-                format.channel_mask
-            } else {
-                0
-            },
-            ..format
-        };
-        if effective(intro.format) != effective(repeat.format) {
+        if !intro.format.is_compatible(&repeat.format) {
             return Err(SoundDataError::FormatMismatch);
         }
         Ok(Self {
@@ -101,6 +92,13 @@ impl PcmSound {
     /// 音の長さをサンプル数で返します。
     pub fn total_samples(&self) -> u64 {
         self.total_samples
+    }
+
+    /// 標本を並べたデータの各部分を、先頭から順に返す。
+    pub(super) fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        self.parts
+            .iter()
+            .map(|part| &part.bytes[part.range.clone()])
     }
 
     /// データに書かれたループ範囲か、つなげた音の繰り返す範囲を返します。
@@ -142,8 +140,7 @@ impl SampleSource for PcmSound {
         let mut skip = usize::try_from(position)
             .unwrap_or(usize::MAX)
             .saturating_mul(self.format.block_align());
-        for part in &self.parts {
-            let bytes = &part.bytes[part.range.clone()];
+        for bytes in self.parts() {
             let Some(bytes) = bytes.get(skip..) else {
                 skip -= bytes.len();
                 continue;
@@ -229,8 +226,10 @@ mod tests {
                 };
                 PcmSound::new(format, Vec::new()).unwrap()
             };
-            let result = PcmSound::with_intro(sound(0), sound(0x7));
-            assert_eq!(result.is_ok(), matches, "{channels}");
+            for (intro, repeat) in [(0, 0x7), (0x7, 0)] {
+                let result = PcmSound::with_intro(sound(intro), sound(repeat));
+                assert_eq!(result.is_ok(), matches, "{channels}");
+            }
         }
     }
 

@@ -5,12 +5,17 @@
 
 mod clock;
 mod error;
+mod fft;
 mod format;
 mod level;
 mod loop_area;
 mod mixer;
 mod pcm;
+mod player;
+mod resample;
+mod soft_sound;
 mod source;
+mod stretch;
 mod voice;
 mod wav;
 
@@ -28,5 +33,7 @@ pub use level::{
 pub use loop_area::LoopArea;
 pub use mixer::{Mixer, MixerSound, SoundId};
 pub use pcm::PcmSound;
+pub use player::{SamplePlayer, SoftSoundPlayerStock};
+pub use soft_sound::SoftSound;
 pub use source::{MAX_CHANNELS, SampleSource};
 pub use voice::{PlayType, SoundCurrentTimeType};

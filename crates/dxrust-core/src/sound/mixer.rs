@@ -3,10 +3,11 @@ use std::collections::BTreeMap;
 use super::{
     level::{milli_seconds_to_samples, samples_to_milli_seconds},
     loop_area::LoopArea,
+    player::SamplePlayer,
     source::SampleSource,
     voice::{Params, SoundCurrentTimeType, Voice},
 };
-use crate::SoundDataError;
+use crate::{SoundDataError, SoundFormat};
 
 /// ミキサーに登録した音の識別子です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -18,6 +19,7 @@ pub struct SoundId(u64);
 pub struct Mixer {
     samples_per_sec: u32,
     sounds: BTreeMap<SoundId, MixerSound>,
+    players: BTreeMap<SoundId, SamplePlayer>,
     next_id: u64,
     /// これまでに混ぜたフレームの数。
     mixed: u64,
@@ -30,6 +32,7 @@ impl Mixer {
         Self {
             samples_per_sec: samples_per_sec.max(1),
             sounds: BTreeMap::new(),
+            players: BTreeMap::new(),
             next_id: 0,
             mixed: 0,
             paused: false,
@@ -60,8 +63,7 @@ impl Mixer {
             .chain(others)
             .map(|source| Voice::new(Box::new(source), params.clone()))
             .collect();
-        let id = SoundId(self.next_id);
-        self.next_id += 1;
+        let id = self.new_id();
         self.sounds.insert(
             id,
             MixerSound {
@@ -80,6 +82,39 @@ impl Mixer {
             },
         );
         id
+    }
+
+    fn new_id(&mut self) -> SoundId {
+        let id = SoundId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    /// 標本を追加しながら再生するプレイヤーを登録します。
+    ///
+    /// # Errors
+    ///
+    /// 形式を扱えないときは[`SoundDataError::UnsupportedFormat`]。
+    pub fn add_player(&mut self, format: SoundFormat) -> Result<SoundId, SoundDataError> {
+        let player = SamplePlayer::new(format)?;
+        let id = self.new_id();
+        self.players.insert(id, player);
+        Ok(id)
+    }
+
+    /// プレイヤーを取り除いて返します。
+    pub fn remove_player(&mut self, id: SoundId) -> Option<SamplePlayer> {
+        self.players.remove(&id)
+    }
+
+    /// 登録したプレイヤーを返します。
+    pub fn player_mut(&mut self, id: SoundId) -> Option<&mut SamplePlayer> {
+        self.players.get_mut(&id)
+    }
+
+    /// すべてのプレイヤーを、作った直後の状態に戻します。
+    pub fn reset_players(&mut self) {
+        self.players.values_mut().for_each(SamplePlayer::reset);
     }
 
     /// 音の持ち主がいなくなったことを伝えます。
@@ -116,7 +151,7 @@ impl Mixer {
         self.paused = paused;
     }
 
-    /// すべての音の再生を止めます。
+    /// すべての音の再生を止めます。プレイヤーは止めません。
     pub fn stop_all(&mut self) {
         for sound in self.sounds.values_mut() {
             sound.stop(self.mixed);
@@ -138,6 +173,11 @@ impl Mixer {
                     self.samples_per_sec,
                     self.paused,
                 );
+            }
+        }
+        if !self.paused {
+            for player in self.players.values_mut() {
+                player.mix(output, self.mixed, self.samples_per_sec);
             }
         }
         for value in output.as_flattened_mut() {

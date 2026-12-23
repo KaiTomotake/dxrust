@@ -173,6 +173,14 @@ pub enum SoundError {
     /// 音を出力するスレッドを作れません。
     #[error("音を出力するスレッドを作れません")]
     CreateThread(#[source] OsError),
+    /// 音声ファイルを書き込めません。
+    #[error("音声ファイル`{}`を書き込めません", path.display())]
+    Save {
+        /// 保存しようとしたファイル。
+        path: std::path::PathBuf,
+        /// 原因。
+        source: OsError,
+    },
 }
 
 /// ログの出力で起きるエラーです。

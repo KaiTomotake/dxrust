@@ -113,6 +113,8 @@ pub use dxrust_core::{
     SampleFormat,
     ScanfArg,
     ShavedMode,
+    SoftSound,
+    SoftSoundPlayerStock,
     SoundCurrentTimeType,
     SoundDataError,
     SoundFormat,
@@ -139,7 +141,7 @@ pub use dxrust_core::{
 pub use error::{Error, GraphicsError, LogError, OsError, SoundError, SystemError, WindowError};
 pub use file::FindFiles;
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
-pub use sound::{ReadSoundFunction, Sound};
+pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
 pub use system::{
     PcInfo,
     ResourceId,

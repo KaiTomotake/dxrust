@@ -7,6 +7,8 @@ mod level;
 mod load;
 mod play;
 mod position;
+mod soft_player;
+mod soft_sound;
 
 use std::{
     cell::{Cell, RefCell},
@@ -18,7 +20,7 @@ use std::{
 use dxrust_core::{Mixer, MixerSound, PcmSound, SoundCurrentTimeType, SoundId, VolumeCurve};
 
 use self::backend::{Backend, OutputThread, Shared, XAudio2};
-pub use self::load::ReadSoundFunction;
+pub use self::{load::ReadSoundFunction, soft_player::SoftSoundPlayer};
 use crate::{Error, app::Inner, handle::Handle};
 
 /// 初期化前の設定。
