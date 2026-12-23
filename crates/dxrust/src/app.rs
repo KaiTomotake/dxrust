@@ -8,6 +8,7 @@ use crate::{
     graphics::{GraphicsConfig, GraphicsState},
     instance::{self, InstanceId, InstanceSlot},
     log::{LogConfig, LogState},
+    system::SystemState,
     window::{WindowConfig, WindowState},
 };
 
@@ -52,6 +53,7 @@ impl DxBuilder {
                 graphics: GraphicsState::new(&self.graphics),
                 log,
                 file: FileState::new(&self.file),
+                system: SystemState::new(),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
                 com,
@@ -146,6 +148,7 @@ pub(crate) struct Inner {
     pub(crate) graphics: GraphicsState,
     pub(crate) log: LogState,
     pub(crate) file: FileState,
+    pub(crate) system: SystemState,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
     // フィールドは宣言順に破棄される。COM、初期化の権利の順に最後まで残す。

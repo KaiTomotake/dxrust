@@ -146,7 +146,7 @@ fn validate_screen_size(width: u32, height: u32) -> Result<(), CoreError> {
 }
 
 /// Win32に渡す、終端付きのUTF-16に変換する。途中の終端は、文字列が切れるため受け付けない。
-fn wide(name: &'static str, text: &str) -> Result<Vec<u16>, CoreError> {
+pub(crate) fn wide(name: &'static str, text: &str) -> Result<Vec<u16>, CoreError> {
     if text.contains('\0') {
         return Err(CoreError::invalid_argument(
             name,
@@ -489,7 +489,7 @@ impl WindowState {
     }
 }
 
-fn instance() -> Result<HINSTANCE, WindowError> {
+pub(crate) fn instance() -> Result<HINSTANCE, WindowError> {
     // SAFETY: 名前を渡さず、実行ファイル自身のハンドルを得る。解放は不要。
     Ok(unsafe { GetModuleHandleW(None) }
         .os("GetModuleHandleW")?

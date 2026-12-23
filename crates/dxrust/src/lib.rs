@@ -48,10 +48,14 @@ mod graphics;
 mod handle;
 mod instance;
 mod log;
+mod system;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing;
 mod window;
+
+/// dxrustの版です。DxLibの`DXLIB_VERSION_STR`に当たります。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use app::{Dx, DxBuilder};
 pub use date::DateData;
@@ -83,6 +87,8 @@ pub use dxrust_core::{
     PackedFormat,
     Palette,
     PixelAlpha,
+    PrivateProfile,
+    RandHandle,
     Rect,
     ScanfArg,
     ShavedMode,
@@ -105,8 +111,33 @@ pub use dxrust_core::{
         VectorD,
     },
 };
-pub use error::{Error, GraphicsError, LogError, OsError, WindowError};
+pub use error::{Error, GraphicsError, LogError, OsError, SystemError, WindowError};
 pub use file::FindFiles;
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
+pub use system::{
+    PcInfo,
+    ResourceId,
+    VideoInfo,
+    WindowsVersion,
+    battery_life_percent,
+    conv_micro_seconds_to_sys_performance_count,
+    conv_milli_seconds_to_sys_performance_count,
+    conv_nano_seconds_to_sys_performance_count,
+    conv_seconds_to_sys_performance_count,
+    conv_sys_performance_count_to_micro_seconds,
+    conv_sys_performance_count_to_milli_seconds,
+    conv_sys_performance_count_to_nano_seconds,
+    conv_sys_performance_count_to_seconds,
+    date_time,
+    now_count,
+    now_hi_performance_count,
+    now_sys_performance_count,
+    sys_performance_frequency,
+    task_instance,
+    use_mmx_flag,
+    use_sse_flag,
+    use_sse2_flag,
+    window_os_version,
+};
 /// [`Dx::main_window_handle`]などが返す型の定義元です。
 pub use windows;
