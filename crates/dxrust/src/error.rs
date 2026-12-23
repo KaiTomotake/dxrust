@@ -40,6 +40,12 @@ pub enum Error {
     Graphics(#[from] GraphicsError),
 }
 
+impl From<dxrust_core::ImageError> for Error {
+    fn from(error: dxrust_core::ImageError) -> Self {
+        Self::Core(error.into())
+    }
+}
+
 /// ウィンドウの処理で起きるエラーです。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

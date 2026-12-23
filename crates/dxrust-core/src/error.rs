@@ -12,6 +12,9 @@ pub enum Error {
         /// 受け付けない理由。
         reason: &'static str,
     },
+    /// 色の形式か、基本イメージのエラーです。
+    #[error(transparent)]
+    Image(#[from] crate::ImageError),
 }
 
 impl Error {
