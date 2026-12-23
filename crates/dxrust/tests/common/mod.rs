@@ -81,6 +81,17 @@ pub fn post(dx: &dxrust::Dx, message: u32, wparam: usize) {
     unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), LPARAM(0)) }.unwrap();
 }
 
+/// 別のスレッドから、`dx`のウィンドウのキューにメッセージを入れる関数を作る。
+pub fn poster(dx: &dxrust::Dx, message: u32, wparam: usize) -> impl FnOnce() + Send + 'static {
+    // `HWND`は`Send`ではないが、数値として渡してよい。
+    let hwnd = dx.main_window_handle().unwrap().0 as usize;
+    move || {
+        let hwnd = dxrust::windows::Win32::Foundation::HWND(hwnd as *mut _);
+        // SAFETY: ポインターを含まないメッセージだけを送る。
+        unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), LPARAM(0)) }.unwrap();
+    }
+}
+
 /// `delay`の後に、別のスレッドから`dx`のウィンドウのキューにメッセージを入れる。
 pub fn post_later(
     dx: &dxrust::Dx,
@@ -88,13 +99,10 @@ pub fn post_later(
     message: u32,
     wparam: usize,
 ) -> std::thread::JoinHandle<()> {
-    // `HWND`は`Send`ではないが、数値として渡してよい。
-    let hwnd = dx.main_window_handle().unwrap().0 as usize;
+    let post = poster(dx, message, wparam);
     std::thread::spawn(move || {
         std::thread::sleep(delay);
-        let hwnd = dxrust::windows::Win32::Foundation::HWND(hwnd as *mut _);
-        // SAFETY: ポインターを含まないメッセージだけを送る。
-        unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), LPARAM(0)) }.unwrap();
+        post();
     })
 }
 
