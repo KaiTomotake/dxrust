@@ -1,0 +1,52 @@
+# DxLibとの違い
+
+DxLibと意図的に変えた点を、理由とともに記録します。各作業単位は、違いを増やしたときにこの文書へ追記します。
+
+## 全体の方針
+
+準備段階で決めた点です。実装は、[ロードマップ](roadmap.md)の各単位で行います。
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| 失敗を-1などの値で返す | `Result`と具体的なエラー型で返す | 失敗の見落としを防ぎ、原因を区別するため |
+| 整数のハンドルを`Delete…`で解放する | 資源ごとの型を持ち、`Drop`で解放する | 種類の取り違え、二重解放、解放漏れを防ぐため |
+| 初期化前だけ有効な設定も、いつでも呼べる | 初期化前の設定はビルダーで受け取る | 効果のない呼び出しをコンパイル時に防ぐため |
+| 作成時の設定を大域変数で切り替える | 作成する関数にオプションを渡す | 設定の戻し忘れが、ほかの処理に影響しないようにするため |
+| 整数の定数とフラグ | `enum`とフラグ型 | 無効な値を渡せないようにするため |
+| `…WithStrLen`と`…NString…` | `&str`とスライス | 長さを型が持つため |
+| `printf`形式の書式文字列 | `format_args!` | 引数の型の不一致をコンパイル時に防ぐため |
+
+## Rustの標準機能に任せるもの
+
+次の関数に当たるものは作りません。
+
+| DxLib | 代わりに使うもの |
+|---|---|
+| `strcpyDx`、`sprintfDx`、`atoiDx`など、`DxBaseFunc.cpp`の文字列関数 | `str`、`String`、`format!`、`str::parse` |
+| `GetCharBytes`、`MultiByteCharCheck`、`SetUseCharCodeFormat`、`GetUseCharCodeFormat`、`Get_wchar_t_CharCodeFormat`、`SetUseCharSet` | APIの文字列は常にUTF-8の`str`とする。ほかの文字コードは変換関数で扱う |
+| `DxAlloc`、`DxFree`、`DxDumpAlloc`など、`DxMemory.cpp`の関数 | Rustの所有権とグローバルアロケーター |
+| `SleepThread` | `std::thread::sleep` |
+| `DxLib_GlobalStructInitialize` | 大域変数を公開しないため、不要 |
+| `SetMultiThreadFlag` | スレッドの安全性は`Send`と`Sync`で表す |
+| `SetUseFPUPreserveFlag` | 浮動小数点の精度を変更しないため、不要 |
+
+## 使う技術の違い
+
+| 機能 | DxLib | dxrust | 理由 |
+|---|---|---|---|
+| 描画 | Direct3D 11、Direct3D 9、ソフトウェア描画 | Direct3D 11。GPUがない環境ではWARP | プロジェクトの対象範囲に従うため |
+| 動画とMP3 | Media Foundation、DirectShow、ACM | Media FoundationとACM | DirectShowは旧式で、同じ形式をMedia Foundationで扱えるため |
+| 画像の読み込み | 最初にWICを試し、次に組み込みの処理で読む | 組み込みの処理で読み、対応しない形式だけWICで読む | 環境によって結果が変わるのを防ぐため |
+| シェーダーの定数 | レジスタ定数(`SetVSConstF`など、Direct3D 9だけで有効)と定数バッファ | 定数バッファ | Direct3D 11にレジスタ定数がないため |
+| 物理演算 | Bullet | rapier3d(予定。`u68-physics`で再判断する) | RustのクレートでC++への依存を避けるため。計算結果は完全には一致しない |
+
+## 実装しないもの
+
+全関数の区分は[api-inventory.csv](api-inventory.csv)にあります。
+
+- Direct3D 9、Live2D、FBX、Opus、HTTP、AndroidとiOSの専用機能: プロジェクトの対象外。`URLConvert`など、原典がHTTPと同じ箇所で「使用不可」としている関数を含む
+- Direct3D 9とソフトウェア描画だけに効果がある設定(`SetUse3DFlag`、`SetUseNormalDrawShader`、`SetUsePlatformTextureFormat`、`SetZBufferSize`など): 描画をDirect3D 11に限るため
+- `SetAeroDisableFlag`: Windows 8以降では効果がないため
+- `SetWindowDrawRect`、`GetCreateGraphColorData`、`SetBasicBlendFlag`、`SetUseBasicGraphDraw3DDeviceMethodFlag`、`SetUseVramFlag`、`GetUseVramFlag`、`SetUseSystemMemGraphCreateFlag`、`GetUseSystemMemGraphCreateFlag`: 原典でも効果がないため
+- 画像のパレット操作(`SetGraphPalette`など): 原典ではソフトウェア描画の画像だけで使えるため。基本イメージとソフトウェア画像のパレット操作は実装する
+- ASIO: ライセンスの条件を満たせると確認できないため。詳細は[ロードマップ](roadmap.md#asioを実装しない理由)を参照
