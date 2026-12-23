@@ -44,6 +44,12 @@ pub enum Error {
     /// ログのエラーです。
     #[error(transparent)]
     Log(#[from] LogError),
+    /// 画像ファイルの読み込みと保存のエラーです。
+    #[error(transparent)]
+    ImageFile(#[from] dxrust_codec::image::ImageFileError),
+    /// GDIのビットマップを作れません。
+    #[error("ビットマップを作れません")]
+    Dib(#[source] OsError),
     /// 日時を変換できません。
     #[error("日時を変換できません")]
     DateTime(#[source] OsError),
