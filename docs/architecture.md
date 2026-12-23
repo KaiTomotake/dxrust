@@ -24,6 +24,7 @@
 | `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
+| `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示 |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -72,7 +73,16 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 反映中のコールバックで設定が変わると、最新の設定で反映し直します。
 
 表示する画像の大きさは、`WindowState::fixed_image_size`が決めます。`None`のときは、縦横比を保って中央に表示します。
-マウスの座標を描画画面の座標に直すときも、同じ計算(`graphics/layout.rs`)を使います。
+マウスやタッチの座標を描画画面の座標に直すときは、`WindowState::image_view`が返す`ImageView`を使います。表示と
+同じ計算(`graphics/layout.rs`)で変換します。最小化などで表示していない間は`None`です。
+
+### 入力
+
+押されているかなどの状態は、`Dx::process_message`の最後に`Inner::update_input`が1回だけ取得し、`InputState`に
+保存します。公開する関数は保存した値を返すだけにし、その中で装置やメッセージを読みません。
+操作の履歴とホイールの回転量は、メッセージが届いたときに記録します。
+
+入力を取得する関数は、`Inner::input`から始めます。`not_input`と`not_win`の設定のときに`Error`になります。
 
 ### ハンドル
 

@@ -7,6 +7,7 @@ use crate::{
     file::{FileConfig, FileState},
     graphics::{GraphicsConfig, GraphicsState},
     image::ImageState,
+    input::{InputConfig, InputState},
     instance::{self, InstanceId, InstanceSlot},
     log::{LogConfig, LogState},
     system::SystemState,
@@ -23,6 +24,7 @@ pub struct DxBuilder {
     pub(crate) graphics: GraphicsConfig,
     pub(crate) log: LogConfig,
     pub(crate) file: FileConfig,
+    pub(crate) input: InputConfig,
 }
 
 impl DxBuilder {
@@ -55,6 +57,7 @@ impl DxBuilder {
                 log,
                 file: FileState::new(&self.file),
                 image: ImageState::default(),
+                input: InputState::new(&self.input),
                 system: SystemState::new(),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
@@ -72,6 +75,7 @@ impl DxBuilder {
     fn prepare(&self, inner: &Rc<Inner>) -> Result<(), Error> {
         inner.create_window(&self.window)?;
         inner.create_graphics(&self.window, &self.graphics)?;
+        inner.create_input()?;
         inner.finish_window_init(&self.window)?;
         inner.log_initialized()
     }
@@ -151,6 +155,7 @@ pub(crate) struct Inner {
     pub(crate) log: LogState,
     pub(crate) file: FileState,
     pub(crate) image: ImageState,
+    pub(crate) input: InputState,
     pub(crate) system: SystemState,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
@@ -171,6 +176,7 @@ impl Inner {
     /// 終了処理。2回目以降は何もしない。
     fn shut_down(&self) -> Result<(), Error> {
         self.release_window_hooks();
+        self.release_input();
         self.graphics.release();
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。

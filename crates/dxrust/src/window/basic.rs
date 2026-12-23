@@ -59,6 +59,7 @@ use crate::{
     WindowError,
     app::Inner,
     error::{OsError, OsResultExt as _},
+    graphics::ImageView,
 };
 
 /// メインウィンドウの様式です。DxLibの`SetWindowStyleMode`に渡す番号に当たります。
@@ -159,7 +160,7 @@ impl WindowIcon {
 
 impl WindowState {
     /// クライアント領域の矩形を、画面座標で返す。
-    fn client_rect(&self) -> Result<Rect, WindowError> {
+    pub(crate) fn client_rect(&self) -> Result<Rect, WindowError> {
         let hwnd = self.hwnd()?;
         let (width, height) = self.client_size()?;
         let mut origin = POINT::default();
@@ -202,6 +203,20 @@ impl WindowState {
         let layout = self.layout.get();
         let image = layout.image_size();
         (layout.window_mode && (!layout.fit_screen || client == image)).then_some(image)
+    }
+
+    /// 描画画面を表示している場所を返す。最小化などで、クライアント領域がない間は`None`を返す。
+    pub(crate) fn image_view(&self) -> Result<Option<ImageView>, WindowError> {
+        let client = self.client_rect()?;
+        if self.is_minimized() || client.is_empty() {
+            return Ok(None);
+        }
+        let size = (client.width(), client.height());
+        Ok(Some(ImageView::new(
+            self.screen_size(),
+            client,
+            self.fixed_image_size(size),
+        )))
     }
 
     fn extend_rate(&self) -> Result<(f64, f64), WindowError> {

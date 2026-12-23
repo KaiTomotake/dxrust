@@ -113,10 +113,10 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u11-image-codec](#u11-image-codec) | PNG・JPEG・TIFFとOSの画像コーデック | 6 | `u10-image-basic` |
 | [u12-soft-image](#u12-soft-image) | ソフトウェア画像 | 65 | `u10-image-basic`、`u11-image-codec` |
 | [u13-window](#u13-window) | ウィンドウの基本操作 | 34 | `u01-foundation` |
-| [u14-window-ui](#u14-window-ui) | メニュー・ツールバー・アクセラレータ | 64 | `u10-image-basic`、`u13-window`、`u17-input` |
+| [u14-window-ui](#u14-window-ui) | メニュー・ツールバー・アクセラレータ | 65 | `u10-image-basic`、`u13-window`、`u17-input` |
 | [u15-window-special](#u15-window-special) | 特殊なウィンドウと画面取得 | 46 | `u12-soft-image`、`u13-window`、`u21-graph-create`、`u25-screen-readback` |
 | [u16-display](#u16-display) | 画面モードとディスプレイ情報 | 23 | `u04-base-image`、`u13-window` |
-| [u17-input](#u17-input) | キーボード・マウス・タッチ | 40 | `u13-window` |
+| [u17-input](#u17-input) | キーボード・マウス・タッチ | 39 | `u13-window` |
 | [u18-joypad](#u18-joypad) | ジョイパッド | 23 | `u17-input` |
 | [u19-draw2d](#u19-draw2d) | 2D描画の基礎 | 37 | `u04-base-image`、`u10-image-basic` |
 | [u20-graph-settings](#u20-graph-settings) | 画像の作成設定と情報取得 | 51 | `u19-draw2d` |
@@ -294,7 +294,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 - 対象機能: `SetupToolBar`、`AddToolBarButton`、`AddToolBarSep`、`GetToolBarButtonState`、`SetToolBarButtonState`、`DeleteAllToolBarButton`など。全体は割り当て表の`u14-window-ui`を参照
 - 原典: `Windows/DxWindow.cpp`
 - 主なファイル: `crates/dxrust/src/window/{menu,toolbar,accelerator}.rs`
-- 完了条件: 項目の追加、挿入、削除、有効・無効、印、選択を、メッセージを送って試験する。
+- 完了条件: 項目の追加、挿入、削除、有効・無効、印、選択を、メッセージを送って試験する。メニューを表示している間のカーソルの表示(`SetMouseDispIgnoreMenuFlag`)も試験する。
 
 ### u15-window-special
 
@@ -318,9 +318,9 @@ PNG・JPEG・TIFFとOSの画像コーデック
 
 キーボード・マウス・タッチ
 
-- 対象機能: `SetNotInputFlag`、`WaitKey`、`SetMouseDispFlag`、`SetMouseDispIgnoreMenuFlag`、`GetMousePoint`、`SetMousePoint`など。全体は割り当て表の`u17-input`を参照
+- 対象機能: `SetNotInputFlag`、`WaitKey`、`SetMouseDispFlag`、`GetMousePoint`、`SetMousePoint`、`GetMouseInput`など。全体は割り当て表の`u17-input`を参照
 - 原典: `DxInput.cpp`、`DxSystem.cpp`、`Windows/DxInputWin.cpp`、`Windows/DxWindow.cpp`
-- 主なファイル: `crates/dxrust/src/input/{keyboard,mouse,touch}.rs`
+- 主なファイル: `crates/dxrust/src/input/{keyboard,mouse,cursor,touch,direct_input}.rs`
 - 完了条件: キーは`enum`で表す。合成したメッセージで状態と履歴を試験する。ジョイパッドを含む入力の判定(`CheckHitKeyAll`のパッド指定など)は`u18-joypad`で追加する。履歴のあふれ、非アクティブ時の扱いを試験する。
 
 ### u18-joypad

@@ -6,7 +6,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{SIZE_RESTORED, WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_SIZE, WM_SIZING},
 };
 
-use super::{message::Message, monitor_areas, to_rect};
+use super::{message::Message, monitor_areas, to_rect, to_win32};
 use crate::{Rect, WindowError, app::Inner};
 
 /// 枠をつかんで大きさを変える操作と、OSによる大きさの変更を扱う。
@@ -87,13 +87,4 @@ pub(super) fn handle_frame(inner: &Inner, message: &Message) -> Option<LRESULT> 
         }
     }
     Some(LRESULT(0))
-}
-
-fn to_win32(rect: Rect) -> RECT {
-    RECT {
-        left: rect.left,
-        top: rect.top,
-        right: rect.right,
-        bottom: rect.bottom,
-    }
 }

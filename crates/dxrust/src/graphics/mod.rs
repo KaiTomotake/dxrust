@@ -19,7 +19,6 @@ use std::{
 
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11DeviceContext1};
 
-pub(crate) use self::screen::Screen;
 #[cfg(feature = "testing")]
 pub(crate) use self::shader::compile_present_shaders;
 use self::{device::Device, presenter::Presenter, swap_chain::SwapChain};
@@ -27,6 +26,7 @@ pub use self::{
     device::{AdapterLuid, FeatureLevel},
     swap_chain::SwapEffect,
 };
+pub(crate) use self::{layout::ImageView, screen::Screen};
 use crate::{Dx, DxBuilder, Error, GraphicsError, Rect, app::Inner, window::WindowConfig};
 
 /// 最小化中に垂直同期を待てないとき、代わりに待つ時間。60Hzの1周期に近い値。
@@ -141,10 +141,7 @@ impl Graphics {
         background: &[f32; 4],
     ) -> Result<(), GraphicsError> {
         let screen = self.screen();
-        let layout = match image {
-            Some(image) => layout::top_left(image),
-            None => layout::fit(screen.size(), target.size()),
-        };
+        let layout = layout::image_rect(screen.size(), target.size(), image);
         self.presenter
             .draw(&self.device, &screen, target, layout, background)
     }

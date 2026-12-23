@@ -41,6 +41,9 @@ pub enum Error {
     /// 描画のエラーです。
     #[error(transparent)]
     Graphics(#[from] GraphicsError),
+    /// キーボード、マウス、タッチの入力のエラーです。
+    #[error(transparent)]
+    Input(#[from] InputError),
     /// ログのエラーです。
     #[error(transparent)]
     Log(#[from] LogError),
@@ -133,6 +136,18 @@ impl From<OsError> for GraphicsError {
             Self::Os(error)
         }
     }
+}
+
+/// 入力の処理で起きるエラーです。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InputError {
+    /// [`DxBuilder::not_input`](crate::DxBuilder::not_input)により、入力を使わない設定です。
+    #[error("入力を使わない設定です")]
+    Disabled,
+    /// OSの機能が失敗しました。
+    #[error(transparent)]
+    Os(#[from] OsError),
 }
 
 /// OSの情報と機能を扱う処理で起きるエラーです。

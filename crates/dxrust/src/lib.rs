@@ -48,6 +48,7 @@ mod file;
 mod graphics;
 mod handle;
 mod image;
+mod input;
 mod instance;
 mod log;
 mod system;
@@ -127,9 +128,24 @@ pub use dxrust_core::{
         VectorD,
     },
 };
-pub use error::{Error, GraphicsError, LogError, OsError, SystemError, WindowError};
+pub use error::{Error, GraphicsError, InputError, LogError, OsError, SystemError, WindowError};
 pub use file::FindFiles;
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
+pub use input::{
+    CheckInput,
+    DirectInputMouseMode,
+    HitInput,
+    HitKeyCounts,
+    HitKeys,
+    KeyInput,
+    MouseButton,
+    MouseButtons,
+    MouseInputLog,
+    MouseInputLog2,
+    MouseLogType,
+    TouchInputData,
+    TouchInputPoint,
+};
 pub use system::{
     PcInfo,
     ResourceId,
