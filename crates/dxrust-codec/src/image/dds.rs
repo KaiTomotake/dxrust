@@ -151,9 +151,12 @@ fn read_header(data: &[u8]) -> Result<(Surfaces, Reader<'_>), ImageFileError> {
         }
         mask_format((bit_count, masks))?
     } else if four_cc == DX10 {
-        let (format, _dimension) = (reader.u32()?, reader.u32()?);
+        let (format, dimension) = (reader.u32()?, reader.u32()?);
         let (misc_flag, array_size) = (reader.u32()?, reader.u32()?);
         let _misc_flags2 = reader.u32()?;
+        if dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D {
+            return Err(unsupported("2次元でないテクスチャ"));
+        }
         if array_size > 1 {
             return Err(unsupported("テクスチャの配列"));
         }
@@ -173,11 +176,15 @@ fn read_header(data: &[u8]) -> Result<(Surfaces, Reader<'_>), ImageFileError> {
     let pitch = match format {
         TextureFormat::Normal(color_data) if flags & DDSD_PITCH != 0 && mip_map_count == 1 => {
             // 指定が小さすぎれば、余白がないものとして読む。
-            let row = width as usize * color_data.pixel_byte();
-            usize::try_from(pitch).ok().filter(|&pitch| pitch > row)
+            let row = u64::from(width) * color_data.pixel_byte() as u64;
+            usize::try_from(pitch)
+                .ok()
+                .filter(|_| u64::from(pitch) > row)
         }
         _ => None,
     };
+    // パレットを使うイメージはミップマップを持てないため、最も大きい画像だけを読む。
+    let mip_map_count = if palette.is_some() { 1 } else { mip_map_count };
     let surfaces = Surfaces {
         width,
         height,
@@ -213,7 +220,8 @@ fn mask_format(masks: Masks) -> Result<(TextureFormat, Option<Palette>), ImageFi
         Ok((ColorData::from(format).into(), None))
     };
     match masks {
-        (8, [0xff, 0, 0, 0]) => channels(1),
+        // 緑と青にも同じマスクを書く、グレースケールのファイルがある。
+        (8, [0xff, 0, 0, 0] | [0xff, 0xff, 0xff, 0]) => channels(1),
         (16, [0xff, 0xff00, 0, 0]) => channels(2),
         R3G3B2 => {
             // 全ての値の色をパレットにすると、色を変えずに読める。

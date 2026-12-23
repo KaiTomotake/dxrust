@@ -16,6 +16,7 @@ use common::{
 use dxrust_codec::image::{
     ImageFileError,
     bmp::{BitmapInfo, BmpHeader, encode},
+    image_size,
 };
 use dxrust_core::{BaseImage, ColorData, ColorU8, PackedFormat, Palette, Rect};
 
@@ -194,12 +195,15 @@ fn 色のマスクに従う() {
         load(32, 40, &rgba8, 0x1122_3344),
         (format.into(), 0xff11_2233)
     );
-    // アルファのマスクがあるのは、大きさが56バイト以上のヘッダーだけ。
-    let argb8 = [0xff_0000, 0xff00, 0xff, 0xff00_0000];
-    assert_eq!(
-        load(32, 56, &argb8, 0x1122_3344),
-        (ColorData::ARGB8, 0x1122_3344)
-    );
+    // アルファのマスクがあるのは、大きさが56バイト以上のヘッダーだけ。108と124は、BITMAPV4HEADERとBITMAPV5HEADER。
+    let mut argb8 = vec![0xff_0000, 0xff00, 0xff, 0xff00_0000];
+    for header_size in [56, 108, 124] {
+        argb8.resize((header_size as usize - 40) / 4, 0);
+        assert_eq!(
+            load(32, header_size, &argb8, 0x1122_3344),
+            (ColorData::ARGB8, 0x1122_3344)
+        );
+    }
     assert_eq!(
         load(32, 52, &xrgb8, 0x1122_3344),
         (ColorData::XRGB8, 0xff22_3344)
@@ -321,6 +325,49 @@ fn os2のヘッダーを読む() {
     assert_truncated(&data, 2, data.len() - 3);
 }
 
+#[test]
+fn os2のヘッダーの大きさは符号なしである() {
+    let mut data = b"BM".to_vec();
+    data.extend(dwords(&[0, 0, 26, 12, 40000 | 1 << 16, 1 | 24 << 16]));
+    assert_eq!(image_size(&data, &[]).unwrap(), (40000, 1));
+}
+
+#[test]
+fn パレットの位置はヘッダーの大きさに従う() {
+    // BITMAPV5HEADERの、BITMAPINFOHEADERより後の84バイト。
+    let mut extra = vec![0xee; 84];
+    extra.extend(dwords(&PALETTE));
+    let bmp = Bmp {
+        size: (2, 1),
+        bits: 8,
+        color_count: 4,
+        header_size: 124,
+        extra: &extra,
+        pixels: &[1, 3, 0, 0],
+        ..Default::default()
+    };
+    assert_eq!(
+        argb_pixels(&base_image(&bmp.build())),
+        [COLORS[1], COLORS[3]]
+    );
+}
+
+#[test]
+fn 途中で終わるパレットの色は使わない() {
+    // 2色目は、画素のデータと重なる。
+    let bmp = Bmp {
+        size: (2, 1),
+        bits: 8,
+        extra: &[0x33, 0x22, 0x11, 0, 0x66, 0x55],
+        pixels: &[0, 1, 0x44, 0],
+        ..Default::default()
+    };
+    assert_eq!(
+        argb_pixels(&base_image(&bmp.build())),
+        [COLORS[0], 0xff00_0000]
+    );
+}
+
 /// `RLE`の画像の、パレット番号。書かれなかった画素は0になる。
 fn rle_codes(bits: u16, size: (i32, i32), pixels: &[u8]) -> Vec<u8> {
     let image = base_image(&rle_bmp(bits, size, pixels));
@@ -384,18 +431,42 @@ fn rle4を読む() {
 }
 
 #[test]
-fn rleの画像からのはみ出しを拒否する() {
-    for pixels in [
-        &[5, 1, 0, 1][..],
-        &[4, 1, 1, 1, 0, 1],
-        &[0, 5, 1, 1, 1, 1, 1, 0, 0, 1],
+fn rleの右端からはみ出す画素を捨てる() {
+    // 幅を4の倍数に広げて圧縮したファイル。余白の画素は9。
+    let pixels = [5, 1, 3, 9, 0, 0, 0, 8, 2, 3, 4, 5, 6, 9, 9, 9, 0, 1];
+    let expected = [2, 3, 4, 5, 6, 1, 1, 1, 1, 1];
+    assert_eq!(rle_codes(8, (5, 2), &pixels), expected);
+    let pixels = [5, 0x12, 3, 0x99, 0, 0, 0, 8, 0x23, 0x45, 0x69, 0x99, 0, 1];
+    let expected = [2, 3, 4, 5, 6, 1, 2, 1, 2, 1];
+    assert_eq!(rle_codes(4, (5, 2), &pixels), expected);
+
+    // 1つの符号の途中ではみ出しても、次の行には続かない。
+    for (pixels, row) in [
+        (&[5, 1, 0, 1][..], [1, 1, 1]),
+        (&[2, 1, 4, 2, 1, 3, 0, 1], [1, 1, 2]),
+        (&[0, 5, 1, 2, 3, 4, 5, 0, 0, 1], [1, 2, 3]),
         // 右端の外へ移動してから書く。
-        &[0, 2, 255, 0, 1, 1, 0, 1],
+        (&[0, 2, 255, 0, 1, 1, 0, 1], [0, 0, 0]),
     ] {
-        assert_invalid_data(&rle_bmp(8, (4, 2), pixels));
+        let expected = [[0; 3], row].concat();
+        assert_eq!(rle_codes(8, (3, 2), pixels), expected, "{pixels:?}");
     }
-    // 上端の外へ移動すると、終わりとみなす。
+}
+
+#[test]
+fn rleの位置の移動と終わりの符号に従う() {
+    // 終わりの符号の後のデータは読まない。
+    assert_eq!(rle_codes(8, (1, 2), &[1, 7, 0, 1, 1, 9, 0, 1]), [0, 7]);
+    // 上に2行移動する。
+    let pixels = [0, 2, 0, 2, 1, 9, 0, 1];
+    assert_eq!(rle_codes(8, (1, 3), &pixels), [9, 0, 0]);
+    // 上端の外へ移動すると、終わりとみなす。量は符号なしなので、255は下への移動ではない。
     assert_eq!(rle_codes(8, (2, 1), &[1, 7, 0, 2, 0, 255]), [7, 0]);
+    let pixels = [1, 7, 0, 0, 0, 2, 0, 255, 1, 9, 0, 1];
+    assert_eq!(rle_codes(8, (1, 2), &pixels), [0, 7]);
+    // 高さが負なら、上の行から並ぶ。
+    let pixels = [1, 7, 0, 0, 1, 9, 0, 1];
+    assert_eq!(rle_codes(8, (1, -2), &pixels), [7, 9]);
 }
 
 #[test]
@@ -566,4 +637,29 @@ fn パレットを保って保存する() {
         assert_eq!(loaded.color_data(), ColorData::PAL8);
         assert_eq!(loaded.get_pixel(0, 1).unwrap().to_argb(), 0xffff_0102);
     }
+}
+
+#[test]
+fn 指定したパレットのアルファは使わない() {
+    let header = BmpHeader::new(&BitmapInfo {
+        width: 1,
+        height: 1,
+        bit_count: 8,
+        compression: RGB,
+        masks: [0; 4],
+        colors: &[ColorU8::new(1, 2, 3, 4)],
+        rgb32: PackedFormat::XRGB8,
+    })
+    .unwrap();
+    let image = header.decode(&[0; 4]).unwrap();
+    assert_eq!(image.get_palette(0).unwrap().to_argb(), 0xff01_0203);
+}
+
+#[test]
+fn 高さより後の行は保存しない() {
+    let image = BaseImage::from_raw(1, 1, ColorData::PAL8, 4, vec![1; 12]).unwrap();
+    // ヘッダー、パレット、1行。
+    assert_eq!(encode(&image).unwrap().len(), 54 + 1024 + 4);
+    let image = BaseImage::from_raw(1, 1, ColorData::RGB8, 4, vec![1; 12]).unwrap();
+    assert_eq!(encode(&image).unwrap().len(), 54 + 4);
 }

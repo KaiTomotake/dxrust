@@ -119,11 +119,11 @@ impl BmpHeader {
     /// 画素のデータから、イメージを作ります。
     ///
     /// 行は上から順に並べ直します。パレットを使う形式は、[`ColorData::PAL8`]になります。
+    /// 圧縮したデータのうち、画像からはみ出す画素は捨てます。
     ///
     /// # Errors
     ///
     /// - データが足りないとき: [`ImageFileError::Truncated`]
-    /// - 圧縮したデータが画像からはみ出すとき: [`ImageFileError::InvalidData`]
     /// - メモリが足りないとき: [`ImageFileError::Image`]
     pub fn decode(&self, data: &[u8]) -> Result<BaseImage, ImageFileError> {
         let mut image = match &self.pixels {
@@ -181,7 +181,7 @@ impl BmpHeader {
     fn decode_rle(&self, data: &[u8], bits: u32) -> Result<BaseImage, ImageFileError> {
         let mut reader = Reader::new(FORMAT, data);
         let mut image = BaseImage::new(self.width, self.height, ColorData::PAL8)?;
-        let pitch = image.pitch();
+        let (pitch, width) = (image.pitch(), self.width as usize);
         let pixels = image.data_mut();
         // 4ビットでは、1バイトの上位が左の画素になる。
         let pixel = |bytes: &[u8], index: usize| match bits {
@@ -199,8 +199,8 @@ impl BmpHeader {
                 }
                 (0, 1) => break,
                 (0, 2) => {
-                    x += usize::from(reader.u8()?);
-                    y += usize::from(reader.u8()?);
+                    x = x.saturating_add(reader.u8()?.into());
+                    y = y.saturating_add(reader.u8()?.into());
                     continue;
                 }
                 (0, len) => {
@@ -212,18 +212,17 @@ impl BmpHeader {
                 }
                 (len, _) => (usize::from(len), &[value][..], true),
             };
-            if x + len > self.width as usize {
-                return Err(invalid("圧縮した画素が画像からはみ出しています"));
-            }
-            let start = y * pitch + x;
-            for (index, dest) in pixels[start..start + len].iter_mut().enumerate() {
+            // 行を4の倍数の幅に広げて圧縮したファイルがあるため、右端からはみ出す画素は捨てる。
+            let end = x.saturating_add(len);
+            let row = &mut pixels[y * pitch..][..width];
+            for (index, dest) in row[x.min(width)..end.min(width)].iter_mut().enumerate() {
                 *dest = match (repeat, bits) {
                     (true, 4) => pixel(bytes, index % 2),
                     (true, _) => value,
                     (false, _) => pixel(bytes, index),
                 };
             }
-            x += len;
+            x = end;
         }
         Ok(image)
     }

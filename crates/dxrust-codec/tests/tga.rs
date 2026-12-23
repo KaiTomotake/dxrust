@@ -308,3 +308,51 @@ fn assert_unknown(data: &[u8]) {
     let error = load(data).unwrap_err();
     assert!(matches!(error, ImageFileError::UnknownFormat), "{error:?}");
 }
+
+#[test]
+fn 画像の説明が途中で終わるデータを拒否する() {
+    let mut data = Tga {
+        data: &[1, 2, 3],
+        ..Default::default()
+    }
+    .build();
+    // 説明の長さ。
+    data[0] = 200;
+    let error = load(&data).unwrap_err();
+    assert!(matches!(error, ImageFileError::Truncated { format: "TGA" }));
+}
+
+#[test]
+fn 最も短く圧縮した画像を読む() {
+    // 1つの符号で表せる、最大の128画素を2つ。
+    let tga = Tga {
+        image_type: 10,
+        size: (256, 1),
+        data: &[255, 1, 2, 3, 255, 4, 5, 6],
+        ..Default::default()
+    };
+    let expected = [[0xff03_0201; 128], [0xff06_0504; 128]].concat();
+    assert_eq!(argb_pixels(&base_image(&tga.build())), expected);
+}
+
+#[test]
+fn パレットの有無と画像の種類が合わない画像を読む() {
+    // 使わない、15ビットのパレットを読み飛ばす。
+    let tga = Tga {
+        palette: Some((0, 1, 15)),
+        data: &[9, 9, 1, 2, 3],
+        ..Default::default()
+    };
+    assert_eq!(argb_pixels(&base_image(&tga.build())), [0xff03_0201]);
+    // パレットがないという指定でも、番号で表す画像ではパレットを読む。
+    let mut data = Tga {
+        image_type: 1,
+        palette: Some((0, 1, 24)),
+        bits: 8,
+        data: &[1, 2, 3, 0],
+        ..Default::default()
+    }
+    .build();
+    data[1] = 0;
+    assert_eq!(argb_pixels(&base_image(&data)), [0xff03_0201]);
+}

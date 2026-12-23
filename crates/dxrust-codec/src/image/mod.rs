@@ -368,13 +368,16 @@ impl Surfaces {
         reader: Reader<'_>,
         color_data: ColorData,
     ) -> Result<BaseImage, ImageFileError> {
-        let row = self.width as usize * color_data.pixel_byte();
+        let (width, height) = (self.width, self.height);
+        let row = (width as usize)
+            .checked_mul(color_data.pixel_byte())
+            .ok_or(ImageError::InvalidSize { width, height })?;
         let pitch = self.pitch.unwrap_or(row);
-        let src = pixel_data(&reader, self.height, pitch, row)?;
+        let src = pixel_data(&reader, height, pitch, row)?;
         let mut data = Vec::new();
         reserve(&mut data, src.len())?;
         data.extend(src);
-        let mut image = BaseImage::from_raw(self.width, self.height, color_data, pitch, data)?;
+        let mut image = BaseImage::from_raw(width, height, color_data, pitch, data)?;
         if let (Some(dest), Some(palette)) = (image.palette_mut(), self.palette) {
             *dest = palette;
         }

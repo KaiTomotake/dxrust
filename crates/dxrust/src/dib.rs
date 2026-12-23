@@ -15,7 +15,7 @@ use dxrust_core::{
     ShavedMode,
 };
 use windows::Win32::{
-    Foundation::E_POINTER,
+    Foundation::{E_FAIL, E_POINTER},
     Graphics::Gdi::{
         BI_BITFIELDS,
         BI_COMPRESSION,
@@ -183,6 +183,14 @@ fn convert<D: ImageData>(
     Ok(converted)
 }
 
+/// 画素のデータのバイト数が、GDIで扱える32ビットに収まるか。
+fn fits_dib(width: u32, height: u32, bit_count: u16) -> bool {
+    let pitch = (u64::from(width) * u64::from(bit_count)).div_ceil(32) * 4;
+    pitch
+        .checked_mul(height.into())
+        .is_some_and(|bytes| u32::try_from(bytes).is_ok())
+}
+
 /// [`DibGraph`]を作るときの設定です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DibGraphOptions {
@@ -221,6 +229,7 @@ impl DibGraph {
     /// - `color_data`が、[`ColorData::RGB8`]以外の24ビットの形式か、[`ColorData::Channels`]のとき:
     ///   [`ImageError::UnsupportedFormat`]
     /// - パレットを持たないイメージで、`color_data`がパレットを使う形式のとき: [`ImageError::UnsupportedFormat`]
+    /// - 画素のデータが4GiB以上になるとき: [`ImageError::InvalidSize`]
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     /// - ビットマップを作れないとき: [`Error::Dib`]
     #[doc(alias = "CreateDIBGraphToMem")]
@@ -242,6 +251,10 @@ impl DibGraph {
             }
             _ => return Err(ImageError::UnsupportedFormat.into()),
         };
+        let (width, height) = (image.width(), image.height());
+        if !fits_dib(width, height, bit_count) {
+            return Err(ImageError::InvalidSize { width, height }.into());
+        }
         let converted = convert(image, color_data, options.shaved_mode)?;
         let mut info = BmpInfo::new(&converted, bit_count, compression);
         if let ColorData::Packed(format) = color_data
@@ -258,13 +271,18 @@ impl DibGraph {
         let bitmap =
             unsafe { CreateDIBSection(None, info.as_ptr(), DIB_RGB_COLORS, &mut bits, None, 0) }
                 .os("CreateDIBSection")
-                .map_err(Error::Dib)?;
+                .map_err(|error| match error.code() {
+                    // 失敗しても、原因が設定されないことがある。
+                    0 => Error::Dib(OsError::new("CreateDIBSection", E_FAIL)),
+                    _ => Error::Dib(error),
+                })?;
         let graph = Self(bitmap);
         if bits.is_null() {
             return Err(Error::Dib(OsError::new("CreateDIBSection", E_POINTER)));
         }
         let data = converted.data();
         // SAFETY: DIBセクションの画素の領域は、`info`の高さと、4の倍数に切り上げた1行のバイト数の積の大きさを持つ。
+        // この大きさがGDIの32ビットの計算であふれないことは、`fits_dib`で確かめた。
         // `converted`は同じ大きさと形式で、`BaseImage::new`が1行のバイト数を4の倍数にするため、長さが等しい。
         // 作ったばかりの領域なので、`data`と重ならず、GDIの描画も残っていない。
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), bits.cast(), data.len()) };
@@ -355,5 +373,31 @@ impl Dx {
             .map(|mask| DibGraph::new(&mask, options))
             .transpose()?;
         Ok((graph, mask))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gdiで扱える大きさを調べる() {
+        // 1行は、4の倍数のバイト数に切り上げる。
+        for (width, height, bit_count, expected) in [
+            (1, 1, 8, true),
+            (65535, 65535, 8, true),
+            (65535, 65536, 8, false),
+            (65532, 65536, 8, true),
+            (32768, 32767, 32, true),
+            (32768, 32768, 32, false),
+            (1 << 30, 1, 32, false),
+            (u32::MAX, u32::MAX, 32, false),
+        ] {
+            assert_eq!(
+                fits_dib(width, height, bit_count),
+                expected,
+                "{width}×{height}、{bit_count}ビット"
+            );
+        }
     }
 }

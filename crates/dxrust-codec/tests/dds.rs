@@ -16,6 +16,7 @@ use common::{
 use dxrust_codec::image::{
     ImageFileError,
     dds::{encode, encode_texture},
+    image_size,
 };
 use dxrust_core::{
     BaseImage,
@@ -175,8 +176,24 @@ fn bc7を読む() {
         assert_truncated(&dds.build(), 4, 148 + 32);
         assert_no_panic(&dds.build());
     }
-    // ほかの形式と、配列には対応しない。
-    for dx10 in [[28, 3, 0, 1, 0], [0, 3, 0, 1, 0], [98, 3, 0, 2, 0]] {
+    // 配列の長さが0のファイルも、1枚として読む。キューブマップ以外の指定は使わない。
+    for dx10 in [[98, 3, 0, 0, 0], [98, 3, 1, 1, 0]] {
+        let dds = Dds {
+            dx10: Some(dx10),
+            ..Dds::four_cc(four_cc(b"DX10"), (4, 8), &data)
+        };
+        assert_eq!(texture_image(&dds.build()).graph_data_count(), 1);
+    }
+    // ほかの形式と、配列、2次元でないテクスチャには対応しない。
+    // 2番目の値は次元で、4が立体テクスチャ。
+    for dx10 in [
+        [28, 3, 0, 1, 0],
+        [0, 3, 0, 1, 0],
+        [98, 3, 0, 2, 0],
+        [98, 0, 0, 1, 0],
+        [98, 2, 0, 1, 0],
+        [98, 4, 0, 1, 0],
+    ] {
         let dds = Dds {
             dx10: Some(dx10),
             ..Dds::four_cc(four_cc(b"DX10"), (4, 8), &data)
@@ -291,6 +308,11 @@ fn キューブマップを読む() {
         assert_unsupported(&Dds { caps2, ..dds }.build());
     }
 
+    // キューブマップの指定がなければ、面の指定は使わない。
+    let caps2 = CUBE_MAP & !0x200;
+    let image = texture_image(&Dds { caps2, ..dds }.build());
+    assert_eq!(image.graph_data_count(), 1);
+
     // `DX10`の拡張ヘッダーの指定にも従う。
     let data: Vec<u8> = (0..96).collect();
     let dds = Dds {
@@ -382,7 +404,9 @@ fn マスクで表す形式を読む() {
 
     // 1バイトの成分が1つか2つの形式。足りない成分は最大になる。
     let channels = |num| ColorData::from(ChannelFormat::new(num, ChannelType::U8).unwrap());
-    assert_eq!(load(8, [0xff, 0, 0, 0], 0x11), (channels(1), 0xff11_ffff));
+    for masks in [[0xff, 0, 0, 0], [0xff, 0xff, 0xff, 0]] {
+        assert_eq!(load(8, masks, 0x11), (channels(1), 0xff11_ffff));
+    }
     assert_eq!(
         load(16, [0xff, 0xff00, 0, 0], 0x2211),
         (channels(2), 0xff11_22ff)
@@ -416,6 +440,17 @@ fn r3g3b2を読む() {
         let image = base_image(&dds.build());
         assert_eq!(image.color_data(), ColorData::PAL8);
         assert_eq!(argb_pixels(&image), expected);
+
+        // ミップマップがあれば、最も大きい画像だけを読む。
+        let with_mip_map = Dds {
+            flags: REQUIRED_FLAGS | MIP_MAP_COUNT,
+            caps: CAPS_TEXTURE | CAPS_COMPLEX | CAPS_MIP_MAP,
+            mip_map_count: 2,
+            data: &[&data[..], &[1]].concat(),
+            ..dds
+        };
+        let image = base_image(&with_mip_map.build());
+        assert_eq!(argb_pixels(&image), expected);
     }
 }
 
@@ -442,6 +477,27 @@ fn d3dfmtで表す形式を読む() {
     for (value, pixel, expected) in packed.into_iter().chain([(32, 0x4433_2211, 0x4411_2233)]) {
         let file = Dds::four_cc(value, (1, 1), &dwords(&[pixel])).build();
         assert_eq!(argb_pixels(&base_image(&file)), [expected], "{value}");
+    }
+
+    // 赤、緑、青、アルファのマスク。`D3DFORMAT`の名前は、上位のビットから順に成分を並べる。
+    for (value, bits, [r, g, b, a]) in [
+        (20, 24, [0xff_0000, 0xff00, 0xff, 0]),
+        (21, 32, [0xff_0000, 0xff00, 0xff, 0xff00_0000]),
+        (22, 32, [0xff_0000, 0xff00, 0xff, 0]),
+        (23, 16, [0b11111 << 11, 0b11_1111 << 5, 0b11111, 0]),
+        (24, 16, [0b11111 << 10, 0b11111 << 5, 0b11111, 0]),
+        (25, 16, [0b11111 << 10, 0b11111 << 5, 0b11111, 1 << 15]),
+        (26, 16, [0xf00, 0xf0, 0xf, 0xf000]),
+        (29, 16, [0b111 << 5, 0b111 << 2, 0b11, 0xff00]),
+        (30, 16, [0xf00, 0xf0, 0xf, 0]),
+        (31, 32, [1023, 1023 << 10, 1023 << 20, 3 << 30]),
+        (32, 32, [0xff, 0xff00, 0xff_0000, 0xff00_0000]),
+        (33, 32, [0xff, 0xff00, 0xff_0000, 0]),
+        (35, 32, [1023 << 20, 1023 << 10, 1023, 3 << 30]),
+    ] {
+        let image = base_image(&Dds::four_cc(value, (1, 1), &[0; 4]).build());
+        let expected = PackedFormat::new(bits, r, g, b, a).unwrap();
+        assert_eq!(image.color_data(), expected.into(), "{value}");
     }
 
     for (value, channel_num, channel_type) in CHANNELS {
@@ -497,6 +553,23 @@ fn 対応しない内容を拒否する() {
 
     for size in [(0, 1), (1, 0), (u32::MAX, u32::MAX), (1 << 28, 2)] {
         assert_invalid_size(&Dds { size, ..valid }.build());
+    }
+    // 1行だけで4GiBになる。32ビットの環境でも、計算があふれない。
+    for flags in [REQUIRED_FLAGS, REQUIRED_FLAGS | PITCH] {
+        let size = (1 << 28, 1);
+        let file = Dds {
+            flags,
+            ..Dds::four_cc(116, size, &[])
+        }
+        .build();
+        assert_eq!(image_size(&file, &[]).unwrap(), size);
+        let error = load(&file).unwrap_err();
+        let expected = if usize::BITS == 32 {
+            matches!(error, ImageFileError::Image(ImageError::InvalidSize { .. }))
+        } else {
+            matches!(error, ImageFileError::Truncated { .. })
+        };
+        assert!(expected, "{error:?}");
     }
     for four_cc in [21, four_cc(b"DXT1")] {
         let size = (1 << 14, 1 << 14);
@@ -697,6 +770,25 @@ fn テクスチャを保存する() {
         mip_map_count: 2,
         caps: CAPS_TEXTURE | CAPS_COMPLEX | CAPS_MIP_MAP,
         ..Dds::masks(32, [0xff_0000, 0xff00, 0xff, 0], (2, 2), &data[..20])
+    };
+    assert_eq!(encode_texture(&image).unwrap(), expected.build());
+}
+
+#[test]
+fn 高さより後の行は保存しない() {
+    let image = BaseImage::from_raw(1, 1, ColorData::ARGB8, 4, vec![1; 12]).unwrap();
+    assert_eq!(encode(&image).unwrap().len(), 128 + 4);
+}
+
+#[test]
+fn 圧縮形式の全体のバイト数を書く() {
+    // 4×8は縦に2ブロックなので、8バイトのブロックが2個。
+    let format = CompressedFormat::Dxt1.into();
+    let image = TextureImage::new(format, 4, 8, 1, false, vec![7; 16]).unwrap();
+    let expected = Dds {
+        flags: REQUIRED_FLAGS | LINEAR_SIZE,
+        pitch: 16,
+        ..Dds::four_cc(four_cc(b"DXT1"), (4, 8), &[7; 16])
     };
     assert_eq!(encode_texture(&image).unwrap(), expected.build());
 }

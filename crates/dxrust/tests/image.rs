@@ -118,6 +118,12 @@ fn 読めない画像をエラーにする() {
     let _lock = common::lock();
     let dir = TempDir::new();
     let dx = dx();
+    // 大きさは、画素のデータがなくても調べられる。
+    let header = &argb_file(&[1, 2, 3])[..16];
+    let path = dir.write("header", header);
+    assert_eq!(dx.image_size_file(&path), Ok((3, 1)));
+    assert_eq!(dx.image_size_mem(header), Ok((3, 1)));
+
     let none = dir.0.join("none");
     assert_not_found(dx.create_base_image_to_file(&none, &DEFAULT), &none);
     let result = dx.create_graph_image_to_file(&none, &DEFAULT);
@@ -344,6 +350,23 @@ fn 読み込み関数を追加して削除する() {
         (Arc::strong_count(&first), Arc::strong_count(&second)),
         (1, 1)
     );
+}
+
+#[test]
+fn 途中の読み込み関数を取り消しても残りの順番を保つ() {
+    let _lock = common::lock();
+    let dx = dx();
+    let functions = [1, 2, 3, 4].map(|color| function(b"x", color));
+    for function in &functions {
+        dx.add_user_graph_load_function(function.clone()).unwrap();
+    }
+    let load = || pixels(&dx.create_base_image_to_mem(b"x", &DEFAULT).unwrap())[0];
+    dx.sub_user_graph_load_function(&functions[1]).unwrap();
+    assert_eq!(load(), 1);
+    dx.sub_user_graph_load_function(&functions[0]).unwrap();
+    assert_eq!(load(), 3);
+    dx.sub_user_graph_load_function(&functions[2]).unwrap();
+    assert_eq!(load(), 4);
 }
 
 #[test]

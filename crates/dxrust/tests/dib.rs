@@ -136,6 +136,8 @@ fn bitmapinfoからイメージを作る() {
     fields.colors[0].rgbGreen = 0xf8;
     (fields.colors[1].rgbGreen, fields.colors[1].rgbBlue) = (0x07, 0xe0);
     fields.colors[2].rgbBlue = 0x1f;
+    // アルファのマスクではないので、使わない。
+    fields.colors[3].rgbBlue = 0xff;
     let image = conv_bitmap_to_graph_image(&fields, &[0, 0xf8, 0xe0, 0x07]).unwrap();
     assert_eq!(image.color_data(), ColorData::R5G6B5);
     assert_eq!(pixels(&image), [0xffff_0000, 0xff00_ff00]);
@@ -272,6 +274,37 @@ fn ハイカラーのビットマップを作る() {
         assert_eq!(section.dsBitfields, masks);
         let expected: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(bits(&graph), expected);
+    }
+}
+
+#[test]
+fn 任意のマスクのビットマップを作る() {
+    // 赤が下位、青が上位の32ビットの形式。
+    let image = argb_image(1, &[0x1122_3344]);
+    let masks = [0xff, 0xff00, 0xff_0000];
+    let format = PackedFormat::new(32, masks[0], masks[1], masks[2], 0xff00_0000).unwrap();
+    let options = DibGraphOptions {
+        color_data: Some(format.into()),
+        ..DEFAULT
+    };
+    let graph = DibGraph::new(&image, &options).unwrap();
+    let section = section(graph.handle()).unwrap();
+    assert_eq!(section.dsBm.bmBitsPixel, 32);
+    assert_eq!(section.dsBitfields, masks);
+    assert_eq!(bits(&graph), [0x22, 0x33, 0x44, 0x11]);
+}
+
+#[test]
+fn アルファを持つパレットのビットマップを作る() {
+    let image = BaseImage::from_raw(3, 1, ColorData::PAL8_ALPHA, 3, vec![1, 2, 255]).unwrap();
+    for color_data in [None, Some(ColorData::PAL8), Some(ColorData::PAL8_ALPHA)] {
+        let options = DibGraphOptions {
+            color_data,
+            ..DEFAULT
+        };
+        let graph = DibGraph::new(&image, &options).unwrap();
+        assert_eq!(section(graph.handle()).unwrap().dsBm.bmBitsPixel, 8);
+        assert_eq!(bits(&graph), [1, 2, 255, 0]);
     }
 }
 
@@ -420,6 +453,23 @@ fn 画像ファイルからビットマップを作る() {
         .not_draw(true)
         .init()
         .unwrap();
+    // ビットマップの設定に従う。
+    let argb8 = DibGraphOptions {
+        color_data: Some(ColorData::ARGB8),
+        ..DEFAULT
+    };
+    let (graph, mask) = dx
+        .create_dib_graph_plus_alpha(&path, &load, &argb8)
+        .unwrap();
+    for graph in [
+        graph,
+        mask.unwrap(),
+        dx.create_dib_graph(&path, &load, &argb8).unwrap(),
+        dx.create_dib_graph_to_mem(&color, &load, &argb8).unwrap(),
+    ] {
+        assert_eq!(section(graph.handle()).unwrap().dsBm.bmBitsPixel, 32);
+    }
+
     dir.write("a_a.dat", "text");
     let unknown = Error::ImageFile(ImageFileError::UnknownFormat);
     for result in [

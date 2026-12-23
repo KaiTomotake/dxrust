@@ -177,6 +177,18 @@ fn パレットを使う基本イメージを読む() {
         assert_eq!(argb_pixels(&image), expected);
         assert_no_panic(&dbim.build());
     }
+    // アルファのビット数が8でなくても、パレットのアルファを使う。
+    let mut extra = packed(1, 4, [0; 4]);
+    extra.extend(dwords(&[0, 0x1122_3344, 0]));
+    let dbim = Dbim {
+        format: [0, 0, 0, 0, 1],
+        extra: &extra,
+        data: &[0; 4],
+        ..Default::default()
+    };
+    let image = base_image(&dbim.build());
+    assert_eq!(image.color_data(), ColorData::PAL8_ALPHA);
+    assert_eq!(argb_pixels(&image), [0x1122_3344]);
     // 1ビットの形式では、パレットは2色だけになる。
     let mut extra = packed(1, 0, [0; 4]);
     extra.extend(dwords(&[0, 0x0001_0203, 0x0004_0506]));
@@ -189,6 +201,8 @@ fn パレットを使う基本イメージを読む() {
     };
     let image = base_image(&dbim.build());
     assert_eq!(argb_pixels(&image), [0xff01_0203, 0xff04_0506, 0xff00_0000]);
+    // アルファを使わない形式では、パレットの色も不透明になる。
+    assert_eq!(image.get_palette(0).unwrap().to_argb(), 0xff01_0203);
 }
 
 #[test]
@@ -336,6 +350,13 @@ fn 基本イメージの不正な内容を拒否する() {
         Dbim { pitch: 3, ..valid },
         Dbim {
             format: [0, 0, 0, 0, 3],
+            ..valid
+        },
+        // 1画素のバイト数が、実際より大きい。
+        Dbim {
+            format: [0, 0, 0, 0, 5],
+            pitch: 8,
+            data: &[0; 8],
             ..valid
         },
         Dbim {

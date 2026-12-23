@@ -311,3 +311,71 @@ fn 保存のエラーを作る() {
     let _: &FileIoError = &source;
     assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
 }
+
+#[test]
+fn キューブマップからは最初の面を取り出す() {
+    let block = |low: u8, high: u8| [low, high, low, high, 0, 0, 0, 0];
+    let mut faces = [block(0x1f, 0); 6];
+    faces[0] = block(0, 0xf8);
+    let format = CompressedFormat::Dxt1.into();
+    let texture = TextureImage::new(format, 4, 4, 1, true, faces.concat()).unwrap();
+    let image = GraphImage::from(texture).into_base_image().unwrap();
+    assert_eq!(argb_pixels(&image), [0xffff_0000; 16]);
+}
+
+#[test]
+fn 圧縮していないミップマップにもアルファを掛ける() {
+    // 2×1と1×1。
+    let data = dwords(&[0x80c8_6432, 0xff01_0203, 0]);
+    let texture = TextureImage::new(ColorData::ARGB8.into(), 2, 1, 2, false, data).unwrap();
+    let file = dxrust_codec::image::dds::encode_texture(&texture).unwrap();
+    let options = LoadImageOptions {
+        premul_alpha: true,
+        ..Default::default()
+    };
+    // 200、100、50に、128 / 255を掛ける。
+    let expected = [0x8064_3219, 0xff01_0203];
+    assert_eq!(argb_pixels(&base(load_with(&file, options))), expected);
+}
+
+#[test]
+fn 登録した関数で大きさを調べる() {
+    let function: Function =
+        Arc::new(|_: &[u8]| Ok(Some(BaseImage::new(3, 2, ColorData::ARGB8)?.into())));
+    assert_eq!(image_size(b"", &[function]).unwrap(), (3, 2));
+}
+
+#[test]
+fn エラーに形式と原因を入れる() {
+    // どれも、先頭の内容だけで形式が決まる。
+    let tga = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 0];
+    for (data, format) in [
+        (&b"BM"[..], "BMP"),
+        (b"DDS ", "DDS"),
+        (b"BGRA", "ARGB画像"),
+        (b"DBIM", "基本イメージ"),
+        (&tga, "TGA"),
+    ] {
+        let error = load(data).unwrap_err();
+        assert_eq!(error, ImageFileError::Truncated { format });
+        assert_eq!(
+            error.to_string(),
+            format!("{format}のデータが途中で終わっています")
+        );
+    }
+    let (width, height) = (3, 0);
+    let mut argb = argb_file(1, &[0]);
+    argb[8..16].copy_from_slice(&dwords(&[width, height]));
+    let error = ImageFileError::Image(ImageError::InvalidSize { width, height });
+    assert_eq!(load(&argb).unwrap_err(), error);
+    let error = ImageFileError::InvalidData {
+        format: "BMP",
+        reason: "マスク",
+    };
+    assert_eq!(error.to_string(), "BMPのデータが不正です: マスク");
+    let error = ImageFileError::Unsupported {
+        format: "DDS",
+        reason: "配列",
+    };
+    assert_eq!(error.to_string(), "対応していないDDSです: 配列");
+}

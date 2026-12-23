@@ -296,6 +296,11 @@ fn 必要なバイト数を求める() {
     assert_eq!(result, Err(ImageError::InvalidSize { width, height }));
     let result = TextureImage::data_size(dxt1, 8, 4, 5, false);
     assert_eq!(result, Err(ImageError::InvalidMipMapCount(5)));
+    // 最も大きい画像のバイト数は64ビットに収まるが、ミップマップを足すとあふれる。
+    let max = i32::MAX as u32;
+    let result = TextureImage::data_size(ColorData::ARGB8.into(), max, max, 2, false);
+    let (width, height) = (max, max);
+    assert_eq!(result, Err(ImageError::InvalidSize { width, height }));
 }
 
 #[test]
