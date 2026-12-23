@@ -136,6 +136,14 @@ fn 全ての形式で作って画素を操作する() {
         image.blt_rect(Rect::new(1, 0, 2, 1), &mut converted, 0, 0);
         assert_eq!(argb_pixels(&converted), [color], "{color_data:?}");
 
+        // 透明なARGB8に重ねると、色もアルファも転送元と同じになる。
+        // 不透明度は(256 - 0) * a / 256 = a、色の割合はa * 256 / a = 256 / 256。
+        converted.clear_rect(converted.rect());
+        image
+            .blt_with_alpha_blend(Rect::new(1, 0, 2, 1), &mut converted, 0, 0, 255)
+            .unwrap();
+        assert_eq!(argb_pixels(&converted), [color], "{color_data:?}");
+
         // 描画と反転。
         image.clear_rect(image.rect());
         image.draw_line(0, 0, 1, 0, COLOR);
@@ -242,6 +250,12 @@ fn 画素の形式を指定して読み込む() {
         for image in [
             dx.create_base_image_to_file(&path, &options).unwrap(),
             dx.create_base_image_to_mem(&file, &options).unwrap(),
+            dx.create_graph_image_to_file(&path, &options)
+                .and_then(|image| Ok(image.into_base_image()?))
+                .unwrap(),
+            dx.create_graph_image_to_mem(&file, &options)
+                .and_then(|image| Ok(image.into_base_image()?))
+                .unwrap(),
         ] {
             assert_eq!(image.color_data(), color_data);
             assert_eq!(argb_pixels(&image), expected);

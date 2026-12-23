@@ -306,7 +306,10 @@ impl BaseImage {
     ///
     /// # Errors
     ///
-    /// 変換した画素を置くメモリが足りなければ、[`ImageError::OutOfMemory`]を返します。イメージは変わりません。
+    /// どちらの場合も、イメージは変わりません。
+    ///
+    /// - 変換した画素を置くメモリが足りないとき: [`ImageError::OutOfMemory`]
+    /// - 変換した画素のバイト数が`usize`を超えるとき: [`ImageError::InvalidSize`]。32ビットの環境だけで起きます。
     pub fn convert_color_data(&mut self, color_data: ColorData) -> Result<(), ImageError> {
         if self.color_data() == color_data {
             return Ok(());

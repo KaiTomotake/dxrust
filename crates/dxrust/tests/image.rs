@@ -256,6 +256,17 @@ fn アルファマスクのファイルを読む() {
     assert_eq!(pixels(&image.into_base_image().unwrap()), expected);
     assert_eq!(pixels(&mask.unwrap()), [0x0000_ff00, 0x80ff_0000]);
 
+    // 画素の形式の指定も、アルファマスクには適用しない。
+    let options = LoadImageOptions {
+        color_data: Some(ColorData::RGBA8),
+        ..options
+    };
+    let (image, mask) = dx.create_graph_image_plus_alpha(&path, &options).unwrap();
+    let image = image.into_base_image().unwrap();
+    assert_eq!(image.color_data(), ColorData::RGBA8);
+    assert_eq!(pixels(&image), expected);
+    assert_eq!(mask.unwrap().color_data(), ColorData::ARGB8);
+
     // 壊れたアルファマスクを、ないものとして扱わない。
     dir.write("絵.1_a.bmp", "text");
     let error = image_file_error(load().map(drop));

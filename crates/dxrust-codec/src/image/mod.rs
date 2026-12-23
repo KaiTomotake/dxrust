@@ -111,6 +111,7 @@ pub struct LoadImageOptions {
     /// 画素の形式。ほかの設定を適用した後に、[`BaseImage::convert_color_data`]で変換します。
     ///
     /// `None`なら、ファイルの内容に合う形式のままにします。
+    /// 指定すると、元の形式と同じでも、最初の面の最も大きい画像だけを取り出した[`BaseImage`]になります。
     #[doc(alias = "LoadARGB8ColorSoftImage")]
     #[doc(alias = "LoadARGB8ColorSoftImageToMem")]
     #[doc(alias = "LoadXRGB8ColorSoftImage")]

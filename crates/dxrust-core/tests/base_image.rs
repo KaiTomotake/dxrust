@@ -932,6 +932,13 @@ fn アルファの変換でargb8になる() {
     assert_eq!(image.color_data(), ColorData::ARGB8);
     assert_eq!(argb_pixels(&image), [0x647f_ffff]);
 
+    // 200 * 128 / 255 = 100、100 * 128 / 255 = 50、50 * 128 / 255 = 25
+    let mut image = pixel_image(ColorData::PAL8_ALPHA, &[9]);
+    image.set_palette(9, rgba(200, 100, 50, 128)).unwrap();
+    image.convert_premul_alpha().unwrap();
+    assert_eq!(image.color_data(), ColorData::ARGB8);
+    assert_eq!(argb_pixels(&image), [0x8064_3219]);
+
     // 縦長と横長のイメージ。アルファ51で、50 * 51 / 255 = 10、10 * 255 / 51 = 50。
     let data = [0x33, 50, 0, 0, 0xff, 1, 2, 3, 0, 9, 9, 9];
     for (width, height) in [(1, 3), (3, 1)] {
@@ -997,6 +1004,24 @@ fn 各行のバイト列を余白を除いて得る() {
         &[0xa0, 0xa0, 0xa0, 0xa0, 0xa0, 0xa0],
     ];
     assert_eq!(image.data(), expected.concat());
+}
+
+#[test]
+fn 最後の行より後ろのデータを行に含めない() {
+    let data: Vec<u8> = (1..=10).collect();
+    let mut image = BaseImage::from_raw(1, 2, ColorData::RGB8, 3, data).unwrap();
+    assert_eq!(image.rows().collect::<Vec<_>>(), [[1, 2, 3], [4, 5, 6]]);
+    assert_eq!(image.rows_mut().len(), 2);
+    image.reverse_v();
+    assert_eq!(image.data(), [4, 5, 6, 1, 2, 3, 7, 8, 9, 10]);
+
+    let data: Vec<u8> = (1..=10).collect();
+    let mut image = BaseImage::from_raw(1, 1, ColorData::ARGB8, 4, data).unwrap();
+    assert_eq!(image.color_rows().unwrap().len(), 1);
+    for row in image.color_rows_mut().unwrap() {
+        row.fill(rgba(0, 0, 0, 0));
+    }
+    assert_eq!(image.data(), [0, 0, 0, 0, 5, 6, 7, 8, 9, 10]);
 }
 
 /// 期待値は、`GetPixelSoftImage_Unsafe_ARGB8`のビット位置から求めた色。
@@ -1095,6 +1120,22 @@ fn 画素の形式を変える() {
     assert_eq!(image.color_data(), ColorData::XRGB8);
     assert_eq!(pixel_bytes(&image), [0x78, 0x56, 0x34, 0xff]);
 
+    // パレットと小数の形式から変える。
+    for (color_data, expected) in [
+        (ColorData::PAL8, 0xff04_0506),
+        (ColorData::PAL8_ALPHA, 0x4604_0506),
+    ] {
+        let mut image = pixel_image(color_data, &[9]);
+        image.set_palette(9, rgba(4, 5, 6, 70)).unwrap();
+        image.convert_color_data(ColorData::ARGB8).unwrap();
+        assert_eq!(image.color_data(), ColorData::ARGB8);
+        assert_eq!(argb_pixels(&image), [expected]);
+    }
+    let mut image = BaseImage::new(1, 1, ColorData::ARGBF32).unwrap();
+    image.set_pixel(0, 0, rgba(4, 5, 6, 70)).unwrap();
+    image.convert_color_data(ColorData::ARGB8).unwrap();
+    assert_eq!(argb_pixels(&image), [0x4604_0506]);
+
     // 赤だけの色に最も近いのは、赤が最大の番号7。
     let mut image = argb_image(1, &[0xffff_0000]);
     image.convert_color_data(ColorData::PAL8).unwrap();
@@ -1131,6 +1172,7 @@ fn パレットを変えずにアルファの使用を切り替える() {
     assert_eq!(image.color_data(), ColorData::PAL8);
     assert_eq!(image.data(), [5, 9, 5]);
     assert_eq!(argb_pixels(&image), opaque);
+    assert_eq!(image.get_palette(9), Ok(rgba(4, 5, 6, 70)));
 }
 
 #[test]

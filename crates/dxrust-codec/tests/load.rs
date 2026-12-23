@@ -52,6 +52,14 @@ fn rgb_file(pixels: &[[u8; 3]]) -> Vec<u8> {
     dxrust_codec::image::dds::encode(&image.unwrap()).unwrap()
 }
 
+/// パレットの色が左から3、2、1と6、5、4になる、8ビットのBMPファイル。
+fn palette_file() -> Vec<u8> {
+    let mut image = BaseImage::from_raw(2, 1, ColorData::PAL8, 2, vec![7, 9]).unwrap();
+    image.set_palette(7, ColorU8::new(3, 2, 1, 255)).unwrap();
+    image.set_palette(9, ColorU8::new(6, 5, 4, 255)).unwrap();
+    dxrust_codec::image::bmp::encode(&image).unwrap()
+}
+
 fn dxt1_file(blocks: &[[u8; 8]]) -> Vec<u8> {
     let format = CompressedFormat::Dxt1.into();
     let width = blocks.len() as u32 * 4;
@@ -170,6 +178,10 @@ fn 透明にする色を指定する() {
     assert_eq!(image.color_data(), ColorData::ARGB8);
     assert_eq!(argb_pixels(&image), [0, 0xff04_0201, 0xff00_0000]);
 
+    // パレットの色も比べる。
+    let image = base(load_with(&palette_file(), options));
+    assert_eq!(argb_pixels(&image), [0, 0xff06_0504]);
+
     // どちらかの設定がなければ、アルファのない画像は変えない。
     options.premul_alpha = false;
     let expected = [0xff03_0201, 0xff04_0201, 0xff00_0000];
@@ -216,11 +228,15 @@ fn 画素の形式を指定する() {
     };
     let rgb = rgb_file(&[[1, 2, 3], [4, 5, 6]]);
     let argb = argb_file(2, &[0x8011_2233, 0x0044_5566]);
+    let palette = palette_file();
     let opaque = [0xff03_0201, 0xff06_0504];
     for (file, color_data, expected) in [
         (&rgb, ColorData::ARGB8, opaque),
         (&rgb, ColorData::XRGB8, opaque),
         (&rgb, ColorData::RGB8, opaque),
+        (&palette, ColorData::ARGB8, opaque),
+        (&palette, ColorData::XRGB8, opaque),
+        (&palette, ColorData::PAL8, opaque),
         (&argb, ColorData::ARGB8, [0x8011_2233, 0x0044_5566]),
         (&argb, ColorData::XRGB8, [0xff11_2233, 0xff44_5566]),
         // 0x8は0x88、0x1は0x11、0x4は0x44に広がる。

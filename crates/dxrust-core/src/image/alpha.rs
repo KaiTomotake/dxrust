@@ -67,7 +67,7 @@ impl BaseImage {
     ///
     /// # Errors
     ///
-    /// 形式を変えるためのメモリが足りなければ、[`ImageError::OutOfMemory`]を返します。
+    /// 形式を変えられなければ、[`convert_color_data`](Self::convert_color_data)と同じエラーを返します。
     #[doc(alias = "ConvertPremulAlphaBaseImage")]
     #[doc(alias = "ConvertPremulAlphaSoftImage")]
     pub fn convert_premul_alpha(&mut self) -> Result<(), ImageError> {
@@ -81,7 +81,7 @@ impl BaseImage {
     ///
     /// # Errors
     ///
-    /// 形式を変えるためのメモリが足りなければ、[`ImageError::OutOfMemory`]を返します。
+    /// 形式を変えられなければ、[`convert_color_data`](Self::convert_color_data)と同じエラーを返します。
     #[doc(alias = "ConvertInterpAlphaBaseImage")]
     #[doc(alias = "ConvertInterpAlphaSoftImage")]
     pub fn convert_interp_alpha(&mut self) -> Result<(), ImageError> {
