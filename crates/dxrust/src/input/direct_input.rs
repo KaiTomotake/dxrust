@@ -282,6 +282,8 @@ impl Inner {
         self.input.direct_input_config.set(config);
         // 装置を手放す間は、借用を残さない。
         let old = self.input.direct_input.replace(devices);
+        // 新しい装置の移動量は、ここから数え始める。
+        self.input.is_activation_changed.set(false);
         drop(old);
         Ok(())
     }

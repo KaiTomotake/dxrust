@@ -1401,6 +1401,82 @@ fn 非アクティブで止まっている間のdirect_inputのホイール() {
 }
 
 #[test]
+fn 非アクティブで動き続ける間のdirect_inputのホイールは加えない() {
+    let _lock = common::lock();
+    let dx = active();
+    bring_to_front(&dx);
+    dx.set_use_direct_input_flag(true).unwrap();
+    process(&dx);
+    send(&dx, WM_ACTIVATE, 0, 0);
+    // アクティブ状態が変わった直後の取得を済ませる。
+    process(&dx);
+    send_mouse(MOUSEEVENTF_WHEEL, 600);
+    for _ in 0..40 {
+        process(&dx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(dx.mouse_wheel_rot_vol(true).unwrap(), 0);
+}
+
+#[test]
+fn direct_inputを使い始めた直後のホイールも加える() {
+    let _lock = common::lock();
+    let dx = active();
+    bring_to_front(&dx);
+    dx.set_use_direct_input_flag(true).unwrap();
+    send_mouse(MOUSEEVENTF_WHEEL, 600);
+    wait_until(&dx, "ホイール", |dx| {
+        dx.mouse_wheel_rot_vol(false).unwrap() == 5
+    });
+}
+
+#[test]
+fn クリックの履歴はdirect_inputの状態から補わない() {
+    let _lock = common::lock();
+    let dx = active();
+    bring_to_front(&dx);
+    dx.set_use_direct_input_flag(true).unwrap();
+    // メッセージと同じ順に変わるOSの状態だけを、押した状態にする。
+    let _keyboard = Keyboard::new(&[VK_LBUTTON]);
+    process(&dx);
+    assert!(dx.mouse_input().unwrap().is_empty());
+    let entry = dx.mouse_input_log2(true).unwrap().unwrap();
+    assert_eq!(
+        (entry.button, entry.log_type),
+        (MouseButton::Left, MouseLogType::Down)
+    );
+}
+
+#[test]
+fn キーボードを占有すると前面にある間だけ取得する() {
+    let _lock = common::lock();
+    for exclusive in [false, true] {
+        let dx = common::builder()
+            .use_direct_input_flag(true)
+            .key_exclusive_cooperative_level_flag(exclusive)
+            .init()
+            .unwrap();
+        bring_to_front(&dx);
+        let other = OtherWindow::new();
+        foreground(other.0);
+        // Wineは、前面でなくなってもアクセス権を失わないため、装置を準備し直す。
+        dx.re_setup_input_system().unwrap();
+        process(&dx);
+        let input = (VK_Z, 0x2C);
+        send_key(input, NONE);
+        let mut seen = false;
+        for _ in 0..60 {
+            process(&dx);
+            seen |= dx.check_hit_key(KeyInput::Z).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        send_key(input, KEYEVENTF_KEYUP);
+        process(&dx);
+        assert_eq!(seen, !exclusive);
+    }
+}
+
+#[test]
 fn 右shiftはosの状態も使う() {
     let _lock = common::lock();
     let dx = active();

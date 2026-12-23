@@ -335,7 +335,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - 入力を使わない設定のときは[`Error::Input`]。
+    /// - 入力を使わない設定のときと、カーソルの位置を取得できないときは[`Error::Input`]。
     /// - ウィンドウを使わない設定のときと、マウスを調べるときにウィンドウがなければ[`Error::Window`]。
     pub fn check_hit_key_all(&self, check: CheckInput) -> Result<Option<HitInput>, Error> {
         self.enter().check_hit_key_all(check)
