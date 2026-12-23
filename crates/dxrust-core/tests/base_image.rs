@@ -347,6 +347,10 @@ fn 使っているパレット番号の最大値() {
             BaseImage::from_raw(width, height, ColorData::PAL8, pitch, vec![1, 2, 9]).unwrap();
         assert_eq!(image.use_max_palette_no(), Ok(9));
     }
+    // 最後の行より後ろのデータは調べない。
+    let data = vec![1, 2, 9, 200, 200, 200];
+    let image = BaseImage::from_raw(3, 1, ColorData::PAL8, 3, data).unwrap();
+    assert_eq!(image.use_max_palette_no(), Ok(9));
 }
 
 #[test]
@@ -842,6 +846,11 @@ fn アルファの使われ方を調べる() {
         PixelAlpha::Translucent
     );
     assert_eq!(check(&[0xfe00_0000, 0xff00_0000]), PixelAlpha::Translucent);
+    // 最後の行と最後の列の画素も調べる。
+    for width in [1, 3] {
+        let image = argb_image(width, &[0xff00_0000, 0xff00_0000, 0x8000_0000]);
+        assert_eq!(image.check_pixel_alpha(), PixelAlpha::Translucent);
+    }
 
     for color_data in [
         ColorData::XRGB8,
