@@ -112,6 +112,33 @@ impl TextureImage {
         cube_map: bool,
         data: Vec<u8>,
     ) -> Result<Self, ImageError> {
+        let required = Self::data_size(format, width, height, mip_map_count, cube_map)?;
+        let actual = data.len();
+        if actual != required {
+            return Err(ImageError::InvalidDataSize { required, actual });
+        }
+        Ok(Self {
+            format,
+            width,
+            height,
+            mip_map_count,
+            cube_map,
+            data,
+        })
+    }
+
+    /// [`new`](Self::new)に渡すデータの、必要なバイト数を返します。
+    ///
+    /// # Errors
+    ///
+    /// 引数が不正なときに、[`new`](Self::new)と同じエラーを返します。
+    pub fn data_size(
+        format: TextureFormat,
+        width: u32,
+        height: u32,
+        mip_map_count: u32,
+        cube_map: bool,
+    ) -> Result<usize, ImageError> {
         if matches!(format, TextureFormat::Normal(ColorData::Palette8 { .. })) {
             return Err(ImageError::UnsupportedFormat);
         }
@@ -120,23 +147,9 @@ impl TextureImage {
         if !(1..=width.max(height).ilog2() + 1).contains(&mip_map_count) {
             return Err(ImageError::InvalidMipMapCount(mip_map_count));
         }
-        let image = Self {
-            format,
-            width,
-            height,
-            mip_map_count,
-            cube_map,
-            data,
-        };
-        let required = image
-            .surface_bytes(mip_map_count)
-            .and_then(|bytes| bytes.checked_mul(image.graph_data_count() as usize))
-            .ok_or(ImageError::InvalidSize { width, height })?;
-        let actual = image.data.len();
-        if actual != required {
-            return Err(ImageError::InvalidDataSize { required, actual });
-        }
-        Ok(image)
+        surface_bytes(format, (width, height), mip_map_count)
+            .and_then(|bytes| bytes.checked_mul(if cube_map { 6 } else { 1 }))
+            .ok_or(ImageError::InvalidSize { width, height })
     }
 
     /// 画素の形式を返します。
@@ -190,8 +203,9 @@ impl TextureImage {
     pub fn surface_data(&self, surface: u32, mip_map: u32) -> Result<&[u8], ImageError> {
         let range = || {
             let (width, height) = self.mip_map_size(mip_map)?;
-            let start = self.surface_bytes(self.mip_map_count)? * surface as usize
-                + self.surface_bytes(mip_map)?;
+            let size = (self.width, self.height);
+            let start = surface_bytes(self.format, size, self.mip_map_count)? * surface as usize
+                + surface_bytes(self.format, size, mip_map)?;
             let len = self.format.image_bytes(width, height)?;
             self.data.get(start..start + len)
         };
@@ -250,19 +264,20 @@ impl TextureImage {
     }
 
     fn level_size(&self, mip_map: u32) -> (u32, u32) {
-        (
-            (self.width >> mip_map).max(1),
-            (self.height >> mip_map).max(1),
-        )
+        level_size((self.width, self.height), mip_map)
     }
+}
 
-    /// 1つの面の、先頭から`count`個のミップマップのバイト数。
-    fn surface_bytes(&self, count: u32) -> Option<usize> {
-        (0..count).try_fold(0_usize, |total, mip_map| {
-            let (width, height) = self.level_size(mip_map);
-            total.checked_add(self.format.image_bytes(width, height)?)
-        })
-    }
+fn level_size((width, height): (u32, u32), mip_map: u32) -> (u32, u32) {
+    ((width >> mip_map).max(1), (height >> mip_map).max(1))
+}
+
+/// 1つの面の、先頭から`count`個のミップマップのバイト数。
+fn surface_bytes(format: TextureFormat, size: (u32, u32), count: u32) -> Option<usize> {
+    (0..count).try_fold(0_usize, |total, mip_map| {
+        let (width, height) = level_size(size, mip_map);
+        total.checked_add(format.image_bytes(width, height)?)
+    })
 }
 
 /// 1つのブロックを、左上から右下への16画素にする。

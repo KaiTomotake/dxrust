@@ -10,6 +10,7 @@ use crate::{
 ///
 /// [`PackedFormat`](crate::PackedFormat)への転送で、ビット幅が減る成分にだけ効果があります。
 /// 8ビットを超える成分は、8ビット以下にするとき、先に8ビットに切り捨てます。
+#[doc(alias = "SetGraphDataShavedMode")]
 #[doc(alias = "DX_SHAVEDMODE_NONE")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ShavedMode {

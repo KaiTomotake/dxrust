@@ -1,0 +1,381 @@
+//! 形式の判定、読み込みの設定、利用者が定義する読み込み関数の試験。
+
+mod common;
+
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+use common::{argb_pixels, dwords, load};
+use dxrust_codec::image::{
+    GraphImage,
+    ImageFileError,
+    LoadImageOptions,
+    UserGraphLoadFunction,
+    create_graph_image,
+    image_size,
+};
+use dxrust_core::{
+    BaseImage,
+    ColorData,
+    ColorU8,
+    CompressedFormat,
+    FileIoError,
+    ImageError,
+    TextureImage,
+};
+
+type Function = Arc<dyn UserGraphLoadFunction>;
+
+fn argb_file(width: u32, pixels: &[u32]) -> Vec<u8> {
+    let mut data = b"BGRA".to_vec();
+    data.extend(dwords(&[0x0808_0808, width, pixels.len() as u32 / width]));
+    data.extend(dwords(pixels));
+    data
+}
+
+/// 24ビットのDDSファイル。
+fn rgb_file(pixels: &[[u8; 3]]) -> Vec<u8> {
+    let image = BaseImage::from_raw(
+        pixels.len() as u32,
+        1,
+        ColorData::RGB8,
+        pixels.len() * 3,
+        pixels.concat(),
+    );
+    dxrust_codec::image::dds::encode(&image.unwrap()).unwrap()
+}
+
+fn dxt1_file(blocks: &[[u8; 8]]) -> Vec<u8> {
+    let format = CompressedFormat::Dxt1.into();
+    let width = blocks.len() as u32 * 4;
+    let image = TextureImage::new(format, width, 4, 1, false, blocks.concat()).unwrap();
+    dxrust_codec::image::dds::encode_texture(&image).unwrap()
+}
+
+fn load_with(data: &[u8], options: LoadImageOptions) -> GraphImage {
+    create_graph_image(data, &options, &[]).unwrap()
+}
+
+#[track_caller]
+fn base(image: GraphImage) -> BaseImage {
+    match image {
+        GraphImage::BaseImage(image) => image,
+        GraphImage::TextureImage(_) => panic!("BaseImageではありません"),
+    }
+}
+
+#[test]
+fn 対応しない内容を判定する() {
+    for data in [
+        &b""[..],
+        b"B",
+        b"DDS",
+        b"DDS1",
+        b"BGR",
+        b"dbim",
+        b"\x89PNG\r\n\x1a\n",
+        &[0xff; 64],
+        &[0; 64],
+    ] {
+        let error = load(data).unwrap_err();
+        assert!(matches!(error, ImageFileError::UnknownFormat), "{error:?}");
+        let error = image_size(data, &[]).unwrap_err();
+        assert!(matches!(error, ImageFileError::UnknownFormat), "{error:?}");
+    }
+}
+
+#[test]
+fn 大きさは画素がなくても調べられる() {
+    let data = argb_file(3, &[0; 6]);
+    assert_eq!(image_size(&data[..16], &[]).unwrap(), (3, 2));
+    let error = image_size(&data[..15], &[]).unwrap_err();
+    assert!(matches!(error, ImageFileError::Truncated { .. }));
+}
+
+#[test]
+fn 左右を反転する() {
+    let options = LoadImageOptions {
+        reverse: true,
+        ..Default::default()
+    };
+    let image = base(load_with(&argb_file(3, &[1, 2, 3, 4, 5, 6]), options));
+    assert_eq!(argb_pixels(&image), [3, 2, 1, 6, 5, 4]);
+
+    // 圧縮形式は展開してから反転する。
+    let red = [0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0];
+    let blue = [0x1f, 0x00, 0x1f, 0x00, 0, 0, 0, 0];
+    let file = dxt1_file(&[red, blue]);
+    let image = base(load_with(&file, options));
+    assert_eq!(image.color_data(), ColorData::ARGB8);
+    let expected = [[0xff00_00ff; 4], [0xffff_0000; 4]].concat().repeat(4);
+    assert_eq!(argb_pixels(&image), expected);
+    // 変換が必要なければ、圧縮形式を保つ。
+    let image = load_with(&file, LoadImageOptions::default());
+    assert!(matches!(&image, GraphImage::TextureImage(_)));
+    assert_eq!((image.width(), image.height()), (8, 4));
+    let image = image.into_base_image().unwrap();
+    assert_eq!(image.get_pixel(0, 0).unwrap().to_argb(), 0xffff_0000);
+}
+
+#[test]
+fn アルファを掛ける() {
+    let options = LoadImageOptions {
+        premul_alpha: true,
+        // アルファを持つ画像では使わない。
+        trans_color: Some(ColorU8::new(200, 100, 50, 255)),
+        ..Default::default()
+    };
+    // 200 * 128 / 255 = 100、100 * 128 / 255 = 50、50 * 128 / 255 = 25。
+    let file = argb_file(3, &[0x80c8_6432, 0xffc8_6432, 0x00c8_6432]);
+    let image = base(load_with(&file, options));
+    assert_eq!(image.color_data(), ColorData::ARGB8);
+    assert_eq!(argb_pixels(&image), [0x8064_3219, 0xffc8_6432, 0]);
+
+    // 番号3が透明な青のDXT1。
+    let block = [0x1f, 0x00, 0x1f, 0x00, 0xff, 0, 0, 0];
+    let image = base(load_with(&dxt1_file(&[block]), options));
+    let expected = [vec![0; 4], vec![0xff00_00ff; 12]].concat();
+    assert_eq!(argb_pixels(&image), expected);
+
+    // 反転と組み合わせる。
+    let options = LoadImageOptions {
+        reverse: true,
+        ..options
+    };
+    let image = base(load_with(&file, options));
+    assert_eq!(argb_pixels(&image), [0, 0xffc8_6432, 0x8064_3219]);
+}
+
+#[test]
+fn 透明にする色を指定する() {
+    let file = rgb_file(&[[1, 2, 3], [1, 2, 4], [0, 0, 0]]);
+    let mut options = LoadImageOptions {
+        premul_alpha: true,
+        // 比べるのは赤、緑、青だけ。
+        trans_color: Some(ColorU8::new(3, 2, 1, 7)),
+        ..Default::default()
+    };
+    let image = base(load_with(&file, options));
+    assert_eq!(image.color_data(), ColorData::ARGB8);
+    assert_eq!(argb_pixels(&image), [0, 0xff04_0201, 0xff00_0000]);
+
+    // どちらかの設定がなければ、アルファのない画像は変えない。
+    options.premul_alpha = false;
+    let expected = [0xff03_0201, 0xff04_0201, 0xff00_0000];
+    let image = base(load_with(&file, options));
+    assert_eq!(image.color_data(), ColorData::RGB8);
+    assert_eq!(argb_pixels(&image), expected);
+    options.premul_alpha = true;
+    options.trans_color = None;
+    let image = base(load_with(&file, options));
+    assert_eq!(image.color_data(), ColorData::RGB8);
+    assert_eq!(argb_pixels(&image), expected);
+}
+
+#[test]
+fn アルファのないテクスチャの透明にする色() {
+    // 2×2と1×1の、アルファのない画像。
+    let data = dwords(&[1, 2, 1, 3, 9]);
+    let image = TextureImage::new(ColorData::XRGB8.into(), 2, 2, 2, false, data).unwrap();
+    let file = dxrust_codec::image::dds::encode_texture(&image).unwrap();
+    let options = LoadImageOptions {
+        premul_alpha: true,
+        trans_color: Some(ColorU8::new(0, 0, 1, 0)),
+        ..Default::default()
+    };
+    let image = base(load_with(&file, options));
+    assert_eq!(argb_pixels(&image), [0, 0xff00_0002, 0, 0xff00_0003]);
+    // 変える必要がなければ、ミップマップを保つ。
+    let options = LoadImageOptions {
+        premul_alpha: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        load_with(&file, options),
+        GraphImage::TextureImage(_)
+    ));
+}
+
+#[test]
+fn 変換できない形式はエラーになる() {
+    let image = TextureImage::new(
+        CompressedFormat::Bc7Unorm.into(),
+        4,
+        4,
+        1,
+        false,
+        vec![0; 16],
+    );
+    let file = dxrust_codec::image::dds::encode_texture(&image.unwrap()).unwrap();
+    for (reverse, premul_alpha) in [(true, false), (false, true)] {
+        let options = LoadImageOptions {
+            reverse,
+            premul_alpha,
+            ..Default::default()
+        };
+        let error = create_graph_image(&file, &options, &[]).unwrap_err();
+        assert!(matches!(
+            error,
+            ImageFileError::Image(ImageError::UnsupportedFormat)
+        ));
+    }
+    let error = load(&file).unwrap().into_base_image().unwrap_err();
+    assert_eq!(error, ImageError::UnsupportedFormat);
+}
+
+fn one_pixel(color: u32) -> GraphImage {
+    BaseImage::from_raw(1, 1, ColorData::ARGB8, 4, color.to_le_bytes().to_vec())
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn 利用者の関数を登録した順に使う() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let first: Function = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |data: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(data.starts_with(b"1").then(|| one_pixel(1)))
+        })
+    };
+    let second: Function = Arc::new(|data: &[u8]| match data {
+        // 組み込みの形式より先に使われる。
+        [b'1' | b'2' | b'B', ..] => Ok(Some(one_pixel(0x80ff_0000))),
+        _ => Ok(None),
+    });
+    let functions = [first, second];
+    let load = |data: &[u8]| {
+        let image = create_graph_image(data, &LoadImageOptions::default(), &functions)?;
+        assert_eq!(image_size(data, &functions).unwrap().0, image.width());
+        Ok::<_, ImageFileError>(argb_pixels(&base(image)))
+    };
+    assert_eq!(load(b"1").unwrap(), [1]);
+    assert_eq!(load(b"2").unwrap(), [0x80ff_0000]);
+    assert_eq!(load(&argb_file(1, &[7])).unwrap(), [0x80ff_0000]);
+    assert!(matches!(load(b"3"), Err(ImageFileError::UnknownFormat)));
+    assert_eq!(calls.load(Ordering::Relaxed), 7);
+    // どの関数も読まなければ、組み込みの形式で読む。
+    let image = create_graph_image(
+        &argb_file(1, &[7]),
+        &LoadImageOptions::default(),
+        &functions[..1],
+    );
+    assert_eq!(argb_pixels(&base(image.unwrap())), [7]);
+
+    // 設定は、利用者の関数の結果にも適用する。
+    let options = LoadImageOptions {
+        premul_alpha: true,
+        ..Default::default()
+    };
+    let image = create_graph_image(b"2", &options, &functions).unwrap();
+    assert_eq!(argb_pixels(&base(image)), [0x8080_0000]);
+}
+
+#[test]
+fn 利用者の関数のエラーで止まる() {
+    let functions: [Function; 2] = [
+        Arc::new(|_: &[u8]| {
+            Err(ImageFileError::UserGraphLoadFunction {
+                message: "壊れています".into(),
+            })
+        }),
+        Arc::new(|_: &[u8]| Ok(Some(one_pixel(0)))),
+    ];
+    let data = argb_file(1, &[7]);
+    for error in [
+        create_graph_image(&data, &LoadImageOptions::default(), &functions).unwrap_err(),
+        image_size(&data, &functions).unwrap_err(),
+    ] {
+        assert!(matches!(
+            &error,
+            ImageFileError::UserGraphLoadFunction { message } if message == "壊れています"
+        ));
+        assert!(error.to_string().contains("壊れています"));
+    }
+}
+
+#[test]
+fn 保存のエラーを作る() {
+    let source = io::Error::from(io::ErrorKind::PermissionDenied);
+    let error = ImageFileError::save("絵.bmp", source);
+    assert!(error.to_string().contains("絵.bmp"));
+    let ImageFileError::Save { source, .. } = error else {
+        panic!("Saveではありません");
+    };
+    let _: &FileIoError = &source;
+    assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn キューブマップからは最初の面を取り出す() {
+    let block = |low: u8, high: u8| [low, high, low, high, 0, 0, 0, 0];
+    let mut faces = [block(0x1f, 0); 6];
+    faces[0] = block(0, 0xf8);
+    let format = CompressedFormat::Dxt1.into();
+    let texture = TextureImage::new(format, 4, 4, 1, true, faces.concat()).unwrap();
+    let image = GraphImage::from(texture).into_base_image().unwrap();
+    assert_eq!(argb_pixels(&image), [0xffff_0000; 16]);
+}
+
+#[test]
+fn 圧縮していないミップマップにもアルファを掛ける() {
+    // 2×1と1×1。
+    let data = dwords(&[0x80c8_6432, 0xff01_0203, 0]);
+    let texture = TextureImage::new(ColorData::ARGB8.into(), 2, 1, 2, false, data).unwrap();
+    let file = dxrust_codec::image::dds::encode_texture(&texture).unwrap();
+    let options = LoadImageOptions {
+        premul_alpha: true,
+        ..Default::default()
+    };
+    // 200、100、50に、128 / 255を掛ける。
+    let expected = [0x8064_3219, 0xff01_0203];
+    assert_eq!(argb_pixels(&base(load_with(&file, options))), expected);
+}
+
+#[test]
+fn 登録した関数で大きさを調べる() {
+    let function: Function =
+        Arc::new(|_: &[u8]| Ok(Some(BaseImage::new(3, 2, ColorData::ARGB8)?.into())));
+    assert_eq!(image_size(b"", &[function]).unwrap(), (3, 2));
+}
+
+#[test]
+fn エラーに形式と原因を入れる() {
+    // どれも、先頭の内容だけで形式が決まる。
+    let tga = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 0];
+    for (data, format) in [
+        (&b"BM"[..], "BMP"),
+        (b"DDS ", "DDS"),
+        (b"BGRA", "ARGB画像"),
+        (b"DBIM", "基本イメージ"),
+        (&tga, "TGA"),
+    ] {
+        let error = load(data).unwrap_err();
+        assert_eq!(error, ImageFileError::Truncated { format });
+        assert_eq!(
+            error.to_string(),
+            format!("{format}のデータが途中で終わっています")
+        );
+    }
+    let (width, height) = (3, 0);
+    let mut argb = argb_file(1, &[0]);
+    argb[8..16].copy_from_slice(&dwords(&[width, height]));
+    let error = ImageFileError::Image(ImageError::InvalidSize { width, height });
+    assert_eq!(load(&argb).unwrap_err(), error);
+    let error = ImageFileError::InvalidData {
+        format: "BMP",
+        reason: "マスク",
+    };
+    assert_eq!(error.to_string(), "BMPのデータが不正です: マスク");
+    let error = ImageFileError::Unsupported {
+        format: "DDS",
+        reason: "配列",
+    };
+    assert_eq!(error.to_string(), "対応していないDDSです: 配列");
+}

@@ -6,6 +6,7 @@ use crate::{
     com::Com,
     file::{FileConfig, FileState},
     graphics::{GraphicsConfig, GraphicsState},
+    image::ImageState,
     instance::{self, InstanceId, InstanceSlot},
     log::{LogConfig, LogState},
     system::SystemState,
@@ -53,6 +54,7 @@ impl DxBuilder {
                 graphics: GraphicsState::new(&self.graphics),
                 log,
                 file: FileState::new(&self.file),
+                image: ImageState::default(),
                 system: SystemState::new(),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
@@ -148,6 +150,7 @@ pub(crate) struct Inner {
     pub(crate) graphics: GraphicsState,
     pub(crate) log: LogState,
     pub(crate) file: FileState,
+    pub(crate) image: ImageState,
     pub(crate) system: SystemState,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
@@ -172,6 +175,7 @@ impl Inner {
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。
         self.release_stream_function();
+        self.release_user_graph_load_functions();
         #[cfg(feature = "testing")]
         {
             let hook = self.message_hook.borrow_mut().take();

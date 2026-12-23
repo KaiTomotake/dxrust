@@ -70,6 +70,7 @@ pub type BaseImageMut<'a> = BaseImage<&'a mut [u8]>;
 #[doc(alias = "BASEIMAGE")]
 #[doc(alias = "GRAPHIMAGE")]
 #[doc(alias = "ReleaseBaseImage")]
+#[doc(alias = "ReleaseGraphImage")]
 #[derive(Debug, Clone)]
 pub struct BaseImage<D = Vec<u8>> {
     format: Format,
@@ -464,6 +465,7 @@ impl<D: ImageData> BaseImage<D> {
     ///
     /// 座標がイメージの外にあれば、[`ImageError::OutOfRange`]を返します。
     #[doc(alias = "GetPixelBaseImage")]
+    #[doc(alias = "GetGraphImageFullColorCode")]
     pub fn get_pixel(&self, x: i32, y: i32) -> Result<ColorU8, ImageError> {
         let (x, y) = self.check_position(x, y)?;
         Ok(self.color(x, y))
@@ -600,6 +602,7 @@ impl<D: ImageDataMut> BaseImage<D> {
 
     /// 左右を反転します。
     #[doc(alias = "ReverseBaseImageH")]
+    #[doc(alias = "ReverseGraphImage")]
     pub fn reverse_h(&mut self) {
         let pixel_byte = self.pixel_byte();
         for row in self.rows_mut() {
