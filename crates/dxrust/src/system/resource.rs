@@ -146,7 +146,8 @@ impl Dx {
     /// # Safety
     ///
     /// `module`は、読み込まれているモジュールの有効なハンドルでなければなりません。`Dx`が破棄されるまで、
-    /// モジュールを解放せず、リソースの内容を書き換えないでください。
+    /// モジュールを解放せず、リソースの内容を書き換えないでください。また、データとして読み込んだファイルでは、
+    /// リソースの表が正しく、内容がファイルの中に収まっていなければなりません。
     pub unsafe fn set_resource_module(&self, module: Option<HMODULE>) {
         self.enter().system.resource_module.set(module);
     }

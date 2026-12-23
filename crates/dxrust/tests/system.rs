@@ -53,7 +53,9 @@ use dxrust::{
                 LibraryLoader::{
                     BeginUpdateResourceW,
                     EndUpdateResourceW,
+                    FindResourceW,
                     GetModuleHandleW,
+                    LOAD_LIBRARY_AS_DATAFILE,
                     LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE,
                     LoadLibraryExW,
                     UpdateResourceW,
@@ -76,6 +78,7 @@ use dxrust::{
                 WM_APP,
                 WM_CLOSE,
                 WM_DESTROYCLIPBOARD,
+                WM_RENDERFORMAT,
             },
         },
         core::{HSTRING, PCWSTR, w},
@@ -252,6 +255,16 @@ fn 指定した時間だけ待つ() {
             "{milli_seconds}: {elapsed:?}"
         );
     }
+    // 余分に待たないこと。負荷の影響を避けるため、最も短い回で比べる。
+    let shortest = (0..10)
+        .map(|_| {
+            let start = Instant::now();
+            dx.wait_timer(5).unwrap();
+            start.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(shortest < Duration::from_millis(55), "{shortest:?}");
     drop(dx);
     let dx = not_win();
     let start = Instant::now();
@@ -274,7 +287,7 @@ fn 待つ間にメッセージを処理する() {
     common::post(&dx, WM_APP, 0);
     dx.wait_timer(4).unwrap();
     assert_eq!(received.get(), 0);
-    dx.wait_timer(50).unwrap();
+    dx.wait_timer(10).unwrap();
     assert_eq!(received.get(), 1);
     // 待ち始めた後に届いたメッセージも処理する。
     let sender = common::post_later(&dx, Duration::from_millis(30), WM_APP, 0);
@@ -546,7 +559,7 @@ fn hold_clipboard(limit: Duration) -> (mpsc::Sender<()>, std::thread::JoinHandle
 fn 使用中のクリップボードが空くのを待つ() {
     let _lock = common::lock();
     let dx = window_only();
-    let (_release, holder) = hold_clipboard(Duration::from_millis(30));
+    let (_release, holder) = hold_clipboard(Duration::from_millis(15));
     dx.set_clipboard_text("待った").unwrap();
     holder.join().unwrap();
     assert_eq!(dx.clipboard_text(), Ok(Some("待った".to_owned())));
@@ -558,7 +571,10 @@ fn クリップボードが空かなければエラーにする() {
     let dx = window_only();
     dx.set_clipboard_text("元の内容").unwrap();
     let (release, holder) = hold_clipboard(Duration::from_secs(30));
+    let start = Instant::now();
     let set = dx.set_clipboard_text("失敗").unwrap_err();
+    // 約0.1秒でやめる。上限には、負荷による遅れの余裕を持たせる。
+    assert!(start.elapsed() < Duration::from_millis(700));
     let get = dx.clipboard_text().unwrap_err();
     drop(release);
     holder.join().unwrap();
@@ -580,6 +596,28 @@ fn 格納中に起きたpanicを再開する() {
     });
     // 前の内容を格納したこのウィンドウに、破棄が通知される。
     let _ = dx.set_clipboard_text("2回目");
+}
+
+#[test]
+#[should_panic(expected = "描画の要求")]
+fn 取得中に起きたpanicを再開する() {
+    let _lock = common::lock();
+    let dx = window_only();
+    set_message_hook(&dx, |message, _| {
+        if message == WM_RENDERFORMAT {
+            panic!("描画の要求");
+        }
+    });
+    open_raw_clipboard(&dx);
+    // SAFETY: このスレッドが開いている。データを渡さず、必要になったときに用意すると伝える。
+    unsafe {
+        EmptyClipboard().unwrap();
+        // 成功しても無効なハンドルが返るため、`Result`は成否を表さない。
+        let _ = SetClipboardData(TEXT, None);
+        CloseClipboard().unwrap();
+    }
+    // 内容を用意するように、このウィンドウに通知される。
+    let _ = dx.clipboard_text();
 }
 
 // iniファイル
@@ -652,6 +690,8 @@ fn executable_with_resources(name: &str) -> TempFile {
             (w!("MAP"), w!("STAGE1"), STAGE),
             (id(10), id(101), TITLE),
             (id(10), w!("MAP"), b"swapped"),
+            (id(10), id(0x1234), b"large id"),
+            (id(10), w!("EMPTY"), b"-"),
         ] {
             let address = data.as_ptr().cast::<c_void>();
             UpdateResourceW(update, kind, name, 0, Some(address), data.len() as u32).unwrap();
@@ -666,6 +706,7 @@ fn assert_resources(dx: &Dx) {
     // 大文字と小文字を区別しない。
     assert_eq!(dx.resource_info("stage1", "map"), Ok(STAGE));
     assert_eq!(dx.resource_info(101, 10), Ok(TITLE));
+    assert_eq!(dx.resource_info(0x1234, 10), Ok(&b"large id"[..]));
     assert_eq!(
         dx.resource_info(ResourceId::Name("MAP"), ResourceId::Id(10)),
         Ok(&b"swapped"[..])
@@ -729,6 +770,40 @@ fn 既定では実行ファイルのリソースを読む() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}");
     assert!(stdout.contains(CHILD), "{stdout}");
+}
+
+#[test]
+fn 空のリソースは空のスライスになる() {
+    let _lock = common::lock();
+    let file = executable_with_resources("empty.exe");
+    let path = HSTRING::from(file.0.as_path());
+    // 大きさが0のリソースは`UpdateResourceW`で作れないことがあるため、ファイルを直接書き換える。
+    // SAFETY: データとして読むだけで、返された位置の計算が終わってから解放する。
+    let offset = unsafe {
+        let module = LoadLibraryExW(&path, None, LOAD_LIBRARY_AS_DATAFILE).unwrap();
+        let resource = FindResourceW(Some(module), w!("EMPTY"), id(10));
+        assert!(!resource.is_invalid());
+        // データとして読み込むと、ファイルがそのまま配置され、ハンドルの下位2ビットに印が付く。
+        let offset = resource.0 as usize - (module.0 as usize & !3);
+        FreeLibrary(module).unwrap();
+        offset
+    };
+    // `IMAGE_RESOURCE_DATA_ENTRY`の2つ目の値が、内容の大きさ。
+    let mut bytes = std::fs::read(&file.0).unwrap();
+    let size = &mut bytes[offset + 4..offset + 8];
+    assert_eq!(size, 1_u32.to_le_bytes());
+    size.fill(0);
+    std::fs::write(&file.0, bytes).unwrap();
+
+    // SAFETY: 同上。`dx`を破棄した後に解放する。
+    unsafe {
+        let module = LoadLibraryExW(&path, None, LOAD_LIBRARY_AS_DATAFILE).unwrap();
+        let dx = not_win();
+        dx.set_resource_module(Some(module));
+        assert_eq!(dx.resource_info("EMPTY", 10), Ok(&[][..]));
+        drop(dx);
+        FreeLibrary(module).unwrap();
+    }
 }
 
 #[test]

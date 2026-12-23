@@ -1,6 +1,8 @@
+use std::io::ErrorKind;
+
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, WIN32_ERROR},
+        Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, WIN32_ERROR},
         Graphics::Dxgi::{
             DXGI_ERROR_DEVICE_HUNG,
             DXGI_ERROR_DEVICE_REMOVED,
@@ -146,10 +148,15 @@ impl OsError {
 
     /// 標準ライブラリの入出力のエラーから作ります。
     pub(crate) fn from_io(operation: &'static str, error: &std::io::Error) -> Self {
-        // OSを呼ぶ前に標準ライブラリが拒否した場合は、コードがない。ヌル文字を含むパスなどが当たる。
+        // 標準ライブラリが見つけたエラーには、OSのコードがない。
+        let without_code = || match error.kind() {
+            ErrorKind::InvalidInput => E_INVALIDARG,
+            ErrorKind::OutOfMemory => E_OUTOFMEMORY,
+            _ => E_FAIL,
+        };
         let code = error
             .raw_os_error()
-            .map_or(E_INVALIDARG, |code| WIN32_ERROR(code as u32).to_hresult());
+            .map_or_else(without_code, |code| WIN32_ERROR(code as u32).to_hresult());
         Self::new(operation, code)
     }
 
@@ -220,8 +227,15 @@ mod tests {
         let error = OsError::from_io("read", &std::io::Error::from_raw_os_error(2));
         assert_eq!(error.code() as u32, 0x8007_0002);
         assert_eq!(error.operation(), "read");
-        let error = OsError::from_io("read", &std::io::ErrorKind::InvalidInput.into());
-        assert_eq!(error.code(), E_INVALIDARG.0);
+        // E_INVALIDARG、E_OUTOFMEMORY、E_FAIL
+        for (kind, code) in [
+            (ErrorKind::InvalidInput, 0x8007_0057),
+            (ErrorKind::OutOfMemory, 0x8007_000E),
+            (ErrorKind::UnexpectedEof, 0x8000_4005),
+        ] {
+            let error = OsError::from_io("read", &kind.into());
+            assert_eq!(error.code() as u32, code, "{kind:?}");
+        }
     }
 
     #[test]

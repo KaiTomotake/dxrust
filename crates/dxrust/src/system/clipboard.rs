@@ -128,7 +128,7 @@ struct LockedMemory {
 
 impl LockedMemory {
     fn new(memory: HGLOBAL) -> Result<Self, OsError> {
-        // SAFETY: 無効なハンドルでは、ヌルポインターが返る。
+        // SAFETY: `memory`は、確保したメモリか、開いているクリップボードが所有するメモリである。
         let address = unsafe { GlobalLock(memory) };
         if address.is_null() {
             return Err(OsError::last("GlobalLock"));
@@ -155,7 +155,8 @@ impl Drop for LockedMemory {
 
 impl Inner {
     fn open_clipboard(&self) -> Result<Clipboard, SystemError> {
-        // ウィンドウがなければ、どのウィンドウにも関連付けずに開く。
+        // ウィンドウがなければ、どのウィンドウにも関連付けずに開く。文書では、この場合に
+        // `SetClipboardData`が失敗するとされているが、実際には成功し、試験でも確かめている。
         Ok(Clipboard::open(self.window.hwnd().ok())?)
     }
 
@@ -200,6 +201,7 @@ impl Dx {
     ///
     /// - ヌル文字を含むときは[`Error::Core`]。クリップボードは変わりません。
     /// - ほかのアプリが使い続けているなどの理由で格納できないときは[`Error::System`]。
+    ///   前の内容が消えていることもあります。
     pub fn set_clipboard_text(&self, text: &str) -> Result<(), Error> {
         let result = self.enter().set_clipboard_text(text);
         // 前の内容を格納したのがこのウィンドウだと、処理中にメッセージが届く。

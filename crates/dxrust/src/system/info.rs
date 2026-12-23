@@ -139,7 +139,7 @@ pub struct VideoInfo {
     /// OSがアプリに割り当てた上限から、使用中の大きさを引いた値です。CPUとメモリを共有するGPUでは、
     /// 共有するメモリも含むため、`total_memory`より大きいことがあります。
     pub free_memory: u64,
-    /// 専用のビデオメモリの大きさ(バイト)。
+    /// 専用のビデオメモリの大きさ(バイト)。32ビットのアプリでは、4GB以上の値を正しく表せません。
     pub total_memory: u64,
 }
 
@@ -159,10 +159,15 @@ impl VideoInfo {
             .os("IDXGIAdapter3::QueryVideoMemoryInfo")?;
         Ok(Self {
             name: until_nul(&desc.Description),
-            free_memory: memory.Budget.saturating_sub(memory.CurrentUsage),
+            free_memory: free_video_memory(&memory),
             total_memory: desc.DedicatedVideoMemory as u64,
         })
     }
+}
+
+/// さらに使える大きさを返す。使用中の大きさは、OSが割り当てた上限を超えることがある。
+fn free_video_memory(memory: &DXGI_QUERY_VIDEO_MEMORY_INFO) -> u64 {
+    memory.Budget.saturating_sub(memory.CurrentUsage)
 }
 
 /// 終端より前の文字列を返す。
@@ -178,8 +183,12 @@ fn cpu_name() -> Result<String, OsError> {
     // CPUが返す名前は、終端を含めて49文字以下。
     let mut name = [0; 128];
     read_registry(CPU_KEY, w!("ProcessorNameString"), RRF_RT_REG_SZ, &mut name)?;
-    // 桁を揃えるための空白が、前後に付いていることがある。
-    Ok(until_nul(&name).trim().to_owned())
+    Ok(format_cpu_name(&name))
+}
+
+/// 終端より前から、桁を揃えるために前後に付いた空白を除く。
+fn format_cpu_name(units: &[u16]) -> String {
+    until_nul(units).trim().to_owned()
 }
 
 fn cpu_speed() -> Result<u32, OsError> {
@@ -220,14 +229,19 @@ trait RegistryUnit {}
 impl RegistryUnit for u16 {}
 impl RegistryUnit for u32 {}
 
-fn memory_status() -> Result<MEMORYSTATUSEX, OsError> {
+/// 空いている物理メモリと、全体の物理メモリの大きさを返す。
+fn physical_memory() -> Result<(u64, u64), OsError> {
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
     // SAFETY: `status`は大きさを設定済みで、書き込み可能である。
     unsafe { GlobalMemoryStatusEx(&mut status) }.os("GlobalMemoryStatusEx")?;
-    Ok(status)
+    Ok(free_and_total(&status))
+}
+
+fn free_and_total(status: &MEMORYSTATUSEX) -> (u64, u64) {
+    (status.ullAvailPhys, status.ullTotalPhys)
 }
 
 /// 電池の残量を百分率で返します。`GetBatteryLifePercent`に当たります。
@@ -326,7 +340,7 @@ impl Dx {
     /// OSから情報を取得できないときは[`Error::System`]か[`Error::Graphics`]を返します。
     pub fn pc_info(&self) -> Result<PcInfo, Error> {
         let inner = self.enter();
-        let memory = memory_status().map_err(SystemError::from)?;
+        let (free_memory, total_memory) = physical_memory().map_err(SystemError::from)?;
         let video = match inner.graphics.get() {
             Ok(graphics) => Some(VideoInfo::new(&graphics)?),
             Err(GraphicsError::Disabled) => None,
@@ -336,8 +350,8 @@ impl Dx {
             os_version: window_os_version(),
             cpu_name: cpu_name().map_err(SystemError::from)?,
             cpu_speed: cpu_speed().map_err(SystemError::from)?,
-            free_memory: memory.ullAvailPhys,
-            total_memory: memory.ullTotalPhys,
+            free_memory,
+            total_memory,
             video,
         })
     }
@@ -346,6 +360,9 @@ impl Dx {
     ///
     /// `monitor_index`は、OSが列挙する順に0から始まる番号です。`None`ではプライマリモニターを調べます。
     /// 拡大率が100%のときのDPIは96です。
+    ///
+    /// 値は、プロセスのDPI対応の設定で変わります。対応していないプロセスでは、拡大率にかかわらず96です。
+    /// dxrustはこの設定を変えないため、拡大率に応じた値が必要なら、マニフェストなどで対応を宣言してください。
     ///
     /// # Errors
     ///
@@ -389,6 +406,38 @@ mod tests {
             assert_eq!(life_percent(ac_line_status, 100), Some(100));
             assert_eq!(life_percent(ac_line_status, 255), None);
         }
+    }
+
+    #[test]
+    fn メモリの大きさを取り出す() {
+        let status = MEMORYSTATUSEX {
+            dwMemoryLoad: 70,
+            ullTotalPhys: 10 << 30,
+            ullAvailPhys: 3 << 30,
+            ..Default::default()
+        };
+        assert_eq!(free_and_total(&status), (3 << 30, 10 << 30));
+    }
+
+    #[test]
+    fn ビデオメモリの空きを求める() {
+        let free = |budget, usage| {
+            free_video_memory(&DXGI_QUERY_VIDEO_MEMORY_INFO {
+                Budget: budget,
+                CurrentUsage: usage,
+                AvailableForReservation: 5,
+                CurrentReservation: 1,
+            })
+        };
+        assert_eq!(free(10, 3), 7);
+        assert_eq!(free(10, 10), 0);
+        assert_eq!(free(10, 11), 0);
+    }
+
+    #[test]
+    fn cpuの名前から余分な空白を除く() {
+        let name: Vec<u16> = "  Test CPU @ 2.00GHz  \0x".encode_utf16().collect();
+        assert_eq!(format_cpu_name(&name), "Test CPU @ 2.00GHz");
     }
 
     #[test]

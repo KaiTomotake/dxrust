@@ -48,6 +48,7 @@ impl PrivateProfile {
     /// `GetPrivateProfileStringDxForMem`と`GetPrivateProfileIntDxForMem`に当たります。
     ///
     /// UTF-8かUTF-16のBOMがあれば、`format`より優先します。
+    /// UTF-32のBOMは、`format`に同じ形式を指定したときだけ認識します。
     ///
     /// # Errors
     ///

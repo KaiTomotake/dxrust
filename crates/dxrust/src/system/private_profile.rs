@@ -9,6 +9,7 @@ use crate::{Error, OsError, SystemError};
 /// iniファイルを開きます。`GetPrivateProfileStringDx`と`GetPrivateProfileIntDx`に当たります。
 ///
 /// 値は、返された[`PrivateProfile`]から取得します。UTF-8かUTF-16のBOMがあれば、`format`より優先します。
+/// UTF-32のBOMは、`format`に同じ形式を指定したときだけ認識します。
 ///
 /// # Errors
 ///

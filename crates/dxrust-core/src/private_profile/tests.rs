@@ -80,6 +80,13 @@ fn 空のファイルを読む() {
 }
 
 #[test]
+fn 名前が空の行と字下げしたコメントは一覧に含めない() {
+    let profile = parse("[a]\n=1\n  ;c=2\nk=3\n");
+    assert_eq!(key_names(&profile, "a"), ["k"]);
+    assert_eq!(profile.string("a", ";c"), None);
+}
+
+#[test]
 fn 同じキーは最初の行を使う() {
     let profile = parse("[a]\nk=1\nk=2\nn\nn=3\n");
     assert_eq!(profile.string("a", "k"), Some("1"));
