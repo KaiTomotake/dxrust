@@ -409,6 +409,7 @@ mod tests {
             ("music.wav", "music_loop.txt"),
             (r"C:\音\曲.v2.wav", r"C:\音\曲.v2_loop.txt"),
             (r"a.b\music", r"a.b\music_loop.txt"),
+            ("a.b.wav", "a.b_loop.txt"),
         ] {
             assert_eq!(loop_text_path(Path::new(path)), Path::new(expected));
         }

@@ -130,6 +130,8 @@ fn parse_format(body: &[u8]) -> Result<SoundFormat, SoundDataError> {
 }
 
 /// `smpl`チャンクの最初のループを読む。ループがなければ`None`を返す。
+///
+/// 始まりと終わりが同じループは、原典と同じく、値を設定していないものとみなす。
 fn parse_loop(body: &[u8]) -> Option<LoopArea> {
     // 36バイトのヘッダーに、24バイトのループが続く。
     if u32_at(body, 28)? == 0 || body.len() < 36 + 24 {
@@ -137,6 +139,9 @@ fn parse_loop(body: &[u8]) -> Option<LoopArea> {
     }
     let start = u32_at(body, 36 + 8)?;
     let last = u32_at(body, 36 + 12)?;
+    if start >= last {
+        return None;
+    }
     // 仕様では、終わりのサンプルも再生する。
     Some((u64::from(start)..u64::from(last) + 1).into())
 }
@@ -355,6 +360,9 @@ mod tests {
             Some((0..0x1_0000_0000).into())
         );
         assert_eq!(parse_smpl(&smpl(0, 10, 19)), None);
+        assert_eq!(parse_smpl(&smpl(1, 10, 11)), Some((10..12).into()));
+        assert_eq!(parse_smpl(&smpl(1, 0, 0)), None);
+        assert_eq!(parse_smpl(&smpl(1, 11, 10)), None);
         assert_eq!(parse_smpl(&smpl(1, 10, 19)[..59]), None);
         assert_eq!(parse_smpl(&[]), None);
     }
@@ -369,12 +377,12 @@ mod tests {
             chunk(b"ds64", &ds64),
             chunk(b"fmt ", &simple()),
             data,
-            chunk(b"smpl", &smpl(1, 0, 0)),
+            chunk(b"smpl", &smpl(1, 0, 1)),
         ];
         let bytes = riff(b"RF64", &chunks);
         let wav = parse(&bytes).unwrap();
         assert_eq!(bytes[wav.data], [1, 2, 3, 4]);
-        assert_eq!(wav.loop_area, Some((0..1).into()));
+        assert_eq!(wav.loop_area, Some((0..2).into()));
         // RIFFでは、ds64を使わない。
         let wav = parse(&riff(b"RIFF", &chunks)).unwrap();
         assert_eq!(wav.data.end, bytes.len());

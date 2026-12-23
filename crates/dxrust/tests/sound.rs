@@ -265,8 +265,8 @@ fn 前奏とループ部を続けて再生する() {
     let (dx, output) = manual();
     let dir = TempDir::new("intro");
     // ファイルに書かれた範囲と、読み込みのときの設定は使わない。
-    let intro = wav(44100, 1, &[1, 2], Some((0, 0)));
-    let repeat = wav(44100, 1, &[3, 4, 5], Some((0, 0)));
+    let intro = wav(44100, 1, &[1, 2], Some((0, 1)));
+    let repeat = wav(44100, 1, &[3, 4, 5], Some((0, 1)));
     dx.set_create_sound_loop_area_sample_pos(Some(0..1))
         .unwrap();
     let from_file = dx
@@ -755,6 +755,22 @@ fn すべての音を止める() {
     // 止めた音は、また再生できる。
     dx.play_sound_mem(&sound, PlayType::Loop, true).unwrap();
     assert_next(&output, [1.0]);
+}
+
+#[test]
+fn ハンドルなしの再生方法を選ぶ() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let dir = TempDir::new("types");
+    let path = dir.write("a.wav", &mono(&[1; 10]));
+    dx.play_sound_file(&path, PlayType::Loop).unwrap();
+    output.render(1);
+    // 1ブロックより短い音が、次のブロックでも鳴っている。
+    assert_next(&output, [1.0]);
+    let pump = Pump::start(&output);
+    dx.play_sound_file(&path, PlayType::Normal).unwrap();
+    assert_eq!(dx.check_sound_file(), Ok(false));
+    drop(pump);
 }
 
 #[test]
@@ -1292,7 +1308,9 @@ fn つなぎ直した後も再生位置が進む() {
     output.render(6000);
     output.disconnect();
     output.reconnect();
+    let start = Instant::now();
     while dx.play_sound_mem(&sound, PlayType::Back, true).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(1));
     }
     output.render(10);

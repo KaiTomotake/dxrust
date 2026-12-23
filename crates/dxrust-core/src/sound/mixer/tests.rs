@@ -667,3 +667,54 @@ fn 大きすぎる標本でも有限の値を出す() {
     assert_eq!(output[..2], [[0.0; 2]; 2]);
     assert!((output[2][0] - 5.0 * 32768.0).abs() < 1.0);
 }
+
+#[test]
+fn すべてのチャンネルの音量を変える() {
+    let (mut mixer, id) = mixer(sound(2, RATE, &[1000; 20]), 1);
+    let sound = mixer.sound_mut(id).unwrap();
+    sound.set_volume(None, -2000).unwrap();
+    assert_eq!(
+        [0, 1].map(|channel| sound.volume(channel).unwrap()),
+        [-2000; 2]
+    );
+    sound.set_next_volume(None, -4000).unwrap();
+    mixer.play(id, false, true);
+    let sound = mixer.sound(id).unwrap();
+    assert_eq!(
+        [0, 1].map(|channel| sound.volume(channel).unwrap()),
+        [-4000; 2]
+    );
+}
+
+#[test]
+fn 前の再生が続く間は破棄しない() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2]), 2);
+    mixer.sound_mut(id).unwrap().set_delete_on_finish(true);
+    mixer.play(id, true, true);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[2.0, 4.0]);
+    assert!(mixer.release(id).is_none());
+    assert_mono(&mut mixer, &[1.0]);
+}
+
+#[test]
+fn 最後に始めた再生の位置だけを変える() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 10, 100, 1000]), 2);
+    mixer.play(id, false, true);
+    mixer.play(id, false, true);
+    mixer.set_position(id, 2).unwrap();
+    assert_mono(&mut mixer, &[101.0, 1010.0, 100.0]);
+}
+
+#[test]
+fn 戻る位置だけを設定した音も重ねない() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3]), 3);
+    let area = LoopArea {
+        start: Some(1),
+        end: None,
+    };
+    mixer.set_loop_area(id, area).unwrap();
+    mixer.play(id, false, true);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0, 2.0, 3.0, 2.0]);
+}
