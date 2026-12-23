@@ -1,7 +1,7 @@
 //! 文字コードとUTF-16の対応表です。
 //!
 //! `encoding_rs`の表に、Windowsのコードページとの違いを補って作ります。
-//! `encoding_rs`はWebの規格に従うため、外字領域と、Big5の拡張文字などがWindowsと異なります。
+//! `encoding_rs`はWebの規格に従うため、Shift_JIS以外の外字領域と、Big5の拡張文字などがWindowsと異なります。
 
 use std::{ops::RangeInclusive, sync::LazyLock};
 
@@ -19,11 +19,7 @@ pub(super) struct Table {
     encode: Vec<u16>,
 }
 
-static SHIFT_JIS: LazyLock<Table> = LazyLock::new(|| {
-    Table::new(encoding_rs::SHIFT_JIS, |codes| {
-        fill(codes, 0xf0..=0xf9, (0x40..=0x7e).chain(0x80..=0xfc), 0xe000);
-    })
-});
+static SHIFT_JIS: LazyLock<Table> = LazyLock::new(|| Table::new(encoding_rs::SHIFT_JIS, |_| {}));
 
 static GB2312: LazyLock<Table> = LazyLock::new(|| {
     Table::new(encoding_rs::GBK, |codes| {

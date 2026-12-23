@@ -855,7 +855,7 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 
 ### 個別の判断
 
-- **encoding_rs**: 0.8.44を使います。間接的な依存は、同じ作者の`multiversion_no_op`(何もしない属性マクロ、43行)、`cfg-if`、`core_detect`、`rustversion`、`scopeguard`、`simdutf8`で、すべて`MIT OR Apache-2.0`です。`multiversion_no_op`は2026年7月の公開と新しいものの、作者が`encoding_rs`と同じで、内容も確認しました。`encoding_rs`はWebの規格に従うため、外字領域やBig5の拡張文字がWindowsと異なります。違いは`dxrust-core`で補い、Windowsの変換と全文字を比べて確かめます。
+- **encoding_rs**: 0.8.44を使います。間接的な依存は、同じ作者の`multiversion_no_op`(何もしない属性マクロ、43行)、`cfg-if`、`core_detect`、`rustversion`、`scopeguard`、`simdutf8`で、すべて`MIT OR Apache-2.0`です。`multiversion_no_op`は2026年7月の公開と新しいものの、作者が`encoding_rs`と同じで、内容も確認しました。`core_detect`は2021年から新しい版がありませんが、CPUの機能を調べるだけの小さなクレートで、勧告もないため許容します。`encoding_rs`はWebの規格に従うため、外字領域やBig5の拡張文字がWindowsと異なります。違いは`dxrust-core`で補い、Windowsの変換と全文字を比べて確かめます。
 - **rapier3d**: 間接的な依存の`heapless` 0.8に、健全性の勧告が9件あります(RUSTSEC-2026-0574から0582)。`cargo audit`は警告として扱い、失敗にはしません。経路は`parry3d`→`rstar`→`heapless`で、`parry3d` 0.31.1が`rstar`を使う箇所はメッシュ同士の切断処理だけです。剛体の計算では使いません。`rstar` 0.14は修正済みの`heapless`に移行していますが、`parry3d`がまだ対応していません。`deny.toml`は間接的な依存の健全性の勧告も失敗にするため、採用する場合は、影響がない根拠を付けて例外に登録します。`u68-physics`の着手時に、修正版を含む新しい版があるかを確認し、残っていれば採用をやめて自作するかを改めて判断します。
 - **Vorbis**: `lewton`は2021年から新しい版がなく、保守の条件を満たしません。`symphonia`はMPL-2.0で、条件が加わります。`vorbis_rs`はC言語のライブラリを含み、利用実績も少なめです。いずれも採らず、公開仕様から自作します。
 - **Theora**: 実用になるRustのクレートがないため、公開仕様から自作します。

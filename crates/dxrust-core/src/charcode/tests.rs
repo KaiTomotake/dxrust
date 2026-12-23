@@ -284,6 +284,15 @@ fn 変換のエラーは変換元の位置を返す() {
             offset: 2
         })
     );
+    // 変換先では4バイト目に当たる位置でも、変換元の6バイト目として返す。
+    assert_eq!(
+        convert_string_char_code_format(Utf8, "あ中😀".as_bytes(), ShiftJis),
+        Err(CharCodeError::Unmappable {
+            format: ShiftJis,
+            character: '😀',
+            offset: 6
+        })
+    );
     // 表せない文字と読めないバイト列の両方があるときは、先にあるほうを返す。
     assert_eq!(
         convert_string_char_code_format(ShiftJis, &[0x82, 0xa0, 0x82], Ascii),
@@ -300,6 +309,15 @@ fn 変換のエラーは変換元の位置を返す() {
             offset: 0
         })
     );
+}
+
+#[test]
+fn 先頭のbomを1つの文字として変換する() {
+    assert_eq!(
+        convert_string_char_code_format(Utf8, &[0xef, 0xbb, 0xbf, 0x41], Utf16Le).as_deref(),
+        Ok(&[0xff, 0xfe, 0x41, 0x00][..])
+    );
+    assert_eq!(Utf8.decode(&[0xef, 0xbb, 0xbf]).as_deref(), Ok("\u{feff}"));
 }
 
 #[test]
