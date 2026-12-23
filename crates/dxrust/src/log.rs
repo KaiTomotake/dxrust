@@ -7,6 +7,7 @@ use std::{
     io::Write as _,
     os::windows::fs::OpenOptionsExt as _,
     path::{Component, Path, PathBuf},
+    rc::Rc,
     time::Instant,
 };
 
@@ -61,7 +62,7 @@ impl LogConfig {
             name.components().next(),
             Some(Component::Prefix(_) | Component::RootDir)
         ) {
-            "フォルダーは`application_log_save_directory`で指定してください"
+            "絶対パスとドライブ名は使えません。`application_log_save_directory`で指定してください"
         } else if self.date_name {
             "`use_date_name_log_file`と同時には指定できません"
         } else {
@@ -96,7 +97,7 @@ pub(crate) struct LogState {
     time_stamp: Cell<bool>,
     tabs: Cell<u32>,
     /// 出力しない設定のときと、終了した後は`None`。
-    writer: RefCell<Option<LogWriter>>,
+    writer: RefCell<Option<Rc<LogWriter>>>,
 }
 
 impl LogState {
@@ -110,12 +111,17 @@ impl LogState {
             system: Cell::new(config.system),
             time_stamp: Cell::new(config.time_stamp),
             tabs: Cell::new(0),
-            writer: RefCell::new(writer),
+            writer: RefCell::new(writer.map(Rc::new)),
         })
     }
 
+    /// 出力先を返す。出力の最中に例外ハンドラーから呼ばれてもよいように、借用を残さない。
+    fn writer(&self) -> Option<Rc<LogWriter>> {
+        self.writer.borrow().clone()
+    }
+
     fn add(&self, text: &str) -> Result<(), LogError> {
-        match self.writer.borrow_mut().as_mut() {
+        match self.writer() {
             Some(writer) => writer.write(text, self.time_stamp.get(), self.tabs.get()),
             None => Ok(()),
         }
@@ -123,7 +129,9 @@ impl LogState {
 
     /// 書式付きの文字列に`end`を付けて出力する。
     fn add_fmt(&self, text: fmt::Arguments<'_>, end: &str) -> Result<(), LogError> {
-        // 利用者の`Display`がログの関数を呼んでもよいように、借用の前に文字列にする。
+        if self.writer().is_none() {
+            return Ok(());
+        }
         let mut buffer = String::new();
         buffer.write_fmt(text).map_err(|_| LogError::Format)?;
         buffer.push_str(end);
@@ -135,8 +143,7 @@ impl LogState {
         if !self.system.get() {
             return Ok(());
         }
-        let in_line = self.writer.borrow().as_ref().is_some_and(|w| w.in_line);
-        if in_line {
+        if self.writer().is_some_and(|writer| writer.in_line.get()) {
             self.add("\n")?;
         }
         self.add_fmt(text, "\n")
@@ -170,28 +177,28 @@ struct LogWriter {
     file: File,
     start: Instant,
     /// 行の途中かどうか。途中なら、次の出力に時刻とタブを付けない。
-    in_line: bool,
+    in_line: Cell<bool>,
 }
 
 impl LogWriter {
     fn create(path: &Path) -> Result<Self, LogError> {
-        let file = create_file(path).map_err(|error| LogError::CreateFile {
+        let file = create_file(path).map_err(|source| LogError::CreateFile {
             path: std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
-            source: OsError::from_io("CreateFileW", &error),
+            source,
         })?;
         Ok(Self {
             file,
             start: Instant::now(),
-            in_line: false,
+            in_line: Cell::new(false),
         })
     }
 
-    fn write(&mut self, text: &str, time_stamp: bool, tabs: u32) -> Result<(), LogError> {
+    fn write(&self, text: &str, time_stamp: bool, tabs: u32) -> Result<(), LogError> {
         if text.is_empty() {
             return Ok(());
         }
         let mut output = String::new();
-        if !self.in_line {
+        if !self.in_line.get() {
             if time_stamp {
                 output = format!("{}:", self.start.elapsed().as_millis());
             }
@@ -199,17 +206,21 @@ impl LogWriter {
         }
         push_crlf(&mut output, text);
         output_debug_string(&output);
-        self.file
+        (&self.file)
             .write_all(output.as_bytes())
             .map_err(|error| OsError::from_io("WriteFile", &error))?;
-        self.in_line = !text.ends_with('\n');
+        self.in_line.set(!text.ends_with('\n'));
         Ok(())
     }
 }
 
 /// ログファイルを作り、常に末尾へ書く設定で開く。
-fn create_file(path: &Path) -> std::io::Result<File> {
-    File::create(path)?.write_all(BOM)?;
+fn create_file(path: &Path) -> Result<File, OsError> {
+    let created = |error| OsError::from_io("CreateFileW", &error);
+    File::create(path)
+        .map_err(created)?
+        .write_all(BOM)
+        .map_err(|error| OsError::from_io("WriteFile", &error))?;
     // ほかのプログラムが読めるようにする。同じフォルダーで起動した別のプロセスが作り直せるように、
     // 書き込みも許す。末尾へ書くので、互いの出力を上書きしない。
     // 書いた内容が気付かないうちに失われないように、削除は許さない。
@@ -217,6 +228,7 @@ fn create_file(path: &Path) -> std::io::Result<File> {
         .append(true)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
         .open(path)
+        .map_err(created)
 }
 
 /// `\n`を`\r\n`に変えながら`text`を加える。すでに`\r\n`なら変えない。
@@ -258,11 +270,16 @@ impl Inner {
 
     /// 終了処理の結果を記録し、ログファイルを閉じる。2回目以降は何もしない。
     pub(crate) fn close_log(&self, result: Result<(), Error>) -> Result<(), Error> {
-        let logged = match &result {
-            Ok(()) => self.log.add_system(format_args!("終了処理が終わりました")),
-            Err(error) => self
+        // 保管しているpanicは、この後で`Dx::end`がエラーにするか、`Drop`が標準エラーに出力する。
+        let panicked = self
+            .panics
+            .message()
+            .map(|message| Error::CallbackPanicked { message });
+        let logged = match panicked.as_ref().or(result.as_ref().err()) {
+            Some(error) => self
                 .log
                 .add_system(format_args!("終了処理に失敗しました: {}", Chain(error))),
+            None => self.log.add_system(format_args!("終了処理が終わりました")),
         };
         self.log.writer.borrow_mut().take();
         result.and(logged.map_err(Error::from))
@@ -275,6 +292,8 @@ impl DxBuilder {
     ///
     /// 既定値は`true`です。[`DxBuilder::init`]のたびに作り直し、同じ名前のファイルの内容は消えます。
     /// 作れないときは、`init`が[`LogError::CreateFile`]を返します。
+    /// `Program Files`のように書き込めない場所に置くアプリでは、保存先を
+    /// [`DxBuilder::application_log_save_directory`]で指定するか、`false`にしてください。
     ///
     /// `false`にすると、ログの関数は何もせずに成功を返します。
     pub fn out_application_log_valid_flag(mut self, valid: bool) -> Self {
@@ -291,7 +310,9 @@ impl DxBuilder {
 
     /// ログファイルの名前を設定します。`SetApplicationLogFileName`に当たります。
     ///
-    /// 既定値は`Log.txt`です。空の名前、絶対パス、[`DxBuilder::use_date_name_log_file`]との併用は、
+    /// 既定値は`Log.txt`です。`logs/game.txt`のように、保存先からの相対パスも使えます。
+    ///
+    /// 空の名前、`\`やドライブ名で始まる名前、[`DxBuilder::use_date_name_log_file`]との併用は、
     /// [`DxBuilder::init`]で`Error`になります。
     pub fn application_log_file_name(mut self, name: impl Into<PathBuf>) -> Self {
         self.log.file_name = Some(name.into());
@@ -397,5 +418,25 @@ impl Dx {
     /// ライブラリは、初期化と終了の経過と、失敗の原因を出力します。既定値は`true`です。
     pub fn set_out_application_system_log_valid_flag(&self, valid: bool) {
         self.enter().log.system.set(valid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::E_INVALIDARG;
+
+    use super::*;
+
+    #[test]
+    fn 原因までつなげて表示する() {
+        let os = OsError::new("CoInitializeEx", E_INVALIDARG);
+        assert_eq!(
+            Chain(&Error::Com(os.clone())).to_string(),
+            format!("COMを初期化できません: {os}")
+        );
+        assert_eq!(
+            Chain(&Error::AlreadyInitialized).to_string(),
+            "dxrustはすでに初期化されています"
+        );
     }
 }

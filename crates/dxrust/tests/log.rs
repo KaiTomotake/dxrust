@@ -9,6 +9,7 @@ use std::{
     fmt,
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -19,18 +20,31 @@ use dxrust::{
     DxBuilder,
     Error,
     LogError,
-    windows::Win32::{
-        Foundation::{DBG_PRINTEXCEPTION_WIDE_C, SYSTEMTIME},
-        System::{
-            Diagnostics::Debug::{
-                AddVectoredExceptionHandler,
-                EXCEPTION_CONTINUE_EXECUTION,
-                EXCEPTION_CONTINUE_SEARCH,
-                EXCEPTION_POINTERS,
-                RemoveVectoredExceptionHandler,
+    WindowError,
+    testing::set_message_hook,
+    windows::{
+        Win32::{
+            Foundation::{DBG_PRINTEXCEPTION_WIDE_C, SYSTEMTIME},
+            System::{
+                Diagnostics::Debug::{
+                    AddVectoredExceptionHandler,
+                    EXCEPTION_CONTINUE_EXECUTION,
+                    EXCEPTION_CONTINUE_SEARCH,
+                    EXCEPTION_POINTERS,
+                    RemoveVectoredExceptionHandler,
+                },
+                SystemInformation::GetLocalTime,
             },
-            SystemInformation::GetLocalTime,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW,
+                DestroyWindow,
+                UnregisterClassW,
+                WINDOW_EX_STYLE,
+                WINDOW_STYLE,
+                WM_DESTROY,
+            },
         },
+        core::w,
     },
 };
 
@@ -140,6 +154,11 @@ fn 改行を変換する() {
     // `\r\n`はそのままにし、その後の`\n`も変える。改行ではない`\r`も残す。
     dx.log_file_add("\na\r\nb\n\nc\rd\r\n").unwrap();
     assert_eq!(read(&directory.log()), "\r\na\r\nb\r\n\r\nc\rd\r\n");
+    // 行の終わりは`\n`だけで判定する。
+    dx.log_file_tab_add();
+    dx.log_file_add("e\r").unwrap();
+    dx.log_file_add("f").unwrap();
+    assert!(read(&directory.log()).ends_with("\r\n\te\rf"));
 }
 
 #[test]
@@ -203,10 +222,10 @@ fn 初期化からの時間を付ける() {
     let text = read(&directory.log());
     let lines: Vec<&str> = text.split_terminator("\r\n").collect();
     assert_eq!(lines.len(), 5, "{text}");
-    // 基準は、`init`を呼んでから戻るまでの間にある。差は、切り捨てで1小さくなりうる。
+    // 基準は、`init`を呼んでから戻るまでの間にある。差が60ms以上なら、ミリ秒に切り捨てた後の差も60以上である。
     let (first, second) = (time_stamp(lines[0]), time_stamp(lines[1]));
     assert!(first >= 60, "{first}");
-    assert!(second >= first + 59, "{first}, {second}");
+    assert!(second >= first + 60, "{first}, {second}");
     assert!(second <= elapsed, "{second}, {elapsed}");
     assert_eq!(lines[0], format!("{first}:\tab"));
     assert_eq!(lines[1], format!("{second}:\tc"));
@@ -236,7 +255,7 @@ fn 既定ではカレントディレクトリに時刻とシステムのログ�
     assert_eq!(
         messages,
         [
-            "dxrust 0.1.0の初期化を始めます",
+            concat!("dxrust ", env!("CARGO_PKG_VERSION"), "の初期化を始めます"),
             "初期化が終わりました",
             "利用者",
             "終了処理が終わりました",
@@ -323,6 +342,15 @@ fn 日時を名前に付ける() {
     assert_eq!(read(&directory.path().join(&files[0])), "a");
 }
 
+/// 文字列にしようとするとpanicする値。
+struct Unformattable;
+
+impl fmt::Display for Unformattable {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        panic!("書式の処理をした");
+    }
+}
+
 #[test]
 fn 出力を止めるとファイルを作らない() {
     let _lock = common::lock();
@@ -336,6 +364,10 @@ fn 出力を止めるとファイルを作らない() {
     assert_eq!(dx.log_file_add("a\n"), Ok(()));
     assert_eq!(dx.log_file_fmt_add(format_args!("b")), Ok(()));
     assert_eq!(dx.app_log_add(format_args!("c")), Ok(()));
+    // 書式の処理もしない。
+    let text = Unformattable;
+    assert_eq!(dx.log_file_fmt_add(format_args!("{text}")), Ok(()));
+    assert_eq!(dx.app_log_add(format_args!("{text}")), Ok(()));
     assert_eq!(dx.end(), Ok(()));
     assert_eq!(directory.files(), [""; 0]);
 }
@@ -346,10 +378,14 @@ fn システムのログだけを止められる() {
     let directory = TempDir::new("system");
     let dx = plain(&directory).init().unwrap();
     dx.log_file_add("途中").unwrap();
+    dx.log_file_tab_add();
     dx.set_out_application_system_log_valid_flag(true);
     dx.end().unwrap();
     // 利用者の行が途中なら、改行してから出力する。
-    assert_eq!(read(&directory.log()), "途中\r\n終了処理が終わりました\r\n");
+    assert_eq!(
+        read(&directory.log()),
+        "途中\r\n\t終了処理が終わりました\r\n"
+    );
 
     let dx = plain(&directory)
         .out_application_system_log_valid_flag(true)
@@ -359,7 +395,11 @@ fn システムのログだけを止められる() {
     dx.end().unwrap();
     assert_eq!(
         read(&directory.log()),
-        "dxrust 0.1.0の初期化を始めます\r\n初期化が終わりました\r\n"
+        concat!(
+            "dxrust ",
+            env!("CARGO_PKG_VERSION"),
+            "の初期化を始めます\r\n初期化が終わりました\r\n"
+        )
     );
 }
 
@@ -400,6 +440,15 @@ fn ログファイルを作れなければ初期化に失敗する() {
     // HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)
     assert_eq!(source.code() as u32, 0x8007_0003);
     assert!(!Dx::is_init());
+
+    // 相対パスで指定しても、絶対パスを返す。
+    let current = CurrentDir::change(directory.path());
+    let relative = logging(&directory)
+        .application_log_save_directory("missing")
+        .init()
+        .unwrap_err();
+    drop(current);
+    assert_eq!(relative, error);
     assert_eq!(plain(&directory).init().unwrap().end(), Ok(()));
 }
 
@@ -458,9 +507,100 @@ fn 初期化の失敗を記録する() {
     );
     assert_eq!(
         read(&directory.log()),
-        "dxrust 0.1.0の初期化を始めます\r\n\
-         初期化に失敗しました: 指定したグラフィックスアダプターがありません\r\n\
-         終了処理が終わりました\r\n"
+        concat!(
+            "dxrust ",
+            env!("CARGO_PKG_VERSION"),
+            "の初期化を始めます\r\n",
+            "初期化に失敗しました: 指定したグラフィックスアダプターがありません\r\n",
+            "終了処理が終わりました\r\n"
+        )
+    );
+}
+
+#[test]
+fn 名前にフォルダーを含められる() {
+    let _lock = common::lock();
+    let directory = TempDir::new("nested");
+    std::fs::create_dir(directory.path().join("logs")).unwrap();
+    let dx = plain(&directory)
+        .application_log_file_name("logs/a.txt")
+        .init()
+        .unwrap();
+    dx.log_file_add("a").unwrap();
+    assert_eq!(read(&directory.path().join("logs/a.txt")), "a");
+}
+
+/// 終了関数の結果と、最後のログを返す。
+fn end_and_read(dx: Dx, directory: &TempDir) -> (Result<(), Error>, String) {
+    let result = dx.end();
+    let text = read(&directory.log());
+    let last = text.strip_suffix("\r\n").unwrap().rsplit("\r\n").next();
+    (result, last.unwrap().to_owned())
+}
+
+#[test]
+fn 終了処理の失敗を記録する() {
+    let _lock = common::lock();
+    let directory = TempDir::new("end");
+    let dx = plain(&directory)
+        .main_window_class_name("dxrust-log-end")
+        .out_application_system_log_valid_flag(true)
+        .init()
+        .unwrap();
+    // 同じクラスのウィンドウが残っていると、クラスの登録を解除できない。
+    let class = w!("dxrust-log-end");
+    // SAFETY: 文字列は終端付きである。ウィンドウプロシージャは、`Dx`に関連付けていない
+    // ウィンドウのメッセージを既定の処理に渡す。
+    let window = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            None,
+            WINDOW_STYLE(0),
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let (result, last) = end_and_read(dx, &directory);
+    // SAFETY: 上で作ったウィンドウを、同じスレッドで破棄し、残ったクラスを片付ける。
+    unsafe {
+        DestroyWindow(window).unwrap();
+        UnregisterClassW(class, None).unwrap();
+    }
+    let Err(Error::Window(WindowError::Os(error))) = &result else {
+        panic!("{result:?}");
+    };
+    // HRESULT_FROM_WIN32(ERROR_CLASS_HAS_WINDOWS)
+    assert_eq!(error.code() as u32, 0x8007_0584);
+    assert_eq!(last, format!("終了処理に失敗しました: {error}"));
+}
+
+#[test]
+fn コールバックのpanicを終了処理の失敗として記録する() {
+    let _lock = common::lock();
+    let directory = TempDir::new("panic");
+    let dx = plain(&directory)
+        .out_application_system_log_valid_flag(true)
+        .init()
+        .unwrap();
+    set_message_hook(&dx, |message, _| {
+        if message == WM_DESTROY {
+            panic!("破棄中");
+        }
+    });
+    let (result, last) = end_and_read(dx, &directory);
+    let message = "破棄中".to_owned();
+    assert_eq!(result, Err(Error::CallbackPanicked { message }));
+    assert_eq!(
+        last,
+        "終了処理に失敗しました: コールバックがpanicしました: 破棄中"
     );
 }
 
@@ -552,6 +692,8 @@ static DEBUG_OUTPUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 thread_local! {
     static CAPTURE: Cell<bool> = const { Cell::new(false) };
+    static REENTER: Cell<Option<Rc<Dx>>> = const { Cell::new(None) };
+    static REENTER_RESULT: Cell<Option<Result<(), Error>>> = const { Cell::new(None) };
 }
 
 /// `OutputDebugStringW`が起こす例外から、文字列を取り出す。
@@ -569,6 +711,10 @@ unsafe extern "system" fn capture(info: *mut EXCEPTION_POINTERS) -> i32 {
         )
     };
     let text = String::from_utf16_lossy(text);
+    // デバッガーへの出力の最中に、同じスレッドからログの関数を呼ぶ。
+    if let Some(dx) = REENTER.take() {
+        REENTER_RESULT.set(Some(dx.log_file_add("例外ハンドラー\n")));
+    }
     DEBUG_OUTPUT
         .lock()
         .unwrap()
@@ -580,19 +726,33 @@ unsafe extern "system" fn capture(info: *mut EXCEPTION_POINTERS) -> i32 {
 fn デバッガーにも同じ内容を出力する() {
     let _lock = common::lock();
     let directory = TempDir::new("debug");
-    let dx = plain(&directory).init().unwrap();
+    let dx = Rc::new(plain(&directory).init().unwrap());
     dx.log_file_tab_add();
     // SAFETY: `capture`は、例外ハンドラーとして正しい型の関数である。
     let handler = unsafe { AddVectoredExceptionHandler(1, Some(capture)) };
     CAPTURE.set(true);
-    let results = [dx.log_file_add("日本\n語"), dx.log_file_add("a\0b")];
+    let results = [dx.log_file_add("日本\n語"), dx.log_file_add("a\0b\n")];
+    REENTER.set(Some(Rc::clone(&dx)));
+    let outer = dx.log_file_add("外側\n");
     CAPTURE.set(false);
     // SAFETY: 上で登録したハンドラーを、1回だけ取り除く。
     unsafe { RemoveVectoredExceptionHandler(handler) };
     assert_eq!(results, [Ok(()), Ok(())]);
-    assert_eq!(*DEBUG_OUTPUT.lock().unwrap(), ["\t日本\r\n語", "ab"]);
+    assert_eq!(
+        *DEBUG_OUTPUT.lock().unwrap(),
+        [
+            "\t日本\r\n語",
+            "ab\r\n",
+            "\t例外ハンドラー\r\n",
+            "\t外側\r\n"
+        ]
+    );
+    assert_eq!((outer, REENTER_RESULT.take()), (Ok(()), Some(Ok(()))));
     // ファイルにはヌル文字も書く。
-    assert_eq!(read(&directory.log()), "\t日本\r\n語a\0b");
+    assert_eq!(
+        read(&directory.log()),
+        "\t日本\r\n語a\0b\r\n\t例外ハンドラー\r\n\t外側\r\n"
+    );
 }
 
 #[test]
