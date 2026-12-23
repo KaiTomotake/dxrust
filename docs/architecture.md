@@ -23,7 +23,12 @@
 | `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
-| `crates/dxrust/src/graphics/` | デバイス、描画画面、表示 |
+| `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
+| `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`、画像の読み込みと塗りつぶし、変形しない描画 |
+| `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
+| `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
+| `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
+| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示に使う |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
@@ -69,9 +74,6 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 使用には`Handle::get`を使います。`get`は、終了した`Dx`や別の`Dx`のハンドルを`Error`にします。
 解放の処理は、資源の型の`Drop`に書きます。`Dx`より後に呼ばれることがあります。
 
-`handle.rs`の`#[cfg_attr(not(feature = "testing"), expect(dead_code, …))]`は、最初にハンドルを使う単位が消します。
-消し忘れると、`testing`機能なしのビルドで警告になります。
-
 ### エラー
 
 分野ごとに`#[non_exhaustive]`な`enum`を作り、`Error`に1つの列挙子を追加します。
@@ -101,9 +103,20 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 ### 描画
 
-`Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::screen`が現在の裏画面、
-`Graphics::device`がデバイスとコンテキストです。
-`screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。描画する側は、必要な状態をすべて設定します。
+`Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::device`がデバイスとコンテキストです。
+
+画像や図形は、`Graphics::draw_triangles`に三角形の頂点を渡して描きます。頂点の座標は画面の画素で、色は`DrawSetting::diffuse_color`、
+状態は`DrawSetting::graph_state`から得ます。同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
+新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。
+
+描く内容はすぐには実行されません。次の場合は、先に`Graphics::render_vertex`を呼びます。
+
+- 画像の内容を変えるとき
+- コンテキストを直接使って描くとき
+- 描画先を読み書きするとき。`Graphics::screen`は、この処理をしてから現在の裏画面を返します。
+
+`Batch`は、描くたびに必要な状態をすべて設定し、ほかの処理が設定した状態に頼りません。
+`screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。コンテキストを直接使う側も、必要な状態をすべて設定します。
 
 ## 試験
 
@@ -111,7 +124,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 設定は`common::builder()`から始めます。WARPで描画し、ウィンドウが前面になくても止まりません。
 ログは出力しません。`Dx::builder()`から始める試験では、`out_application_log_valid_flag(false)`を設定するか、
 一時フォルダーに出力します。
-画素は、`dxrust::testing::read_back_screen`で読み戻し、`common::assert_pixels`で比べます。
+画素は、`dxrust::testing::read_back_screen`と`read_back_graph`で読み戻し、`common::assert_pixels`で比べます。
 
 `testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。
 

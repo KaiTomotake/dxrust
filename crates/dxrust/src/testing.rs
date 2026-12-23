@@ -20,7 +20,10 @@ use windows::{
                 ID3D11Buffer,
                 ID3D11Texture2D,
             },
-            Dxgi::IDXGIDevice1,
+            Dxgi::{
+                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM},
+                IDXGIDevice1,
+            },
         },
     },
     core::Interface as _,
@@ -30,10 +33,11 @@ use crate::{
     Dx,
     Error,
     FeatureLevel,
+    Graph,
     GraphicsError,
     app::Inner,
     error::{OsResultExt as _, required},
-    graphics::{Graphics, Screen, compile_present_shaders},
+    graphics::{Graphics, Screen, compile_all_shaders},
     handle::Handle,
     window::Message,
 };
@@ -59,7 +63,14 @@ impl Image {
 /// 裏画面を読み戻します。
 pub fn read_back_screen(dx: &Dx) -> Result<Image, Error> {
     let graphics = dx.enter().graphics.get()?;
-    Ok(read_back(&graphics, &graphics.screen().texture)?)
+    Ok(read_back(&graphics, &graphics.screen()?.texture, 0)?)
+}
+
+/// 1つの成分が8ビットの画像の、`mip_map`番目のミップマップを読み戻します。
+pub fn read_back_graph(dx: &Dx, graph: &Graph, mip_map: u32) -> Result<Image, Error> {
+    let inner = dx.enter();
+    let graphics = inner.graphics.get()?;
+    Ok(read_back(&graphics, graph.texture(inner)?, mip_map)?)
 }
 
 /// 裏画面を、`width`×`height`のウィンドウに表示するときの画像にします。
@@ -68,12 +79,12 @@ pub fn compose(dx: &Dx, width: u32, height: u32, window_mode: bool) -> Result<Im
     let graphics = inner.graphics.get()?;
     let target = Screen::new(&graphics.device, width, height)?;
     graphics.compose(&target, window_mode, &inner.graphics.background_color())?;
-    Ok(read_back(&graphics, &target.texture)?)
+    Ok(read_back(&graphics, &target.texture, 0)?)
 }
 
-/// 表示用のシェーダーを、指定した機能レベル向けにコンパイルします。
+/// すべてのシェーダーを、指定した機能レベル向けにコンパイルします。
 pub fn compile_shaders(level: FeatureLevel) -> Result<(), Error> {
-    Ok(compile_present_shaders(level)?)
+    Ok(compile_all_shaders(level)?)
 }
 
 /// スワップチェインとデバイスの実際の状態。
@@ -108,7 +119,7 @@ fn inspect(graphics: &Graphics) -> Result<Presentation, GraphicsError> {
         let texture: ID3D11Texture2D = swap_chain.GetBuffer(0).os("GetBuffer")?;
         let dxgi_device: IDXGIDevice1 = device.cast().os("IDXGIDevice1の取得")?;
         Ok(Presentation {
-            image: read_back(graphics, &texture)?,
+            image: read_back(graphics, &texture, 0)?,
             present_count: swap_chain.GetLastPresentCount().os("GetLastPresentCount")?,
             swap_effect: swap_chain.GetDesc1().os("GetDesc1")?.SwapEffect.0,
             creation_flags: device.GetCreationFlags(),
@@ -119,11 +130,25 @@ fn inspect(graphics: &Graphics) -> Result<Presentation, GraphicsError> {
     }
 }
 
-fn read_back(graphics: &Graphics, texture: &ID3D11Texture2D) -> Result<Image, GraphicsError> {
+/// `texture`の`mip_map`番目のミップマップを読み戻す。形式は、1画素が4バイトのRGBAかBGRAに限る。
+fn read_back(
+    graphics: &Graphics,
+    texture: &ID3D11Texture2D,
+    mip_map: u32,
+) -> Result<Image, GraphicsError> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `desc`は書き込み可能である。
     unsafe { texture.GetDesc(&mut desc) };
-    let (width, height) = (desc.Width, desc.Height);
+    assert!(mip_map < desc.MipLevels);
+    let bgra = match desc.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => false,
+        DXGI_FORMAT_B8G8R8A8_UNORM => true,
+        format => panic!("{format:?}は読み戻せない"),
+    };
+    let (width, height) = (
+        (desc.Width >> mip_map).max(1),
+        (desc.Height >> mip_map).max(1),
+    );
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -148,7 +173,7 @@ fn read_back(graphics: &Graphics, texture: &ID3D11Texture2D) -> Result<Image, Gr
         device.context.CopyResource(&staging, texture);
         device
             .context
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .Map(&staging, mip_map, D3D11_MAP_READ, 0, Some(&mut mapped))
             .os("Map")?;
         for y in 0..height as usize {
             let row = mapped
@@ -158,7 +183,12 @@ fn read_back(graphics: &Graphics, texture: &ID3D11Texture2D) -> Result<Image, Gr
                 .cast::<[u8; 4]>();
             pixels.extend_from_slice(std::slice::from_raw_parts(row, width as usize));
         }
-        device.context.Unmap(&staging, 0);
+        device.context.Unmap(&staging, mip_map);
+    }
+    if bgra {
+        for pixel in &mut pixels {
+            pixel.swap(0, 2);
+        }
     }
     Ok(Image {
         width,

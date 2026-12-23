@@ -128,7 +128,19 @@ pub use dxrust_core::{
 };
 pub use error::{Error, GraphicsError, LogError, OsError, SystemError, WindowError};
 pub use file::FindFiles;
-pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
+pub use graphics::{
+    AdapterLuid,
+    Blend,
+    BlendDesc,
+    BlendMode,
+    BlendOp,
+    CmpType,
+    CustomBlend,
+    DrawMode,
+    FeatureLevel,
+    Graph,
+    SwapEffect,
+};
 pub use system::{
     PcInfo,
     ResourceId,

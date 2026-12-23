@@ -1,14 +1,19 @@
 //! Direct3D 11による描画。
 //!
 //! 描画の機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
-//! デバイスには`Inner::graphics`の`Graphics`から触れる。`screen_flip`の後は
-//! デバイスコンテキストの状態が既定値に戻るため、描画する側が必要な状態をすべて設定する。
+//! デバイスには`Inner::graphics`の`Graphics`から触れる。三角形は`Graphics::draw_triangles`でまとめて描く。
+//! デバイスコンテキストを直接使うときは、先に`Graphics::render_vertex`を呼び、必要な状態をすべて設定する。
 
+mod batch;
+mod blend;
 mod device;
+mod frame;
+mod graph;
 mod layout;
 mod presenter;
 mod screen;
 mod shader;
+mod state;
 mod swap_chain;
 
 use std::{
@@ -17,17 +22,40 @@ use std::{
     time::Duration,
 };
 
-use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11DeviceContext1};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BOX,
+    ID3D11DeviceContext1,
+    ID3D11ShaderResourceView,
+};
 
 pub(crate) use self::screen::Screen;
 #[cfg(feature = "testing")]
-pub(crate) use self::shader::compile_present_shaders;
-use self::{device::Device, presenter::Presenter, swap_chain::SwapChain};
+pub(crate) use self::shader::compile_all_shaders;
+use self::{
+    batch::{Batch, Vertex},
+    device::Device,
+    frame::FrameInfo,
+    presenter::Presenter,
+    state::{DrawSetting, DrawState},
+    swap_chain::SwapChain,
+};
 pub use self::{
+    blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
     device::{AdapterLuid, FeatureLevel},
+    graph::Graph,
+    state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
-use crate::{Dx, DxBuilder, Error, GraphicsError, Rect, app::Inner, window::WindowConfig};
+use crate::{
+    Dx,
+    DxBuilder,
+    Error,
+    GraphicsError,
+    Rect,
+    app::Inner,
+    system::now_sys_performance_count,
+    window::WindowConfig,
+};
 
 /// 最小化中に垂直同期を待てないとき、代わりに待つ時間。60Hzの1周期に近い値。
 const MINIMIZED_WAIT: Duration = Duration::from_millis(16);
@@ -64,6 +92,10 @@ pub(crate) struct GraphicsState {
     graphics: RefCell<Option<Rc<Graphics>>>,
     background: Cell<[u8; 4]>,
     wait_vsync: Cell<bool>,
+    draw_setting: Cell<DrawSetting>,
+    frame: Cell<FrameInfo>,
+    /// 作られている画像の数。画像は`Dx`より後に破棄されることがあるため、共有する。
+    graph_num: Rc<Cell<usize>>,
 }
 
 impl GraphicsState {
@@ -72,6 +104,9 @@ impl GraphicsState {
             graphics: RefCell::new(None),
             background: Cell::new([0; 4]),
             wait_vsync: Cell::new(config.wait_vsync),
+            draw_setting: Cell::default(),
+            frame: Cell::default(),
+            graph_num: Rc::default(),
         }
     }
 
@@ -96,9 +131,14 @@ impl GraphicsState {
         }
     }
 
-    /// 描画画面を、`prepare_screen`が作ったものに替える。
+    /// 描画画面を、`prepare_screen`が作ったものに替える。描く範囲は、画面の全体に戻す。
     pub(crate) fn replace_screen(&self, screen: Option<Screen>) {
+        let mut setting = self.draw_setting.get();
+        setting.reset_area();
+        self.draw_setting.set(setting);
         if let (Ok(graphics), Some(screen)) = (self.get(), screen) {
+            // 以前の画面とともに、そこに描くはずだったものを捨てる。
+            graphics.batch.discard();
             graphics.screen.replace(screen);
             graphics.fill.replace(None);
         }
@@ -121,14 +161,41 @@ pub(crate) struct Graphics {
     screen: RefCell<Screen>,
     /// 矩形を塗るときの複製元。最初に使うときに、画面と同じ大きさで作る。
     fill: RefCell<Option<Screen>>,
+    batch: Batch,
     presenter: Presenter,
     swap_chain: SwapChain,
 }
 
 impl Graphics {
-    /// 現在の描画画面を返す。
-    pub(crate) fn screen(&self) -> Screen {
-        self.screen.borrow().clone()
+    /// まだ描いていないものを描いた後の、現在の描画画面を返す。
+    pub(crate) fn screen(&self) -> Result<Screen, GraphicsError> {
+        self.render_vertex()?;
+        Ok(self.screen.borrow().clone())
+    }
+
+    /// 三角形を描画画面に描く。同じ状態で続けて呼ぶと、1回にまとめる。
+    ///
+    /// `vertices`には、三角形ごとに3つずつ並べる。
+    pub(crate) fn draw_triangles(
+        &self,
+        state: &DrawState,
+        texture: &ID3D11ShaderResourceView,
+        vertices: &[Vertex],
+    ) -> Result<(), GraphicsError> {
+        self.batch.push(
+            &self.device,
+            &self.screen.borrow(),
+            state,
+            texture,
+            vertices,
+        )
+    }
+
+    /// まだ描いていないものを描く。
+    ///
+    /// 描画画面や画像を、`draw_triangles`によらずに読み書きする前に呼ぶ。
+    pub(crate) fn render_vertex(&self) -> Result<(), GraphicsError> {
+        self.batch.render(&self.device, &self.screen.borrow())
     }
 
     /// 描画画面を`client`の大きさの`target`へ転送する。
@@ -138,7 +205,7 @@ impl Graphics {
         window_mode: bool,
         background: &[f32; 4],
     ) -> Result<(), GraphicsError> {
-        let screen = self.screen();
+        let screen = self.screen()?;
         let layout = if window_mode {
             layout::unscaled(screen.size())
         } else {
@@ -152,7 +219,7 @@ impl Graphics {
     ///
     /// `ClearView`は、対応していないドライバーでは失敗を知らせずに何もしないため、使わない。
     fn fill_rect(&self, rect: Rect, color: &[f32; 4]) -> Result<(), GraphicsError> {
-        let screen = self.screen();
+        let screen = self.screen()?;
         let cached = self.fill.borrow().clone();
         let fill = match cached {
             Some(fill) => fill,
@@ -213,6 +280,7 @@ impl Inner {
         let device = Device::new(&config.device, self.window.window_rect()?)?;
         let (width, height) = self.window.screen_size();
         let screen = Screen::new(&device, width, height)?;
+        let batch = Batch::new(&device)?;
         let presenter = Presenter::new(&device)?;
         let client = self.window.client_size()?;
         let swap_chain = SwapChain::new(&device, hwnd, client, config.swap_effect)?;
@@ -220,6 +288,7 @@ impl Inner {
             device,
             screen: RefCell::new(screen),
             fill: RefCell::new(None),
+            batch,
             presenter,
             swap_chain,
         }));
@@ -240,6 +309,10 @@ impl Inner {
         )?;
         drop(target);
         graphics.swap_chain.present(wait_vsync)?;
+        self.graphics.frame.set(self.graphics.frame.get().next(
+            graphics.batch.take_draw_call_count(),
+            now_sys_performance_count(),
+        ));
 
         // 最小化中は表示が垂直同期を待たないため、メインループが空回りしないように待つ。
         // 表示はできているので、ディスプレイがないなどの理由で待てなくても失敗にしない。
@@ -364,7 +437,7 @@ impl Dx {
     pub fn clear_draw_screen(&self) -> Result<(), Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
-        let screen = graphics.screen();
+        let screen = graphics.screen()?;
         // SAFETY: ビューは、このコンテキストと同じデバイスで作った。
         unsafe {
             graphics
@@ -385,7 +458,7 @@ impl Dx {
     pub fn clear_draw_screen_rect(&self, rect: Rect) -> Result<(), Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
-        let (width, height) = graphics.screen().size();
+        let (width, height) = graphics.screen()?.size();
         if let Some(rect) = rect.intersect(Rect::new(0, 0, width as i32, height as i32)) {
             graphics.fill_rect(rect, &inner.graphics.background_color())?;
         }
