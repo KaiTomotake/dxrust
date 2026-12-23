@@ -97,11 +97,13 @@ fn bytes(blob: &ID3DBlob) -> Vec<u8> {
     }
 }
 
-/// 表示用のシェーダーを`level`向けにコンパイルできるかを調べる。
+/// すべてのシェーダーを`level`向けにコンパイルできるかを調べる。
 #[cfg(feature = "testing")]
-pub(crate) fn compile_present_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
-    for stage in [Stage::Vertex, Stage::Pixel] {
-        compile(super::presenter::SHADER, stage, level)?;
+pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
+    for source in [super::batch::SHADER, super::presenter::SHADER] {
+        for stage in [Stage::Vertex, Stage::Pixel] {
+            compile(source, stage, level)?;
+        }
     }
     Ok(())
 }
