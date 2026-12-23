@@ -6,7 +6,7 @@
 
 | 場所 | 役割 |
 |---|---|
-| `crates/dxrust-core` | OSに依存しない型と処理。`Rect`、文字コードの変換、共通の`Error` |
+| `crates/dxrust-core` | OSに依存しない型と処理。`Rect`、文字コードの変換、ファイルの読み取り、共通の`Error` |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
@@ -14,6 +14,8 @@
 | `crates/dxrust/src/callback.rs` | FFI境界で捕捉したpanicの保管と再開 |
 | `crates/dxrust/src/handle.rs` | 参照カウント式のハンドル |
 | `crates/dxrust/src/error.rs` | `Error`と、OSのエラーを包む`OsError` |
+| `crates/dxrust/src/file.rs` | OSのファイルを開く処理と検索、読み込み方法の変更 |
+| `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示 |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -67,6 +69,13 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 分野ごとに`#[non_exhaustive]`な`enum`を作り、`Error`に1つの列挙子を追加します。
 `windows`クレートの`Result`は、`.os("失敗した操作の名前")`で`OsError`に変換します。
 `GraphicsError`への変換では、デバイスが失われたことを示すコードが`DeviceLost`になります。
+
+### ファイルの読み込み
+
+ファイルを読む機能は、`std::fs`ではなく、`Dx::file_read_open`か`Dx::file_read_fully_load`を使います。
+利用者が`change_stream_function`で変えた読み込み方法を、すべての機能に適用するためです。
+別のスレッドで開くときは、`Dx::stream_function`が返す`Arc<dyn StreamFunction>`を渡します。
+OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け取ります。
 
 ### 描画
 

@@ -4,9 +4,22 @@
 
 mod charcode;
 mod error;
+mod file;
 pub mod math;
 mod rect;
 
 pub use charcode::{CharCodeError, CharCodeFormat, convert_string_char_code_format};
 pub use error::Error;
+pub use file::{
+    FileError,
+    FileInfo,
+    FileIoError,
+    FileRead,
+    FileReadTask,
+    FindIterator,
+    ScanfArg,
+    Stream,
+    StreamFunction,
+    convert_full_path,
+};
 pub use rect::Rect;

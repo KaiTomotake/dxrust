@@ -1,4 +1,4 @@
-use crate::CharCodeError;
+use crate::{CharCodeError, FileError};
 
 /// OSに依存しない処理で起きるエラーです。
 ///
@@ -23,6 +23,9 @@ pub enum Error {
     /// 文字コードの変換のエラーです。
     #[error(transparent)]
     CharCode(#[from] CharCodeError),
+    /// ファイルの読み込みのエラーです。
+    #[error(transparent)]
+    File(#[from] FileError),
 }
 
 impl Error {
