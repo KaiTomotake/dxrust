@@ -160,6 +160,8 @@ fn トレイトのシークは先頭より前をエラーにする() {
     }
     assert_eq!(Seek::seek(&mut file, SeekFrom::Current(5)).unwrap(), 9);
     assert_eq!(Seek::seek(&mut file, SeekFrom::End(1)).unwrap(), 10);
+    // 大きさより大きく進めても、先頭より前とはみなさない。
+    assert_eq!(Seek::seek(&mut file, SeekFrom::End(11)).unwrap(), 10);
     assert_eq!(Seek::seek(&mut file, SeekFrom::Current(-10)).unwrap(), 0);
     assert_eq!(Seek::seek(&mut file, SeekFrom::End(-10)).unwrap(), 0);
     assert_eq!(Seek::seek(&mut file, SeekFrom::Start(11)).unwrap(), 10);
@@ -288,7 +290,7 @@ fn 文字を読むときの失敗でも位置が変わらず再試行できる()
     // 途中からでは、BOMを調べずに形式の判定だけを行う。
     for (format, start) in [(Some(Utf8), 0), (Some(Utf8), 1), (None, 0), (None, 1)] {
         for action in actions {
-            let mut file = open(b"xy".to_vec());
+            let mut file = open(b"xyz".to_vec());
             file.set_format(format);
             file.seek(SeekFrom::Start(start));
             should_fail.store(true, Ordering::Relaxed);
@@ -297,13 +299,14 @@ fn 文字を読むときの失敗でも位置が変わらず再試行できる()
             assert_eq!(file.tell(), start);
             should_fail.store(false, Ordering::Relaxed);
             let text = action(&mut file).unwrap().unwrap();
-            assert!("xy"[start as usize..].starts_with(&text) && !text.is_empty());
+            assert!("xyz"[start as usize..].starts_with(&text) && !text.is_empty());
         }
     }
 
-    // `\r`が8KiBのバッファの最後にあり、続きを読めない。
-    let mut data = vec![b'a'; 8191];
-    data.extend(b"\r\nb");
+    // 8KiBのバッファの残りが、`\r`では4バイト、次の`\n`では3バイトになる。`\r`は読めるが、
+    // `\n`を調べるときの読み足しに失敗する。
+    let mut data = vec![b'a'; 8188];
+    data.extend(b"\r\nbcde");
     let mut file = open(data);
     file.set_format(Some(Utf8));
     assert_eq!(file.getc(), Ok(Some('a')));
@@ -312,8 +315,31 @@ fn 文字を読むときの失敗でも位置が変わらず再試行できる()
     assert_eq!(io_kind(error), ErrorKind::PermissionDenied);
     assert_eq!(file.tell(), 1);
     should_fail.store(false, Ordering::Relaxed);
-    assert_eq!(file.gets().unwrap().map(|line| line.len()), Some(8190));
-    assert_eq!(file.gets().unwrap().as_deref(), Some("b"));
+    assert_eq!(file.gets().unwrap().map(|line| line.len()), Some(8187));
+    assert_eq!(file.gets().unwrap().as_deref(), Some("bcde"));
+}
+
+#[test]
+fn 先頭を調べるときの1回だけの失敗も返す() {
+    let utf8_with_bom = b"\xef\xbb\xbfab".to_vec();
+    let utf16_with_bom = b"\xff\xfe\x42\x30".to_vec();
+    for (data, format, expected) in [
+        (utf16_with_bom, None, 'あ'),
+        (utf8_with_bom, Some(Utf8), 'a'),
+    ] {
+        let mut is_first = true;
+        let mut file = open_with_hook(data, move |data, buffer| {
+            if std::mem::take(&mut is_first) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            data.read(buffer)
+        });
+        file.set_format(format);
+        let error = file.getc().unwrap_err();
+        assert_eq!(io_kind(error), ErrorKind::PermissionDenied);
+        assert_eq!(file.tell(), 0);
+        assert_eq!(file.getc(), Ok(Some(expected)));
+    }
 }
 
 #[test]
@@ -1138,6 +1164,7 @@ fn windowsのパスをフルパスに変換する() {
         (r"D:\", r"C:\game", r"D:\"),
         (r"\a", r"C:\game", r"C:\a"),
         ("/a", r"C:\game", r"C:\a"),
+        (r"\", r"C:\game", r"C:\"),
         (r"\\server\share\a\..\..\b", r"C:\game", r"\\server\share\b"),
         ("//server/share/a", r"C:\game", r"\\server\share\a"),
         (r"\a", r"\\server\share\b", r"\\server\share\a"),
@@ -1174,7 +1201,14 @@ fn windowsのパスをフルパスに変換する() {
             "{src} {current_dir}"
         );
     }
-    for src in [r"\\server", "//server", r"\\", "//"] {
+    for src in [
+        r"\\server",
+        "//server",
+        r"\\",
+        "//",
+        r"\\server\\share",
+        r"\\\server\share",
+    ] {
         assert!(
             matches!(
                 convert_full_path(src, r"C:\game"),

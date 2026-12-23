@@ -15,6 +15,7 @@ use crate::Error;
 ///
 /// - 結果がフルパスにならないとき。つまり、`src`と`current_dir`がどちらもフルパスでないとき。
 /// - Windowsで、`src`が`\\server`のように、共有名のないネットワークのパスのとき。
+///   `\\server\\share`のように、サーバー名の前後で区切りが重なっているときも同じです。
 pub fn convert_full_path(
     src: impl AsRef<Path>,
     current_dir: impl AsRef<Path>,
