@@ -14,6 +14,9 @@ pub enum Error {
         /// 受け付けない理由。
         reason: &'static str,
     },
+    /// 色の形式か、基本イメージのエラーです。
+    #[error(transparent)]
+    Image(#[from] crate::ImageError),
     /// 計算の結果に、表せる範囲を超える値が含まれます。
     #[error("{value}の要素が、表せる範囲を超えます")]
     NotRepresentable {

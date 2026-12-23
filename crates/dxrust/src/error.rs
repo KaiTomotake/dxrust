@@ -40,6 +40,12 @@ pub enum Error {
     Graphics(#[from] GraphicsError),
 }
 
+impl From<dxrust_core::ImageError> for Error {
+    fn from(error: dxrust_core::ImageError) -> Self {
+        Self::Core(error.into())
+    }
+}
+
 impl From<dxrust_core::CharCodeError> for Error {
     fn from(error: dxrust_core::CharCodeError) -> Self {
         Self::Core(error.into())
