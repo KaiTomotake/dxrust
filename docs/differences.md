@@ -46,6 +46,35 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | 描画を使わない設定で描画の関数を呼ぶと、関数によって成功か-1を返す | どれも`GraphicsError::Disabled`を返す | 設定の間違いに気付けるようにするため |
 | デバイスが失われると、`ScreenFlip`が復旧を試みて成功を返す | `GraphicsError::DeviceLost`を返す | 復旧は`u43-device-interop`で実装する |
 
+## ウィンドウの基本操作
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `SetWindowStyleMode`に0から11の番号を渡す | 8種類の`WindowStyleMode`から選ぶ | 見た目と動作が同じ番号(0と6と9、1と2、7と10)をまとめるため |
+| `GetWindowSizeChangeEnableFlag`で、2つの設定を一度に得る | 設定は`set_window_size_change_enable_flag`で一度に行い、取得は`window_size_change_enable_flag`と`window_fit_screen_flag`に分ける | 出力引数を使わないため |
+| `SetWindowSizeExtendRate`の比率が0以下なら1にし、縦が0以下なら横と同じにする | 正の有限値でなければ`Error`を返す | 間違った値が、別の意味で受け取られるのを防ぐため |
+| `SetWindowMaxSize`と`SetWindowMinSize`は、どの値も受け取る | 1以上16384以下でなければ`Error`を返す | 同上 |
+| `SetWindowMaxSize`が`SetWindowMinSize`より小さいと、枠をつかんだときに処理が終わらなくなる | 最大の大きさを優先する | 応答しなくなるのを防ぐため |
+| OSがウィンドウの大きさを変えると、比率どおりの大きさに戻す。最大化したときは、比率に合わせて大きさを少し変える | 変えずに、画面の縦横比を保って中央に表示する。`window_size_extend_rate`は、表示している比率を返す | ディスプレイの端への吸着など、OSの操作をそのまま使えるようにするため |
+| 枠をつかんでいる途中で、比率の設定を変える | 操作を終えたときに変える | Escキーで取り消したときに、元の比率が残るようにするため |
+| `SetWindowZOrder`は、最大化を解除して位置を直す | 奥行きだけを変える | 関係のない状態を変えないため |
+| `DX_WIN_ZTYPE_NORMAL`と`DX_WIN_ZTYPE_TOP`は、設定した後に様式や大きさを変えたときも手前に出す | 呼んだときに1回だけ手前に出す | ほかの設定を変えたときに、奥行きが変わるのを防ぐため |
+| `DX_WIN_ZTYPE_BOTTOM`でもアクティブにできる | アクティブにしない | アクティブにすると、OSが手前に出すため |
+| フルスクリーンでは、アクティブな間、最前面に固定する | 固定しない | アクティブなウィンドウは固定しなくても手前に表示され、アクティブ状態に合わせて切り替える必要がないため |
+| `SetWindowMinimizeFlag`は、前に設定した値と同じなら何もしない | 実際の状態と比べる | 利用者がボタンで最小化や解除をした後も、設定が効くようにするため |
+| 隠しているウィンドウを最小化や最大化すると、表示される | 次に表示するときに反映する | `set_window_visible_flag(false)`の設定を守るため |
+| `SetWindowPosition`は、最小化中は効果がない | 元に戻したときの位置を変える | 設定が失われるのを防ぐため |
+| `SetSysCommandOffFlag`でフックを使うDLLのパスを渡す | 渡さない | 原典でも使われていないため |
+| `SetSysCommandOffFlag`は、有効な間、左のAltキーを離した通知も止める | 止めない | ほかのアプリで、Altキーが押されたままになるのを防ぐため |
+| `SetSysCommandOffFlag`を一度使うと、キーのフックが終了まで残る | 無効にすると外す | フックは、すべてのアプリのキー入力を遅らせるため |
+| `SetActiveStateChangeCallBackFunction`は、アプリの切り替えの通知(`WM_ACTIVATEAPP`)による変化では呼ばれない | アクティブ状態が変わると必ず呼ぶ | `window_active_flag`の値と食い違わないようにするため |
+| `SetActiveStateChangeCallBackFunction`は、`UserData`のポインターを渡す。初期化前にも設定できる | クロージャを渡す。初期化後に設定する | 必要な値はクロージャが持てるため。初期化中は`Dx`がまだないため |
+| `GetDefaultState`は、起動したときの値を返す | `default_state`は、呼んだときの値を返す | 初期化前にも使え、設定の変更が反映されるようにするため |
+| `GetWindowEdgeWidth`は、フルスクリーンでは直前のウィンドウモードの値を返す | 0を返す | 今のウィンドウの値を返すため |
+| 境界なし表示で最大化すると、枠の幅だけディスプレイの外にはみ出す | タスクバーを除いた範囲に収める | 画面の端が見えなくなるのを防ぐため |
+| `SetWindowIconID`と`SetWindowIconHandle`は、失敗しても成功を返す | `Error`を返す | リソースの番号の間違いに気付けるようにするため |
+| 使わない機能の関数を、ウィンドウを使わない設定で呼んでも成功する | `WindowError::Disabled`を返す | 効果がないことに気付けるようにするため |
+
 ## グラフィックスデバイス
 
 | DxLib | dxrust | 理由 |

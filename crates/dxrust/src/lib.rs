@@ -56,5 +56,6 @@ pub use dxrust_core::Error as CoreError;
 pub use dxrust_core::Rect;
 pub use error::{Error, GraphicsError, OsError, WindowError};
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
+pub use window::{DefaultState, WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder};
 /// [`Dx::main_window_handle`]などが返す型の定義元です。
 pub use windows;

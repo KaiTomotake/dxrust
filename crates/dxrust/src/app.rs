@@ -47,7 +47,7 @@ impl DxBuilder {
         // ここから先で失敗すると、`dx`の破棄が途中までの準備を片付ける。
         dx.inner.create_window(&self.window)?;
         dx.inner.create_graphics(&self.window, &self.graphics)?;
-        dx.inner.finish_window_init(&self.window);
+        dx.inner.finish_window_init(&self.window)?;
         dx.inner.slot.mark_ready();
         Ok(dx)
     }
@@ -141,6 +141,7 @@ impl Inner {
 
     /// 終了処理。2回目以降は何もしない。
     fn shut_down(&self) -> Result<(), Error> {
+        self.release_window_hooks();
         self.graphics.release();
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。
