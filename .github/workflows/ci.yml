@@ -1,0 +1,91 @@
+name: CI
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      rustfmt: ${{ steps.filter.outputs.rustfmt }}
+      workflows: ${{ steps.filter.outputs.workflows }}
+    steps:
+      - name: Filter changed paths
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - "crates/**"
+              - "Cargo.lock"
+              - "Cargo.toml"
+              - ".github/workflows/**"
+              - "rust-toolchain.toml"
+            rustfmt:
+              - "crates/**"
+              - "Cargo.toml"
+              - "rustfmt.toml"
+              - ".github/workflows/**"
+            workflows:
+              - ".github/workflows/**"
+  test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    name: Test (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+      - name: Run tests
+        run: cargo test --locked --workspace -- --nocapture
+  clippy:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    name: Lint (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - name: Run clippy
+        run: cargo clippy --tests --workspace --locked -- --deny warnings
+  rustfmt:
+    needs: changes
+    if: needs.changes.outputs.rustfmt == 'true'
+    name: Rust format check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-17
+          components: rustfmt
+      - name: Run rustfmt
+        run: cargo +nightly-2026-11-17 fmt --check
+  yamlfmt:
+    needs: changes
+    if: needs.changes.outputs.workflows == 'true'
+    name: YAML format check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "stable"
+      - name: Install yamlfmt
+        run: go install github.com/google/yamlfmt/cmd/yamlfmt@v0.21.0
+      - name: Run yamlfmt
+        run: yamlfmt -lint ./.github/workflows/*.yml
