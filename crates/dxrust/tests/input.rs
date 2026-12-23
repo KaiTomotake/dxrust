@@ -301,10 +301,31 @@ fn cursor() -> (i32, i32) {
     (point.x, point.y)
 }
 
+/// カーソルを動かす`operation`を行い、落ち着いた位置を返す。
+///
+/// ウィンドウがあると、Windowsは、動かした直後のカーソルを直前の位置に戻すことがある。`dxrust`を使わない
+/// ウィンドウでも起きる。戻された位置を結果としないように、同じ位置が2回続くまで繰り返す。
+#[track_caller]
+fn settle_cursor(operation: impl Fn()) -> (i32, i32) {
+    let mut last = None;
+    for _ in 0..10 {
+        operation();
+        // 戻されるのは、動かしてから0.1ミリ秒ほどの間である。
+        std::thread::sleep(Duration::from_millis(1));
+        let now = cursor();
+        if last == Some(now) {
+            return now;
+        }
+        last = Some(now);
+    }
+    panic!("カーソルの位置が定まらない: {last:?}");
+}
+
+#[track_caller]
 fn move_cursor(x: i32, y: i32) {
     // SAFETY: カーソルを動かすだけで、前提条件はない。
-    unsafe { SetCursorPos(x, y) }.unwrap();
-    assert_eq!(cursor(), (x, y));
+    let position = settle_cursor(|| unsafe { SetCursorPos(x, y) }.unwrap());
+    assert_eq!(position, (x, y));
 }
 
 fn clip() -> Rect {
@@ -716,9 +737,8 @@ fn カーソルの位置を画面の座標で扱う() {
         ((-1, -100), (0, 0)),
         ((320, i32::MAX), (638, 478)),
     ] {
-        dx.set_mouse_point(point.0, point.1).unwrap();
         assert_eq!(
-            cursor(),
+            settle_cursor(|| dx.set_mouse_point(point.0, point.1).unwrap()),
             (client.left + offset.0, client.top + offset.1),
             "{point:?}"
         );
@@ -745,8 +765,7 @@ fn フルスクリーンではカーソルの位置から余白を除く() {
     assert_eq!(dx.mouse_point().unwrap(), (0, 0));
     move_cursor(left + image_width - 1, top + image_height - 1);
     assert_eq!(dx.mouse_point().unwrap(), (319, 239));
-    dx.set_mouse_point(160, 120).unwrap();
-    let (x, y) = cursor();
+    let (x, y) = settle_cursor(|| dx.set_mouse_point(160, 120).unwrap());
     assert!((x - (left + image_width / 2)).abs() <= scale);
     assert!((y - (top + image_height / 2)).abs() <= scale);
     assert_eq!(dx.mouse_point().unwrap(), (160, 120));
@@ -1216,86 +1235,6 @@ fn 実際のタッチ操作を取得する() {
     assert_eq!(dx.touch_input_up_log(9, true).unwrap(), [touched]);
 }
 
-#[test]
-fn 調査() {
-    let _lock = common::lock();
-    use dxrust::windows::{Win32::UI::WindowsAndMessaging::*, core::w};
-    let mut report = String::new();
-    for (name, dx, plain, watch) in [
-        ("dxrust", true, false, 500),
-        ("plain", false, true, 500),
-        ("none", false, false, 500),
-        ("dxrust long", true, false, 40_000),
-        ("plain long", false, true, 40_000),
-    ] {
-        let (mut sets, mut reverts) = (0, 0);
-        let mut examples = Vec::new();
-        let dx = dx.then(|| {
-            let dx = common::builder()
-                .window_size_extend_rate(2.0, 2.0)
-                .init()
-                .unwrap();
-            dx.set_window_position(50, 60).unwrap();
-            process(&dx);
-            dx
-        });
-        let window = plain.then(|| unsafe {
-            let window = CreateWindowExW(
-                WS_EX_TOPMOST,
-                w!("BUTTON"),
-                w!("x"),
-                WS_POPUP | WS_VISIBLE,
-                50,
-                60,
-                700,
-                600,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let mut message = MSG::default();
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                DispatchMessageW(&message);
-            }
-            window
-        });
-        let start = Instant::now();
-        let mut n = 0;
-        while start.elapsed() < Duration::from_millis(2500) {
-            n += 1;
-            let to = (100 + n % 500, 100 + n % 300);
-            unsafe { SetCursorPos(to.0, to.1) }.unwrap();
-            sets += 1;
-            let set = Instant::now();
-            while set.elapsed() < Duration::from_micros(watch) {
-                let got = cursor();
-                if got != to {
-                    reverts += 1;
-                    examples.push((
-                        start.elapsed().as_micros(),
-                        set.elapsed().as_micros(),
-                        to,
-                        got,
-                    ));
-                    break;
-                }
-            }
-        }
-        let latest = examples.iter().map(|e| e.1).max();
-        examples.truncate(4);
-        report += &format!(
-            "cursor {name} sets={sets} reverts={reverts} latest={latest:?} {examples:?}\n"
-        );
-        if let Some(window) = window {
-            unsafe { DestroyWindow(window) }.unwrap();
-        }
-        drop(dx);
-    }
-    panic!("{report}");
-}
-
 // ---- DirectInput ----
 
 /// 実際にキーを押し、取得したキーを調べてから離す。
@@ -1517,6 +1456,11 @@ fn 非アクティブで動き続ける間のdirect_inputのホイール() {
         // アクティブ状態が変わった直後の取得を済ませる。
         process(&dx);
         send_mouse(MOUSEEVENTF_WHEEL, 600);
+        if mode == DirectInputMouseMode::Always {
+            wait_until(&dx, "ホイール", |dx| {
+                dx.mouse_wheel_rot_vol(false).unwrap() != 0
+            });
+        }
         for _ in 0..40 {
             process(&dx);
             std::thread::sleep(Duration::from_millis(5));
@@ -1689,8 +1633,10 @@ fn 入力を使わない設定ではカーソルだけを操作できる() {
     assert!(!unsafe { IsTouchWindow(hwnd(&dx), None) }.as_bool());
 
     let client = client_rect(&dx);
-    dx.set_mouse_point(3, 4).unwrap();
-    assert_eq!(cursor(), (client.left + 3, client.top + 4));
+    assert_eq!(
+        settle_cursor(|| dx.set_mouse_point(3, 4).unwrap()),
+        (client.left + 3, client.top + 4)
+    );
     dx.set_mouse_disp_flag(false).unwrap();
     assert!(choose_cursor(&dx, HTCLIENT));
     dx.set_valid_mouse_pointer_window_out_client_area_move_flag(true)

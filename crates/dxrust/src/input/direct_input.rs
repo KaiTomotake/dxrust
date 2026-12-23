@@ -308,7 +308,9 @@ impl Dx {
     ///
     /// 既定値は`false`で、Windowsの標準の機能を使います。DirectInputを使うと、次の点が変わります。
     ///
-    /// - キーの状態を、非アクティブの間も取得します。
+    /// - キーの状態を、非アクティブの間も取得します。ただし、
+    ///   [`DxBuilder::key_exclusive_cooperative_level_flag`](crate::DxBuilder::key_exclusive_cooperative_level_flag)で
+    ///   キーボードを占有する設定にしたときは、前面にある間だけです。
     /// - [`KeyInput::Return`](crate::KeyInput::Return)と
     ///   [`KeyInput::NumPadEnter`](crate::KeyInput::NumPadEnter)を区別できます。
     /// - マウスのボタンを8個まで取得できます。
