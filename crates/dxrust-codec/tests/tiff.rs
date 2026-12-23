@@ -394,7 +394,10 @@ fn パレットを読む() {
         (2, 1),
         &[0xff07_0707, 0xfff9_f9f9],
     );
-    // 8ビットの値かどうかは、256未満かで決める。
+    // 8ビットの値かどうかは、余分な値を除いて、256未満かで決める。
+    let long = [vec![9; 768], vec![256]].concat();
+    let small = Tiff::new(1, 1, 3, &[8], &[0]).with(COLOR_MAP, &long);
+    assert_image(&small, (1, 1), &[0xff09_0909]);
     let mut map = [255; 6];
     let tiff = Tiff::new(1, 1, 3, &[1], &[0]);
     assert_image(&tiff.clone().with(COLOR_MAP, &map), (1, 1), &[0xffff_ffff]);
@@ -813,8 +816,17 @@ fn ファクスの圧縮を展開する() {
     let tiff = |compression, data| Tiff::new(8, 4, 0, &[1], data).with(COMPRESSION, &[compression]);
     assert_invalid_data(&tiff(3, &g3.bytes).build());
     assert_invalid_data(&tiff(4, &without_end).build());
-    let padded = [&expected[..], &[255; 8]].concat();
-    assert_image(&tiff(4, &g4.bytes), (8, 4), &gray(&padded));
+    // その後に別のデータが続いても読まない。
+    let mut garbage = g4.bytes.clone();
+    garbage.extend([0b0010_1111; 8]);
+    for data in [&g4.bytes, &garbage] {
+        for rows in 4..12 {
+            let tiff = Tiff::new(8, rows, 0, &[1], data).with(COMPRESSION, &[4]);
+            let mut padded = expected.clone();
+            padded.resize(8 * rows as usize, 255);
+            assert_image(&tiff, (8, rows as u32), &gray(&padded));
+        }
+    }
     // 2次元の符号を混ぜたG3。
     let tiff = Tiff::new(8, 3, 0, &[1], &g3.bytes)
         .with(COMPRESSION, &[3])
@@ -879,6 +891,17 @@ fn g4の全ての符号を読む() {
     // 終わりの符号はなくてもよい。
     let tiff = Tiff::new(16, 13, 0, &[1], &writer.bytes).with(COMPRESSION, &[4]);
     assert_image(&tiff, (16, 13), &gray(&expected));
+
+    // 64以上の長さは、64の倍数と残りの符号に分ける。白64と0、黒64と1。
+    let mut writer = BitWriter::default();
+    writer.put_str("001 11011 00110101 0000001111 010 1");
+    // 右端を超える長さは、右端までとみなす。白128と0、黒64と0。
+    writer.put_str("001 10010 00110101 0000001111 0000110111");
+    let tiff = Tiff::new(130, 2, 0, &[1], &writer.bytes).with(COMPRESSION, &[4]);
+    let mut expected = vec![255; 260];
+    expected[64..129].fill(0);
+    expected[130 + 128..].fill(0);
+    assert_image(&tiff, (130, 2), &gray(&expected));
 
     // 位置が後ろに戻る符号は、展開に長い時間がかかるデータを作れるため、読まない。
     let first = "001 1011 011 1";
@@ -1276,6 +1299,22 @@ fn 小さなファイルで大量の処理をさせない() {
     let data = lzw(&vec![7; 1 << 16]);
     let tiff = Tiff::new(256, 256, 1, &[8], &data).with(COMPRESSION, &[5]);
     assert_image(&tiff, (256, 256), &gray(&vec![7; 1 << 16]));
+
+    // LZWは、同じ値が続くデータを1/1024より小さくできる。符号258は2バイト、259は3バイト、と増える。
+    let mut writer = BitWriter::default();
+    writer.put(256, 9);
+    writer.put(7, 9);
+    for code in 258..258 + 3806 {
+        // 符号の長さは、511、1023、2047から増える。
+        writer.put(code, (code + 1).ilog2() + 1);
+    }
+    let len = 3807 * 3808 / 2;
+    assert!(len / 1024 > writer.bytes.len());
+    let width = len as u64 / 16;
+    let tiff = Tiff::new(0, 1, 1, &[16; 8], &writer.bytes)
+        .with_type(WIDTH, LONG, &[width])
+        .with(COMPRESSION, &[5]);
+    assert_image(&tiff, (width as u32, 1), &gray(&vec![7; width as usize]));
 
     // 全ての区画が、同じデータを指す。
     let overlapped = |compression, (width, rows): (u64, u64), count: u64, data: &[u8]| {

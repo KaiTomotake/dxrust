@@ -754,7 +754,7 @@ fn decode_g4(
     let input = input.chain([0; 2]).map(Ok::<_, Infallible>);
     let mut reader = ByteReader::new(input).ok()?;
     let (mut reference, mut current) = (Vec::new(), Vec::new());
-    for _ in 0..rows {
+    for row in 0..rows {
         // 次の色の始まり。行の最初の画素の前では`None`。
         let mut position = None;
         let mut color = fax::Color::White;
@@ -798,10 +798,10 @@ fn decode_g4(
                     change(end);
                     position = Some(end);
                 }
-                // 終わりの符号の後の行は、すべて白とみなす。
+                // 終わりの符号より後は読まない。省かれた行は、すべて白とみなす。
                 Mode::EOF if is_end && position.is_none() => {
-                    reference.clear();
-                    break;
+                    (row..rows).for_each(|_| push_line(&[]));
+                    return Some(());
                 }
                 Mode::EOF | Mode::Extension => return None,
             }

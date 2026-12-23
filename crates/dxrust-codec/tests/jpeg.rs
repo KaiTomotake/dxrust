@@ -274,6 +274,7 @@ fn 読めないデータを調べる() {
     for (width, height, sampling, counts) in [
         (8, 32, [(1, 4), (1, 2), (1, 2)], [4, 2, 2]),
         (32, 16, [(4, 1), (1, 2), (1, 2)], [4, 2, 2]),
+        (8, 32, [(1, 4), (1, 2), (1, 1)], [4, 2, 1]),
     ] {
         let blocks: Vec<_> = (0..3)
             .flat_map(|component| vec![(component, 128); counts[component]])
