@@ -10,6 +10,7 @@
 | `crates/dxrust-core/src/color/` | 画素の形式`ColorData`、色、パレット。成分の変換は`component.rs`にまとめる |
 | `crates/dxrust-core/src/image/` | 画素を操作できる`BaseImage`と、圧縮形式などの`TextureImage` |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
+| `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
@@ -67,6 +68,16 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 
 利用者のコールバックを保持する状態は、`Inner::shut_down`の中で、`panics.catch`で囲んで手放します。
 `Inner`の最後の解放は、ウィンドウプロシージャの中で起きることがあるためです。
+
+### ウィンドウの大きさと位置
+
+大きさ、様式、比率などの設定は`window/placement.rs`の`Layout`に集めています。変えるときは
+`Inner::relayout`に、変更する関数と置き方(`Position`)を渡します。ウィンドウの矩形と様式を`Placement`が計算し、
+最小化や最大化も考慮して反映します。失敗すると、設定を元に戻します。
+反映中のコールバックで設定が変わると、最新の設定で反映し直します。
+
+表示する画像の大きさは、`WindowState::fixed_image_size`が決めます。`None`のときは、縦横比を保って中央に表示します。
+マウスの座標を描画画面の座標に直すときも、同じ計算(`graphics/layout.rs`)を使います。
 
 ### ハンドル
 

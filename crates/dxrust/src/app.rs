@@ -72,7 +72,7 @@ impl DxBuilder {
     fn prepare(&self, inner: &Rc<Inner>) -> Result<(), Error> {
         inner.create_window(&self.window)?;
         inner.create_graphics(&self.window, &self.graphics)?;
-        inner.finish_window_init(&self.window);
+        inner.finish_window_init(&self.window)?;
         inner.log_initialized()
     }
 }
@@ -170,6 +170,7 @@ impl Inner {
 
     /// 終了処理。2回目以降は何もしない。
     fn shut_down(&self) -> Result<(), Error> {
+        self.release_window_hooks();
         self.graphics.release();
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。

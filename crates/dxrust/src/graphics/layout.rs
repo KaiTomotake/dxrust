@@ -2,12 +2,12 @@
 
 use crate::Rect;
 
-/// 拡大せず、左上に合わせる。ウィンドウモードで使う。
-pub(super) fn unscaled((width, height): (u32, u32)) -> Rect {
+/// 決まった大きさで、左上に合わせる。ウィンドウモードで使う。
+pub(super) fn top_left((width, height): (u32, u32)) -> Rect {
     Rect::new(0, 0, width as i32, height as i32)
 }
 
-/// 縦横比を保って、`target`に収まる最大の大きさで中央に置く。フルスクリーンで使う。
+/// 縦横比を保って、`target`に収まる最大の大きさで中央に置く。フルスクリーンと、最大化したウィンドウなどで使う。
 ///
 /// 端数は原典と同じく切り捨てる。大きさが0にならないようにする。
 pub(super) fn fit(screen: (u32, u32), target: (u32, u32)) -> Rect {
@@ -37,8 +37,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ウィンドウモードでは拡大しない() {
-        assert_eq!(unscaled((640, 480)), Rect::new(0, 0, 640, 480));
+    fn 決まった大きさで左上に合わせる() {
+        assert_eq!(top_left((640, 480)), Rect::new(0, 0, 640, 480));
     }
 
     // 期待値は、原典の`Graphics_Screen_SetupFullScreenScalingDestRect`の式を手で計算した値。

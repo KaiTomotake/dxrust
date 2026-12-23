@@ -78,7 +78,12 @@ pub fn compose(dx: &Dx, width: u32, height: u32, window_mode: bool) -> Result<Im
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
     let target = Screen::new(&graphics.device, width, height)?;
-    graphics.compose(&target, window_mode, &inner.graphics.background_color())?;
+    let image = if window_mode {
+        Some(graphics.screen()?.size())
+    } else {
+        None
+    };
+    graphics.compose(&target, image, &inner.graphics.background_color())?;
     Ok(read_back(&graphics, &target.texture, 0)?)
 }
 
