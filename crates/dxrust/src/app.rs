@@ -9,6 +9,7 @@ use crate::{
     image::ImageState,
     instance::{self, InstanceId, InstanceSlot},
     log::{LogConfig, LogState},
+    sound::{SoundConfig, SoundState},
     system::SystemState,
     window::{WindowConfig, WindowState},
 };
@@ -23,6 +24,7 @@ pub struct DxBuilder {
     pub(crate) graphics: GraphicsConfig,
     pub(crate) log: LogConfig,
     pub(crate) file: FileConfig,
+    pub(crate) sound: SoundConfig,
 }
 
 impl DxBuilder {
@@ -54,6 +56,7 @@ impl DxBuilder {
                 graphics: GraphicsState::new(&self.graphics),
                 log,
                 file: FileState::new(&self.file),
+                sound: SoundState::new(&self.sound),
                 image: ImageState::default(),
                 system: SystemState::new(),
                 #[cfg(feature = "testing")]
@@ -150,6 +153,7 @@ pub(crate) struct Inner {
     pub(crate) graphics: GraphicsState,
     pub(crate) log: LogState,
     pub(crate) file: FileState,
+    pub(crate) sound: SoundState,
     pub(crate) image: ImageState,
     pub(crate) system: SystemState,
     #[cfg(feature = "testing")]
@@ -171,6 +175,7 @@ impl Inner {
     /// 終了処理。2回目以降は何もしない。
     fn shut_down(&self) -> Result<(), Error> {
         self.release_window_hooks();
+        self.sound.shut_down();
         self.graphics.release();
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。

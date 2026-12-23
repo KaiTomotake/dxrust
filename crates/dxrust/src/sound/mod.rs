@@ -1,0 +1,153 @@
+//! サウンドの読み込みと再生。
+//!
+//! 音を混ぜる処理は`dxrust_core::Mixer`にあり、ここでは公開する関数と、機器への出力を扱う。
+
+pub(crate) mod backend;
+mod level;
+mod load;
+mod play;
+mod position;
+
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    ops::Range,
+    sync::Arc,
+};
+
+use dxrust_core::{Mixer, MixerSound, PcmSound, SoundCurrentTimeType, SoundId, VolumeCurve};
+
+use self::backend::{Backend, OutputThread, Shared, XAudio2};
+pub use self::load::ReadSoundFunction;
+use crate::{Error, app::Inner, handle::Handle};
+
+/// 初期化前の設定。
+#[derive(Clone, Default)]
+pub(crate) struct SoundConfig {
+    /// 音の出力方式。`None`ならXAudio2を使う。
+    pub(crate) backend: Option<Arc<dyn Backend>>,
+}
+
+impl fmt::Debug for SoundConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SoundConfig")
+            .field("is_backend_default", &self.backend.is_none())
+            .finish()
+    }
+}
+
+pub(crate) struct SoundState {
+    pub(crate) shared: Arc<Shared>,
+    backend: Arc<dyn Backend>,
+    /// 最初に音を読み込むときに始める。
+    thread: RefCell<Option<OutputThread>>,
+    /// `play_sound_file`で再生している音。
+    file_sound: RefCell<Option<Sound>>,
+    volume_curve: Cell<VolumeCurve>,
+    current_time_type: Cell<SoundCurrentTimeType>,
+    create: CreateSettings,
+}
+
+/// 音を読み込むときに使う設定。
+#[derive(Default)]
+struct CreateSettings {
+    loop_area: RefCell<Option<CreateLoopArea>>,
+    ignore_loop_area: Cell<bool>,
+    disabled_functions: RefCell<Vec<ReadSoundFunction>>,
+}
+
+/// 読み込む音に設定するループ範囲。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CreateLoopArea {
+    /// ミリ秒。
+    Time(Range<u64>),
+    /// サンプル数。
+    Samples(Range<u64>),
+}
+
+impl SoundState {
+    pub(crate) fn new(config: &SoundConfig) -> Self {
+        Self {
+            shared: Arc::new(Shared::new()),
+            backend: config
+                .backend
+                .clone()
+                .unwrap_or_else(|| Arc::new(XAudio2::default())),
+            thread: RefCell::new(None),
+            file_sound: RefCell::new(None),
+            volume_curve: Cell::default(),
+            current_time_type: Cell::default(),
+            create: CreateSettings::default(),
+        }
+    }
+
+    /// 音を出力するスレッドを始める。2回目以降は何もしない。
+    fn start(&self) -> Result<(), Error> {
+        let mut thread = self.thread.borrow_mut();
+        if thread.is_none() {
+            let backend = Arc::clone(&self.backend);
+            *thread = Some(OutputThread::start(Arc::clone(&self.shared), backend)?);
+        }
+        Ok(())
+    }
+
+    /// ウィンドウが非アクティブで待っている間、再生を止める。
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.shared.mixer().set_paused(paused);
+    }
+
+    /// 終了処理。音を出力するスレッドを終える。
+    pub(crate) fn shut_down(&self) {
+        self.file_sound.take();
+        self.thread.take();
+    }
+}
+
+/// 音のハンドルです。DxLibのサウンドハンドルに当たります。
+///
+/// [`Dx::load_sound_mem`](crate::Dx::load_sound_mem)などで作ります。
+/// 複製(`clone`)した値は、同じ音を指します。独立した音が必要なときは、
+/// [`Dx::duplicate_sound_mem`](crate::Dx::duplicate_sound_mem)を使います。
+///
+/// 最後の値を破棄すると、再生を止めて音を解放します。`DeleteSoundMem`に当たる関数はありません。
+#[derive(Clone)]
+pub struct Sound(Handle<SoundResource>);
+
+struct SoundResource {
+    id: SoundId,
+    data: PcmSound,
+    shared: Arc<Shared>,
+}
+
+impl Drop for SoundResource {
+    fn drop(&mut self) {
+        // 音のデータは、ミキサーのロックを手放してから解放する。
+        let released = self.shared.mixer().release(self.id);
+        drop(released);
+    }
+}
+
+impl fmt::Debug for Sound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sound").finish_non_exhaustive()
+    }
+}
+
+impl Sound {
+    /// ミキサーと、その中の識別子を使って`f`を呼ぶ。
+    fn with_mixer<R>(
+        &self,
+        inner: &Inner,
+        f: impl FnOnce(&mut Mixer, SoundId) -> R,
+    ) -> Result<R, Error> {
+        let resource = self.0.get(inner)?;
+        Ok(f(&mut resource.shared.mixer(), resource.id))
+    }
+
+    /// ミキサーに登録した音を使って`f`を呼ぶ。
+    fn with<R>(&self, inner: &Inner, f: impl FnOnce(&mut MixerSound) -> R) -> Result<R, Error> {
+        self.with_mixer(inner, |mixer, id| mixer.sound_mut(id).map(f))?
+            // ハンドルがある間は、必ず登録されている。
+            .ok_or(Error::HandleOwnerMismatch)
+    }
+}

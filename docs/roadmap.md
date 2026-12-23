@@ -143,9 +143,9 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u41-shader](#u41-shader) | 利用者シェーダーと定数バッファ | 23 | `u37-primitive3d` |
 | [u42-shader-draw](#u42-shader-draw) | シェーダーを使う描画 | 28 | `u41-shader` |
 | [u43-device-interop](#u43-device-interop) | デバイス復旧とD3D11連携 | 21 | `u21-graph-create`、`u24-render-target`、`u26-font`、`u41-shader` |
-| [u44-sound](#u44-sound) | サウンドの基礎 | 86 | `u06-system`、`u08-file` |
+| [u44-sound](#u44-sound) | サウンドの基礎 | 84 | `u06-system`、`u08-file` |
 | [u45-sound-backend](#u45-sound-backend) | 出力方式の選択 | 7 | `u44-sound` |
-| [u46-sound-stream](#u46-sound-stream) | ストリーム再生 | 16 | `u44-sound` |
+| [u46-sound-stream](#u46-sound-stream) | ストリーム再生 | 18 | `u44-sound` |
 | [u47-sound-3d](#u47-sound-3d) | 3D音響・ピッチ・BEEP | 26 | `u02-math`、`u50-soft-sound` |
 | [u48-vorbis](#u48-vorbis) | OggコンテナとVorbis | 4 | `u10-image-basic`、`u44-sound` |
 | [u49-os-audio](#u49-os-audio) | MP3などOSのコーデック | 2 | `u21-graph-create`、`u44-sound` |
@@ -563,7 +563,7 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 
 - 対象機能: `InitSoundMem`、`AddSoundData`、`LoadSoundMem2`、`LoadSoundMemBase`、`LoadSoundMem`、`LoadSoundMemToBufNumSitei`など。全体は割り当て表の`u44-sound`を参照
 - 原典: `DxSound.cpp`、`DxSoundConvert.cpp`、`Windows/DxSoundWin.cpp`
-- 主なファイル: `crates/dxrust/src/sound/{mod,mixer,voice,wav}.rs`
+- 主なファイル: `crates/dxrust-core/src/sound/`、`crates/dxrust/src/sound/`
 - 完了条件: WAVの読み込み、再生、停止、音量、パン、周波数、ループ、複製を、機器を使わずミキサーの出力標本で試験する。XAudio2へ出力する。CIに音声機器がない場合に備え、出力部をトレイトで分離する。機器がないときの`Error`を自動で試験し、実際に音が出ることの確認手順をPRに書く。リソースから読み込める。
 
 ### u45-sound-backend

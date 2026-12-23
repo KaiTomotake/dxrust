@@ -51,6 +51,7 @@ mod image;
 mod image_wic;
 mod instance;
 mod log;
+mod sound;
 mod system;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -101,14 +102,20 @@ pub use dxrust_core::{
     ImageData,
     ImageDataMut,
     ImageError,
+    LoopArea,
     PackedFormat,
     Palette,
     PixelAlpha,
+    PlayType,
     PrivateProfile,
     RandHandle,
     Rect,
+    SampleFormat,
     ScanfArg,
     ShavedMode,
+    SoundCurrentTimeType,
+    SoundDataError,
+    SoundFormat,
     Stream,
     StreamFunction,
     TextureFormat,
@@ -129,9 +136,10 @@ pub use dxrust_core::{
         VectorD,
     },
 };
-pub use error::{Error, GraphicsError, LogError, OsError, SystemError, WindowError};
+pub use error::{Error, GraphicsError, LogError, OsError, SoundError, SystemError, WindowError};
 pub use file::FindFiles;
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
+pub use sound::{ReadSoundFunction, Sound};
 pub use system::{
     PcInfo,
     ResourceId,

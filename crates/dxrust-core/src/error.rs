@@ -1,4 +1,4 @@
-use crate::{CharCodeError, FileError};
+use crate::{CharCodeError, FileError, SoundDataError};
 
 /// OSに依存しない処理で起きるエラーです。
 ///
@@ -29,6 +29,9 @@ pub enum Error {
     /// ファイルの読み込みのエラーです。
     #[error(transparent)]
     File(#[from] FileError),
+    /// 音のデータのエラーです。
+    #[error(transparent)]
+    Sound(#[from] SoundDataError),
 }
 
 impl Error {
