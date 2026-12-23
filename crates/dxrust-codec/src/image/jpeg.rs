@@ -100,12 +100,16 @@ pub(super) fn load(data: &[u8]) -> Result<GraphImage, ImageFileError> {
 
 /// TIFFの中のJPEGを展開し、幅、高さ、成分の数、画素を返す。
 ///
-/// YCbCrはRGBに変換し、ほかの形式は成分の値をそのまま返す。
-pub(super) fn decode_raw(data: &[u8]) -> Result<(usize, usize, usize, Vec<u8>), ImageFileError> {
+/// 色の表し方はTIFFのタグが決める。`to_rgb`なら成分をYCbCrとみなしてRGBに変換し、そうでなければ、
+/// 成分の値をそのまま返す。
+pub(super) fn decode_raw(
+    data: &[u8],
+    to_rgb: bool,
+) -> Result<(usize, usize, usize, Vec<u8>), ImageFileError> {
     let (decoder, (width, height), components) = open(data)?;
     let color_space = match decoder.input_colorspace() {
-        Some(ColorSpace::YCbCr) | None => ColorSpace::RGB,
-        Some(color_space) => color_space,
+        Some(color_space) if !to_rgb => color_space,
+        _ => ColorSpace::RGB,
     };
     let pixels = decode(decoder, (width, height), color_space)?;
     Ok((width as usize, height as usize, components.into(), pixels))

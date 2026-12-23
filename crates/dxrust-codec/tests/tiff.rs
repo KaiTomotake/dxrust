@@ -759,6 +759,15 @@ fn jpeg圧縮を展開する() {
             }
         }
 
+        // 色の表し方はTIFFのタグに従い、JPEGの成分を変換しない。
+        let scan = flat_jpeg(&[10, 100, 250]);
+        let rgb = tiff(2, &[8; 3], [&scan, &scan]);
+        assert_image(&rgb, size, &[0xff0a_64fa; 88]);
+        let scan = flat_jpeg(&[0, 55, 155, 127]);
+        let cmyk = tiff(5, &[8; 4], [&scan, &scan]);
+        // (255 - C) * (255 - K) / 255。
+        assert_image(&cmyk, size, &[0xff80_6432; 88]);
+
         // 高さが足りないJPEGと、成分の数が異なるJPEG。
         let scan = flat_jpeg(&[1]);
         let short = tiff(1, &[8], [&scan, &scan]).with(ROWS_PER_STRIP, &[11]);

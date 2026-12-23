@@ -476,6 +476,8 @@ struct Decompressor<'a> {
     little: bool,
     /// JPEGの全ての区画に共通する表。
     jpeg_tables: Option<&'a [u8]>,
+    /// JPEGの成分を、YCbCrからRGBに変換するか。
+    jpeg_to_rgb: bool,
 }
 
 /// ストリップかタイルのデータの大きさ。
@@ -523,6 +525,7 @@ impl<'a> Decompressor<'a> {
             predicted,
             little: directory.little,
             jpeg_tables: directory.find(tag::JPEG_TABLES)?.map(|(_, tables)| tables),
+            jpeg_to_rgb: false,
         })
     }
 
@@ -652,7 +655,7 @@ impl<'a> Decompressor<'a> {
             Some(_) => return Err(invalid("JPEGTablesの終わりがありません")),
             None => Cow::Borrowed(data),
         };
-        let decoded = jpeg::decode_raw(&joined).map_err(|error| match error {
+        let decoded = jpeg::decode_raw(&joined, self.jpeg_to_rgb).map_err(|error| match error {
             ImageFileError::Unsupported { reason, .. } => unsupported(reason),
             ImageFileError::Image(_) => error,
             _ => invalid("JPEGで圧縮したデータが壊れています"),
@@ -763,13 +766,14 @@ fn read_encoding<'a>(
     directory: &Directory<'a>,
 ) -> Result<(Colors, Decompressor<'a>, bool), ImageFileError> {
     let mut colors = Colors::read(directory)?;
-    let decompressor = Decompressor::read(directory, &colors)?;
+    let mut decompressor = Decompressor::read(directory, &colors)?;
     // 1なら1画素の成分を続けて並べ、2なら成分ごとに面を分ける。
     let planar = colors.samples > 1 && directory.first(tag::PLANAR_CONFIGURATION, 1)? == 2;
     if colors.photometric == Photometric::YCbCr {
         if decompressor.compression == Compression::Jpeg && !planar && colors.samples == 3 {
             // JPEGの展開が、間引いた色差の補間とRGBへの変換も行う。
             colors.photometric = Photometric::Rgb;
+            decompressor.jpeg_to_rgb = true;
         } else if directory.uints(tag::YCBCR_SUB_SAMPLING)? != [1, 1] {
             return Err(unsupported("色差を間引いたYCbCr"));
         }
