@@ -1,14 +1,9 @@
-use std::io::ErrorKind;
-
 use windows::{
-    Win32::{
-        Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, WIN32_ERROR},
-        Graphics::Dxgi::{
-            DXGI_ERROR_DEVICE_HUNG,
-            DXGI_ERROR_DEVICE_REMOVED,
-            DXGI_ERROR_DEVICE_RESET,
-            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
-        },
+    Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG,
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
     },
     core::HRESULT,
 };
@@ -46,6 +41,9 @@ pub enum Error {
     /// 時刻、クリップボード、リソースなど、OSの情報と機能のエラーです。
     #[error(transparent)]
     System(#[from] SystemError),
+    /// 日時を変換できません。
+    #[error("日時を変換できません")]
+    DateTime(#[source] OsError),
 }
 
 impl From<dxrust_core::ImageError> for Error {
@@ -56,6 +54,12 @@ impl From<dxrust_core::ImageError> for Error {
 
 impl From<dxrust_core::CharCodeError> for Error {
     fn from(error: dxrust_core::CharCodeError) -> Self {
+        Self::Core(error.into())
+    }
+}
+
+impl From<dxrust_core::FileError> for Error {
+    fn from(error: dxrust_core::FileError) -> Self {
         Self::Core(error.into())
     }
 }
@@ -152,20 +156,6 @@ impl OsError {
         Self::new(operation, windows::core::Error::from_thread().code())
     }
 
-    /// 標準ライブラリの入出力のエラーから作ります。
-    pub(crate) fn from_io(operation: &'static str, error: &std::io::Error) -> Self {
-        // 標準ライブラリが見つけたエラーには、OSのコードがない。
-        let without_code = || match error.kind() {
-            ErrorKind::InvalidInput => E_INVALIDARG,
-            ErrorKind::OutOfMemory => E_OUTOFMEMORY,
-            _ => E_FAIL,
-        };
-        let code = error
-            .raw_os_error()
-            .map_or_else(without_code, |code| WIN32_ERROR(code as u32).to_hresult());
-        Self::new(operation, code)
-    }
-
     /// 失敗した操作の名前を返します。
     pub fn operation(&self) -> &'static str {
         self.operation
@@ -202,7 +192,7 @@ pub(crate) fn required<T>(value: Option<T>, operation: &'static str) -> Result<T
 mod tests {
     use std::error::Error as _;
 
-    use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, SetLastError};
+    use windows::Win32::Foundation::{E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, SetLastError};
 
     use super::*;
 
@@ -225,23 +215,6 @@ mod tests {
         unsafe { SetLastError(ERROR_CLASS_ALREADY_EXISTS) };
         // HRESULT_FROM_WIN32(1410)
         assert_eq!(OsError::last("RegisterClassExW").code() as u32, 0x8007_0582);
-    }
-
-    #[test]
-    fn 入出力のエラーを変換する() {
-        // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
-        let error = OsError::from_io("read", &std::io::Error::from_raw_os_error(2));
-        assert_eq!(error.code() as u32, 0x8007_0002);
-        assert_eq!(error.operation(), "read");
-        // E_INVALIDARG、E_OUTOFMEMORY、E_FAIL
-        for (kind, code) in [
-            (ErrorKind::InvalidInput, 0x8007_0057),
-            (ErrorKind::OutOfMemory, 0x8007_000E),
-            (ErrorKind::UnexpectedEof, 0x8000_4005),
-        ] {
-            let error = OsError::from_io("read", &kind.into());
-            assert_eq!(error.code() as u32, code, "{kind:?}");
-        }
     }
 
     #[test]

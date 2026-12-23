@@ -43,6 +43,7 @@ mod callback;
 mod com;
 mod date;
 mod error;
+mod file;
 mod graphics;
 mod handle;
 mod instance;
@@ -73,6 +74,12 @@ pub use dxrust_core::{
     ColorMatchBltOptions,
     ColorU8,
     CompressedFormat,
+    FileError,
+    FileInfo,
+    FileIoError,
+    FileRead,
+    FileReadTask,
+    FindIterator,
     ImageData,
     ImageDataMut,
     ImageError,
@@ -82,7 +89,10 @@ pub use dxrust_core::{
     PrivateProfile,
     RandHandle,
     Rect,
+    ScanfArg,
     ShavedMode,
+    Stream,
+    StreamFunction,
     TextureFormat,
     TextureImage,
     convert_string_char_code_format,
@@ -101,6 +111,7 @@ pub use dxrust_core::{
     },
 };
 pub use error::{Error, GraphicsError, OsError, SystemError, WindowError};
+pub use file::FindFiles;
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
 pub use system::{
     PcInfo,
@@ -120,7 +131,6 @@ pub use system::{
     now_count,
     now_hi_performance_count,
     now_sys_performance_count,
-    open_private_profile,
     sys_performance_frequency,
     task_instance,
     use_mmx_flag,

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -20,8 +20,12 @@ use dxrust::{
     DateData,
     Dx,
     Error,
+    FileError,
+    FindIterator,
     RandHandle,
     ResourceId,
+    Stream,
+    StreamFunction,
     SystemError,
     conv_micro_seconds_to_sys_performance_count,
     conv_milli_seconds_to_sys_performance_count,
@@ -32,7 +36,6 @@ use dxrust::{
     conv_sys_performance_count_to_nano_seconds,
     conv_sys_performance_count_to_seconds,
     now_sys_performance_count,
-    open_private_profile,
     sys_performance_frequency,
     testing::set_message_hook,
     windows::{
@@ -639,15 +642,19 @@ impl Drop for TempFile {
 
 #[test]
 fn iniファイルを読む() {
+    let _lock = common::lock();
+    let dx = not_win();
     let file = TempFile::new("設定.ini");
     // 「[音]」と「曲=ゾ」をShift_JISで書いたもの。
     std::fs::write(&file.0, b"[\x89\xb9]\r\n\x8b\xc8=\x83\x5d\r\nvolume=80\r\n").unwrap();
-    let profile = open_private_profile(&file.0, CharCodeFormat::ShiftJis).unwrap();
+    let profile = dx
+        .open_private_profile(&file.0, CharCodeFormat::ShiftJis)
+        .unwrap();
     assert_eq!(profile.string("音", "曲"), Some("ゾ"));
     assert_eq!(profile.int("音", "volume"), Some(80));
 
     assert!(matches!(
-        open_private_profile(&file.0, CharCodeFormat::Utf8),
+        dx.open_private_profile(&file.0, CharCodeFormat::Utf8),
         Err(Error::Core(CoreError::CharCode(
             CharCodeError::InvalidSequence { offset: 1, .. }
         )))
@@ -656,15 +663,44 @@ fn iniファイルを読む() {
 
 #[test]
 fn iniファイルがなければエラーにする() {
+    let _lock = common::lock();
+    let dx = not_win();
     let file = TempFile::new("none.ini");
-    let code = |path: &Path| match open_private_profile(path, CharCodeFormat::Utf8) {
-        Err(Error::System(SystemError::Os(error))) => error.code() as u32,
+    match dx.open_private_profile(&file.0, CharCodeFormat::Utf8) {
+        Err(Error::Core(CoreError::File(FileError::Open { path, source }))) => {
+            assert_eq!(path, file.0);
+            assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+        }
         other => panic!("{other:?}"),
-    };
-    // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
-    assert_eq!(code(&file.0), 0x8007_0002);
-    // E_INVALIDARG
-    assert_eq!(code(Path::new("a\0b")), 0x8007_0057);
+    }
+}
+
+/// どのファイルも、同じ内容として開く。
+struct FixedFile(&'static [u8]);
+
+impl StreamFunction for FixedFile {
+    fn open(&self, _path: &Path) -> std::io::Result<Box<dyn Stream>> {
+        Ok(Box::new(std::io::Cursor::new(self.0)))
+    }
+
+    fn current_dir(&self) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn find(&self, _pattern: &Path) -> std::io::Result<FindIterator> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[test]
+fn iniファイルにも読み込み方法の変更を適用する() {
+    let _lock = common::lock();
+    let dx = not_win();
+    dx.change_stream_function(Some(Arc::new(FixedFile(b"[a]\nk=5\n"))));
+    let profile = dx
+        .open_private_profile("none.ini", CharCodeFormat::Utf8)
+        .unwrap();
+    assert_eq!(profile.int("a", "k"), Some(5));
 }
 
 // リソース

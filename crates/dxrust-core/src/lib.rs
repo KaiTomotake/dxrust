@@ -5,6 +5,7 @@
 mod charcode;
 mod color;
 mod error;
+mod file;
 mod image;
 pub mod math;
 mod private_profile;
@@ -23,6 +24,18 @@ pub use color::{
     get_color,
 };
 pub use error::Error;
+pub use file::{
+    FileError,
+    FileInfo,
+    FileIoError,
+    FileRead,
+    FileReadTask,
+    FindIterator,
+    ScanfArg,
+    Stream,
+    StreamFunction,
+    convert_full_path,
+};
 pub use image::{
     AlphaSource,
     BaseImage,

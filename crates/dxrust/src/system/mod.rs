@@ -24,7 +24,6 @@ pub use self::{
         use_sse2_flag,
         window_os_version,
     },
-    private_profile::open_private_profile,
     resource::ResourceId,
     time::{
         conv_micro_seconds_to_sys_performance_count,
