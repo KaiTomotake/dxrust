@@ -89,7 +89,7 @@ use dxrust::{
 };
 
 fn not_win() -> Dx {
-    Dx::builder().not_win(true).init().unwrap()
+    common::builder().not_win(true).init().unwrap()
 }
 
 /// 描画を使わず、ウィンドウだけを作る。
