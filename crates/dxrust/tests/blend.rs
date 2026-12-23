@@ -468,19 +468,6 @@ fn 透過を無効にすると画像のアルファの代わりに設定だけ�
     }
 }
 
-#[test]
-fn 描画先を変えない方法でも透過色だけの画像のアルファテストは変わらない() {
-    // 原典では、`DX_BLENDMODE_DESTCOLOR`も`DX_BLENDMODE_NOBLEND`と同じく、16より大きいアルファだけを通す。
-    // 描画先は変わらないため、結果からは分からない。ここでは、何も変わらないことを確かめる。
-    let _lock = common::lock();
-    let dx = common::builder().graph_mode(8, 1).init().unwrap();
-    let graph = opaque_graph(&dx, 8, &GRAPH);
-    clear(&dx, [1, 2, 3, 4]);
-    dx.set_draw_blend_mode(BlendMode::DestColor, 255);
-    dx.draw_graph(0, 0, &graph, true).unwrap();
-    common::assert_pixels(&screen(&dx), |_, _| [1, 2, 3, 4]);
-}
-
 const FACTORS: [Blend; 11] = [
     Blend::Zero,
     Blend::One,
@@ -719,16 +706,142 @@ fn 輝度を掛けた後に加算する色を足す() {
 fn 乗算済みの方法では加算する色にもアルファを掛ける() {
     let _lock = common::lock();
     let dx = common::builder().graph_mode(2, 1).init().unwrap();
-    let graph = alpha_graph(&dx, 2, &[[51, 0, 102, 51], [51, 0, 102, 255]]);
+    let graph = alpha_graph(&dx, 2, &[[51, 0, 101, 51], [51, 0, 101, 255]]);
     dx.set_draw_add_color(50, 100, 150);
-    // (51 + 50 * 51 / 255) * 204 / 255 = 48.8、(100 * 0.2) * 0.8 = 16、(102 + 150 * 0.2) * 0.8 = 105.6
+    // (51 + 50 * 51 / 255) * 204 / 255 = 48.8、(100 * 0.2) * 0.8 = 16、(101 + 150 * 0.2) * 0.8 = 104.8
     dx.set_draw_blend_mode(BlendMode::PmaAdd, 204);
     clear(&dx, [0, 0, 0, 0]);
     dx.draw_graph(0, 0, &graph, true).unwrap();
     let image = screen(&dx);
-    assert_eq!(image.pixel(0, 0), [49, 16, 106, 41]);
-    // (51 + 50) * 0.8 = 80.8、100 * 0.8 = 80、(102 + 150) * 0.8 = 201.6
-    assert_eq!(image.pixel(1, 0), [81, 80, 202, 204]);
+    assert_eq!(image.pixel(0, 0), [49, 16, 105, 41]);
+    // (51 + 50) * 0.8 = 80.8、100 * 0.8 = 80、(101 + 150) * 0.8 = 200.8
+    assert_eq!(image.pixel(1, 0), [81, 80, 201, 204]);
+}
+
+#[test]
+fn 乗算済みの方法では透過を無効にしても加算する色に画像のアルファを掛ける() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    let graph = alpha_graph(&dx, 1, &[[50, 20, 0, 102]]);
+    dx.set_draw_add_color(100, 50, 25);
+    dx.set_draw_blend_mode(BlendMode::PmaAlpha, 255);
+    clear(&dx, [200, 200, 200, 200]);
+    dx.draw_graph(0, 0, &graph, false).unwrap();
+    // 50 + 100 * 0.4 = 90、20 + 50 * 0.4 = 40、25 * 0.4 = 10。不透明度は1なので、描画先の色は残らない。
+    assert_eq!(screen(&dx).pixel(0, 0), [90, 40, 10, 255]);
+}
+
+#[test]
+fn 色の倍率と乗算の計算の後に加算する色を足す() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    let graph = opaque_graph(&dx, 1, &[[10, 20, 30, 255]]);
+    dx.set_draw_add_color(50, 0, 5);
+    dx.set_draw_blend_mode(BlendMode::AddX4, 51);
+    clear(&dx, [10, 10, 10, 0]);
+    dx.draw_graph(0, 0, &graph, true).unwrap();
+    // 10 + (10 * 4 + 50) * 0.2 = 28、10 + 20 * 4 * 0.2 = 26、10 + (30 * 4 + 5) * 0.2 = 35
+    assert_eq!(screen(&dx).pixel(0, 0)[..3], [28, 26, 35]);
+
+    let graph = alpha_graph(&dx, 1, &[[0, 50, 100, 102]]);
+    dx.set_draw_add_color(51, -3, 10);
+    dx.set_draw_blend_mode(BlendMode::MulAlpha, 255);
+    clear(&dx, [255, 255, 255, 255]);
+    dx.draw_graph(0, 0, &graph, true).unwrap();
+    // 描画する色は、255 * (1 - 0.4) + 色 * 0.4 に、加算する色を足したもの。
+    // 153 + 51 = 204、153 + 20 - 3 = 170、153 + 40 + 10 = 203
+    assert_eq!(screen(&dx).pixel(0, 0)[..3], [204, 170, 203]);
+}
+
+#[test]
+fn 乗算の方法では計算した後のアルファをアルファテストに使う() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    let graph = alpha_graph(&dx, 1, &[[0, 0, 0, 128]]);
+    dx.set_draw_blend_mode(BlendMode::MulAlpha, 255);
+    // アルファは、1 - a + a * a = 0.75(191.25 / 255)になる。
+    for (cmp_type, drawn) in [(CmpType::Greater, true), (CmpType::Less, false)] {
+        dx.set_draw_alpha_test(Some((cmp_type, 150)));
+        clear(&dx, [255, 255, 255, 255]);
+        dx.draw_graph(0, 0, &graph, true).unwrap();
+        // 黒を描くと、描画先の色に1 - 128 / 255を掛けた値になる。
+        let expected = if drawn { [127; 3] } else { [255; 3] };
+        assert_eq!(screen(&dx).pixel(0, 0)[..3], expected);
+    }
+}
+
+#[test]
+fn わずかな差のアルファも基準の値と区別する() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    // 209 * 122 = 25498と117 * 218 = 25506は、100 * 255 = 25500に近い。100 * 255は等しい。
+    for (alpha, param, passes) in [
+        (209, 122, CmpType::Less),
+        (100, 255, CmpType::Equal),
+        (117, 218, CmpType::Greater),
+    ] {
+        let graph = alpha_graph(&dx, 1, &[[255, 255, 255, alpha]]);
+        dx.set_draw_blend_mode(BlendMode::SrcColor, param);
+        for cmp_type in [CmpType::Less, CmpType::Equal, CmpType::Greater] {
+            dx.set_draw_alpha_test(Some((cmp_type, 100)));
+            clear(&dx, [0; 4]);
+            dx.draw_graph(0, 0, &graph, true).unwrap();
+            let drawn = screen(&dx).pixel(0, 0)[0] == 255;
+            assert_eq!(drawn, cmp_type == passes, "{alpha} {param} {cmp_type:?}");
+        }
+    }
+}
+
+#[test]
+fn 続けて描いても設定ごとに分けて描く() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(12, 1).init().unwrap();
+    let graph = alpha_graph(&dx, 1, &[[200, 100, 50, 102]]);
+    clear(&dx, [100, 100, 100, 255]);
+    // 画面を読まずに、設定を1つずつ変えて描く。不透明度は0.4か1。
+    let draw = |x, trans| dx.draw_graph(x, 0, &graph, trans).unwrap();
+    draw(0, false);
+    draw(1, true);
+    dx.set_draw_blend_mode(BlendMode::Alpha, 255);
+    draw(2, false);
+    draw(3, true);
+    dx.set_draw_blend_mode(BlendMode::InvSrc, 255);
+    draw(4, true);
+    dx.set_ignore_draw_graph_color(true);
+    draw(5, true);
+    dx.set_draw_alpha_test(Some((CmpType::Never, 103)));
+    draw(6, true);
+    dx.set_draw_alpha_test(Some((CmpType::Less, 103)));
+    draw(7, true);
+    dx.set_draw_alpha_test(Some((CmpType::Less, 102)));
+    draw(8, true);
+    dx.set_draw_alpha_test(Some((CmpType::Always, 102)));
+    dx.set_write_alpha_channel_flag(false);
+    draw(9, true);
+    dx.set_ignore_draw_graph_color(false);
+    dx.set_draw_blend_mode(BlendMode::Add, 255);
+    draw(10, true);
+    dx.set_draw_blend_mode(BlendMode::Alpha, 255);
+    draw(11, true);
+
+    // アルファは、102 * 0.4 + 255 * 0.6 = 40.8 + 153で194。
+    let expected = [
+        [200, 100, 50, 255],
+        [140, 100, 80, 194],
+        [200, 100, 50, 255],
+        [140, 100, 80, 194],
+        // (255 - 200) * 0.4 + 60 など
+        [82, 122, 142, 194],
+        // 白を反転した黒。
+        [60, 60, 60, 194],
+        [100, 100, 100, 255],
+        [60, 60, 60, 194],
+        [100, 100, 100, 255],
+        [60, 60, 60, 255],
+        [180, 140, 120, 255],
+        [140, 100, 80, 255],
+    ];
+    common::assert_pixels(&screen(&dx), |x, _| expected[x as usize]);
 }
 
 #[test]

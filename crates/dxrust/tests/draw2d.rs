@@ -27,7 +27,13 @@ use dxrust::{
     SwapEffect,
     TextureFormat,
     TextureImage,
-    testing::{presentation, read_back_graph},
+    testing::{
+        bound_sampler,
+        presentation,
+        read_back_compressed_graph,
+        read_back_graph,
+        set_message_hook,
+    },
 };
 
 const BACK: Rgba = [9, 8, 7, 6];
@@ -129,6 +135,7 @@ fn 線形補間では隣の画素と混ぜる() {
     clear(&dx, BACK);
     dx.draw_graph_f(1.25, 0.0, &graph, false).unwrap();
     // 画素の中心は、画像の座標で1/4だけ左にずれる。端では、端の画素を使う。
+    // 重みの1/4と3/4は、仕様が定める8ビット以上の重みで正確に表せ、結果も整数になるため、完全に一致する。
     assert_pixels(&screen(&dx), |x, _| match x {
         1 => texels[0],
         2 => [100, 200, 80, 255],
@@ -161,7 +168,7 @@ fn 線形補間した小数の座標では透過色との境目を混ぜる() {
         for (channel, texel) in [200.0, 100.0, 40.0].into_iter().enumerate() {
             let expected = texel * rate * rate + 100.0 * (1.0 - rate);
             let actual = f64::from(image.pixel(x, 0)[channel]);
-            // 描画する色、アルファ、掛けた2つの値の丸めの誤差は、それぞれ0.6以下である。
+            // 重みの1/4は正確に表せる。描画する色、アルファ、掛けた2つの値の丸めの誤差は、それぞれ0.6以下である。
             assert!((actual - expected).abs() <= 2.4, "{actual} {expected}");
         }
     }
@@ -173,6 +180,75 @@ fn 線形補間した小数の座標では透過色との境目を混ぜる() {
         1 => [200, 100, 40, 255],
         _ => [100, 100, 100, 50],
     });
+}
+
+#[test]
+fn 線形補間する小数の座標のほかでは透過色だけの画像を混ぜない() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    // `make_graph`で作った画像のアルファは、描くかを決めるためだけに使う。
+    let graph = dx.make_graph(2, 1).unwrap();
+    let texel = [200, 100, 50, 102];
+    dx.fill_graph(&graph, color(texel)).unwrap();
+    for draw_mode in [DrawMode::Nearest, DrawMode::Bilinear, DrawMode::Anisotropic] {
+        dx.set_draw_mode(draw_mode);
+        clear(&dx, [100, 100, 100, 255]);
+        dx.draw_graph(0, 0, &graph, true).unwrap();
+        assert_eq!(screen(&dx).pixel(0, 0), texel, "{draw_mode:?}");
+
+        clear(&dx, [100, 100, 100, 255]);
+        dx.draw_graph_f(-0.25, 0.0, &graph, true).unwrap();
+        let expected = match draw_mode {
+            // 色は 200 * 0.4 + 100 * 0.6 など、アルファは 102 * 0.4 + 255 * 0.6 = 40.8 + 153
+            DrawMode::Bilinear => [140, 100, 80, 194],
+            _ => texel,
+        };
+        assert_eq!(screen(&dx).pixel(0, 0), expected, "{draw_mode:?}");
+    }
+}
+
+#[test]
+fn アルファを持つ画像では混ぜない設定でも不透明度に使う() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    // 混ぜ合わせた結果。色は 200 * 0.2 + 100 * 0.8 など、アルファは 51 * 0.2 + 255 * 0.8 = 10.2 + 204
+    let check = |graph: &Graph, expected: Rgba| {
+        clear(&dx, [100, 100, 100, 255]);
+        dx.draw_graph(0, 0, graph, true).unwrap();
+        assert_eq!(screen(&dx).pixel(0, 0), expected);
+    };
+    let texel = [200, 100, 50, 51];
+    let channels = [
+        ChannelType::U8,
+        ChannelType::U16,
+        ChannelType::F16,
+        ChannelType::F32,
+    ]
+    .map(|channel_type| ChannelFormat::new(4, channel_type).unwrap().into());
+    for format in channels.into_iter().chain([ColorData::ARGB8]) {
+        check(&load(&dx, format, 1, &[texel]), [120, 100, 90, 214]);
+    }
+
+    let dir = TempDir::new();
+    let path = dir.0.join("image.bmp");
+    dx.save_base_image_to_bmp(&path, &base_image(ColorData::RGB8, 1, &[texel]))
+        .unwrap();
+    let mask = base_image(ColorData::RGB8, 1, &[[51, 0, 0, 255]]);
+    dx.save_base_image_to_bmp(dir.0.join("image_a.bmp"), &mask)
+        .unwrap();
+    check(&dx.load_graph(&path).unwrap(), [120, 100, 90, 214]);
+
+    // 4ビットのアルファでは 3 / 15、8ビットでは 51 / 255。
+    let color_block = dxt_color_block(RED565, BLUE565, 0);
+    for (format, alpha_block) in [
+        (CompressedFormat::Dxt3, [0x33; 8]),
+        (CompressedFormat::Dxt5, [51, 0, 0, 0, 0, 0, 0, 0]),
+    ] {
+        let data = [alpha_block, color_block].concat();
+        let format = TextureFormat::Compressed(format);
+        let image = TextureImage::new(format, 4, 4, 1, false, data).unwrap();
+        check(&load_texture(&dx, &image), [131, 80, 80, 214]);
+    }
 }
 
 #[test]
@@ -193,6 +269,26 @@ fn 有限でない座標はエラーになる() {
     }
     dx.draw_graph_f(f32::MAX, f32::MIN, &graph, false).unwrap();
     assert_pixels(&screen(&dx), |_, _| [0; 4]);
+}
+
+#[test]
+fn コールバックのpanicを引数の誤りより先に再開する() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let graph = pattern_graph(&dx, 1, 1);
+    // WM_APP
+    set_message_hook(&dx, |id, _| assert_ne!(id, 0x8000, "フック"));
+    let hwnd = dx.main_window_handle().unwrap();
+    // SAFETY: ポインターを含まないメッセージを、このスレッドのウィンドウに送る。
+    unsafe {
+        dxrust::windows::Win32::UI::WindowsAndMessaging::SendMessageW(hwnd, 0x8000, None, None)
+    };
+    let draw = || dx.draw_graph_f(f32::NAN, 0.0, &graph, false);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw)).is_err());
+    assert!(matches!(
+        draw(),
+        Err(Error::Core(CoreError::InvalidArgument { .. }))
+    ));
 }
 
 #[test]
@@ -220,6 +316,47 @@ fn 異方性フィルターで描く() {
         let [red, _, blue, _] = screen(&dx).pixel(1, 0);
         assert!((41..240).contains(&red) && (101..200).contains(&blue));
     }
+}
+
+#[test]
+fn 補間の設定をデバイスに渡す() {
+    // 拡大も縮小もしない描画では、異方性フィルターと線形補間を画素で区別できないため、設定を調べる。
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let graph = pattern_graph(&dx, 1, 1);
+    // `D3D11_FILTER_MIN_MAG_MIP_POINT`、`…_LINEAR`、`D3D11_FILTER_ANISOTROPIC`の値。
+    let (point, linear, anisotropic) = (0, 0x15, 0x55);
+    for (draw_mode, max_anisotropy, expected) in [
+        (DrawMode::Nearest, 8, (point, None)),
+        (DrawMode::Bilinear, 8, (linear, None)),
+        (DrawMode::Anisotropic, 8, (anisotropic, Some(8))),
+        // 直前と、最大の異方性だけが違う。
+        (DrawMode::Anisotropic, 16, (anisotropic, Some(16))),
+        (DrawMode::Anisotropic, 1, (anisotropic, Some(1))),
+    ] {
+        dx.set_draw_mode(draw_mode);
+        dx.set_max_anisotropy(max_anisotropy);
+        dx.draw_graph(0, 0, &graph, false).unwrap();
+        let (filter, max_anisotropy) = bound_sampler(&dx).unwrap();
+        // ほかのフィルターでは、使わない`MaxAnisotropy`をランタイムが書き換えることがある。
+        let max_anisotropy = (draw_mode == DrawMode::Anisotropic).then_some(max_anisotropy);
+        assert_eq!((filter, max_anisotropy), expected);
+    }
+}
+
+#[test]
+fn 続けて描いても画素の選び方ごとに分けて描く() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(7, 1).init().unwrap();
+    let graph = opaque_graph(&dx, 2, &[[40, 0, 200, 255], [240, 0, 100, 255]]);
+    // 画面を読まずに、設定だけを変えて描く。
+    dx.draw_graph_f(0.25, 0.0, &graph, false).unwrap();
+    dx.set_draw_mode(DrawMode::Bilinear);
+    dx.draw_graph_f(3.25, 0.0, &graph, false).unwrap();
+    let image = screen(&dx);
+    assert_eq!(image.pixel(1, 0), [240, 0, 100, 255]);
+    // 40 * 1/4 + 240 * 3/4、200 * 1/4 + 100 * 3/4
+    assert_eq!(image.pixel(4, 0), [190, 0, 125, 255]);
 }
 
 #[test]
@@ -388,9 +525,9 @@ fn アルファマスクのファイルがあればアルファにする() {
     dx.draw_graph(0, 0, &graph, true).unwrap();
     let image = screen(&dx);
     for x in 0..4 {
-        let [r, g, _, a] = image.pixel(x, 0);
-        let [expected_r, expected_g, ..] = pixels[x as usize];
-        assert_eq!([r, g, a], [expected_r, expected_g, mask[x as usize][0]]);
+        // ない成分は、マスクがないときと同じく0になる。
+        let [r, g, ..] = pixels[x as usize];
+        assert_eq!(image.pixel(x, 0), [r, g, 0, mask[x as usize][0]]);
     }
 }
 
@@ -433,9 +570,7 @@ fn 読めないファイルはエラーになる() {
     assert_eq!(dx.graph_num(), 0);
 }
 
-/// 赤、緑、青、白の4つの色を、左上から右下へ1画素ずつ並べたDXT1のブロック。残りは色0。
-///
-/// 色0と色1だけを使えるため、ブロックを2つ使う。
+/// 2つの色と、左上の画素から順に2ビットずつ並べた番号から、DXT1のブロックを作る。
 fn dxt_color_block(color0: u16, color1: u16, indices: u32) -> [u8; 8] {
     let mut block = [0; 8];
     block[..2].copy_from_slice(&color0.to_le_bytes());
@@ -519,6 +654,97 @@ fn 大きさが4の倍数でない圧縮形式の画像は展開する() {
         (4, 1) => [0, 0, 255, 255],
         _ => [255, 0, 0, 255],
     });
+}
+
+#[test]
+fn 圧縮形式のミップマップを読み込む() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    // 16×16、8×8、4×4、2×2、1×1の順。ブロックの数は、16、4、1、1、1になる。
+    let blocks: Vec<_> = (0..23)
+        .map(|i| dxt_color_block(RED565, BLUE565, i * 0x0101_0101))
+        .collect();
+    let format = TextureFormat::Compressed(CompressedFormat::Dxt1);
+    let image = TextureImage::new(format, 16, 16, 5, false, blocks.concat()).unwrap();
+    let graph = load_texture(&dx, &image);
+    let mut rest = &blocks[..];
+    for (mip_map, count) in [16, 4, 1, 1, 1].into_iter().enumerate() {
+        let (level, next) = rest.split_at(count);
+        rest = next;
+        let data = read_back_compressed_graph(&dx, &graph, mip_map as u32).unwrap();
+        assert_eq!(data, level.concat(), "{mip_map}");
+    }
+}
+
+/// 全体が1つの色の、モード6のBC7のブロック。成分は奇数に限る。
+///
+/// 下位から、モード(7ビット)、R0、R1、G0、G1、B0、B1、A0、A1(7ビットずつ)、P0、P1、番号が並ぶ。
+/// 成分の値は、7ビットの値の下にPを付けたもの。番号が0の画素は、最初の色になる。
+fn bc7_block(color: Rgba) -> [u8; 16] {
+    let mut block = 1_u128 << 6 | 1 << 63;
+    for (i, value) in color.into_iter().enumerate() {
+        assert_eq!(value % 2, 1);
+        block |= u128::from(value >> 1) << (7 + 14 * i);
+    }
+    block.to_le_bytes()
+}
+
+/// sRGBの8ビットの値を、線形の0から255の値にする。
+fn srgb_to_linear(value: f64) -> f64 {
+    let value = value / 255.0;
+    255.0
+        * if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+}
+
+#[test]
+fn bc7の画像を読み込む() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(4, 4).init().unwrap();
+    let texel = [101, 51, 201, 255];
+    let load = |format, width, height| {
+        let count = (width as usize).div_ceil(4) * (height as usize).div_ceil(4);
+        let format = TextureFormat::Compressed(format);
+        let data = bc7_block(texel).repeat(count);
+        TextureImage::new(format, width, height, 1, false, data).unwrap()
+    };
+    let graph = load_texture(&dx, &load(CompressedFormat::Bc7Unorm, 4, 4));
+    dx.draw_graph(0, 0, &graph, true).unwrap();
+    assert_pixels(&screen(&dx), |_, _| texel);
+
+    let graph = load_texture(&dx, &load(CompressedFormat::Bc7UnormSrgb, 4, 4));
+    dx.draw_graph(0, 0, &graph, true).unwrap();
+    let image = screen(&dx);
+    for (actual, value) in image.pixel(0, 0).into_iter().zip(texel).take(3) {
+        // Direct3D 11の仕様では、線形への変換の誤差はsRGBの0.5段階、画面への変換の誤差は0.6段階までである。
+        let (actual, value) = (f64::from(actual), f64::from(value));
+        let range = srgb_to_linear(value - 0.5) - 0.6..=srgb_to_linear(value + 0.5) + 0.6;
+        assert!(range.contains(&actual), "{actual} {range:?}");
+    }
+
+    // 展開できないため、4の倍数でない大きさと、アルファマスクには対応しない。
+    let dir = TempDir::new();
+    let path = dir.0.join("image.dds");
+    for (width, height) in [(6, 8), (8, 6), (2, 2)] {
+        let image = load(CompressedFormat::Bc7Unorm, width, height);
+        dx.save_texture_image_to_dds(&path, &image).unwrap();
+        assert_eq!(
+            dx.load_graph(&path).map(|_| ()),
+            image_error(ImageError::UnsupportedFormat)
+        );
+    }
+    let image = load(CompressedFormat::Bc7Unorm, 4, 4);
+    dx.save_texture_image_to_dds(&path, &image).unwrap();
+    let mask = BaseImage::new(4, 4, ColorData::RGB8).unwrap();
+    dx.save_base_image_to_dds(dir.0.join("image_a.dds"), &mask)
+        .unwrap();
+    assert_eq!(
+        dx.load_graph(&path).map(|_| ()),
+        image_error(ImageError::UnsupportedFormat)
+    );
 }
 
 #[test]

@@ -370,7 +370,7 @@ impl Dx {
     /// まだ描いていないものを、描画先に描きます。`RenderVertex`に当たります。
     ///
     /// 描画の関数は、同じ設定で描くものをまとめて、後から描きます。描画の結果を使うdxrustの関数は、
-    /// 必要なときにこの処理をします。[`windows`](crate::windows)で直接デバイスを使うとき以外は、呼ぶ必要はありません。
+    /// 必要なときにこの処理をするため、通常は呼ぶ必要はありません。
     ///
     /// # Errors
     ///
@@ -392,5 +392,24 @@ impl Dx {
     /// まだ2回呼んでいなければ`None`です。
     pub fn fps(&self) -> Option<f32> {
         self.enter().graphics.frame.get().fps()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 描画先を変えない方法でも透過色だけの画像は16より大きいアルファを通す() {
+        // 描画の結果からは分からないため、状態を調べる。
+        let setting = DrawSetting {
+            blend_mode: BlendMode::DestColor,
+            ..Default::default()
+        };
+        let alpha_test = |transparency| setting.graph_state(transparency, true).alpha_test;
+        let greater = [false, false, true];
+        assert_eq!(alpha_test(Some(Transparency::AlphaTest)), (greater, 16));
+        assert_eq!(alpha_test(Some(Transparency::AlphaChannel)), ([true; 3], 0));
+        assert_eq!(alpha_test(None), ([true; 3], 0));
     }
 }

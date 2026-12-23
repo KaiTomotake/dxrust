@@ -410,7 +410,7 @@ impl Dx {
     ///
     /// - グラフィックスデバイスが失われたときは[`GraphicsError::DeviceLost`]。
     /// - ウィンドウが破棄されているときは[`Error::Window`]。
-    /// - そのほか、表示に失敗したときは[`Error::Graphics`]。
+    /// - そのほか、表示か、先に呼んだ描画に失敗したときは[`Error::Graphics`]。
     pub fn screen_flip(&self) -> Result<(), Error> {
         let result = self.enter().screen_flip();
         self.enter();
@@ -434,7 +434,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 描画を使わない設定のときは[`Error::Graphics`]を返します。
+    /// 描画を使わない設定のときと、先に呼んだ描画に失敗したときは[`Error::Graphics`]を返します。
+    /// 失敗したときは、塗りつぶしません。
     pub fn clear_draw_screen(&self) -> Result<(), Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
@@ -455,7 +456,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 描画を使わない設定のときと、塗るための領域を作れないときは[`Error::Graphics`]を返します。
+    /// 描画を使わない設定のとき、先に呼んだ描画に失敗したとき、塗るための領域を作れないときは
+    /// [`Error::Graphics`]を返します。失敗したときは、塗りつぶしません。
     pub fn clear_draw_screen_rect(&self, rect: Rect) -> Result<(), Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;

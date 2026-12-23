@@ -335,6 +335,12 @@ impl Batch {
             context.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             context.PSSetShader(&self.pixel_shader, None);
             context.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            // 使わない段のシェーダーを、残っていれば外す。
+            context.HSSetShader(None, None);
+            context.DSSetShader(None, None);
+            context.GSSetShader(None, None);
+            // 以前の描画先を画像として使えるように、画像より先に描画先を替える。
+            context.OMSetRenderTargets(Some(&[Some(screen.target_view.clone())]), None);
             context.PSSetShaderResources(0, Some(&[Some(texture)]));
             context.PSSetSamplers(0, Some(&[Some(sampler)]));
             context.RSSetState(&self.rasterizer);
@@ -348,9 +354,9 @@ impl Batch {
             }]));
             context.RSSetScissorRects(Some(&[scissor]));
             context.OMSetBlendState(&blend_state, None, u32::MAX);
-            context.OMSetRenderTargets(Some(&[Some(screen.target_view.clone())]), None);
+            context.OMSetDepthStencilState(None, 0);
             context.Draw(vertices.len() as u32, start as u32);
-            // 画像を描画先にしたり、更新したりする処理のために、結び付きを残さない。
+            // 画像を描画先にする処理のために、画像の結び付きを残さない。
             context.PSSetShaderResources(0, Some(&[None]));
         }
         self.draw_call_count

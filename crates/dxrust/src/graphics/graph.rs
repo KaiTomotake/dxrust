@@ -180,6 +180,7 @@ impl Surfaces {
                         let mut converted =
                             BaseImage::new(level.width(), level.height(), color_data)?;
                         level.color_match_blt(level.rect(), &mut converted, 0, 0, &options)?;
+                        clear_missing_colors(&mut converted, source);
                         converted
                     };
                 let pitch = level.pitch();
@@ -214,6 +215,23 @@ impl Surfaces {
             height: image.height(),
             levels,
         })
+    }
+}
+
+/// 元の形式にない色の成分を0にする。変換では最大値になるが、1成分か2成分のテクスチャでは0になるため、それに合わせる。
+fn clear_missing_colors(image: &mut BaseImage, source: ColorData) {
+    let ColorData::Channels(format) = source else {
+        return;
+    };
+    let (channel_num, component_byte) = (
+        usize::from(format.channel_num()),
+        image.color_data().pixel_byte() / 4,
+    );
+    if channel_num < 3 {
+        // 4成分の画素は4バイトの倍数なので、`BaseImage::new`で作った画像には行の余白がない。
+        for pixel in image.data_mut().chunks_exact_mut(component_byte * 4) {
+            pixel[channel_num * component_byte..3 * component_byte].fill(0);
+        }
     }
 }
 
@@ -325,17 +343,8 @@ impl Graph {
             CPUAccessFlags: 0,
             MiscFlags: misc as u32,
         };
-        let data: Vec<_> = surfaces
-            .levels
-            .iter()
-            .map(|(data, pitch)| D3D11_SUBRESOURCE_DATA {
-                pSysMem: data.as_ptr().cast(),
-                SysMemPitch: *pitch as u32,
-                SysMemSlicePitch: 0,
-            })
-            .collect();
         let (texture, view) =
-            create_texture(graphics, &desc, &data).map_err(GraphicsError::from)?;
+            create_texture(graphics, &desc, surfaces).map_err(GraphicsError::from)?;
         Ok(Self(Handle::new(
             inner,
             GraphResource {
@@ -381,16 +390,26 @@ impl Graph {
     }
 }
 
-/// `data`には、ミップマップの数だけの要素が必要で、各要素の画素のデータが`desc`の大きさと形式に合うこと。
+/// `surfaces`の画素を入れたテクスチャを作る。`desc`の大きさ、形式、ミップマップの数は、`surfaces`に合わせる。
 fn create_texture(
     graphics: &Graphics,
     desc: &D3D11_TEXTURE2D_DESC,
-    data: &[D3D11_SUBRESOURCE_DATA],
+    surfaces: &Surfaces,
 ) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), OsError> {
+    let data: Vec<_> = surfaces
+        .levels
+        .iter()
+        .map(|(data, pitch)| D3D11_SUBRESOURCE_DATA {
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: *pitch as u32,
+            SysMemSlicePitch: 0,
+        })
+        .collect();
     let device = &graphics.device.device;
     let mut texture = None;
     let mut view = None;
-    // SAFETY: `data`が指す画素は、`Surfaces`が`desc`の大きさと形式で用意したもので、呼び出しの間有効である。
+    // SAFETY: `data`は、ミップマップの数だけの要素を持つ。それが指す画素は、`Surfaces`が`desc`の大きさと形式で
+    // 用意したもので、呼び出しの間有効である。
     // ビューは、同じデバイスで作り、シェーダーから参照できる設定にしたテクスチャに作る。
     unsafe {
         device
@@ -455,6 +474,7 @@ impl Dx {
     /// # Errors
     ///
     /// - 幅か高さが0のときと、デバイスの上限(機能レベル11では16384)を超えるとき: [`ImageError::InvalidSize`]
+    /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     /// - 画像を作れないとき: [`Error::Graphics`]
     pub fn make_graph(&self, width: u32, height: u32) -> Result<Graph, Error> {
         let inner = self.enter();
@@ -494,6 +514,7 @@ impl Dx {
     /// - 画像ファイルかアルファマスクを読めないとき: [`Dx::create_graph_image_plus_alpha`]と同じエラー
     /// - 画像がデバイスの上限(機能レベル11では16384)より大きいとき: [`ImageError::InvalidSize`]
     /// - アルファマスクと画像の大きさが違うとき: [`CoreError::InvalidArgument`]
+    /// - BC7の画像で、幅か高さが4の倍数でないときと、アルファマスクがあるとき: [`ImageError::UnsupportedFormat`]
     /// - 画像を作れないとき: [`Error::Graphics`]
     #[doc(alias = "LoadGraphWithStrLen")]
     pub fn load_graph(&self, path: impl AsRef<Path>) -> Result<Graph, Error> {
@@ -539,6 +560,7 @@ impl Dx {
     ///
     /// - 圧縮形式の画像のとき: [`ImageError::UnsupportedFormat`]
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
+    /// - 描画を使わない設定のときと、先に呼んだ描画に失敗したとき: [`Error::Graphics`]。画像は塗りません。
     pub fn fill_graph(&self, graph: &Graph, color: ColorU8) -> Result<(), Error> {
         let (width, height) = self.graph_size(graph)?;
         self.fill_rect_graph(graph, Rect::new(0, 0, width as i32, height as i32), color)
@@ -572,7 +594,7 @@ impl Dx {
     /// # Errors
     ///
     /// 描画を使わない設定のとき、別の[`Dx`]の画像のとき、描画の資源を作れないときに、`Error`を返します。
-    /// 描画はまとめて行うため、先に呼んだ描画の失敗を返すことがあります。
+    /// 描画はまとめて行うため、先に呼んだ描画の失敗を返すことがあります。このときは、`graph`も描きません。
     pub fn draw_graph(&self, x: i32, y: i32, graph: &Graph, trans: bool) -> Result<(), Error> {
         self.draw_graph_at(x as f32, y as f32, graph, trans, true)
     }
@@ -587,6 +609,7 @@ impl Dx {
     ///
     /// 座標が無限大か非数のときは、[`CoreError::InvalidArgument`]を返します。ほかは、[`Dx::draw_graph`]と同じです。
     pub fn draw_graph_f(&self, x: f32, y: f32, graph: &Graph, trans: bool) -> Result<(), Error> {
+        self.enter();
         if !(x.is_finite() && y.is_finite()) {
             return Err(CoreError::invalid_argument("x, y", "座標は有限の値にしてください").into());
         }
@@ -624,5 +647,36 @@ impl Dx {
             right_top,
         ];
         Ok(graphics.draw_triangles(&state, &resource.view, &vertices)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 機能レベルごとの大きさの上限() {
+        // Microsoftの「Direct3D feature levels」の表の値。
+        for (level, size) in [
+            (FeatureLevel::Level9_1, 2048),
+            (FeatureLevel::Level9_2, 2048),
+            (FeatureLevel::Level9_3, 4096),
+            (FeatureLevel::Level10_0, 8192),
+            (FeatureLevel::Level10_1, 8192),
+            (FeatureLevel::Level11_0, 16384),
+            (FeatureLevel::Level11_1, 16384),
+        ] {
+            assert_eq!(max_texture_size(level), size);
+        }
+    }
+
+    #[test]
+    fn 最後の行の余白がない画像は詰め直す() {
+        // 2×2画素。1行は8バイトの画素と4バイトの余白で、最後の行には余白がない。
+        let data = (0..20).collect();
+        let image = BaseImage::from_raw(2, 2, ColorData::ARGB8, 12, data).unwrap();
+        let surfaces = Surfaces::new(image.into(), None).unwrap();
+        let expected = (0..8).chain(12..20).collect();
+        assert_eq!(surfaces.levels, [(expected, 8)]);
     }
 }
