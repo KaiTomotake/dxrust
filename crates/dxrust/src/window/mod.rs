@@ -680,8 +680,9 @@ impl Inner {
         match (self.window.pending_maximize.take(), minimize) {
             (Some(maximize), _) => {
                 // コールバックが取り消すか、隠したときに次の表示まで残るように、反映するまで記録しておく。
+                // 最小化しないことを残すと、次の表示で最大化も解除するため、記録しない。
                 let minimize = minimize.unwrap_or(self.window.is_minimized());
-                self.window.pending_minimize.set(Some(minimize));
+                self.window.pending_minimize.set(minimize.then_some(true));
                 if maximize {
                     show(SW_SHOWMAXIMIZED);
                 } else {

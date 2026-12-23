@@ -1329,6 +1329,42 @@ fn 隠している間の最小化は表示したときに反映する() {
         }
     }
 
+    // 最小化を設定していなければ、隠した後に表示し直しても、最大化したままにする。
+    let hide_and_show: fn(&Dx) = |dx| {
+        dx.set_window_visible_flag(false).unwrap();
+        dx.set_window_visible_flag(true).unwrap();
+    };
+    for (step, visible) in [(hide, false), (hide_and_show, true)] {
+        let dx = Rc::new(hidden().init().unwrap());
+        dx.set_window_style_mode(WindowStyleMode::StartMaximized)
+            .unwrap();
+        let weak = Rc::downgrade(&dx);
+        let called = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&called);
+        set_message_hook(&dx, move |message, _| {
+            if message == WM_WINDOWPOSCHANGED && !flag.replace(true) {
+                step(&weak.upgrade().unwrap());
+            }
+        });
+        dx.set_window_visible_flag(true).unwrap();
+        assert!(called.get());
+        assert_eq!(is_visible(&dx), visible);
+        dx.set_window_visible_flag(true).unwrap();
+        assert!(is_visible(&dx) && is_maximized(&dx) && !is_minimized(&dx));
+    }
+
+    // 反映した最小化は、次に表示するときには残らない。
+    let dx = hidden().window_minimize_flag(true).init().unwrap();
+    dx.set_window_style_mode(WindowStyleMode::StartMaximized)
+        .unwrap();
+    dx.set_window_visible_flag(true).unwrap();
+    assert!(is_minimized(&dx));
+    command(&dx, SC_RESTORE);
+    dx.set_window_visible_flag(false).unwrap();
+    dx.set_window_visible_flag(true).unwrap();
+    assert!(is_maximized(&dx) && !is_minimized(&dx));
+    drop(dx);
+
     // 表示する前に取り消した場合。
     let dx = hidden().window_minimize_flag(true).init().unwrap();
     dx.set_window_minimize_flag(false).unwrap();
