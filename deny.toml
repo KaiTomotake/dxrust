@@ -1,6 +1,9 @@
 [graph]
 targets = ["x86_64-pc-windows-msvc"]
 
+[advisories]
+unsound = "all"
+
 [licenses]
 allow = [
     "0BSD",

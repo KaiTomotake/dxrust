@@ -240,10 +240,10 @@ HTTP_GetState,DxLib.h,2401,1,対象外:HTTP,
 HTTP_GetError,DxLib.h,2402,1,対象外:HTTP,
 HTTP_GetDownloadFileSize,DxLib.h,2403,1,対象外:HTTP,
 HTTP_GetDownloadedFileSize,DxLib.h,2404,1,対象外:HTTP,
-fgetsForNetHandle,DxLib.h,2406,1,実装,u55-network
-URLAnalys,DxLib.h,2407,1,実装,u55-network
-URLConvert,DxLib.h,2408,1,実装,u55-network
-URLParamAnalysis,DxLib.h,2409,1,実装,u55-network
+fgetsForNetHandle,DxLib.h,2406,1,対象外:HTTP,
+URLAnalys,DxLib.h,2407,1,対象外:HTTP,
+URLConvert,DxLib.h,2408,1,対象外:HTTP,
+URLParamAnalysis,DxLib.h,2409,1,対象外:HTTP,
 StockInputChar,DxLib.h,2434,1,実装,u30-text-input
 ClearInputCharBuf,DxLib.h,2435,1,実装,u30-text-input
 GetInputChar,DxLib.h,2436,1,実装,u30-text-input
@@ -528,8 +528,8 @@ SetUseAlphaChannelGraphCreateFlag,DxLib.h,2810,1,実装,u20-graph-settings
 GetUseAlphaChannelGraphCreateFlag,DxLib.h,2811,1,実装,u20-graph-settings
 SetUseNotManageTextureFlag,DxLib.h,2812,1,対象外:Direct3D 11以外の描画経路,
 GetUseNotManageTextureFlag,DxLib.h,2813,1,対象外:Direct3D 11以外の描画経路,
-SetUsePlatformTextureFormat,DxLib.h,2814,1,実装,u20-graph-settings
-GetUsePlatformTextureFormat,DxLib.h,2815,1,実装,u20-graph-settings
+SetUsePlatformTextureFormat,DxLib.h,2814,1,対象外:Direct3D 11以外の描画経路,
+GetUsePlatformTextureFormat,DxLib.h,2815,1,対象外:Direct3D 11以外の描画経路,
 SetTransColor,DxLib.h,2816,1,実装,u20-graph-settings
 GetTransColor,DxLib.h,2817,1,実装,u20-graph-settings
 SetUseDivGraphFlag,DxLib.h,2818,1,実装,u20-graph-settings
@@ -559,7 +559,7 @@ GetTexColorData2,DxLib.h,2852,1,実装,u20-graph-settings
 GetTexColorData3,DxLib.h,2853,1,実装,u20-graph-settings
 GetMaxGraphTextureSize,DxLib.h,2854,1,実装,u20-graph-settings
 GetValidRestoreShredPoint,DxLib.h,2855,1,実装,u43-device-interop
-GetCreateGraphColorData,DxLib.h,2856,1,実装,u20-graph-settings
+GetCreateGraphColorData,DxLib.h,2856,1,対象外:原典でも無効,
 GetGraphPalette,DxLib.h,2859,1,対象外:Direct3D 11以外の描画経路,
 GetGraphOriginalPalette,DxLib.h,2860,1,対象外:Direct3D 11以外の描画経路,
 SetGraphPalette,DxLib.h,2861,1,対象外:Direct3D 11以外の描画経路,
@@ -584,7 +584,7 @@ DrawRoundRectAA,DxLib.h,2881,1,実装,u23-shape2d
 BeginAADraw,DxLib.h,2882,1,実装,u23-shape2d
 EndAADraw,DxLib.h,2883,1,実装,u23-shape2d
 DrawPixel,DxLib.h,2884,1,実装,u23-shape2d
-Paint,DxLib.h,2886,1,実装,u23-shape2d
+Paint,DxLib.h,2886,1,実装,u25-screen-readback
 DrawPixelSet,DxLib.h,2888,1,実装,u23-shape2d
 DrawLineSet,DxLib.h,2889,1,実装,u23-shape2d
 DrawBoxSet,DxLib.h,2890,1,実装,u23-shape2d
@@ -865,11 +865,11 @@ GetDisplayMaxResolution,DxLib.h,3205,1,実装,u16-display
 GetDispColorData,DxLib.h,3206,1,実装,u16-display
 GetMultiDrawScreenNum,DxLib.h,3207,1,実装,u24-render-target
 GetDrawFloatCoordType,DxLib.h,3208,1,実装,u24-render-target
-SetUseNormalDrawShader,DxLib.h,3211,1,実装,u19-draw2d
+SetUseNormalDrawShader,DxLib.h,3211,1,対象外:Direct3D 11以外の描画経路,
 SetUseSoftwareRenderModeFlag,DxLib.h,3212,1,対象外:Direct3D 11以外の描画経路,
-SetNotUse3DFlag,DxLib.h,3213,1,実装,u35-camera
-SetUse3DFlag,DxLib.h,3214,1,実装,u35-camera
-GetUse3DFlag,DxLib.h,3215,1,実装,u35-camera
+SetNotUse3DFlag,DxLib.h,3213,1,対象外:Direct3D 11以外の描画経路,
+SetUse3DFlag,DxLib.h,3214,1,対象外:Direct3D 11以外の描画経路,
+GetUse3DFlag,DxLib.h,3215,1,対象外:Direct3D 11以外の描画経路,
 SetScreenMemToVramFlag,DxLib.h,3216,1,対象外:Direct3D 11以外の描画経路,
 GetScreenMemToSystemMemFlag,DxLib.h,3217,1,対象外:Direct3D 11以外の描画経路,
 SetWindowDrawRect,DxLib.h,3219,1,対象外:原典でも無効,
@@ -931,46 +931,46 @@ LoadGeometryShaderFromMem,DxLib.h,3293,1,実装,u41-shader
 LoadPixelShaderFromMem,DxLib.h,3294,1,実装,u41-shader
 DeleteShader,DxLib.h,3295,1,実装,u41-shader
 InitShader,DxLib.h,3296,1,実装,u41-shader
-GetConstIndexToShader,DxLib.h,3298,1,実装,u41-shader
-GetConstIndexToShaderWithStrLen,DxLib.h,3299,1,統合,u41-shader
-GetConstCountToShader,DxLib.h,3300,1,実装,u41-shader
-GetConstCountToShaderWithStrLen,DxLib.h,3301,1,統合,u41-shader
-GetConstDefaultParamFToShader,DxLib.h,3302,1,実装,u41-shader
-GetConstDefaultParamFToShaderWithStrLen,DxLib.h,3303,1,統合,u41-shader
-SetVSConstSF,DxLib.h,3304,1,実装,u41-shader
-SetVSConstF,DxLib.h,3305,1,実装,u41-shader
-SetVSConstFMtx,DxLib.h,3306,1,実装,u41-shader
-SetVSConstFMtxT,DxLib.h,3307,1,実装,u41-shader
-SetVSConstSI,DxLib.h,3308,1,実装,u41-shader
-SetVSConstI,DxLib.h,3309,1,実装,u41-shader
-SetVSConstB,DxLib.h,3310,1,実装,u41-shader
-SetVSConstSFArray,DxLib.h,3311,1,実装,u41-shader
-SetVSConstFArray,DxLib.h,3312,1,実装,u41-shader
-SetVSConstFMtxArray,DxLib.h,3313,1,実装,u41-shader
-SetVSConstFMtxTArray,DxLib.h,3314,1,実装,u41-shader
-SetVSConstSIArray,DxLib.h,3315,1,実装,u41-shader
-SetVSConstIArray,DxLib.h,3316,1,実装,u41-shader
-SetVSConstBArray,DxLib.h,3317,1,実装,u41-shader
-ResetVSConstF,DxLib.h,3318,1,実装,u41-shader
-ResetVSConstI,DxLib.h,3319,1,実装,u41-shader
-ResetVSConstB,DxLib.h,3320,1,実装,u41-shader
-SetPSConstSF,DxLib.h,3322,1,実装,u41-shader
-SetPSConstF,DxLib.h,3323,1,実装,u41-shader
-SetPSConstFMtx,DxLib.h,3324,1,実装,u41-shader
-SetPSConstFMtxT,DxLib.h,3325,1,実装,u41-shader
-SetPSConstSI,DxLib.h,3326,1,実装,u41-shader
-SetPSConstI,DxLib.h,3327,1,実装,u41-shader
-SetPSConstB,DxLib.h,3328,1,実装,u41-shader
-SetPSConstSFArray,DxLib.h,3329,1,実装,u41-shader
-SetPSConstFArray,DxLib.h,3330,1,実装,u41-shader
-SetPSConstFMtxArray,DxLib.h,3331,1,実装,u41-shader
-SetPSConstFMtxTArray,DxLib.h,3332,1,実装,u41-shader
-SetPSConstSIArray,DxLib.h,3333,1,実装,u41-shader
-SetPSConstIArray,DxLib.h,3334,1,実装,u41-shader
-SetPSConstBArray,DxLib.h,3335,1,実装,u41-shader
-ResetPSConstF,DxLib.h,3336,1,実装,u41-shader
-ResetPSConstI,DxLib.h,3337,1,実装,u41-shader
-ResetPSConstB,DxLib.h,3338,1,実装,u41-shader
+GetConstIndexToShader,DxLib.h,3298,1,対象外:Direct3D 11以外の描画経路,
+GetConstIndexToShaderWithStrLen,DxLib.h,3299,1,対象外:Direct3D 11以外の描画経路,
+GetConstCountToShader,DxLib.h,3300,1,対象外:Direct3D 11以外の描画経路,
+GetConstCountToShaderWithStrLen,DxLib.h,3301,1,対象外:Direct3D 11以外の描画経路,
+GetConstDefaultParamFToShader,DxLib.h,3302,1,対象外:Direct3D 11以外の描画経路,
+GetConstDefaultParamFToShaderWithStrLen,DxLib.h,3303,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstSF,DxLib.h,3304,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstF,DxLib.h,3305,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstFMtx,DxLib.h,3306,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstFMtxT,DxLib.h,3307,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstSI,DxLib.h,3308,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstI,DxLib.h,3309,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstB,DxLib.h,3310,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstSFArray,DxLib.h,3311,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstFArray,DxLib.h,3312,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstFMtxArray,DxLib.h,3313,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstFMtxTArray,DxLib.h,3314,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstSIArray,DxLib.h,3315,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstIArray,DxLib.h,3316,1,対象外:Direct3D 11以外の描画経路,
+SetVSConstBArray,DxLib.h,3317,1,対象外:Direct3D 11以外の描画経路,
+ResetVSConstF,DxLib.h,3318,1,対象外:Direct3D 11以外の描画経路,
+ResetVSConstI,DxLib.h,3319,1,対象外:Direct3D 11以外の描画経路,
+ResetVSConstB,DxLib.h,3320,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstSF,DxLib.h,3322,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstF,DxLib.h,3323,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstFMtx,DxLib.h,3324,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstFMtxT,DxLib.h,3325,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstSI,DxLib.h,3326,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstI,DxLib.h,3327,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstB,DxLib.h,3328,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstSFArray,DxLib.h,3329,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstFArray,DxLib.h,3330,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstFMtxArray,DxLib.h,3331,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstFMtxTArray,DxLib.h,3332,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstSIArray,DxLib.h,3333,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstIArray,DxLib.h,3334,1,対象外:Direct3D 11以外の描画経路,
+SetPSConstBArray,DxLib.h,3335,1,対象外:Direct3D 11以外の描画経路,
+ResetPSConstF,DxLib.h,3336,1,対象外:Direct3D 11以外の描画経路,
+ResetPSConstI,DxLib.h,3337,1,対象外:Direct3D 11以外の描画経路,
+ResetPSConstB,DxLib.h,3338,1,対象外:Direct3D 11以外の描画経路,
 SetRenderTargetToShader,DxLib.h,3340,1,実装,u41-shader
 SetUseTextureToShader,DxLib.h,3341,1,実装,u41-shader
 SetUseVertexShader,DxLib.h,3342,1,実装,u41-shader
@@ -1913,7 +1913,7 @@ LoadSoundMemByMemImage,DxLib.h,4913,1,実装,u44-sound
 LoadSoundMemByMemImage2,DxLib.h,4914,1,実装,u44-sound
 LoadSoundMemByMemImageToBufNumSitei,DxLib.h,4915,1,実装,u44-sound
 LoadSoundMem2ByMemImage,DxLib.h,4916,1,実装,u44-sound
-LoadSoundMemFromSoftSound,DxLib.h,4917,1,実装,u44-sound
+LoadSoundMemFromSoftSound,DxLib.h,4917,1,実装,u50-soft-sound
 DeleteSoundMem,DxLib.h,4919,1,実装,u44-sound
 PlaySoundMem,DxLib.h,4921,1,実装,u44-sound
 StopSoundMem,DxLib.h,4922,1,実装,u44-sound
@@ -2717,7 +2717,7 @@ GetDesktopScreenGraphMemImage,DxFunctionWin.h,327,1,実装,u15-window-special
 GetOtherWindowGraph,DxFunctionWin.h,328,1,実装,u15-window-special
 SetMultiThreadFlag,DxFunctionWin.h,331,1,代替:Rust標準,
 SetUseDirectDrawDeviceIndex,DxFunctionWin.h,332,1,対象外:Direct3D 11以外の描画経路,
-SetAeroDisableFlag,DxFunctionWin.h,333,1,対象外:Direct3D 11以外の描画経路,
+SetAeroDisableFlag,DxFunctionWin.h,333,1,対象外:現行のWindowsで無意味,
 SetUseDirect3D9Ex,DxFunctionWin.h,334,1,対象外:Direct3D 11以外の描画経路,
 SetUseDirect3D11,DxFunctionWin.h,335,1,対象外:Direct3D 11以外の描画経路,
 SetUseDirect3D11MinFeatureLevel,DxFunctionWin.h,336,1,実装,u01-foundation

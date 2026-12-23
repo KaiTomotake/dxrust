@@ -11,19 +11,21 @@ DxLib(Ver 3.25a)を参考に、dxrustを69の作業単位に分けて実装す�
 ## 公開機能の一覧
 
 原典の`DxLib.h`と`DxFunctionWin.h`で宣言された関数は、名前の重複を除いて2792個です。
+このうちHTTP関連の14個は、ヘッダーで「使用不可」としてコメントアウトされています。対象外であることを明示するため、一覧に含めます。
 全関数の割り当ては[api-inventory.csv](api-inventory.csv)にあります。「行」は、原典のヘッダーの行番号です。
 
 | 区分 | 数 | 意味 |
 |---|---:|---|
-| 実装 | 2379 | 割り当て先の単位で、対応する機能を提供する |
-| 統合 | 223 | 文字列長を渡す版や旧名の別名など。`&str`とスライスで不要になるため、対応する関数にまとめる |
+| 実装 | 2331 | 割り当て先の単位で、対応する機能を提供する |
+| 統合 | 220 | 文字列長を渡す版や旧名の別名など。`&str`とスライスで不要になるため、対応する関数にまとめる |
 | 代替:Rust標準 | 79 | Rustの標準機能がそのまま役割を果たすため、独自の関数を作らない |
 | 保留:ライセンス | 2 | ASIO。理由は「ライセンス」を参照 |
 | 対象外:Live2D | 61 | プロジェクトの対象外 |
-| 対象外:HTTP | 10 | プロジェクトの対象外 |
+| 対象外:HTTP | 14 | `HTTP_…`と、同じ箇所で「使用不可」とされているURL処理など。プロジェクトの対象外 |
 | 対象外:モバイル専用 | 2 | `MailApp_Send`。AndroidとiOSでだけ宣言される |
-| 対象外:Direct3D 11以外の描画経路 | 29 | Direct3D 9、DirectDraw、ソフトウェア描画だけに関わる設定と取得 |
-| 対象外:原典でも無効 | 7 | 原典の実装が、何もせず固定値を返す |
+| 対象外:Direct3D 11以外の描画経路 | 74 | Direct3D 9、DirectDraw、ソフトウェア描画だけに効果がある設定と取得。`SetVSConstF`などのレジスタ定数も、D3D11では何もしないため含む。D3D11では定数バッファを使う |
+| 対象外:現行のWindowsで無意味 | 1 | `SetAeroDisableFlag`。Windows 8以降はデスクトップの合成を止められない |
+| 対象外:原典でも無効 | 8 | 原典の実装が、何もせず固定値を返す |
 
 「実装」は、関数を1対1で移すという意味ではありません。整数版と小数版、`f32`版と`f64`版などは、
 ジェネリクスやオプションの型でまとめてかまいません。どの公開APIが対応するかをPRに書きます。
@@ -35,6 +37,7 @@ FBXとOpusには専用の公開関数がありません。読み込み形式と�
 1. `u01-foundation`をマージするまで、他の単位を始めません。
 2. その後は、依存先がすべてマージ済みの単位から、変更するファイルが重ならないものを4つ程度選んで進めます。
 3. 新しいモジュールは、原則として単位ごとに独立したファイルに置きます。`lib.rs`、`error.rs`、`Cargo.toml`への追加は、宣言の数行にとどめます。
+4. `lib.rs`、`error.rs`、`Cargo.toml`、`Cargo.lock`、`deny.toml`、`docs/`、`THIRD_PARTY_NOTICES.md`は、複数の単位が追記します。マージ直前に最新のデフォルトブランチを取り込み、競合を解消して検査をやり直します。`Cargo.lock`は手で直さず、cargoで作り直します。
 
 `u01-foundation`の直後は、`u02-math`、`u04-base-image`、`u05-charcode`、`u13-window`を同時に始められます。
 
@@ -44,10 +47,14 @@ FBXとOpusには専用の公開関数がありません。読み込み形式と�
 - 公開APIごとに、正常系、異常系、境界値の試験がある。期待値は原典のコードか仕様から決めている。
 - 公開APIにドキュメントコメントがある。
 - `unsafe`には`// SAFETY:`がある。入力の内容によってpanicしない。
+- 出力した結果を読み直すだけの試験や、実装の出力を期待値にした試験を、合格の根拠にしない。
+- 画素や標本の比較は完全一致を基本とする。誤差を許す場合は、丸めや仕様から上限を実装前に決め、根拠をPRに書く。
+- 自動化できない確認は、理由と手動の手順をPRに書く。試験を無視したり、環境がないときに成功扱いにしたりしない。
+- OSの機能やコーデックを使う単位は、着手時にCIの`windows-latest`にあるかを確認する。ない場合は、CIで機能を導入するか、機能がないときの`Error`を自動で試験し、残りを手動で確認する。任意の機能のDLLは遅延読み込みにし、ない環境でも試験の実行ファイルが起動するようにする。
 - 3つの審査が承認し、PRの全チェックが成功している。
-- 依存関係を変えた場合は、`cargo audit`と`cargo deny check licenses`が成功し、この文書と第三者表示を更新している。
+- 依存関係を変えた場合は、`cargo audit`と`cargo deny check advisories licenses`が成功し、この文書と第三者表示を更新している。
 
-原典に試験データを含めません。必要なデータは、試験の中で生成するか、配布条件を確認して出典を記録します。
+試験データは、試験の中で生成するか、配布条件を確認して出典を記録します。
 
 ## クレート構成
 
@@ -60,7 +67,8 @@ FBXとOpusには専用の公開関数がありません。読み込み形式と�
 
 依存の向きは、`dxrust-core` ← `dxrust-codec` ← `dxrust`と、`dxrust-core` ← `dxrust-model` ← `dxrust`です。
 OSに依存しない部分を分けることで、解析処理をLinuxでも試験できます。
-`dxrust`以外のクレートは、最初に使う単位で作ります。中身のないクレートは作りません。
+`dxrust-core`は、複数の単位が同時に使い始めるため、`u01-foundation`で作ります。このクレートには、最初から共通のエラー型を置きます。
+`dxrust-codec`は`u10-image-basic`、`dxrust-model`は`u57-model`で作ります。
 
 ロードマップのPRで、`crates/dxrust`と`Cargo.lock`を先に追加しています。CodeQLはRustのコードがないと必ず失敗し、
 文書だけのPRでは「全チェックの成功後にマージする」という条件を満たせないためです。このクレートはまだ機能を持ちません。
@@ -75,12 +83,16 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 - **1プロセスに1つ**: 同時に2つ目を初期化すると`Error`を返します。終了後の再初期化は許します。
 - **スレッド**: `Dx`と描画系のハンドルは`Send`と`Sync`を実装しません。別スレッドで使えるものは、単位ごとに根拠を示して実装します。
 - **ハンドル**: `Graph`、`Sound`など、資源ごとに別の型にします。複製できる参照カウント式とし、最後の値の破棄で解放します。`Dx`より後に破棄されても安全です。
+- **インスタンスの照合**: `Dx`ごとに識別子を持ち、ハンドルに記録します。終了した`Dx`や別の`Dx`のハンドルを使うと`Error`を返します。再初期化の前後で資源が混ざるのを防ぐためです。
+- **COMの寿命**: COMの初期化を、参照カウント式の共有の値で管理します。`Dx`と、COMオブジェクトを持つ全ハンドルがこれを保持し、最後の1つが破棄されたときに終了処理をします。
 - **エラー**: `dxrust::Error`は`#[non_exhaustive]`な`enum`とし、分野ごとの具体的なエラー型を包みます。OSのエラーは`HRESULT`と、失敗した操作の名前を保持します。
 - **ログ**: 失敗は戻り値で伝え、ログだけに出して続行することをしません。
-- **コールバック**: ウィンドウプロシージャなどのFFI境界では、利用者のpanicを捕捉し、次の`process_message`でpanicを再開します。
+- **コールバック**: ウィンドウプロシージャなどのFFI境界では、利用者のpanicを捕捉し、次に`Dx`の関数を呼んだときに再開します。`Drop`の中では再開せず、終了関数では`Error`として返します。別スレッドのコールバックで起きたpanicは、その処理の結果に`Error`として渡します。
+- **再入**: ウィンドウプロシージャは`SetWindowPos`などの最中にも呼ばれます。Win32 APIと利用者のコールバックを呼ぶ前に、内部状態の借用を手放します。
 - **シェーダー**: HLSLは新しく書き、`crates/dxrust/shaders/`に置きます。原典のコンパイル済みシェーダーは使いません。実行時に`D3DCompile`で作成します。
 - **描画の試験**: WARPで描画し、読み戻した画素を比較する処理を`crates/dxrust/tests/common/`に置きます。
-- **Windows以外での扱い**: `dxrust`は`#![cfg(windows)]`とし、Linuxでは`--target x86_64-pc-windows-msvc`を付けて`cargo clippy`を実行します。
+- **試験の直列化**: `cargo test`は同じ実行ファイルの試験を並列に動かします。`Dx`を使う試験は、共通処理のロックで1つずつ実行します。生成から破棄までを同じスレッドで行い、試験が失敗してもロックを回復します。クリップボード、カーソル、前面ウィンドウ、カレントディレクトリを使う試験も同じロックを使います。
+- **Windows以外での扱い**: `dxrust`は`#![cfg(windows)]`とし、Linuxでは`--target x86_64-pc-windows-msvc`を付けて`cargo clippy`を実行します。CodeQLはLinuxで動くため、`#![cfg(windows)]`の中身が解析対象に入るかを`u01-foundation`で確認し、入らなければ構成を見直します。
 
 ## 作業単位
 
@@ -98,53 +110,53 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u08-file](#u08-file) | ファイル読み込みとストリーム | 35 | `u05-charcode` |
 | [u09-archive](#u09-archive) | DXアーカイブ | 18 | `u08-file` |
 | [u10-image-basic](#u10-image-basic) | 画像の読み込み基盤とBMP・TGA・DDS | 42 | `u04-base-image`、`u08-file` |
-| [u11-image-codec](#u11-image-codec) | PNG・JPEG・TIFF | 6 | `u10-image-basic` |
+| [u11-image-codec](#u11-image-codec) | PNG・JPEG・TIFFとOSの画像コーデック | 6 | `u10-image-basic` |
 | [u12-soft-image](#u12-soft-image) | ソフトウェア画像 | 65 | `u10-image-basic`、`u11-image-codec` |
 | [u13-window](#u13-window) | ウィンドウの基本操作 | 34 | `u01-foundation` |
 | [u14-window-ui](#u14-window-ui) | メニュー・ツールバー・アクセラレータ | 64 | `u13-window` |
 | [u15-window-special](#u15-window-special) | 特殊なウィンドウと画面取得 | 46 | `u12-soft-image`、`u13-window`、`u21-graph-create` |
-| [u16-display](#u16-display) | 画面モードとディスプレイ情報 | 23 | `u13-window` |
+| [u16-display](#u16-display) | 画面モードとディスプレイ情報 | 23 | `u04-base-image`、`u13-window` |
 | [u17-input](#u17-input) | キーボード・マウス・タッチ | 40 | `u13-window` |
 | [u18-joypad](#u18-joypad) | ジョイパッド | 23 | `u17-input` |
-| [u19-draw2d](#u19-draw2d) | 2D描画の基礎 | 38 | `u04-base-image`、`u10-image-basic` |
-| [u20-graph-settings](#u20-graph-settings) | 画像の作成設定と情報取得 | 54 | `u19-draw2d` |
-| [u21-graph-create](#u21-graph-create) | 画像の作成・分割・再読み込み | 99 | `u11-image-codec`、`u12-soft-image`、`u20-graph-settings` |
-| [u22-sprite](#u22-sprite) | 画像の変形描画 | 71 | `u19-draw2d` |
-| [u23-shape2d](#u23-shape2d) | 2D図形 | 24 | `u19-draw2d` |
+| [u19-draw2d](#u19-draw2d) | 2D描画の基礎 | 37 | `u04-base-image`、`u10-image-basic` |
+| [u20-graph-settings](#u20-graph-settings) | 画像の作成設定と情報取得 | 51 | `u19-draw2d` |
+| [u21-graph-create](#u21-graph-create) | 画像の作成・分割・再読み込み | 99 | `u06-system`、`u11-image-codec`、`u12-soft-image`、`u20-graph-settings` |
+| [u22-sprite](#u22-sprite) | 画像の変形描画 | 71 | `u19-draw2d`、`u23-shape2d`、`u36-render-state` |
+| [u23-shape2d](#u23-shape2d) | 2D図形 | 23 | `u19-draw2d` |
 | [u24-render-target](#u24-render-target) | 描画先と画面操作 | 38 | `u19-draw2d` |
-| [u25-screen-readback](#u25-screen-readback) | 画面の読み戻しと保存 | 30 | `u11-image-codec`、`u12-soft-image`、`u24-render-target` |
+| [u25-screen-readback](#u25-screen-readback) | 画面の読み戻し・保存と領域の塗りつぶし | 31 | `u11-image-codec`、`u12-soft-image`、`u24-render-target` |
 | [u26-font](#u26-font) | フォントハンドルと字形 | 69 | `u05-charcode`、`u19-draw2d` |
 | [u27-font-file](#u27-font-file) | フォントファイルと画像の追加 | 15 | `u26-font` |
-| [u28-draw-string](#u28-draw-string) | 文字列描画 | 148 | `u07-log`、`u26-font` |
+| [u28-draw-string](#u28-draw-string) | 文字列描画 | 148 | `u07-log`、`u12-soft-image`、`u26-font`、`u36-render-state` |
 | [u29-measure-string](#u29-measure-string) | 文字列の計測 | 40 | `u26-font` |
-| [u30-text-input](#u30-text-input) | 文字列入力とIME | 72 | `u17-input`、`u23-shape2d`、`u28-draw-string`、`u29-measure-string` |
+| [u30-text-input](#u30-text-input) | 文字列入力とIME | 72 | `u06-system`、`u17-input`、`u23-shape2d`、`u28-draw-string`、`u29-measure-string` |
 | [u31-mask](#u31-mask) | マスク画面 | 34 | `u21-graph-create`、`u24-render-target`、`u28-draw-string` |
 | [u32-filter-color](#u32-filter-color) | フィルターの基盤と色調系 | 5 | `u24-render-target` |
 | [u33-filter-spatial](#u33-filter-spatial) | ぼかし・拡大縮小・SSAO | 0 | `u32-filter-color`、`u35-camera` |
 | [u34-graph-blend](#u34-graph-blend) | 画像の合成 | 4 | `u32-filter-color` |
-| [u35-camera](#u35-camera) | カメラと座標変換 | 113 | `u02-math`、`u19-draw2d` |
+| [u35-camera](#u35-camera) | カメラと座標変換 | 110 | `u02-math`、`u19-draw2d` |
 | [u36-render-state](#u36-render-state) | Zバッファ・フォグ・カリング・テクスチャ座標 | 38 | `u24-render-target`、`u35-camera` |
 | [u37-primitive3d](#u37-primitive3d) | 3D図形とポリゴン | 44 | `u36-render-state` |
 | [u38-light](#u38-light) | ライトとマテリアル | 54 | `u37-primitive3d` |
-| [u39-shadow-map](#u39-shadow-map) | シャドウマップ | 13 | `u38-light` |
+| [u39-shadow-map](#u39-shadow-map) | シャドウマップ | 13 | `u33-filter-spatial`、`u38-light` |
 | [u40-vertex-buffer](#u40-vertex-buffer) | 頂点・索引バッファ | 26 | `u41-shader` |
-| [u41-shader](#u41-shader) | 利用者シェーダーと定数 | 63 | `u37-primitive3d` |
+| [u41-shader](#u41-shader) | 利用者シェーダーと定数バッファ | 23 | `u37-primitive3d` |
 | [u42-shader-draw](#u42-shader-draw) | シェーダーを使う描画 | 28 | `u41-shader` |
 | [u43-device-interop](#u43-device-interop) | デバイス復旧とD3D11連携 | 21 | `u21-graph-create`、`u24-render-target`、`u26-font`、`u41-shader` |
-| [u44-sound](#u44-sound) | サウンドの基礎 | 87 | `u08-file` |
+| [u44-sound](#u44-sound) | サウンドの基礎 | 86 | `u06-system`、`u08-file` |
 | [u45-sound-backend](#u45-sound-backend) | 出力方式の選択 | 7 | `u44-sound` |
 | [u46-sound-stream](#u46-sound-stream) | ストリーム再生 | 16 | `u44-sound` |
-| [u47-sound-3d](#u47-sound-3d) | 3D音響・ピッチ・BEEP | 26 | `u02-math`、`u44-sound` |
-| [u48-vorbis](#u48-vorbis) | OggコンテナとVorbis | 4 | `u44-sound` |
-| [u49-os-audio](#u49-os-audio) | MP3などOSのコーデック | 2 | `u44-sound` |
-| [u50-soft-sound](#u50-soft-sound) | ソフトウェア制御サウンド | 50 | `u44-sound` |
-| [u51-music](#u51-music) | MIDI再生 | 23 | `u08-file` |
+| [u47-sound-3d](#u47-sound-3d) | 3D音響・ピッチ・BEEP | 26 | `u02-math`、`u50-soft-sound` |
+| [u48-vorbis](#u48-vorbis) | OggコンテナとVorbis | 4 | `u10-image-basic`、`u44-sound` |
+| [u49-os-audio](#u49-os-audio) | MP3などOSのコーデック | 2 | `u21-graph-create`、`u44-sound` |
+| [u50-soft-sound](#u50-soft-sound) | ソフトウェア制御サウンド | 51 | `u44-sound` |
+| [u51-music](#u51-music) | MIDI再生 | 23 | `u44-sound` |
 | [u52-movie](#u52-movie) | 動画の再生 | 29 | `u21-graph-create`、`u44-sound` |
 | [u53-theora](#u53-theora) | Theoraデコーダー | 0 | `u48-vorbis` |
 | [u54-theora-movie](#u54-theora-movie) | Ogg Theora動画の再生 | 0 | `u52-movie`、`u53-theora` |
-| [u55-network](#u55-network) | 通信 | 46 | `u05-charcode` |
-| [u56-async-load](#u56-async-load) | 非同期読み込み | 10 | `u21-graph-create`、`u26-font`、`u46-sound-stream` |
-| [u57-model](#u57-model) | モデルの基本構造とMV1 | 24 | `u02-math`、`u09-archive`、`u21-graph-create`、`u56-async-load` |
+| [u55-network](#u55-network) | 通信 | 42 | `u05-charcode` |
+| [u56-async-load](#u56-async-load) | 非同期読み込み | 10 | `u12-soft-image`、`u21-graph-create`、`u26-font`、`u31-mask`、`u39-shadow-map`、`u41-shader`、`u46-sound-stream`、`u50-soft-sound`、`u51-music`、`u52-movie`、`u57-model` |
+| [u57-model](#u57-model) | モデルの基本構造とMV1 | 24 | `u02-math`、`u09-archive`、`u21-graph-create` |
 | [u58-model-draw](#u58-model-draw) | モデルの描画と基本制御 | 54 | `u39-shadow-map`、`u40-vertex-buffer`、`u57-model` |
 | [u59-model-frame](#u59-model-frame) | フレーム | 52 | `u58-model-draw` |
 | [u60-model-mesh](#u60-model-mesh) | メッシュ | 34 | `u58-model-draw` |
@@ -163,9 +175,9 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 共通基盤
 
 - 対象機能: `DxLib_Init`、`DxLib_End`、`DxLib_IsInit`、`GetLastErrorCode`、`GetLastErrorMessage`、`ProcessMessage`など。全体は割り当て表の`u01-foundation`を参照
-- 原典: `DxSystem.cpp`、`DxHandle.cpp`、`Windows/DxWindow.cpp`、`Windows/DxGraphicsD3D11.cpp`、`Windows/DxGraphicsAPIWin.cpp`
-- 主なファイル: `crates/dxrust/src/{lib,error,handle,app,window/mod,graphics/device}.rs`、`crates/dxrust/tests/common/`、他クレートの雛形
-- 完了条件: 初期化からメインループ、画面クリア、反転、終了までが動く。二重初期化、初期化前後で許されない設定、破棄後のハンドルの扱いが`Error`になる。WARPとオフスクリーン読み戻しで背景色を画素比較できる試験用の共通処理がある。「共通基盤の設計」の全項目を満たす。
+- 原典: `DxSystem.cpp`、`DxHandle.cpp`、`DxGraphics.cpp`、`Windows/DxSystemWin.cpp`、`Windows/DxWindow.cpp`、`Windows/DxGraphicsWin.cpp`、`Windows/DxGraphicsD3D11.cpp`、`Windows/DxGraphicsAPIWin.cpp`
+- 主なファイル: `crates/dxrust/src/{lib,error,handle,app,window/mod,graphics/device}.rs`、`crates/dxrust/tests/common/`、`crates/dxrust-core/`
+- 完了条件: 初期化からメインループ、画面クリア、反転、終了までが動く。二重初期化、初期化前後で許されない設定、終了後に残ったハンドル、別の`Dx`に渡したハンドルの扱いが`Error`になる。WARPとオフスクリーン読み戻しで背景色を画素比較できる試験用の共通処理がある。「共通基盤の設計」の全項目を満たす。
 
 ### u02-math
 
@@ -201,7 +213,7 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 - 対象機能: `ConvertStringCharCodeFormat`。全体は割り当て表の`u05-charcode`を参照
 - 原典: `DxChar.cpp`、`DxCharCodeTable.cpp`、`DxBaseFunc.cpp`
 - 主なファイル: `crates/dxrust-core/src/charcode.rs`
-- 完了条件: 原典の10種の文字コードについて相互変換ができ、不正なバイト列と表せない文字を`Error`にする。
+- 完了条件: 原典の12種(Shift_JIS、GB2312、UHC、Big5、UTF-16LE、UTF-16BE、Windows-1252、ISO-8859-15、UTF-8、ASCII、UTF-32LE、UTF-32BE)を相互に変換できる。期待値は、各文字コードの仕様と原典の変換表から決めた具体的なバイト列とし、往復の一致だけで判定しない。不正なバイト列と表せない文字を`Error`にする。
 
 ### u06-system
 
@@ -210,7 +222,7 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 - 対象機能: `WaitTimer`、`GetNowCount`、`GetNowHiPerformanceCount`、`GetNowSysPerformanceCount`、`GetSysPerformanceFrequency`、`ConvSysPerformanceCountToSeconds`など。全体は割り当て表の`u06-system`を参照
 - 原典: `DxSystem.cpp`、`DxUseCLib.cpp`、`Windows/DxSystemWin.cpp`、`Windows/DxWindow.cpp`
 - 主なファイル: `crates/dxrust/src/system/`、`crates/dxrust-core/src/random.rs`
-- 完了条件: 乱数は、原典の初期化式(69069の線形合同法)とMT19937の漸化式から独立に求めた列と一致する。クリップボードとiniファイルは往復で試験する。
+- 完了条件: 乱数は、原典の初期化式(69069の線形合同法)とMT19937の漸化式から独立に求めた列と一致する。iniファイルは固定の文字列を入力とし、原典の解析規則から求めた値と照合する。クリップボードはWin32 APIで直接書いた値、読んだ値と照合する。
 
 ### u07-log
 
@@ -235,9 +247,9 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 DXアーカイブ
 
 - 対象機能: `SetUseDXArchiveFlag`、`SetDXArchivePriority`、`SetDXArchiveExtension`、`SetDXArchiveKeyString`、`DXArchivePreLoad`、`DXArchiveCheckIdle`など。全体は割り当て表の`u09-archive`を参照
-- 原典: `DxArchive_.cpp`、`DxArchive_.h`
+- 原典: `DxArchive_.cpp`、`DxArchive_.h`、`DxFile.cpp`
 - 主なファイル: `crates/dxrust-core/src/archive/`
-- 完了条件: 原典が対応する全版の、鍵あり・なし、圧縮あり・なしを読める。試験データは原典の書式から作る。壊れた書庫で異常終了や過大なメモリ確保をしない。
+- 完了条件: 原典が受け付ける版(0x0008)の、鍵あり・なし、LZ圧縮とハフマン圧縮の有無を読める。それ以外の版は`Error`にする。試験データは原典の書式から作る。壊れた書庫で異常終了や過大なメモリ確保をしない。
 
 ### u10-image-basic
 
@@ -250,12 +262,12 @@ DXアーカイブ
 
 ### u11-image-codec
 
-PNG・JPEG・TIFF
+PNG・JPEG・TIFFとOSの画像コーデック
 
 - 対象機能: `ReadJpegExif`、`SaveBaseImageToPng`、`SaveBaseImageToJpeg`。全体は割り当て表の`u11-image-codec`を参照
-- 原典: `DxBaseImage.cpp`、`DxUseCLib.cpp`
-- 主なファイル: `crates/dxrust-codec/src/image/{png,jpeg,tiff}.rs`
-- 完了条件: PNGとTIFFは可逆の画素比較、JPEGは仕様で許される誤差の範囲で試験する。Exif取得、圧縮率と品質の指定に対応する。
+- 原典: `DxBaseImage.cpp`、`DxUseCLib.cpp`、`Windows/DxBaseImageWin.cpp`
+- 主なファイル: `crates/dxrust-codec/src/image/{png,jpeg,tiff}.rs`、`crates/dxrust/src/image_wic.rs`
+- 完了条件: PNGとTIFFは可逆の画素比較、JPEGは仕様で許される誤差の範囲で試験する。Exif取得、圧縮率と品質の指定に対応する。原典と同じく、GIFなどのWICで読める形式も読める。WICの試験は、仕様から組み立てた小さなGIFで行う。
 
 ### u12-soft-image
 
@@ -289,9 +301,9 @@ PNG・JPEG・TIFF
 特殊なウィンドウと画面取得
 
 - 対象機能: `GetUseWindowRgnFlag`、`GetPaintMessageFlag`、`LoadPauseGraph`、`LoadPauseGraphFromMem`、`SetUseASyncChangeWindowModeFunction`、`SetShutdownCallbackFunction`など。全体は割り当て表の`u15-window-special`を参照
-- 原典: `Windows/DxWindow.cpp`、`Windows/DxGraphicsWin.cpp`、`DxFont.cpp`
+- 原典: `Windows/DxWindow.cpp`、`Windows/DxGraphicsWin.cpp`、`DxBaseImage.cpp`、`DxSoftImage.cpp`
 - 主なファイル: `crates/dxrust/src/window/{region,layered,hook,drag_drop,capture}.rs`
-- 完了条件: 領域、レイヤード、ドラッグ&ドロップ、フック、二重起動、デスクトップ取得が動く。コールバック内のpanicがFFI境界を越えない。
+- 完了条件: 領域は`GetWindowRgn`で読み戻し、レイヤードは拡張様式と`GetLayeredWindowAttributes`で確かめる。ドラッグ&ドロップは合成した`WM_DROPFILES`、二重起動は子プロセスで試験する。デスクトップ取得は、既知の色のウィンドウを表示して画素を照合する。`BltRectBackScreenToWindow`は原典のD3D11版が未実装のため、期待値はヘッダーの説明から決める。コールバック内のpanicがFFI境界を越えない。
 
 ### u16-display
 
@@ -307,7 +319,7 @@ PNG・JPEG・TIFF
 キーボード・マウス・タッチ
 
 - 対象機能: `SetNotInputFlag`、`WaitKey`、`SetMouseDispFlag`、`SetMouseDispIgnoreMenuFlag`、`GetMousePoint`、`SetMousePoint`など。全体は割り当て表の`u17-input`を参照
-- 原典: `DxInput.cpp`、`Windows/DxInputWin.cpp`
+- 原典: `DxInput.cpp`、`DxSystem.cpp`、`Windows/DxInputWin.cpp`、`Windows/DxWindow.cpp`
 - 主なファイル: `crates/dxrust/src/input/{keyboard,mouse,touch}.rs`
 - 完了条件: キーは`enum`で表す。合成したメッセージで状態と履歴を試験する。履歴のあふれ、非アクティブ時の扱いを試験する。
 
@@ -363,7 +375,7 @@ PNG・JPEG・TIFF
 - 対象機能: `DrawLine`、`DrawLineAA`、`DrawBox`、`DrawBoxAA`、`DrawFillBox`、`DrawLineBox`など。全体は割り当て表の`u23-shape2d`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/shape2d.rs`
-- 完了条件: 線、箱、円、楕円、三角形、四角形、角丸、塗りつぶしと、それぞれのアンチエイリアス版を試験する。座標の端の扱いが原典と一致する。
+- 完了条件: 線、箱、円、楕円、三角形、四角形、角丸と、それぞれの塗りつぶし・アンチエイリアス版を試験する。座標の端の扱いが原典と一致する。
 
 ### u24-render-target
 
@@ -372,16 +384,16 @@ PNG・JPEG・TIFF
 - 対象機能: `MakeScreen`、`SetDrawValidGraphCreateFlag`、`GetDrawValidGraphCreateFlag`、`SetDrawValidFlagOf3DGraph`、`SetDrawValidAlphaChannelGraphCreateFlag`、`GetDrawValidAlphaChannelGraphCreateFlag`など。全体は割り当て表の`u24-render-target`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/render_target.rs`
-- 完了条件: 描画先の切り替え、マルチサンプル、ミップ、Zバッファ、浮動小数点形式を試験する。描画中の画像を入力に使う誤用を`Error`にする。
+- 完了条件: 描画先の切り替え、マルチサンプル、ミップ、Zバッファ、浮動小数点形式を試験する。描画中の画像を入力に使う誤用を`Error`にする。`SetDrawZBuffer`と`CopyGraphZBufferImage`は原典のD3D11版が未実装のため、期待値はヘッダーの説明とZ値の計算から決める。
 
 ### u25-screen-readback
 
-画面の読み戻しと保存
+画面の読み戻し・保存と領域の塗りつぶし
 
-- 対象機能: `GetPixel`、`GetPixelDX`、`GetPixelF`、`GetDrawScreenGraph`、`SaveDrawScreen`、`SaveDrawScreenToBMP`など。全体は割り当て表の`u25-screen-readback`を参照
-- 原典: `DxGraphics.cpp`、`Windows/DxGraphicsD3D11.cpp`
+- 対象機能: `Paint`、`GetPixel`、`GetPixelDX`、`GetPixelF`、`GetDrawScreenGraph`、`SaveDrawScreen`など。全体は割り当て表の`u25-screen-readback`を参照
+- 原典: `DxGraphics.cpp`、`DxSoftImage.cpp`、`DxBaseImage.cpp`、`Windows/DxGraphicsD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/readback.rs`
-- 完了条件: 描画結果を基本イメージ、ソフトウェア画像、各形式のファイルに取り出し、元の画素と一致する。
+- 完了条件: 描画結果を基本イメージ、ソフトウェア画像、各形式のファイルに取り出し、描画の計算式から求めた画素と一致する。境界色までの塗りつぶし(`Paint`)を試験する。
 
 ### u26-font
 
@@ -390,7 +402,7 @@ PNG・JPEG・TIFF
 - 対象機能: `EnumFontName`、`EnumFontNameEx`、`EnumFontNameEx2`、`CheckFontName`、`InitFontToHandle`、`CreateFontToHandle`など。全体は割り当て表の`u26-font`を参照
 - 原典: `DxFont.cpp`、`Windows/DxFontWin.cpp`
 - 主なファイル: `crates/dxrust/src/font/{mod,raster,cache}.rs`
-- 完了条件: 列挙、作成、太さ、縁取り、アンチエイリアス、キャッシュの追い出しを試験する。CIにある標準フォントを使う。
+- 完了条件: 列挙、作成、太さ、縁取り、アンチエイリアス、キャッシュの追い出しを試験する。字形の期待値は、試験から`GetGlyphOutlineW`を直接呼んだ値とする。フォントはCIにあるものを名前で指定し、見つからなければ試験を失敗させる。MS ゴシックなど原典の既定のフォントがない環境での代替の順序も試験する。
 
 ### u27-font-file
 
@@ -399,16 +411,16 @@ PNG・JPEG・TIFF
 - 対象機能: `LoadFontDataToHandle`、`LoadFontDataFromMemToHandle`、`AddFontImageToHandle`、`SubFontImageToHandle`、`AddSubstitutionFontToHandle`、`SubSubstitutionFontToHandle`など。全体は割り当て表の`u27-font-file`を参照
 - 原典: `DxFont.cpp`、`Windows/DxFontWin.cpp`
 - 主なファイル: `crates/dxrust/src/font/{data_file,image_font}.rs`
-- 完了条件: フォントデータの作成と読み込みが往復で一致する。画像文字の追加・削除、代替フォント、外部フォントの登録と解除を試験する。
+- 完了条件: 原典の書式から、実装の書き出し処理を使わずに組み立てたデータを読める。書き出した結果も、同じ書式の定義と項目ごとに照合する。画像文字の追加・削除、代替フォント、外部フォントの登録と解除を試験する。
 
 ### u28-draw-string
 
 文字列描画
 
 - 対象機能: `SetLogDrawOutFlag`、`GetLogDrawFlag`、`SetLogFontSize`、`SetLogFontHandle`、`SetLogDrawArea`、`printfDx`など。全体は割り当て表の`u28-draw-string`を参照
-- 原典: `DxFont.cpp`、`DxLog.cpp`
+- 原典: `DxFont.cpp`、`DxLog.cpp`、`DxGraphics.cpp`、`DxSoftImage.cpp`
 - 主なファイル: `crates/dxrust/src/font/draw.rs`、`crates/dxrust/src/log_draw.rs`
-- 完了条件: 通常、拡大、回転、自由変形、縦書き、数値の描画を試験する。書式は`format_args!`で受ける。画面へのログ出力(printfDx相当)を含む。
+- 完了条件: 通常、拡大、回転、自由変形、縦書き、数値の描画を試験する。書式は`format_args!`で受ける。画面へのログ出力(`printfDx`に相当)、ソフトウェア画像とZバッファへの描画を含む。
 
 ### u29-measure-string
 
@@ -507,7 +519,7 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 - 対象機能: `MakeShadowMap`、`DeleteShadowMap`、`SetShadowMapLightDirection`、`ShadowMap_DrawSetup`、`ShadowMap_DrawEnd`、`SetUseShadowMap`など。全体は割り当て表の`u39-shadow-map`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/shadow_map.rs`、`crates/dxrust/shaders/shadow.hlsl`
-- 完了条件: 影になる画素とならない画素を試験する。描画の開始と終了は、終了し忘れが起きない形にする。
+- 完了条件: 影になる画素とならない画素、ぼかしの指定を試験する。描画の開始と終了は、終了し忘れが起きない形にする。
 
 ### u40-vertex-buffer
 
@@ -520,12 +532,12 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 
 ### u41-shader
 
-利用者シェーダーと定数
+利用者シェーダーと定数バッファ
 
 - 対象機能: `GetValidShaderVersion`、`LoadVertexShader`、`LoadGeometryShader`、`LoadPixelShader`、`LoadVertexShaderFromMem`、`LoadGeometryShaderFromMem`など。全体は割り当て表の`u41-shader`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/{shader,constant_buffer}.rs`
-- 完了条件: 頂点、ジオメトリ、ピクセルシェーダーの読み込みと、定数、定数バッファ、テクスチャ、複数描画先の設定を試験する。型とサイズの不一致を`Error`にする。
+- 完了条件: 頂点、ジオメトリ、ピクセルシェーダーの読み込みと、定数バッファ、テクスチャ、複数描画先の設定を試験する。型とサイズの不一致を`Error`にする。
 
 ### u42-shader-draw
 
@@ -543,7 +555,7 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 - 対象機能: `SetGraphLostFlag`、`ReloadFileGraphAll`、`SetDeviceLostDeleteGraphFlag`、`GetValidRestoreShredPoint`、`SetRestoreShredPoint`、`SetRestoreGraphCallback`など。全体は割り当て表の`u43-device-interop`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsWin.cpp`、`Windows/DxGraphicsD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/{recovery,interop}.rs`
-- 完了条件: デバイス削除を検出し、画像の再作成とコールバックが動く。D3D11オブジェクトの借用と取り込みは、必要な前提を文書化した`unsafe`関数か安全な複製で提供する。
+- 完了条件: デバイス削除を検出し、画像の再作成とコールバックが動く。D3D11には削除を強制する公開APIがないため、描画と反転の結果に`DXGI_ERROR_DEVICE_REMOVED`を注入できる内部の境界を設けて試験する。D3D11オブジェクトの借用と取り込みは、必要な前提を文書化した`unsafe`関数か安全な複製で提供する。
 
 ### u44-sound
 
@@ -552,7 +564,7 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 - 対象機能: `InitSoundMem`、`AddSoundData`、`LoadSoundMem2`、`LoadSoundMemBase`、`LoadSoundMem`、`LoadSoundMemToBufNumSitei`など。全体は割り当て表の`u44-sound`を参照
 - 原典: `DxSound.cpp`、`DxSoundConvert.cpp`、`Windows/DxSoundWin.cpp`
 - 主なファイル: `crates/dxrust/src/sound/{mod,mixer,voice,wav}.rs`
-- 完了条件: WAVの読み込み、再生、停止、音量、パン、周波数、ループ、複製を、機器を使わずミキサーの出力標本で試験する。XAudio2へ出力する。リソースから読み込める。
+- 完了条件: WAVの読み込み、再生、停止、音量、パン、周波数、ループ、複製を、機器を使わずミキサーの出力標本で試験する。XAudio2へ出力する。CIに音声機器がない場合に備え、出力部をトレイトで分離する。機器がないときの`Error`を自動で試験し、実際に音が出ることの確認手順をPRに書く。リソースから読み込める。
 
 ### u45-sound-backend
 
@@ -586,24 +598,24 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 OggコンテナとVorbis
 
 - 対象機能: `GetOggCommentNum`、`GetOggComment`。全体は割り当て表の`u48-vorbis`を参照
-- 原典: `DxUseCLibOgg.cpp`
+- 原典: `DxUseCLibOgg.cpp`、`DxSound.cpp`
 - 主なファイル: `crates/dxrust-codec/src/{ogg,vorbis}/`、`crates/dxrust/src/sound/ogg.rs`
-- 完了条件: Vorbis I仕様に従うデコーダーを自作する。公式のテストストリームなど、配布条件を確認したデータで基準デコーダーの出力と照合する。チェーン、シーク、コメント、ループ情報に対応する。壊れた入力で異常終了しない。
+- 完了条件: Vorbis I仕様に従うデコーダーを自作する。公式のテストストリームなど、配布条件を確認したデータで基準デコーダーの出力と照合する。合うデータがなければ、自作の素材を公式の符号化器で変換し、版と手順を記録する。チェーン、シーク、コメント、ループ情報に対応する。壊れた入力で異常終了しない。
 
 ### u49-os-audio
 
 MP3などOSのコーデック
 
 - 対象機能: `GetMP3TagInfo`。全体は割り当て表の`u49-os-audio`を参照
-- 原典: `DxSoundConvert.cpp`、`Windows/DxSoundConvertWin.cpp`
+- 原典: `DxSoundConvert.cpp`、`DxSound.cpp`、`Windows/DxSoundConvertWin.cpp`
 - 主なファイル: `crates/dxrust/src/sound/media_foundation.rs`
-- 完了条件: Media FoundationでMP3、WMA、AACなどを、ACMでWAV内の圧縮形式を読む。MP3のタグ情報を取得できる。コーデックがない場合に`Error`を返す。
+- 完了条件: Media FoundationでMP3、WMA、AACなどを、ACMでWAV内の圧縮形式を読む。MP3のタグ情報とジャケット画像を取得できる。タグの試験データは仕様から組み立てる。音声の試験データは、自作の波形をOSの符号化器で変換して作り、手順を記録する。復号結果は元の波形と、遅延と誤差の上限を先に決めて照合する。コーデックがない場合に`Error`を返す。
 
 ### u50-soft-sound
 
 ソフトウェア制御サウンド
 
-- 対象機能: `InitSoftSound`、`LoadSoftSound`、`LoadSoftSoundFromMemImage`、`MakeSoftSound`、`MakeSoftSound2Ch16Bit44KHz`、`MakeSoftSound2Ch16Bit22KHz`など。全体は割り当て表の`u50-soft-sound`を参照
+- 対象機能: `LoadSoundMemFromSoftSound`、`InitSoftSound`、`LoadSoftSound`、`LoadSoftSoundFromMemImage`、`MakeSoftSound`、`MakeSoftSound2Ch16Bit44KHz`など。全体は割り当て表の`u50-soft-sound`を参照
 - 原典: `DxSound.cpp`
 - 主なファイル: `crates/dxrust/src/sound/{soft_sound,soft_player,fft}.rs`
 - 完了条件: 標本の読み書き、保存、周波数解析、逐次供給の再生を試験する。FFTは既知の正弦波と、定義どおりのDFTの値で照合する。
@@ -615,16 +627,16 @@ MIDI再生
 - 対象機能: `DeleteMusicMem`、`LoadMusicMem`、`LoadMusicMemByMemImage`、`PlayMusicMem`、`StopMusicMem`、`CheckMusicMem`など。全体は割り当て表の`u51-music`を参照
 - 原典: `DxSound.cpp`、`Windows/DxSoundWin.cpp`
 - 主なファイル: `crates/dxrust/src/music.rs`
-- 完了条件: 標準MIDIファイルの解析と時刻計算を試験する。OSの音源で再生し、ループと音量に対応する。実機での確認手順をPRに書く。
+- 完了条件: 標準MIDIファイルの解析と時刻計算を試験する。MIDIとして読めないファイルは、原典と同じく通常の音声として再生する。OSの音源で再生し、ループと音量に対応する。実機での確認手順をPRに書く。
 
 ### u52-movie
 
 動画の再生
 
 - 対象機能: `PlayMovie`、`GetMovieImageSize_File`、`GetMovieImageSize_Mem`、`OpenMovieToGraph`、`PlayMovieToGraph`、`PauseMovieToGraph`など。全体は割り当て表の`u52-movie`を参照
-- 原典: `DxMovie.cpp`、`Windows/DxMovieWin.cpp`
+- 原典: `DxMovie.cpp`、`DxGraphics.cpp`、`Windows/DxMovieWin.cpp`
 - 主なファイル: `crates/dxrust/src/movie/{mod,media_foundation}.rs`
-- 完了条件: Media Foundationで動画を画像として再生する。再生、一時停止、位置、速度、音量、フレーム取得を試験する。試験用の動画は試験の中で生成する。
+- 完了条件: Media Foundationで動画を画像として再生する。再生、一時停止、位置、速度、音量、フレーム取得を試験する。試験用の動画は、既知の色と時刻のフレームからOSの符号化器で作り、手順を記録する。
 
 ### u53-theora
 
@@ -633,7 +645,7 @@ Theoraデコーダー
 - 対象機能: Theoraの映像の復号。公開関数は`u54-theora-movie`から使う
 - 原典: `DxUseCLibOgg.cpp`、`Windows/DxUseCLibOggD3D11.cpp`
 - 主なファイル: `crates/dxrust-codec/src/theora/`
-- 完了条件: Theora仕様に従うデコーダーを自作し、配布条件を確認したデータで基準デコーダーの全画素と一致する。壊れた入力で異常終了しない。
+- 完了条件: Theora仕様に従うデコーダーを自作し、配布条件を確認したデータで基準デコーダーの全画素と一致する。合うデータがなければ、`u48-vorbis`と同じ方法で用意する。壊れた入力で異常終了しない。
 
 ### u54-theora-movie
 
@@ -651,16 +663,16 @@ Ogg Theora動画の再生
 - 対象機能: `ProcessNetMessage`、`GetHostIPbyName`、`GetHostIPbyName_IPv6`、`ConnectNetWork`、`ConnectNetWork_IPv6`、`ConnectNetWork_ASync`など。全体は割り当て表の`u55-network`を参照
 - 原典: `DxNetwork.cpp`、`Windows/DxNetworkWin.cpp`
 - 主なファイル: `crates/dxrust/src/network/`
-- 完了条件: IPv4・IPv6のTCPとUDP、待ち受け、切断検出、受信バッファ、原典の独自プロトコルの有無、URLの解析と変換を、ループバックで試験する。
+- 完了条件: IPv4・IPv6のTCPとUDP、待ち受け、切断検出、受信バッファ、原典の独自プロトコルの有無を、ループバックで試験する。
 
 ### u56-async-load
 
 非同期読み込み
 
 - 対象機能: `SetUseASyncLoadFlag`、`GetUseASyncLoadFlag`、`CheckHandleASyncLoad`、`GetHandleASyncLoadResult`、`SetASyncLoadFinishDeleteFlag`、`SetASyncLoadFinishCallback`など。全体は割り当て表の`u56-async-load`を参照
-- 原典: `DxASyncLoad.cpp`
+- 原典: `DxASyncLoad.cpp`、`DxHandle.cpp`、`DxSystem.cpp`
 - 主なファイル: `crates/dxrust/src/async_load.rs`
-- 完了条件: 画像、音声、フォントを別スレッドで読み込む。完了確認、待機、失敗、途中での破棄、並列数を試験する。モデルの対応は各モデル単位で行う。
+- 完了条件: 原典が対応する全資源(画像、ソフトウェア画像、マスク、フォント、シェーダー、定数バッファ、シャドウマップ、音声、ソフトウェア制御サウンド、MIDI、動画、モデル)を別スレッドで読み込む。完了確認、待機、失敗、途中での破棄、並列数を試験する。
 
 ### u57-model
 
@@ -669,7 +681,7 @@ Ogg Theora動画の再生
 - 対象機能: `MV1LoadModel`、`MV1LoadModelFromMem`、`MV1DuplicateModel`、`MV1CreateCloneModel`、`MV1CreateSimpleModel`、`MV1DeleteModel`など。全体は割り当て表の`u57-model`を参照
 - 原典: `DxModel.cpp`、`DxModelRead.cpp`、`DxModelFile.h`
 - 主なファイル: `crates/dxrust-model/src/{model,mv1}/`、`crates/dxrust/src/model/mod.rs`
-- 完了条件: MV1の読み込みと保存が往復で一致する。複製、作成、読み込み設定に対応する。壊れた索引と過大な個数を`Error`にする。
+- 完了条件: `DxModelFile.h`の構造の定義から、実装の書き出し処理を使わずに組み立てたMV1を読める。保存した結果も、同じ定義と項目ごとに照合する。複製、作成、読み込み設定に対応する。壊れた索引と過大な個数を`Error`にする。
 
 ### u58-model-draw
 
@@ -678,7 +690,7 @@ Ogg Theora動画の再生
 - 対象機能: `MV1DrawModel`、`MV1DrawFrame`、`MV1DrawMesh`、`MV1DrawTriangleList`、`MV1DrawModelDebug`、`MV1SetUseOrigShader`など。全体は割り当て表の`u58-model-draw`を参照
 - 原典: `DxModel.cpp`、`Windows/DxModelD3D11.cpp`、`Windows/DxModelWin.cpp`
 - 主なファイル: `crates/dxrust/src/model/{draw,control}.rs`、`crates/dxrust/shaders/model.hlsl`
-- 完了条件: 位置、回転、拡大、スキニング、半透明の順序、ライト、影、輪郭線を画素比較する。利用者シェーダーで描ける。
+- 完了条件: 位置、回転、拡大、スキニング、半透明の順序、ライト、影、輪郭線を画素比較する。利用者シェーダーで描ける。試験用のモデルは、頂点と行列が手計算できる大きさで組み立て、期待値は手計算と原典の式から求める。
 
 ### u59-model-frame
 
@@ -687,7 +699,7 @@ Ogg Theora動画の再生
 - 対象機能: `MV1GetFrameNum`、`MV1SearchFrame`、`MV1SearchFrameChild`、`MV1GetFrameName`、`MV1GetFrameName2`、`MV1GetFrameParent`など。全体は割り当て表の`u59-model-frame`を参照
 - 原典: `DxModel.cpp`
 - 主なファイル: `crates/dxrust/src/model/frame.rs`
-- 完了条件: 検索、親子関係、各種行列、利用者行列、表示、色と不透明度の倍率を試験する。
+- 完了条件: 検索、親子関係、各種行列、利用者行列、表示、色と不透明度の倍率を試験する。試験用のモデルと期待値は`u58-model-draw`と同じ方法で用意する。
 
 ### u60-model-mesh
 
@@ -696,7 +708,7 @@ Ogg Theora動画の再生
 - 対象機能: `MV1GetMeshNum`、`MV1GetMeshMaterial`、`MV1GetMeshVertexNum`、`MV1GetMeshTriangleNum`、`MV1SetMeshVisible`、`MV1GetMeshVisible`など。全体は割り当て表の`u60-model-mesh`を参照
 - 原典: `DxModel.cpp`
 - 主なファイル: `crates/dxrust/src/model/mesh.rs`
-- 完了条件: 表示、色と不透明度の倍率、ブレンド、カリング、範囲の取得を試験する。
+- 完了条件: 表示、色と不透明度の倍率、ブレンド、カリング、範囲の取得を試験する。試験用のモデルと期待値は`u58-model-draw`と同じ方法で用意する。
 
 ### u61-model-animation
 
@@ -714,7 +726,7 @@ Ogg Theora動画の再生
 - 対象機能: `MV1GetMaterialNum`、`MV1GetMaterialName`、`MV1SetMaterialTypeAll`、`MV1SetMaterialType`、`MV1GetMaterialType`、`MV1SetMaterialTypeParamAll`など。全体は割り当て表の`u62-model-material`を参照
 - 原典: `DxModel.cpp`、`Windows/DxModelD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/model/{material,texture}.rs`、`crates/dxrust/shaders/model_material.hlsl`
-- 完了条件: 色、各種マップ、トゥーン、輪郭線、マテリアルの種類、テクスチャの差し替えと追加を試験する。
+- 完了条件: 色、各種マップ、トゥーン、輪郭線、マテリアルの種類、テクスチャの差し替えと追加を試験する。試験用のモデルと期待値は`u58-model-draw`と同じ方法で用意する。
 
 ### u63-model-collision
 
@@ -732,7 +744,7 @@ Xファイル
 - 対象機能: `MV1SaveModelToXFile`。全体は割り当て表の`u64-loader-x`を参照
 - 原典: `DxModelLoader0.cpp`、`DxModel.cpp`
 - 主なファイル: `crates/dxrust-model/src/loader/x.rs`、`crates/dxrust-model/src/saver/x.rs`
-- 完了条件: テキスト形式とバイナリ形式を読み、X形式で保存できる。自作の試験データで構造と動作を照合する。
+- 完了条件: テキスト形式とバイナリ形式を読み、X形式で保存できる。形式の仕様から組み立てた試験データで構造と動作を照合する。
 
 ### u65-loader-mqo
 
@@ -741,7 +753,7 @@ MQOファイル
 - 対象機能: `MV1LoadModel`のMQO形式への対応
 - 原典: `DxModelLoader2.cpp`
 - 主なファイル: `crates/dxrust-model/src/loader/mqo.rs`
-- 完了条件: 面、材質、UV、鏡面、曲面の各指定を自作の試験データで照合する。
+- 完了条件: 面、材質、UV、鏡面、曲面の各指定を形式の仕様から組み立てた試験データで照合する。
 
 ### u66-loader-pmd
 
@@ -750,7 +762,7 @@ PMDとVMD
 - 対象機能: `MV1LoadModel`のPMD形式とVMD形式への対応
 - 原典: `DxModelLoader3.cpp`、`DxModelLoaderVMD.cpp`
 - 主なファイル: `crates/dxrust-model/src/loader/{pmd,vmd,mmd_ik}.rs`
-- 完了条件: ボーン、IK、表情、トゥーン、動作の補間を自作の試験データで照合する。
+- 完了条件: ボーン、IK、表情、トゥーン、動作の補間を形式の仕様から組み立てた試験データで照合する。
 
 ### u67-loader-pmx
 
@@ -759,7 +771,7 @@ PMX
 - 対象機能: `MV1LoadModel`のPMX形式への対応
 - 原典: `DxModelLoader4.cpp`、`DxModelLoaderVMD.cpp`
 - 主なファイル: `crates/dxrust-model/src/loader/pmx.rs`
-- 完了条件: 2.0と、原典が扱う範囲の拡張について、各索引長、変形方式、モーフ、付与を自作の試験データで照合する。
+- 完了条件: 2.0と、原典が扱う範囲の拡張について、各索引長、変形方式、モーフ、付与を形式の仕様から組み立てた試験データで照合する。
 
 ### u68-physics
 
@@ -768,7 +780,7 @@ PMX
 - 対象機能: `MV1SetLoadModelUsePhysicsMode`、`MV1SetLoadModelPhysicsWorldGravity`、`MV1GetLoadModelPhysicsWorldGravity`、`MV1SetLoadCalcPhysicsWorldGravity`、`MV1GetLoadCalcPhysicsWorldGravity`、`MV1SetLoadModelPhysicsCalcPrecision`など。全体は割り当て表の`u68-physics`を参照
 - 原典: `DxUseCLibPhysics.cpp`、`DxModel.cpp`
 - 主なファイル: `crates/dxrust-model/src/physics.rs`、`crates/dxrust/src/model/physics.rs`
-- 完了条件: 剛体、ばね付きの関節、衝突グループ、重力、実時間と事前計算の両方に対応する。落下、静止、関節の可動範囲を解析解と許容範囲で試験する。着手時にrapier3dの勧告を再確認する。
+- 完了条件: 剛体、ばね付きの関節、衝突グループ、重力、実時間と事前計算の両方に対応する。落下、静止、関節の可動範囲を解析解と照合する。許容範囲は、時間刻みから見積もった値を実装前に決める。着手時にrapier3dの勧告を再確認する。
 
 ### u69-samples-docs
 
@@ -809,7 +821,7 @@ PMX
 
 ### ASIOを実装しない理由
 
-ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています([報道](https://heise.de/-10963451))。
+ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています([報道](https://heise.de/-10963451)、[Steinbergの説明](https://forums.steinberg.net/t/asio-sdk-proprietary-licensing-faq/1044024))。
 どちらも`MIT OR Apache-2.0`での配布と両立しません。
 原典はSDKを使わず、同じ内容の定義を自前で持っていますが、その定義の出典と利用条件が原典からは分かりません。
 条件を満たせると確認できないため、`SetEnableASIOFlag`と`SetUseASIODriverIndex`は実装しません。
@@ -831,22 +843,23 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 | `zune-jpeg` | 0.5 | MIT OR Apache-2.0 OR Zlib | etemesi254 | 1.00億 | 2026-12 | JPEGの復号 |
 | `jpeg-encoder` | 0.7 | (MIT OR Apache-2.0) AND IJG | vstroebel | 618万 | 2026-07 | JPEGの符号化。色差の間引きを指定できる |
 | `tiff` | 0.11 | MIT | image-rs | 6928万 | 2026-02 | TIFF |
-| `rapier3d` | 0.36 | Apache-2.0 | Dimforge | 95万 | 2026-10 | モデルの物理演算 |
+| `rapier3d` | 0.36 | Apache-2.0 | Dimforge | 95万 | 2026-10 | モデルの物理演算。条件付きの採用で、下の個別の判断を参照 |
 | `proptest` | 1 | MIT OR Apache-2.0 | proptest-rs | 1.07億 | 2026-10 | 試験用。解析処理への不正な入力の生成 |
 | `tempfile` | 3 | MIT OR Apache-2.0 | Stebalien | 3.30億 | 2026-03 | 試験用。一時ファイル |
 
 追加するときの決まりは次のとおりです。
 
-- 公開から7日たっていない版は採用せず、直前の版を使います。乗っ取りなどの発覚を待つためです。
+- 公開から7日以上たった版のうち、最新のものを使います。間接的な依存にも適用し、`Cargo.lock`で版を固定します。乗っ取りなどの発覚を待つためです。
 - 許可するライセンスを`deny.toml`に列挙しています。一覧にないものが必要になったら、条件を確認してから追加します。
 - `BSD-3-Clause`、`IJG`、`MIT`単独、`Apache-2.0`単独のクレートは、dxrust自体の`MIT OR Apache-2.0`での配布を妨げません。利用者が守る表示を`THIRD_PARTY_NOTICES.md`に書きます。
 
 ### 個別の判断
 
-- **rapier3d**: 間接的な依存の`heapless` 0.8に、健全性の勧告が9件あります(RUSTSEC-2026-0574から0582)。`cargo audit`は警告として扱い、失敗にはしません。経路は`parry3d`→`rstar`→`heapless`で、`parry3d` 0.31.1が`rstar`を使う箇所はメッシュ同士の切断処理だけです。剛体の計算では使いません。`u68-physics`の着手時に、修正版を含む新しい版があるかを確認し、残っていれば採用をやめて自作するかを改めて判断します。
+- **rapier3d**: 間接的な依存の`heapless` 0.8に、健全性の勧告が9件あります(RUSTSEC-2026-0574から0582)。`cargo audit`は警告として扱い、失敗にはしません。経路は`parry3d`→`rstar`→`heapless`で、`parry3d` 0.31.1が`rstar`を使う箇所はメッシュ同士の切断処理だけです。剛体の計算では使いません。`rstar` 0.14は修正済みの`heapless`に移行していますが、`parry3d`がまだ対応していません。`deny.toml`は間接的な依存の健全性の勧告も失敗にするため、採用する場合は、影響がない根拠を付けて例外に登録します。`u68-physics`の着手時に、修正版を含む新しい版があるかを確認し、残っていれば採用をやめて自作するかを改めて判断します。
 - **Vorbis**: `lewton`は2021年から新しい版がなく、保守の条件を満たしません。`symphonia`はMPL-2.0で、条件が加わります。`vorbis_rs`はC言語のライブラリを含み、利用実績も少なめです。いずれも採らず、公開仕様から自作します。
 - **Theora**: 実用になるRustのクレートがないため、公開仕様から自作します。
 - **MP3など**: OSのMedia FoundationとACMを使い、クレートを追加しません。
+- **GIFなど**: 原典はWICで読めます。dxrustも、自前で読めない形式をWICに渡します。
 - **数学**: 行ベクトル規約と原典の行列配置に合わせるため、自作します。
 - **乱数**: 原典の初期化方法が標準のMT19937と異なり、既存のクレートでは同じ乱数列にならないため、自作します。
 - **BMP、TGA、DDS、WAV、FFT**: 原典の仕様が小さく、色形式やループ情報を保つ必要があるため、自作します。
