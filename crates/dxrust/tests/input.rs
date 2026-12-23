@@ -1401,21 +1401,27 @@ fn 非アクティブで止まっている間のdirect_inputのホイール() {
 }
 
 #[test]
-fn 非アクティブで動き続ける間のdirect_inputのホイールは加えない() {
+fn 非アクティブで動き続ける間のdirect_inputのホイール() {
     let _lock = common::lock();
-    let dx = active();
-    bring_to_front(&dx);
-    dx.set_use_direct_input_flag(true).unwrap();
-    process(&dx);
-    send(&dx, WM_ACTIVATE, 0, 0);
-    // アクティブ状態が変わった直後の取得を済ませる。
-    process(&dx);
-    send_mouse(MOUSEEVENTF_WHEEL, 600);
-    for _ in 0..40 {
+    for (mode, expected) in [
+        (DirectInputMouseMode::ActiveOnly, 0),
+        (DirectInputMouseMode::Always, 5),
+    ] {
+        let dx = active();
+        bring_to_front(&dx);
+        dx.set_use_direct_input_flag(true).unwrap();
+        dx.set_direct_input_mouse_mode(mode).unwrap();
         process(&dx);
-        std::thread::sleep(Duration::from_millis(5));
+        send(&dx, WM_ACTIVATE, 0, 0);
+        // アクティブ状態が変わった直後の取得を済ませる。
+        process(&dx);
+        send_mouse(MOUSEEVENTF_WHEEL, 600);
+        for _ in 0..40 {
+            process(&dx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(dx.mouse_wheel_rot_vol(true).unwrap(), expected, "{mode:?}");
     }
-    assert_eq!(dx.mouse_wheel_rot_vol(true).unwrap(), 0);
 }
 
 #[test]
@@ -1601,4 +1607,29 @@ fn ウィンドウを使わない設定では入力もカーソルも使えな�
     assert_window_disabled(dx.set_valid_mouse_pointer_window_out_client_area_move_flag(false));
     // 失敗したときは、設定を変えない。
     assert!(dx.mouse_disp_flag());
+}
+
+#[test]
+fn ウィンドウがなくなった後はウィンドウの操作がエラーになる() {
+    let _lock = common::lock();
+    let dx = active();
+    // SAFETY: このスレッドが作ったウィンドウを破棄する。
+    unsafe { DestroyWindow(hwnd(&dx)) }.unwrap();
+    assert!(!dx.process_message().unwrap());
+    for result in [
+        dx.re_setup_input_system(),
+        dx.set_use_direct_input_flag(true),
+        dx.mouse_point().map(drop),
+        dx.set_mouse_point(0, 0),
+        dx.set_mouse_disp_flag(false),
+        dx.set_valid_mouse_pointer_window_out_client_area_move_flag(false),
+    ] {
+        assert!(
+            matches!(result, Err(Error::Window(WindowError::Destroyed))),
+            "{result:?}"
+        );
+    }
+    assert!(dx.mouse_disp_flag());
+    // `WM_QUIT`が残ると、次の試験が終了する。
+    common::take_quit_message();
 }
