@@ -1292,7 +1292,20 @@ fn 隠している間の最小化は表示したときに反映する() {
     drop(dx);
 
     // 表示している途中のコールバックで隠すか閉じた場合は、隠したままにする。
-    for close in [false, true] {
+    // 反映していない最小化は、コールバックで取り消さなければ、次に表示したときに反映する。
+    let hide: fn(&Dx) = |dx| dx.set_window_visible_flag(false).unwrap();
+    let cancel: fn(&Dx) = |dx| dx.set_window_minimize_flag(false).unwrap();
+    let minimize: fn(&Dx) = |dx| dx.set_window_minimize_flag(true).unwrap();
+    let close: fn(&Dx) = |dx| assert_eq!(send(dx, WM_CLOSE, 0), 0);
+    // コールバックで行う操作と、その直後に見えているか、次に表示したときに最小化されるか。
+    for (steps, visible, minimized) in [
+        (vec![hide], false, Some(true)),
+        (vec![hide, cancel], false, Some(false)),
+        (vec![cancel, hide], false, Some(false)),
+        (vec![hide, cancel, minimize], false, Some(true)),
+        (vec![cancel], true, Some(false)),
+        (vec![close], false, None),
+    ] {
         let dx = Rc::new(hidden().init().unwrap());
         dx.set_window_style_mode(WindowStyleMode::StartMaximized)
             .unwrap();
@@ -1303,20 +1316,16 @@ fn 隠している間の最小化は表示したときに反映する() {
         set_message_hook(&dx, move |message, _| {
             if message == WM_WINDOWPOSCHANGED && !flag.replace(true) {
                 let dx = weak.upgrade().unwrap();
-                if close {
-                    send(&dx, WM_CLOSE, 0);
-                } else {
-                    dx.set_window_visible_flag(false).unwrap();
-                }
+                steps.iter().for_each(|step| step(&dx));
             }
         });
         dx.set_window_visible_flag(true).unwrap();
         assert!(called.get());
-        assert!(!is_visible(&dx));
-        if !close {
-            // 反映していない最小化は、次に表示したときに反映する。
+        assert_eq!(is_visible(&dx), visible);
+        if let Some(minimized) = minimized {
             dx.set_window_visible_flag(true).unwrap();
-            assert!(is_visible(&dx) && is_minimized(&dx));
+            assert!(is_visible(&dx));
+            assert_eq!(is_minimized(&dx), minimized);
         }
     }
 

@@ -670,7 +670,6 @@ impl Inner {
     fn reveal(&self) -> Result<(), WindowError> {
         let hwnd = self.window.hwnd()?;
         let minimize = self.window.pending_minimize.take();
-        let minimized = self.window.is_minimized();
         // 途中で呼ばれたコールバックが隠したときは、表示し直さない。
         let is_wanted = || self.window.visible.get() && !self.window.quit.get();
         let show = |command| {
@@ -680,6 +679,9 @@ impl Inner {
         };
         match (self.window.pending_maximize.take(), minimize) {
             (Some(maximize), _) => {
+                // コールバックが取り消すか、隠したときに次の表示まで残るように、反映するまで記録しておく。
+                let minimize = minimize.unwrap_or(self.window.is_minimized());
+                self.window.pending_minimize.set(Some(minimize));
                 if maximize {
                     show(SW_SHOWMAXIMIZED);
                 } else {
@@ -689,13 +691,8 @@ impl Inner {
                         show(SW_RESTORE);
                     }
                 }
-                if minimize.unwrap_or(minimized) {
-                    if is_wanted() {
-                        show_window(hwnd, SW_MINIMIZE);
-                    } else if self.window.pending_minimize.get().is_none() {
-                        // 次に表示するときに反映する。
-                        self.window.pending_minimize.set(Some(true));
-                    }
+                if is_wanted() && self.window.pending_minimize.take() == Some(true) {
+                    show_window(hwnd, SW_MINIMIZE);
                 }
             }
             (None, Some(true)) => show(SW_MINIMIZE),

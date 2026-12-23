@@ -341,7 +341,11 @@ impl Inner {
         let change = (self.window.is_minimized() != minimize).then_some(minimize);
         if !self.window.is_visible() {
             self.window.pending_minimize.set(change);
-        } else if let Some(minimize) = change {
+            return Ok(());
+        }
+        // 表示している途中のコールバックから呼ばれた場合は、残っている最小化を取り消す。
+        self.window.pending_minimize.set(None);
+        if let Some(minimize) = change {
             show_window(hwnd, if minimize { SW_MINIMIZE } else { SW_RESTORE });
         }
         Ok(())
