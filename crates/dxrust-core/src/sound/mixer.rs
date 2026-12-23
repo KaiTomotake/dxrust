@@ -36,11 +36,6 @@ impl Mixer {
         }
     }
 
-    /// 出力のサンプリング周波数を返します。
-    pub fn samples_per_sec(&self) -> u32 {
-        self.samples_per_sec
-    }
-
     /// これまでに混ぜたフレームの数を返します。
     pub fn mixed(&self) -> u64 {
         self.mixed

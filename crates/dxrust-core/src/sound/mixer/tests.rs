@@ -779,3 +779,40 @@ fn 範囲を設定しなければ重ねた再生を止めない() {
     mixer.set_loop_area(id, area).unwrap();
     assert_mono(&mut mixer, &[1.0]);
 }
+
+/// 求められた範囲が音の長さに収まることを確かめる供給元。左は位置、右はその符号を反転した値。
+struct Ramp(u64);
+
+impl SampleSource for Ramp {
+    fn format(&self) -> SoundFormat {
+        SoundFormat::new(RATE, 2, SampleFormat::F32)
+    }
+
+    fn total_samples(&self) -> u64 {
+        self.0
+    }
+
+    fn read(&mut self, position: u64, samples: &mut [f32]) {
+        let (frames, rest) = samples.as_chunks_mut::<2>();
+        assert!(!frames.is_empty() && rest.is_empty());
+        assert!(position + frames.len() as u64 <= self.0, "{position}");
+        for (position, frame) in (position..).zip(frames) {
+            let value = position as f32 / 32768.0;
+            *frame = [value, -value];
+        }
+    }
+}
+
+#[test]
+fn 長い音を音の長さの範囲だけ読んで混ぜる() {
+    for total in [1, 255, 256, 257, 1000] {
+        let mut mixer = Mixer::new(RATE);
+        let id = mixer.add(Ramp(total), []);
+        mixer.play(id, true, true);
+        let expected: Vec<_> = (0..total)
+            .chain(0..total)
+            .map(|position| [position as f32, -(position as f32)])
+            .collect();
+        assert_eq!(render(&mut mixer, expected.len()), expected, "{total}");
+    }
+}
