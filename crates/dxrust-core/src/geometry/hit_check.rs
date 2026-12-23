@@ -1,6 +1,6 @@
 use super::{
     analyse::largest_component,
-    closest::{self, tolerance},
+    closest::{self, Surface, tolerance},
     shape::{Capsule, Cone, Cube, Segment, Sphere, Triangle, Widen, narrow},
 };
 use crate::math::{Real, Vector3, VectorD};
@@ -31,6 +31,29 @@ impl Tolerance {
     fn is_hit(&self, distance_square: f64, radius: f64) -> bool {
         distance_square.sqrt() <= radius + self.contact
     }
+
+    /// 2つの図形の範囲を軸ごとに比べ、明らかに離れているかを返す。`radius`は半径の和。
+    ///
+    /// 離れた組を、三角形との距離を計算する前に除く。
+    fn is_apart(&self, a: &[VectorD], b: &[VectorD], radius: f64) -> bool {
+        let (a_min, a_max) = bounds(a);
+        let (b_min, b_max) = bounds(b);
+        let margin = radius + self.contact;
+        (0..3).any(|i| a_min[i] - b_max[i] > margin || b_min[i] - a_max[i] > margin)
+    }
+}
+
+/// 成分ごとの最小値と最大値。
+fn bounds(positions: &[VectorD]) -> ([f64; 3], [f64; 3]) {
+    positions.iter().copied().map(components).fold(
+        ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+        |(minimum, maximum), position| {
+            (
+                std::array::from_fn(|i| minimum[i].min(position[i])),
+                std::array::from_fn(|i| maximum[i].max(position[i])),
+            )
+        },
+    )
 }
 
 /// 線分と三角形の当たり判定です。当たっていれば、線分の始点から見て最初に当たる座標を返します。
@@ -43,7 +66,11 @@ pub fn hit_check_line_triangle<T: Real>(
     let (line, triangle) = (line.widen(), triangle.widen());
     let [a, b, c] = triangle.positions;
     let tolerance = Tolerance::new::<T>(&[line.start, line.end, a, b, c], &[])?;
-    let pair = closest::segment_triangle(line, triangle, tolerance.tie, tolerance.contact);
+    if tolerance.is_apart(&[line.start, line.end], &triangle.positions, 0.0) {
+        return None;
+    }
+    let surface = Surface::new(triangle, tolerance.tie);
+    let pair = closest::segment_triangle(line, &surface, tolerance.tie, tolerance.contact);
     tolerance
         .is_hit(pair.distance_square, 0.0)
         .then(|| narrow(pair.segment.position))
@@ -61,7 +88,14 @@ pub fn hit_check_triangle_triangle<T: Real>(
     let Some(tolerance) = Tolerance::new::<T>(&[a1, a2, a3, b1, b2, b3], &[]) else {
         return false;
     };
-    let distance_square = closest::triangle_triangle(triangle1, triangle2, tolerance.tie);
+    if tolerance.is_apart(&triangle1.positions, &triangle2.positions, 0.0) {
+        return false;
+    }
+    let distance_square = closest::triangle_triangle(
+        &Surface::new(triangle1, tolerance.tie),
+        &Surface::new(triangle2, tolerance.tie),
+        tolerance.tie,
+    );
     tolerance.is_hit(distance_square, 0.0)
 }
 
@@ -165,7 +199,7 @@ pub fn hit_check_point_cone<T: Real>(point: Vector3<T>, cone: Cone<T>) -> bool {
         VectorD::new(0.0, radius, 0.0),
         VectorD::new(height, 0.0, 0.0),
     );
-    let nearest = closest::triangle_point(section, point, tolerance.tie);
+    let nearest = closest::triangle_point(&Surface::new(section, tolerance.tie), point);
     tolerance.is_hit(nearest.distance_square, 0.0)
 }
 
@@ -210,7 +244,10 @@ pub fn hit_check_sphere_triangle<T: Real>(sphere: Sphere<T>, triangle: Triangle<
     let Some(tolerance) = Tolerance::new::<T>(&[center, a, b, c], &[radius]) else {
         return false;
     };
-    let nearest = closest::triangle_point(triangle, center, tolerance.tie);
+    if tolerance.is_apart(&[center], &triangle.positions, radius) {
+        return false;
+    }
+    let nearest = closest::triangle_point(&Surface::new(triangle, tolerance.tie), center);
     tolerance.is_hit(nearest.distance_square, radius)
 }
 
@@ -235,6 +272,10 @@ pub fn hit_check_capsule_triangle<T: Real>(capsule: Capsule<T>, triangle: Triang
     let Some(tolerance) = Tolerance::new::<T>(&positions, &[radius]) else {
         return false;
     };
-    let pair = closest::segment_triangle(segment, triangle, tolerance.tie, 0.0);
+    if tolerance.is_apart(&[segment.start, segment.end], &triangle.positions, radius) {
+        return false;
+    }
+    let surface = Surface::new(triangle, tolerance.tie);
+    let pair = closest::segment_triangle(segment, &surface, tolerance.tie, 0.0);
     tolerance.is_hit(pair.distance_square, radius)
 }

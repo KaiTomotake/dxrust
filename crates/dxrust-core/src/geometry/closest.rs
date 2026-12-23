@@ -149,36 +149,63 @@ pub fn segment_segment(
     )
 }
 
-/// 三角形の法線。長さは、面積の2倍になる。
-///
-/// 最も長い辺から見た高さが`flat`以下なら、向きが定まらないため`None`を返す。
-fn triangle_normal(triangle: Triangle<f64>, flat: f64) -> Option<VectorD> {
-    let [a, b, c] = triangle.positions;
-    let normal = (b - a).cross(c - a);
-    let longest = [b - a, c - b, a - c]
-        .into_iter()
-        .map(VectorD::square_size)
-        .fold(0.0, f64::max)
-        .sqrt();
-    (normal.size() > flat * longest).then_some(normal)
+/// 法線を求めた三角形。
+#[derive(Debug, Clone, Copy)]
+pub struct Surface {
+    positions: [VectorD; 3],
+    /// 長さが面積の2倍の法線。つぶれていて向きが定まらないときは`None`。
+    normal: Option<VectorD>,
 }
 
-/// 点を三角形の平面に投影した位置の重み。三角形の外側では、負の値を含む。
-pub fn barycenter(triangle: Triangle<f64>, point: VectorD, flat: f64) -> Option<[f64; 3]> {
-    let normal = triangle_normal(triangle, flat)?;
-    let square = normal.square_size();
-    let [a, b, c] = triangle.positions;
-    let weight = |from: VectorD, to: VectorD| {
-        // 向かいの辺と点が作る三角形の、符号付きの面積の比。
-        (to - from).cross(point - from).dot(normal) / square
-    };
-    Some([weight(b, c), weight(c, a), weight(a, b)])
-}
+impl Surface {
+    /// 最も長い辺から見た高さが`flat`以下なら、つぶれているとみなす。
+    pub fn new(triangle: Triangle<f64>, flat: f64) -> Self {
+        let [a, b, c] = triangle.positions;
+        let normal = (b - a).cross(c - a);
+        let longest = [b - a, c - b, a - c]
+            .into_iter()
+            .map(VectorD::square_size)
+            .fold(0.0, f64::max)
+            .sqrt();
+        Self {
+            positions: triangle.positions,
+            normal: (normal.size() > flat * longest).then_some(normal),
+        }
+    }
 
-/// `index`番目の頂点から次の頂点までの辺。
-fn edge(triangle: Triangle<f64>, index: usize) -> Segment<f64> {
-    let positions = triangle.positions;
-    Segment::new(positions[index], positions[(index + 1) % 3])
+    /// `index`番目の頂点から次の頂点までの辺。
+    fn edge(&self, index: usize) -> Segment<f64> {
+        Segment::new(self.positions[index], self.positions[(index + 1) % 3])
+    }
+
+    /// 点を三角形の平面に投影した位置の重み。三角形の外側では、負の値を含む。
+    pub fn barycenter(&self, point: VectorD) -> Option<[f64; 3]> {
+        let normal = self.normal?;
+        let square = normal.square_size();
+        let [a, b, c] = self.positions;
+        let weight = |from: VectorD, to: VectorD| {
+            // 向かいの辺と点が作る三角形の、符号付きの面積の比。
+            (to - from).cross(point - from).dot(normal) / square
+        };
+        Some([weight(b, c), weight(c, a), weight(a, b)])
+    }
+
+    /// 点を投影した位置が三角形の内側にあれば、その位置を返す。
+    fn inside(&self, point: VectorD) -> Option<Nearest<OnTriangle>> {
+        let weights = self.barycenter(point)?;
+        if weights.into_iter().any(|weight| weight < 0.0) {
+            return None;
+        }
+        let normal = self.normal?.normalize()?;
+        let offset = normal * normal.dot(point - self.positions[0]);
+        Some(Nearest {
+            distance_square: offset.square_size(),
+            on: OnTriangle {
+                weights,
+                position: point - offset,
+            },
+        })
+    }
 }
 
 /// `index`番目の辺の上の点を、三角形の上の点として表す。
@@ -192,20 +219,16 @@ fn on_edge(index: usize, on: OnSegment) -> OnTriangle {
     }
 }
 
-pub fn triangle_point(triangle: Triangle<f64>, point: VectorD, flat: f64) -> Nearest<OnTriangle> {
+pub fn triangle_point(surface: &Surface, point: VectorD) -> Nearest<OnTriangle> {
     let on_edges = [0, 1, 2].map(|index| {
-        let nearest = segment_point(edge(triangle, index), point);
+        let nearest = segment_point(surface.edge(index), point);
         Nearest {
             distance_square: nearest.distance_square,
             on: on_edge(index, nearest.on),
         }
     });
     let mut selected = on_edges[0];
-    for candidate in on_edges
-        .into_iter()
-        .skip(1)
-        .chain(inside(triangle, point, flat))
-    {
+    for candidate in on_edges.into_iter().skip(1).chain(surface.inside(point)) {
         if candidate.distance_square < selected.distance_square {
             selected = candidate;
         }
@@ -213,43 +236,28 @@ pub fn triangle_point(triangle: Triangle<f64>, point: VectorD, flat: f64) -> Nea
     selected
 }
 
-/// 点を投影した位置が三角形の内側にあれば、その位置を返す。
-fn inside(triangle: Triangle<f64>, point: VectorD, flat: f64) -> Option<Nearest<OnTriangle>> {
-    let weights = barycenter(triangle, point, flat)?;
-    if weights.into_iter().any(|weight| weight < 0.0) {
-        return None;
-    }
-    let normal = triangle_normal(triangle, flat)?.normalize()?;
-    let offset = normal * normal.dot(point - triangle.positions[0]);
-    Some(Nearest {
-        distance_square: offset.square_size(),
-        on: OnTriangle {
-            weights,
-            position: point - offset,
-        },
-    })
-}
-
 /// 線分が三角形の平面を横切るときの、横切る点と、それに最も近い三角形の上の点の組。
-fn crossing(segment: Segment<f64>, triangle: Triangle<f64>, tie: f64) -> Option<Pair<OnTriangle>> {
-    let normal = triangle_normal(triangle, tie)?.normalize()?;
-    let height = |point: VectorD| normal.dot(point - triangle.positions[0]);
+///
+/// 貫いているときの距離は、厳密に0とする。
+fn crossing(segment: Segment<f64>, surface: &Surface, tie: f64) -> Option<Pair<OnTriangle>> {
+    let normal = surface.normal?;
+    let height = |point: VectorD| normal.dot(point - surface.positions[0]);
     let (start, end) = (height(segment.start), height(segment.end));
     if (start <= 0.0) == (end <= 0.0) {
         return None;
     }
     let on = at(segment, start / (start - end));
-    let mut pair = pair_from_segment(on, triangle, tie);
+    let mut pair = pair_from_segment(on, surface);
     if pair.distance_square.sqrt() <= tie {
-        // 貫いている。横切る点の丸め誤差を、距離に含めない。
+        // 横切る点の丸め誤差を、距離に含めない。
         pair.distance_square = 0.0;
         pair.other.position = on.position;
     }
     Some(pair)
 }
 
-fn pair_from_segment(on: OnSegment, triangle: Triangle<f64>, flat: f64) -> Pair<OnTriangle> {
-    let nearest = triangle_point(triangle, on.position, flat);
+fn pair_from_segment(on: OnSegment, surface: &Surface) -> Pair<OnTriangle> {
+    let nearest = triangle_point(surface, on.position);
     Pair {
         distance_square: nearest.distance_square,
         segment: on,
@@ -257,35 +265,57 @@ fn pair_from_segment(on: OnSegment, triangle: Triangle<f64>, flat: f64) -> Pair<
     }
 }
 
+/// `contact`が0なら、最も近い点の組を返す。0より大きければ、距離が`contact`以下の最初の組を優先する。
 pub fn segment_triangle(
     segment: Segment<f64>,
-    triangle: Triangle<f64>,
+    surface: &Surface,
     tie: f64,
     contact: f64,
 ) -> Pair<OnTriangle> {
-    let start = pair_from_segment(at(segment, 0.0), triangle, tie);
-    let end = pair_from_segment(at(segment, 1.0), triangle, tie);
+    let crossing = crossing(segment, surface, tie);
+    if contact == 0.0
+        && let Some(pair) = crossing
+        && pair.distance_square == 0.0
+    {
+        return pair;
+    }
+    let start = pair_from_segment(at(segment, 0.0), surface);
+    let end = pair_from_segment(at(segment, 1.0), surface);
     let [edge0, edge1, edge2] = [0, 1, 2].map(|index| {
-        let pair = segment_segment(segment, edge(triangle, index), tie, contact);
+        let pair = segment_segment(segment, surface.edge(index), tie, contact);
         Pair {
             distance_square: pair.distance_square,
             segment: pair.segment,
             other: on_edge(index, pair.other),
         }
     });
-    let crossing = crossing(segment, triangle, tie).unwrap_or(start);
+    let crossing = crossing.unwrap_or(start);
     select([crossing, start, end, edge0, edge1, edge2], tie, contact)
 }
 
 /// 2つの三角形の間の距離の2乗。
 ///
-/// 最も近い点の少なくとも一方は、辺の上にある。
-pub fn triangle_triangle(a: Triangle<f64>, b: Triangle<f64>, tie: f64) -> f64 {
-    let from_edges = |from: Triangle<f64>, to: Triangle<f64>| {
-        [0, 1, 2].map(|index| segment_triangle(edge(from, index), to, tie, 0.0).distance_square)
-    };
-    from_edges(a, b)
-        .into_iter()
-        .chain(from_edges(b, a))
-        .fold(f64::INFINITY, f64::min)
+/// 最も近い点は、一方の辺が他方を貫く点か、頂点と他方の組か、辺どうしの組になる。
+pub fn triangle_triangle(a: &Surface, b: &Surface, tie: f64) -> f64 {
+    let mut minimum = f64::INFINITY;
+    for (from, to) in [(a, b), (b, a)] {
+        for index in 0..3 {
+            if let Some(pair) = crossing(from.edge(index), to, tie) {
+                minimum = minimum.min(pair.distance_square);
+            }
+        }
+    }
+    if minimum == 0.0 {
+        return minimum;
+    }
+    for index in 0..3 {
+        minimum = minimum
+            .min(triangle_point(b, a.positions[index]).distance_square)
+            .min(triangle_point(a, b.positions[index]).distance_square);
+        for other in 0..3 {
+            let pair = segment_segment(a.edge(index), b.edge(other), tie, 0.0);
+            minimum = minimum.min(pair.distance_square);
+        }
+    }
+    minimum
 }

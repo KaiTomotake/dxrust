@@ -357,6 +357,22 @@ test_both! {
         assert_eq!(weights, Some([0.75, 0.25, 0.0].map(real)));
     }
 
+    fn つぶれているかは最も長い辺からの高さで決まる<T>() {
+        // 座標の最大値が1なので、高さがEPSILONの4倍以下なら、つぶれているとみなす。
+        let weights = |height: f64| {
+            let thin = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, height * T::EPSILON.to_f64(), 0.0]];
+            triangle_barycenter::<T>(triangle(thin), point([0.25, 0.0, 0.0]))
+        };
+        for height in [0.5, 2.0, 3.5] {
+            assert_eq!(weights(height), None, "{height}");
+        }
+        assert_eq!(weights(5.0), Some([0.75, 0.25, 0.0].map(real)));
+        // 点が遠くても、三角形はつぶれているとみなさない。
+        let tri = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let far = triangle_barycenter::<T>(triangle(tri), point([0.25, 0.25, 1e8]));
+        assert_eq!(far, Some([0.5, 0.25, 0.25].map(real)));
+    }
+
     fn 原点から離れた小さな三角形の重み<T>() {
         // つぶれているかどうかは、原点からの距離ではなく、三角形の辺の長さと高さで決まる。
         let height = 8192.0 * T::EPSILON.to_f64();
@@ -387,6 +403,17 @@ test_both! {
         let crossing = triangle([[3.0, 4.0, -2.0], [2.0, -5.0, 3.0], [8.0, -2.0, 1.0]]);
         assert_eq!(triangle_triangle_min_length(tri, crossing), real(0.0));
         assert_eq!(triangle_triangle_min_length_square(tri, crossing), real(0.0));
+    }
+
+    fn 辺の近くを貫く線分でも距離は厳密に0<T>() {
+        // 有理数で計算すると、辺からの重みが約1.3e-17の位置を貫いている。
+        let line = segment::<f64>([[-1.1, 1.6, -2.8], [1.3, -2.4, 2.0]]);
+        let tri = triangle([[-1.4, -3.0, 1.7], [0.5, 3.0, -0.1], [1.3, -1.7, 1.3]]);
+        assert_eq!(segment_triangle_min_length(line, tri), 0.0);
+        // 辺の上を通る線分。
+        let floor = triangle::<T>(FLOOR);
+        let across = segment([[1.0, -1.0, -2.0], [1.0, 1.0, -2.0]]);
+        assert_eq!(segment_triangle_min_length(across, floor), real(0.0));
     }
 
     fn 三角形の最短距離は面と頂点の間でも求まる<T>() {
@@ -662,6 +689,56 @@ test_both! {
         assert_eq!(hit_check_line_triangle(across(5.0), flat), None);
     }
 
+    fn 接しているとみなす始点を返す<T>() {
+        // 始点は面から許容誤差の範囲で浮き、終点は面の上にある。
+        let gap = 2.0 * 6.0 * T::EPSILON.to_f64();
+        let start = point([0.0, gap, 0.0]);
+        let line = Segment::new(start, point([2.0, 0.0, 0.0]));
+        assert_eq!(hit_check_line_triangle(line, triangle::<T>(FLOOR)), Some(start));
+        // 外側から入る線分では、辺に触れる位置を返す。
+        let entering = segment::<T>([[1.0, gap, -8.0], [1.0, 0.0, 0.0]]);
+        let hit = hit_check_line_triangle(entering, triangle(FLOOR)).unwrap();
+        assert_vector(hit, [1.0, gap / 4.0, -2.0]);
+        // 一直線につぶれた三角形に沿って近付く線分では、手前の頂点に触れる位置を返す。
+        let along = segment::<T>([[-8.0, gap, 0.0], [4.0, 0.0, 0.0]]);
+        let hit = hit_check_line_triangle(along, triangle(LINE_SHAPED)).unwrap();
+        assert_vector(hit, [-4.0, gap * 2.0 / 3.0, 0.0]);
+
+        // 傾いた面の上の点を結ぶ線分。点は、丸めによって面から少しずれる。
+        let corners = [[1000.3, 20.7, -300.1], [1007.9, 25.3, -311.7], [995.1, 31.9, -307.3]];
+        let tri = triangle::<T>(corners);
+        let [a, b, c] = tri.positions;
+        let on = |u: f64, v: f64| a + (b - a) * real(u) + (c - a) * real(v);
+        for i in 1..10 {
+            for j in 1..10 - i {
+                let start = on(f64::from(i) / 10.0, f64::from(j) / 10.0);
+                for end in [on(0.1, 0.1), on(0.8, 0.1), on(0.1, 0.8), on(1.5, 0.3)] {
+                    let hit = hit_check_line_triangle(Segment::new(start, end), tri);
+                    assert_eq!(hit, Some(start), "{start:?} {end:?}");
+                }
+            }
+        }
+    }
+
+    fn 座標がすべて負でも同じ許容誤差になる<T>() {
+        let unit = 6.0 * T::EPSILON.to_f64();
+        for (gap, expected) in [(0.0, true), (2.0 * unit, true), (7.0 * unit, false)] {
+            let near = sphere::<T>([-6.0; 3], 0.5);
+            let far = sphere([-5.0 + gap, -6.0, -6.0], 0.5);
+            assert_eq!(hit_check_sphere_sphere(near, far), expected, "{gap}");
+            let floor = triangle::<T>([[-6.0, -6.0, -6.0], [-2.0, -6.0, -6.0], [-4.0, -6.0, -1.0]]);
+            let above = segment([[-4.0, -6.0 + gap, -4.0], [-4.0, -1.0, -4.0]]);
+            assert_eq!(hit_check_line_triangle(above, floor).is_some(), expected, "{gap}");
+        }
+    }
+
+    fn 辺のすぐ内側の点は面に投影する<T>() {
+        let big = triangle::<T>([[0.0; 3], [1024.0, 0.0, 0.0], [0.0, 1024.0, 0.0]]);
+        let near_edge = triangle_point_analyse(big, point([256.0, 0.25, 3.0]));
+        assert_eq!(near_edge.triangle.position, point([256.0, 0.25, 0.0]));
+        assert!(hit_check_sphere_triangle(sphere([256.0, 0.25, 0.0], 0.0), big));
+    }
+
     fn 三角形と三角形<T>() {
         // 頂点と面、辺と辺、同じ平面の辺と頂点。どちらの面の側からでも同じ結果になる。
         for (base, away) in [
@@ -754,6 +831,26 @@ test_both! {
         assert_eq!(hit([[1.0, 2.0, 3.5]; 2]), None);
         let sheet = cube::<T>([[0.0, -2.0, -3.0], [0.0, 2.0, 3.0]]);
         assert_eq!(hit_check_line_cube(line, sheet), Some(point([0.0, 1.0, 0.0])));
+    }
+
+    fn 直方体に当たる座標は面からはみ出さない<T>() {
+        let shape = cube::<T>([[0.1; 3], [0.7; 3]]);
+        let (minimum, maximum) = (shape.position1.x, shape.position2.x);
+        for i in 0..200 {
+            let y = 0.1 + 0.6 * f64::from(i) / 200.0;
+            for (start, face) in [(-1.3 - y, minimum), (1.9 + y, maximum)] {
+                let line = segment([[start, y - 0.05, 0.3], [0.4, y, 0.45]]);
+                let Some(hit) = hit_check_line_cube(line, shape) else { continue };
+                assert!((minimum..=maximum).contains(&hit.x) && (minimum..=maximum).contains(&hit.y));
+                // 入った面の座標との差は、始点に足す1回の積と和の丸めに収まる。
+                let near = |a: T, b: T| (a - b).to_f64().abs() <= 4.0 * T::EPSILON.to_f64();
+                assert!(near(hit.x, face) || near(hit.y, minimum), "{hit:?}");
+            }
+        }
+        // 接しているとみなす始点は、そのまま返す。
+        let start = point::<T>([1.0 + 2.0 * T::EPSILON.to_f64(), 0.5, 0.5]);
+        let line = Segment::new(start, point([1.0 + 2.0 * T::EPSILON.to_f64(), 0.5, 0.75]));
+        assert_eq!(hit_check_line_cube(line, cube([[0.0; 3], [1.0; 3]])), Some(start));
     }
 
     fn 点と円錐<T>() {
@@ -1106,6 +1203,7 @@ test_both! {
                 hit_check_sphere_sphere::<T>(sphere(o, 1.0), sphere(o, bad)),
                 hit_check_sphere_capsule::<T>(sphere(p, 1.0), capsule(line, 1.0)),
                 hit_check_sphere_capsule::<T>(sphere(o, 1.0), capsule(broken, 1.0)),
+                hit_check_sphere_capsule::<T>(sphere([0.0, -1.0, 0.0], 1.0), capsule(broken, 1.0)),
                 hit_check_sphere_capsule::<T>(sphere(o, 1.0), capsule(line, bad)),
                 hit_check_sphere_triangle(sphere(p, 1.0), floor),
                 hit_check_sphere_triangle(sphere(FLOOR[0], 1.0), broken_floor),
@@ -1117,7 +1215,7 @@ test_both! {
                 hit_check_capsule_triangle(capsule([FLOOR[0]; 2], 1.0), broken_floor),
                 hit_check_capsule_triangle(capsule(line, bad), floor),
             ];
-            assert_eq!(checks, [false; 27], "{bad}");
+            assert_eq!(checks, [false; 28], "{bad}");
         }
     }
 

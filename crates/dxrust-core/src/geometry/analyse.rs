@@ -1,5 +1,5 @@
 use super::{
-    closest::{self, OnSegment, OnTriangle},
+    closest::{self, OnSegment, OnTriangle, Surface},
     shape::{Plane, Segment, Triangle, Widen, narrow},
 };
 use crate::math::{Real, Vector3, VectorD};
@@ -142,7 +142,7 @@ fn segment_point(segment: Segment<f64>, point: VectorD) -> closest::Nearest<OnSe
 fn segment_triangle(segment: Segment<f64>, triangle: Triangle<f64>) -> closest::Pair<OnTriangle> {
     let [a, b, c] = triangle.positions;
     match tie(&[segment.start, segment.end, a, b, c]) {
-        Some(tie) => closest::segment_triangle(segment, triangle, tie, 0.0),
+        Some(tie) => closest::segment_triangle(segment, &Surface::new(triangle, tie), tie, 0.0),
         None => closest::Pair {
             distance_square: f64::NAN,
             segment: NAN_ON_SEGMENT,
@@ -154,7 +154,7 @@ fn segment_triangle(segment: Segment<f64>, triangle: Triangle<f64>) -> closest::
 fn triangle_point(triangle: Triangle<f64>, point: VectorD) -> closest::Nearest<OnTriangle> {
     let [a, b, c] = triangle.positions;
     match tie(&[a, b, c, point]) {
-        Some(tie) => closest::triangle_point(triangle, point, tie),
+        Some(tie) => closest::triangle_point(&Surface::new(triangle, tie), point),
         None => closest::Nearest {
             distance_square: f64::NAN,
             on: NAN_ON_TRIANGLE,
@@ -165,7 +165,7 @@ fn triangle_point(triangle: Triangle<f64>, point: VectorD) -> closest::Nearest<O
 fn triangle_triangle(a: Triangle<f64>, b: Triangle<f64>) -> f64 {
     let ([a1, a2, a3], [b1, b2, b3]) = (a.positions, b.positions);
     match tie(&[a1, a2, a3, b1, b2, b3]) {
-        Some(tie) => closest::triangle_triangle(a, b, tie),
+        Some(tie) => closest::triangle_triangle(&Surface::new(a, tie), &Surface::new(b, tie), tie),
         None => f64::NAN,
     }
 }
@@ -294,7 +294,7 @@ pub fn triangle_barycenter<T: Real>(triangle: Triangle<T>, position: Vector3<T>)
     if !position.is_finite() {
         return None;
     }
-    let weights = closest::barycenter(triangle, position, flat)?;
+    let weights = Surface::new(triangle, flat).barycenter(position)?;
     Some(weights.map(T::from_f64))
 }
 
