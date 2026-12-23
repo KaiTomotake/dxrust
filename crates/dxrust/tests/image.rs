@@ -35,6 +35,7 @@ const DEFAULT: LoadImageOptions = LoadImageOptions {
     reverse: false,
     premul_alpha: false,
     trans_color: None,
+    color_data: None,
 };
 
 fn dx() -> Dx {

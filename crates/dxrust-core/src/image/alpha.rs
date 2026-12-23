@@ -37,6 +37,7 @@ impl ColorU8 {
 impl<D: ImageData> BaseImage<D> {
     /// アルファがどのように使われているかを調べます。
     #[doc(alias = "CheckPixelAlphaBaseImage")]
+    #[doc(alias = "CheckPixelAlphaSoftImage")]
     pub fn check_pixel_alpha(&self) -> PixelAlpha {
         if !self.color_data().has_alpha() {
             return PixelAlpha::None;
@@ -68,6 +69,7 @@ impl BaseImage {
     ///
     /// 形式を変えるためのメモリが足りなければ、[`ImageError::OutOfMemory`]を返します。
     #[doc(alias = "ConvertPremulAlphaBaseImage")]
+    #[doc(alias = "ConvertPremulAlphaSoftImage")]
     pub fn convert_premul_alpha(&mut self) -> Result<(), ImageError> {
         self.convert_alpha(premultiply)
     }
@@ -81,6 +83,7 @@ impl BaseImage {
     ///
     /// 形式を変えるためのメモリが足りなければ、[`ImageError::OutOfMemory`]を返します。
     #[doc(alias = "ConvertInterpAlphaBaseImage")]
+    #[doc(alias = "ConvertInterpAlphaSoftImage")]
     pub fn convert_interp_alpha(&mut self) -> Result<(), ImageError> {
         self.convert_alpha(unpremultiply)
     }
@@ -89,15 +92,10 @@ impl BaseImage {
         if !self.color_data().has_alpha() {
             return Ok(());
         }
-        if self.color_data() != ColorData::ARGB8 {
-            let mut converted = Self::new(self.width, self.height, ColorData::ARGB8)?;
-            self.blt(&mut converted, 0, 0);
-            *self = converted;
-        }
-        for y in 0..self.height as usize {
-            for x in 0..self.width as usize {
-                let color = self.color(x, y).map_rgb(&map);
-                self.set_components(x, y, Component::from_color(color));
+        self.convert_color_data(ColorData::ARGB8)?;
+        for row in self.color_rows_mut()? {
+            for color in row {
+                *color = color.map_rgb(&map);
             }
         }
         Ok(())

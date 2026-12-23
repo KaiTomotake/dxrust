@@ -108,6 +108,14 @@ pub struct LoadImageOptions {
     /// 効果があるのは、[`premul_alpha`](Self::premul_alpha)が`true`で、画像がアルファを持たないときだけです。
     /// 画像の形式は[`ColorData::ARGB8`]になり、この色の画素は全ての成分が0に、ほかの画素は不透明になります。
     pub trans_color: Option<ColorU8>,
+    /// 画素の形式。ほかの設定を適用した後に、[`BaseImage::convert_color_data`]で変換します。
+    ///
+    /// `None`なら、ファイルの内容に合う形式のままにします。
+    #[doc(alias = "LoadARGB8ColorSoftImage")]
+    #[doc(alias = "LoadARGB8ColorSoftImageToMem")]
+    #[doc(alias = "LoadXRGB8ColorSoftImage")]
+    #[doc(alias = "LoadXRGB8ColorSoftImageToMem")]
+    pub color_data: Option<ColorData>,
 }
 
 impl LoadImageOptions {
@@ -134,27 +142,28 @@ impl LoadImageOptions {
                 image = clear_trans_color(image.into_base_image()?, trans_color)?.into();
             }
         }
+        if let Some(color_data) = self.color_data {
+            let mut base_image = image.into_base_image()?;
+            base_image.convert_color_data(color_data)?;
+            image = base_image.into();
+        }
         Ok(image)
     }
 }
 
 /// 不透明な`ARGB8`に変換し、`trans_color`の画素を0にする。
-fn clear_trans_color(image: BaseImage, trans_color: ColorU8) -> Result<BaseImage, ImageError> {
-    let mut converted = BaseImage::new(image.width(), image.height(), ColorData::ARGB8)?;
-    image.blt(&mut converted, 0, 0);
+fn clear_trans_color(mut image: BaseImage, trans_color: ColorU8) -> Result<BaseImage, ImageError> {
+    image.convert_color_data(ColorData::ARGB8)?;
     let trans_color = ColorU8 {
         a: 255,
         ..trans_color
-    }
-    .to_argb()
-    .to_le_bytes();
-    // `BaseImage::new`は、1画素が4バイトの形式では行の間に余白を入れない。
-    for pixel in converted.data_mut().as_chunks_mut().0 {
+    };
+    for pixel in image.color_rows_mut()?.flatten() {
         if *pixel == trans_color {
-            *pixel = [0; 4];
+            *pixel = ColorU8::default();
         }
     }
-    Ok(converted)
+    Ok(image)
 }
 
 /// 利用者が定義する、画像の読み込み関数です。
