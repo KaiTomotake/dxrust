@@ -19,12 +19,44 @@ use crate::{
 };
 
 /// 原典の、既定のウィンドウモードと同じ様式。
-pub(super) const WINDOW_MODE_STYLE: WINDOW_STYLE =
+const WINDOW_MODE_STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
-pub(super) const FULL_SCREEN_STYLE: WINDOW_STYLE = WS_POPUP;
+const FULL_SCREEN_STYLE: WINDOW_STYLE = WS_POPUP;
+
+/// ウィンドウの様式と、枠を含めた矩形。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Placement {
+    pub(super) style: WINDOW_STYLE,
+    /// 画面座標で表した矩形。
+    pub(super) rect: Rect,
+    /// 作業領域座標で表した、同じ矩形。
+    pub(super) workspace_rect: Rect,
+}
+
+impl Placement {
+    /// `monitor`はモニター全体、`work`はそこからタスクバーなどを除いた領域。
+    pub(super) fn new(
+        window_mode: bool,
+        screen_size: (u32, u32),
+        monitor: Rect,
+        work: Rect,
+    ) -> Result<Self, OsError> {
+        let (style, rect) = if window_mode {
+            let frame = frame(WINDOW_MODE_STYLE, screen_size.0, screen_size.1)?;
+            (WINDOW_MODE_STYLE, center(frame, screen_size, monitor, work))
+        } else {
+            (FULL_SCREEN_STYLE, monitor)
+        };
+        Ok(Self {
+            style,
+            rect,
+            workspace_rect: to_workspace(rect, monitor, work),
+        })
+    }
+}
 
 /// クライアント領域を(0, 0)から始まる`width`×`height`にする、枠を含めた矩形を返す。
-pub(super) fn frame(style: WINDOW_STYLE, width: u32, height: u32) -> Result<Rect, OsError> {
+fn frame(style: WINDOW_STYLE, width: u32, height: u32) -> Result<Rect, OsError> {
     let mut rect = RECT {
         left: 0,
         top: 0,
@@ -42,9 +74,9 @@ pub(super) fn frame(style: WINDOW_STYLE, width: u32, height: u32) -> Result<Rect
 /// `frame`は、クライアント領域の左上を原点とする、枠を含めた矩形。`client`はクライアント領域の大きさ。
 /// `monitor`はモニター全体、`work`はそこからタスクバーなどを除いた領域。
 ///
-/// 原典と同じく、クライアント領域が`monitor`からはみ出すときは、収まる位置に動かす。収まらない大きさなら、
-/// 左上を`monitor`の左上に合わせる。
-pub(super) fn center(frame: Rect, client: (u32, u32), monitor: Rect, work: Rect) -> Rect {
+/// 原典と同じく、クライアント領域が`monitor`の左や上にはみ出すときは、左上を`monitor`に合わせる。
+/// 右や下だけにはみ出すときも、原典と異なり、収まる位置に動かす。
+fn center(frame: Rect, client: (u32, u32), monitor: Rect, work: Rect) -> Rect {
     let left = center_axis(
         (frame.left, frame.right, client.0),
         (monitor.left, monitor.right),
@@ -75,7 +107,7 @@ fn center_axis(window: (i32, i32, u32), monitor: (i32, i32), work: (i32, i32)) -
 ///
 /// `monitor`はモニター全体、`work`はそこからタスクバーなどを除いた領域。作業領域座標は、タスクバーが
 /// 占める幅だけ原点がずれる。
-pub(super) fn to_workspace(rect: Rect, monitor: Rect, work: Rect) -> Rect {
+fn to_workspace(rect: Rect, monitor: Rect, work: Rect) -> Rect {
     let (x, y) = (work.left - monitor.left, work.top - monitor.top);
     Rect::new(rect.left - x, rect.top - y, rect.right - x, rect.bottom - y)
 }
@@ -118,9 +150,40 @@ mod tests {
             assert_eq!(place((100, 2000), monitor, work).1, 69);
         }
         assert_eq!(place((3000, 480), monitor, monitor).1, 380);
+        // 上と左にタスクバーがあっても、作業領域ではなくモニターに合わせる。
+        let work = Rect::new(-1860, 140, 0, 1180);
+        assert_eq!(place((1920, 1080), monitor, work), (-1928, 69));
         // 高さ1079: 中央では上が100 + (1080 - 1118) / 2 = 81、クライアント領域が112から1191になり、
         // 下に11はみ出す。
         assert_eq!(place((640, 1079), monitor, monitor).1, 70);
+    }
+
+    #[test]
+    fn モードに合わせた様式と矩形を返す() {
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        // 上に40、左に60のタスクバーがある場合。
+        let work = Rect::new(60, 40, 1920, 1080);
+
+        let full = Placement::new(false, (640, 480), monitor, work).unwrap();
+        assert_eq!(full.style, WS_POPUP);
+        assert_eq!(full.rect, monitor);
+        assert_eq!(full.workspace_rect, Rect::new(-60, -40, 1860, 1040));
+
+        let window = Placement::new(true, (640, 480), monitor, work).unwrap();
+        assert_eq!(window.style, WINDOW_MODE_STYLE);
+        // 枠の幅は環境によるため、余白が左右と上下で同じになることを確かめる。差の1は端数。
+        let rect = window.rect;
+        assert!(((rect.left - 60) - (1920 - rect.right)).abs() <= 1);
+        assert!(((rect.top - 40) - (1080 - rect.bottom)).abs() <= 1);
+        assert_eq!(
+            window.workspace_rect,
+            Rect::new(
+                rect.left - 60,
+                rect.top - 40,
+                rect.right - 60,
+                rect.bottom - 40
+            )
+        );
     }
 
     #[test]

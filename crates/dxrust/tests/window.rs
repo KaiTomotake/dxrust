@@ -691,6 +691,28 @@ fn 変更中のコールバックで変えた設定が残る() {
 }
 
 #[test]
+fn 変更のたびに大きさを変えるコールバックがあっても終わる() {
+    let _lock = common::lock();
+    let dx = Rc::new(common::builder().init().unwrap());
+    let weak = Rc::downgrade(&dx);
+    let (nested, calls) = (Cell::new(false), Cell::new(0));
+    set_message_hook(&dx, move |message, _| {
+        // ウィンドウの破棄でも同じメッセージが届くが、そのときは`Dx`がない。
+        if message == WM_WINDOWPOSCHANGING
+            && let Some(dx) = weak.upgrade()
+            && !nested.replace(true)
+        {
+            calls.set(calls.get() + 1);
+            assert!(calls.get() < 100, "終わらない");
+            let size = 200 + calls.get();
+            dx.set_graph_mode(size, 150).unwrap();
+            nested.set(false);
+        }
+    });
+    assert_eq!(dx.set_graph_mode(400, 300), Ok(()));
+}
+
+#[test]
 fn 作成後の偽の作成メッセージを無視する() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
@@ -745,6 +767,23 @@ fn 破棄で捨てたpanicを標準エラーに出力する() {
         let dx = common::builder().init().unwrap();
         panic_on_app_message(&dx);
         send(&dx, WM_APP, 7);
+        drop(dx);
+
+        // コールバックの中で終了処理が済んだ後のpanic。
+        let dx = common::builder().init().unwrap();
+        let hwnd = dx.main_window_handle().unwrap();
+        let holder = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&holder);
+        set_message_hook(&dx, move |message, _| {
+            if message == WM_APP {
+                let dx: Option<Dx> = slot.borrow_mut().take();
+                drop(dx);
+                panic!("コールバック8");
+            }
+        });
+        *holder.borrow_mut() = Some(dx);
+        // SAFETY: ポインターを含まないメッセージだけを送る。
+        unsafe { SendMessageW(hwnd, WM_APP, None, None) };
         return;
     }
     let _lock = common::lock();
@@ -756,8 +795,12 @@ fn 破棄で捨てたpanicを標準エラーに出力する() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    let expected = "dxrust: コールバックのpanicが再開されないまま終了しました: コールバック7";
-    assert!(stderr.contains(expected), "{stderr}");
+    for number in [7, 8] {
+        let expected = format!(
+            "dxrust: コールバックのpanicが再開されないまま終了しました: コールバック{number}"
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
 }
 
 #[test]

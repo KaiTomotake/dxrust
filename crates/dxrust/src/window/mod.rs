@@ -55,7 +55,6 @@ use windows::{
             ShowWindow,
             UnregisterClassW,
             WINDOW_EX_STYLE,
-            WINDOW_STYLE,
             WINDOWPLACEMENT,
             WNDCLASSEXW,
             WS_MINIMIZE,
@@ -67,6 +66,7 @@ use windows::{
 
 #[cfg(feature = "testing")]
 pub(crate) use self::message::Message;
+use self::placement::Placement;
 use crate::{
     Dx,
     DxBuilder,
@@ -472,13 +472,6 @@ fn set_restored_rect(hwnd: HWND, place: &Placement) -> Result<(), OsError> {
     unsafe { SetWindowPlacement(hwnd, &placement) }.os("SetWindowPlacement")
 }
 
-struct Placement {
-    style: WINDOW_STYLE,
-    rect: Rect,
-    /// 作業領域座標で表した`rect`。
-    workspace_rect: Rect,
-}
-
 impl WindowState {
     fn placement(&self, monitor: HMONITOR) -> Result<Placement, WindowError> {
         let mut info = MONITORINFO {
@@ -491,19 +484,8 @@ impl WindowState {
         }
         let [area, work] = [info.rcMonitor, info.rcWork]
             .map(|rect| Rect::new(rect.left, rect.top, rect.right, rect.bottom));
-        let (style, rect) = if self.window_mode() {
-            let style = placement::WINDOW_MODE_STYLE;
-            let (width, height) = self.screen_size();
-            let frame = placement::frame(style, width, height)?;
-            (style, placement::center(frame, (width, height), area, work))
-        } else {
-            (placement::FULL_SCREEN_STYLE, area)
-        };
-        Ok(Placement {
-            style,
-            rect,
-            workspace_rect: placement::to_workspace(rect, area, work),
-        })
+        let place = Placement::new(self.window_mode(), self.screen_size(), area, work)?;
+        Ok(place)
     }
 }
 
