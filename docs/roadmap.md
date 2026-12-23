@@ -312,7 +312,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 - 対象機能: `SetUserScreenImage`、`SetFullScreenResolutionMode`、`GetFullScreenResolutionMode`、`GetUseFullScreenResolutionMode`、`SetFullScreenScalingMode`、`SetEmulation320x240`など。全体は割り当て表の`u16-display`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsWin.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/display.rs`
-- 完了条件: 列挙した情報をWin32・DXGIの値と照合する。拡大方式の座標計算は純粋関数にして試験する。全画面の切り替えは手動確認の手順をPRに書く。 プロセスのDPI対応を初期化時に設定するかを決め、`monitor_dpi`とウィンドウの大きさへの影響を試験する。
+- 完了条件: 列挙した情報をWin32・DXGIの値と照合する。拡大方式の座標計算は純粋関数にして試験する。全画面の切り替えは手動確認の手順をPRに書く。プロセスのDPI対応を初期化時に設定するかを決め、`monitor_dpi`とウィンドウの大きさへの影響を試験する。
 
 ### u17-input
 

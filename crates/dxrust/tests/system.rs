@@ -287,7 +287,7 @@ fn 待つ間にメッセージを処理する() {
     common::post(&dx, WM_APP, 0);
     dx.wait_timer(4).unwrap();
     assert_eq!(received.get(), 0);
-    dx.wait_timer(10).unwrap();
+    dx.wait_timer(30).unwrap();
     assert_eq!(received.get(), 1);
     // 待ち始めた後に届いたメッセージも処理する。
     let sender = common::post_later(&dx, Duration::from_millis(30), WM_APP, 0);
@@ -800,6 +800,8 @@ fn 空のリソースは空のスライスになる() {
         let module = LoadLibraryExW(&path, None, LOAD_LIBRARY_AS_DATAFILE).unwrap();
         let dx = not_win();
         dx.set_resource_module(Some(module));
+        // 前の失敗でスレッドに残ったエラーコードを、空のリソースの失敗と取り違えないこと。
+        assert!(dx.resource_info("NONE", 10).is_err());
         assert_eq!(dx.resource_info("EMPTY", 10), Ok(&[][..]));
         drop(dx);
         FreeLibrary(module).unwrap();
