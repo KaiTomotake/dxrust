@@ -53,7 +53,24 @@ mod window;
 pub use app::{Dx, DxBuilder};
 /// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
 pub use dxrust_core::Error as CoreError;
-pub use dxrust_core::{CharCodeError, CharCodeFormat, Rect, convert_string_char_code_format};
+pub use dxrust_core::{
+    CharCodeError,
+    CharCodeFormat,
+    Rect,
+    convert_string_char_code_format,
+    math::{
+        self,
+        Double4,
+        Float2,
+        Float4,
+        Matrix,
+        MatrixD,
+        Quaternion,
+        QuaternionD,
+        Vector,
+        VectorD,
+    },
+};
 pub use error::{Error, GraphicsError, OsError, WindowError};
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
 /// [`Dx::main_window_handle`]などが返す型の定義元です。

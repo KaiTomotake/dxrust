@@ -4,6 +4,7 @@
 
 mod charcode;
 mod error;
+pub mod math;
 mod rect;
 
 pub use charcode::{CharCodeError, CharCodeFormat, convert_string_char_code_format};
