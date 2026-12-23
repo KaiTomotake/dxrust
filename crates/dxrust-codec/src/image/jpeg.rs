@@ -49,14 +49,9 @@ fn unsupported_reason(data: &[u8]) -> Option<&'static str> {
             (0xc4 | 0xc8 | 0xcc, _) => continue,
             // ベースライン、拡張、段階的な方式
             (0xc0..=0xc2, [depth, _, _, _, _, _, components @ ..]) => {
-                let mut sampling = components
-                    .as_chunks()
-                    .0
-                    .iter()
-                    .map(|[_, ratio, _]| ratio >> 4);
                 if *depth != 8 {
                     Some("成分のビット数")
-                } else if sampling.any(|horizontal| horizontal == 3) {
+                } else if is_unsupported_sampling(components) {
                     Some("成分の間引き方")
                 } else {
                     None
@@ -66,6 +61,20 @@ fn unsupported_reason(data: &[u8]) -> Option<&'static str> {
             _ => continue,
         };
     }
+}
+
+/// フレームのヘッダーの成分の一覧が、仕様では正しいが、`zune-jpeg`が対応していない間引き方か。
+///
+/// 横の比率が3の成分があるときと、3以上の比率に加えて、ほかの成分の比率も1でないときに読めない。
+fn is_unsupported_sampling(components: &[u8]) -> bool {
+    let ratios = || {
+        let components = components.as_chunks().0.iter();
+        components.map(|[_, ratio, _]| (ratio >> 4, ratio & 15))
+    };
+    let valid = ratios().all(|(x, y)| (1..=4).contains(&x) && (1..=4).contains(&y));
+    let large = ratios().any(|(x, y)| x.max(y) >= 3);
+    let sampled = ratios().filter(|ratio| *ratio != (1, 1)).count();
+    valid && (ratios().any(|(x, _)| x == 3) || large && sampled > 1)
 }
 
 type Decoder<'a> = JpegDecoder<ZCursor<&'a [u8]>>;

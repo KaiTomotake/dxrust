@@ -47,6 +47,9 @@ const YCBCR_COEFFICIENTS: u16 = 529;
 const YCBCR_SUB_SAMPLING: u16 = 530;
 const REFERENCE_BLACK_WHITE: u16 = 532;
 
+/// 圧縮しないデータが足りないときの理由。
+const SHORT_DATA: &str = "区画のデータが大きさに対して足りません";
+
 // タグの値の型。
 const BYTE: u16 = 1;
 const SHORT: u16 = 3;
@@ -204,6 +207,15 @@ fn assert_image(tiff: &Tiff, (width, height): (u32, u32), expected: &[u32]) {
     assert_eq!(argb_pixels(&image), expected);
 }
 
+/// `InvalidData`になり、その理由も一致することを確かめる。
+#[track_caller]
+fn assert_invalid_reason(tiff: &Tiff, expected: &str) {
+    match load(&tiff.build()) {
+        Err(ImageFileError::InvalidData { reason, .. }) => assert_eq!(reason, expected),
+        result => panic!("{result:?}"),
+    }
+}
+
 #[test]
 fn バイト順とbigtiffを読む() {
     for big_endian in [false, true] {
@@ -290,6 +302,9 @@ fn グレースケールを読む() {
         let tiff = Tiff::new(width, 2, 0, &[bits], data);
         assert_image(&tiff, size, &gray(&inverted));
     }
+    // 0が白を表す16ビット。
+    let tiff = Tiff::new(2, 1, 0, &[16], &[0xff, 0x12, 0x00, 0xff]);
+    assert_image(&tiff, (2, 1), &gray(&[0xed, 0x00]));
     // ビット数と成分の数の既定値は1。
     let tiff = Tiff::new(8, 1, 1, &[1], &[0b0110_0001])
         .without(BITS)
@@ -305,6 +320,9 @@ fn フルカラーを読む() {
     // 4ビットの成分が続けて並ぶ。
     let tiff = Tiff::new(2, 1, 2, &[4; 3], &[0x0f, 0x71, 0x2e]);
     assert_image(&tiff, (2, 1), &[0xff00_ff77, 0xff11_22ee]);
+    // 1ビットの成分。
+    let tiff = Tiff::new(2, 1, 2, &[1; 3], &[0b1000_1100]);
+    assert_image(&tiff, (2, 1), &[0xffff_0000, 0xff00_ffff]);
     // CMYKは、(255 - C) * (255 - K) / 255。
     let data = [0, 55, 255, 0, 0, 55, 155, 127];
     let tiff = Tiff::new(2, 1, 5, &[8; 4], &data);
@@ -369,7 +387,20 @@ fn パレットを読む() {
     // 255 * 7 = 0x6f9、511 * 7 = 0xdf9、767 * 7 = 0x14f9。
     assert_image(&tiff, (2, 1), &[0xff07_0707, 0xfff9_f9f9]);
 
-    // 長さがビット数に合わない。
+    // 余分な値は使わない。
+    let long = [&map[..], &[1, 2, 3]].concat();
+    assert_image(
+        &tiff.with(COLOR_MAP, &long),
+        (2, 1),
+        &[0xff07_0707, 0xfff9_f9f9],
+    );
+    // 8ビットの値かどうかは、256未満かで決める。
+    let mut map = [255; 6];
+    let tiff = Tiff::new(1, 1, 3, &[1], &[0]);
+    assert_image(&tiff.clone().with(COLOR_MAP, &map), (1, 1), &[0xffff_ffff]);
+    map[5] = 256;
+    assert_image(&tiff.with(COLOR_MAP, &map), (1, 1), &[0xff00_0000]);
+    // 長さが足りない。
     let tiff = Tiff::new(2, 1, 3, &[8], &[0, 1]);
     assert_invalid_data(&tiff.build());
     assert_invalid_data(&tiff.with(COLOR_MAP, &[0; 767]).build());
@@ -685,7 +716,9 @@ fn 面を分けた画像を読む() {
     assert_image(&tiff, (3, 2), &expected);
 
     // 並べ方の値が不正。成分が1つなら、この値は使わない。
-    assert_invalid_data(&tiff.with(PLANAR, &[3]).build());
+    // 面を分けない並び方としても足りる長さのデータを使う。
+    let planar = Tiff::new(3, 2, 2, &[8; 3], &[0; 18]).with(PLANAR, &[3]);
+    assert_invalid_reason(&planar, "成分の並べ方が不正です");
     let single = Tiff::new(1, 1, 1, &[8], &[1]).with(PLANAR, &[3]);
     assert_image(&single, (1, 1), &gray(&[1]));
 }
@@ -802,6 +835,74 @@ fn ファクスの圧縮を展開する() {
     let mut expected = vec![255; 65536];
     expected.push(0);
     assert_image(&tiff, (65537, 1), &gray(&expected));
+}
+
+#[test]
+fn g4の全ての符号を読む() {
+    // ITU-T T.6の符号と、それが表す行。`#`が黒。
+    let lines = [
+        // 水平モード(白4、黒4)と、垂直モード(V0)。
+        ("001 1011 011 1", "....####........"),
+        // 上の行の4と8から、右に1、左に1。
+        ("011 010 1", ".....##........."),
+        // 5から右に2と、黒の途中からの水平モード(黒2、白7)。
+        ("000011 001 11 1111", ".......##......."),
+        // 7から右に3と、行の終わりから左に3。
+        ("0000011 0000010 1", "..........###..."),
+        // 10と13から、左に2。
+        ("000010 000010 1", "........###....."),
+        // 白0、黒3の後、パスモードで上の行の黒を飛ばす。
+        ("001 00110101 10 0001 1", "###............."),
+        // 最初の画素の位置で変わる。
+        ("1 1 1", "###............."),
+        // 黒の途中からの水平モード(黒2、白5)。
+        ("1 001 11 1100 1", "##.....#########"),
+        // 黒の途中のパスモード。
+        ("1 0001 1", "################"),
+        // 行の最初のパスモード。
+        ("0001", "................"),
+        // 白4、黒0、白2、黒2。長さが0の黒は、次の行の基準にならない。
+        ("001 1011 0000110111 001 0111 11 1", "......##........"),
+        ("1 1 1", "......##........"),
+        // 白3、黒3。上の行の6は、今の位置より後ではないため、基準にならない。
+        ("001 1000 10 1", "...###.........."),
+    ];
+    let mut writer = BitWriter::default();
+    for (code, _) in lines {
+        writer.put_str(code);
+    }
+    let pixels: String = lines.map(|(_, line)| line).concat();
+    let expected: Vec<u8> = pixels
+        .bytes()
+        .map(|pixel| if pixel == b'#' { 0 } else { 255 })
+        .collect();
+    // 終わりの符号はなくてもよい。
+    let tiff = Tiff::new(16, 13, 0, &[1], &writer.bytes).with(COMPRESSION, &[4]);
+    assert_image(&tiff, (16, 13), &gray(&expected));
+
+    // 位置が後ろに戻る符号は、展開に長い時間がかかるデータを作れるため、読まない。
+    let first = "001 1011 011 1";
+    for second in [
+        // 白0、黒3の後、上の行の4から左に3。
+        "001 00110101 10 0000010 1 1",
+        // 行の途中の、終わりの符号と拡張の符号。
+        "1 000000000001 000000000001",
+        "1 0000001 000",
+        // 終わりの符号に似た、7ビット以上の0。
+        "000000001",
+    ] {
+        let mut writer = BitWriter::default();
+        writer.put_str(first);
+        writer.put_str(second);
+        writer.put_str("1 1 1 1 1 1");
+        let tiff = Tiff::new(16, 2, 0, &[1], &writer.bytes).with(COMPRESSION, &[4]);
+        assert_invalid_data(&tiff.build());
+    }
+    // 白1、黒1の次の行の、1から左に2。画像の左にはみ出す。
+    let mut writer = BitWriter::default();
+    writer.put_str("001 000111 010 1 000010 1 1 1");
+    let tiff = Tiff::new(16, 2, 0, &[1], &writer.bytes).with(COMPRESSION, &[4]);
+    assert_invalid_data(&tiff.build());
 }
 
 #[test]
@@ -932,6 +1033,34 @@ fn jpeg圧縮を展開する() {
         .with(TILE_WIDTH, &[8]);
     assert_invalid_data(&tile.clone().with(TILE_LENGTH, &[7]).build());
     assert_image(&tile.with(TILE_LENGTH, &[8]), (8, 1), &gray(&[1; 8]));
+    // 指定した高さが画像より高いストリップ。
+    let strip = |height, rows| {
+        Tiff::new(8, height, 1, &[8], &tall)
+            .with(COMPRESSION, &[7])
+            .with(ROWS_PER_STRIP, &[rows])
+    };
+    // 8画素の高さのブロックを、縦に並べたJPEG。
+    let stacked = |blocks: u16| {
+        let mut writer = BitWriter::default();
+        for index in 0..blocks {
+            writer.put_jpeg_dc(if index == 0 { 1 - 128 } else { 0 });
+            writer.put_str("0");
+        }
+        let scan = jpeg_scan(8, blocks * 8, &[(1, 1)], writer.finish_jpeg());
+        whole(&scan)
+    };
+    let (double, higher) = (stacked(2), stacked(3));
+    // 画像の高さが指定した高さと同じでも、16の倍数までははみ出してよい。
+    let image = strip(3, 3).chunks(&[&double]);
+    assert_image(&image, (8, 3), &gray(&[1; 24]));
+    assert_image(&strip(3, 24).chunks(&[&higher]), (8, 3), &gray(&[1; 24]));
+    assert_invalid_data(&strip(3, 23).chunks(&[&higher]).build());
+    // 複数のストリップの最後が、ほかと同じ高さのJPEGになっている。
+    assert_image(
+        &strip(25, 24).chunks(&[&higher, &higher]),
+        (8, 25),
+        &gray(&[1; 200]),
+    );
     // 画素数が上限を超えるJPEG。
     let mut large = tall.clone();
     let frame = tall.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
@@ -982,6 +1111,7 @@ fn 対応しない内容を調べる() {
         // ビット数。
         gray.clone().with(BITS, &[32]),
         gray.clone().with(BITS, &[3]),
+        gray.clone().with(BITS, &[12]),
         rgb.clone().with(BITS, &[8, 8, 4]),
         // 成分の数。
         rgb.clone().with(SAMPLES, &[2]),
@@ -1046,7 +1176,7 @@ fn 不正な内容を調べる() {
     let tiff = Tiff::new(2, 2, 1, &[8], &[1, 2, 3, 4]);
     base_image(&tiff.build());
     // 足りないデータ。
-    assert_invalid_data(&tiff.clone().chunks(&[&[1, 2, 3]]).build());
+    assert_invalid_reason(&tiff.clone().chunks(&[&[1, 2, 3]]), SHORT_DATA);
     // 位置か長さがない。
     let none: &[u64] = &[];
     assert_invalid_data(&tiff.clone().with_type(STRIP_OFFSETS, LONG, none).build());
@@ -1058,6 +1188,13 @@ fn 不正な内容を調べる() {
     // 区画が1つなら、長さがなくてもファイルの終わりまでを使う。
     let no_count = tiff.clone().with_type(STRIP_BYTE_COUNTS, LONG, none);
     assert_image(&no_count, (2, 2), &gray(&[1, 2, 3, 4]));
+    // 画素がファイルの最後にある場合。
+    let end = no_count.build().len() as u64;
+    let mut file = no_count.with_type(STRIP_OFFSETS, LONG, &[end]).build();
+    file.extend([5, 6, 7]);
+    assert_invalid_data(&file);
+    file.push(8);
+    assert_eq!(argb_pixels(&base_image(&file)), gray(&[5, 6, 7, 8]));
     // ファイルの外を指す位置と、あふれる位置。
     let big = Layout {
         big_endian: false,
@@ -1100,21 +1237,34 @@ fn 不正な大きさを調べる() {
             .with_type(TILE_WIDTH, LONG, &[width])
             .with_type(TILE_LENGTH, LONG, &[height])
     };
-    let u32_max = 0xffff_ffff;
-    for (width, height) in [(0, 1), (1, 0), (u32_max, u32_max), (32769, 16384)] {
-        assert_invalid_data(&tile(width, height).build());
+    for (width, height) in [(0, 1), (1, 0)] {
+        assert_invalid_reason(&tile(width, height), "区画の幅か高さが0です");
     }
+    // はみ出す部分を含めて、画素数の上限の2倍まで。
+    let too_large = "区画が画像に対して大きすぎます";
+    assert_invalid_reason(&tile(32768, 16384), SHORT_DATA);
+    assert_invalid_reason(&tile(32769, 16384), too_large);
+    assert_invalid_reason(&tile(0xffff_ffff, 0xffff_ffff), too_large);
+    // 横と縦に2つずつ並べる。
+    let four = |width| {
+        tile(width, 8192)
+            .with_type(WIDTH, LONG, &[16385])
+            .with_type(HEIGHT, LONG, &[8193])
+            .chunks(&[&[1][..]; 4])
+    };
+    assert_invalid_reason(&four(16384), SHORT_DATA);
+    assert_invalid_reason(&four(16385).with_type(WIDTH, LONG, &[16386]), too_large);
 }
 
 #[test]
 fn 小さなファイルで大量の処理をさせない() {
     // 圧縮したデータの長さではありえない大きさのタイル。
     for compression in [5, 8, 32773] {
-        let tiff = Tiff::new(1, 1, 1, &[16; 8], &[0x80; 4])
+        let tiff = Tiff::new(1, 1, 1, &[16; 4], &[0x80; 4])
             .with(COMPRESSION, &[compression])
             .with(TILE_WIDTH, &[16384])
             .with(TILE_LENGTH, &[16384]);
-        assert_invalid_data(&tiff.build());
+        assert_invalid_reason(&tiff, "圧縮したデータが区画の大きさに対して短すぎます");
     }
     // 最もよく縮むデータは読める。同じ値が続くデータを、Deflateは約1/1000にする。
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
@@ -1127,40 +1277,41 @@ fn 小さなファイルで大量の処理をさせない() {
     let tiff = Tiff::new(256, 256, 1, &[8], &data).with(COMPRESSION, &[5]);
     assert_image(&tiff, (256, 256), &gray(&vec![7; 1 << 16]));
 
-    // 全ての行が、同じ大きなデータを指す。
-    let rows = 300;
-    let overlapped = |compression, data: &[u8]| {
-        let tiff = Tiff::new(8, rows, 1, &[8], data)
+    // 全ての区画が、同じデータを指す。
+    let overlapped = |compression, (width, rows): (u64, u64), count: u64, data: &[u8]| {
+        Tiff::new(width, rows * count, 1, &[8], data)
             .with(COMPRESSION, &[compression])
-            .with(ROWS_PER_STRIP, &[1])
-            .with(FILL_ORDER, &[2]);
-        // 区画の数だけ、同じ位置と長さを並べる。最初の区画は8バイト目から始まる。
-        tiff.with_type(STRIP_OFFSETS, LONG, &vec![8; rows as usize])
+            .with(ROWS_PER_STRIP, &[rows])
+            // 区画の数だけ、同じ位置と長さを並べる。最初の区画は8バイト目から始まる。
+            .with_type(STRIP_OFFSETS, LONG, &vec![8; count as usize])
             .with_type(
                 STRIP_BYTE_COUNTS,
                 LONG,
-                &vec![data.len() as u64; rows as usize],
+                &vec![data.len() as u64; count as usize],
             )
     };
-    // 8バイトの画素の後に、使わないデータが続く。
-    let mut data = zlib_stored(&[0x80; 8])
-        .iter()
-        .map(|b| b.reverse_bits())
-        .collect::<Vec<_>>();
-    assert_image(
-        &overlapped(8, &data),
-        (8, rows as u32),
-        &gray(&vec![0x80; 2400]),
-    );
+    let overlapping = "区画のデータが重なりすぎています";
+    // 8バイトの画素の後に、使わないデータが続く。合計がファイルの長さの64倍を超えると読まない。
+    let mut data = zlib_stored(&[9; 8]);
     data.resize(20000, 0);
-    assert_invalid_data(&overlapped(8, &data).build());
+    let tiff = overlapped(8, (8, 1), 60, &data);
+    assert_image(&tiff, (8, 60), &gray(&[9; 480]));
+    assert_invalid_reason(&overlapped(8, (8, 1), 80, &data), overlapping);
     // 圧縮しない画像では、必要な長さだけを使う。
-    let raw = vec![0x01; 20000];
-    assert_image(
-        &overlapped(1, &raw),
-        (8, rows as u32),
-        &gray(&vec![0x80; 2400]),
-    );
+    let tiff = overlapped(1, (8, 1), 300, &[9; 20000]);
+    assert_image(&tiff, (8, 300), &gray(&[9; 2400]));
+    // 展開に必要なデータは、いくつの区画が共有してもよい。
+    let tiff = overlapped(8, (500, 8), 120, &zlib_stored(&[9; 4000]));
+    assert_image(&tiff, (500, 960), &gray(&vec![9; 480_000]));
+    // 共通の表も、区画の数だけ使う。`COM`マーカーで長くする。
+    let comment = [&[0xff, 0xfe, 0x4e, 0x20][..], &[0; 19998]].concat();
+    let tables = [&[0xff, 0xd8], &jpeg_tables()[..], &comment, &[0xff, 0xd9]].concat();
+    let tables: Vec<u64> = tables.into_iter().map(u64::from).collect();
+    let scan = [&[0xff, 0xd8], &flat_jpeg(&[9])[..]].concat();
+    let jpeg =
+        |count| overlapped(7, (8, 8), count, &scan).with_type(JPEG_TABLES, UNDEFINED, &tables);
+    assert_image(&jpeg(60), (8, 480), &gray(&[9; 3840]));
+    assert_invalid_reason(&jpeg(80), overlapping);
 }
 
 #[test]

@@ -266,9 +266,27 @@ fn 読めないデータを調べる() {
     assert_unsupported(&edit(11, 0x31));
     let sampling = [(3, 1), (1, 1), (1, 1)];
     let blocks = [(0, 1), (0, 2), (0, 3), (1, 128), (2, 128)];
-    assert_unsupported(&jpeg(&[jpeg_scan(24, 8, &sampling, flat_blocks(&blocks))]));
+    let mut file = jpeg(&[jpeg_scan(24, 8, &sampling, flat_blocks(&blocks))]);
+    assert_unsupported(&file);
+    file[frame + 1] = 0xc2;
+    assert_unsupported(&file);
+    // 縦か横の比率が4の成分に加えて、ほかの成分の比率も1でない。
+    for (width, height, sampling, counts) in [
+        (8, 32, [(1, 4), (1, 2), (1, 2)], [4, 2, 2]),
+        (32, 16, [(4, 1), (1, 2), (1, 2)], [4, 2, 2]),
+    ] {
+        let blocks: Vec<_> = (0..3)
+            .flat_map(|component| vec![(component, 128); counts[component]])
+            .collect();
+        let scan = jpeg_scan(width, height, &sampling, flat_blocks(&blocks));
+        assert_unsupported(&jpeg(&[scan]));
+    }
+    // 対応している間引き方で、ハフマン表がない。
+    let scan = jpeg_scan(32, 8, &[(4, 1), (1, 1), (1, 1)], vec![0; 8]);
+    assert_invalid_data(&[&[0xff, 0xd8], &scan[..]].concat());
     // 仕様に反する比率。
     assert_invalid_data(&edit(11, 0x51));
+    assert_invalid_data(&edit(11, 0x30));
     // 高さが0の画像は、画素の後のマーカーで高さを指定する。
     assert_unsupported(&edit(6, 0));
     // 幅が0。

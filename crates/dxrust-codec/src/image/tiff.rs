@@ -3,9 +3,14 @@
 //! 既存の`tiff`クレートはパレットに対応せず、分割の方法と圧縮の方法の組み合わせによって正しく読めないため、
 //! ファイルの構造と色の変換はここで処理し、圧縮の展開だけに既存のクレートを使う。
 
-use std::{borrow::Cow, io::Read};
+use std::{borrow::Cow, convert::Infallible, io::Read};
 
 use dxrust_core::{BaseImage, ColorData, ImageError};
+use fax::{
+    BitReader,
+    ByteReader,
+    maps::{EOL, Mode, black, mode, white},
+};
 use weezl::{BitOrder, LzwStatus};
 
 use super::{
@@ -404,16 +409,20 @@ impl Colors {
 
         let color_map = if photometric == Palette {
             let map = directory.uints(tag::COLOR_MAP)?;
-            if map.len() != 3 << depth {
-                return Err(invalid("ColorMapの長さがビット数に合いません"));
+            let len = 3 << depth;
+            if map.len() < len {
+                return Err(invalid("ColorMapの長さがビット数に対して足りません"));
             }
             // 仕様に反して、8ビットの値を書くソフトウェアがある。
-            let shift = if map.iter().all(|value| value < 256) {
+            let shift = if map.iter().take(len).all(|value| value < 256) {
                 0
             } else {
                 8
             };
-            map.iter().map(|value| (value >> shift) as u8).collect()
+            map.iter()
+                .take(len)
+                .map(|value| (value >> shift) as u8)
+                .collect()
         } else {
             Vec::new()
         };
@@ -572,7 +581,7 @@ impl<'a> Decompressor<'a> {
             Compression::Lzw | Compression::Deflate | Compression::PackBits
                 if len / 4096 > data.len() =>
             {
-                return Err(corrupt);
+                return Err(invalid("圧縮したデータが区画の大きさに対して短すぎます"));
             }
             _ => {}
         }
@@ -655,7 +664,7 @@ impl<'a> Decompressor<'a> {
 
     /// 展開した行を`buffer`に追加する。
     fn decompress_fax(&self, data: &[u8], chunk: &Chunk, buffer: &mut Vec<u8>) {
-        // 大きさは`check_size`で確かめてあり、`u32`に収まる。
+        // 区画の大きさは`Chunks::read`で確かめてあり、`u32`に収まる。
         let (width, rows) = (chunk.width as u32, chunk.rows as u32);
         let mut lines = 0;
         // 余分な行は捨てる。
@@ -675,7 +684,7 @@ impl<'a> Decompressor<'a> {
         let input = data.iter().copied();
         // 必要な行がそろえば、その後のデータの誤りは問題にしない。行が足りなければ、`buffer`が短くなる。
         let _ = if self.compression == Compression::Fax4 {
-            fax::decoder::decode_g4(input, width, Some(rows), push_line)
+            decode_g4(input, width, rows, push_line)
         } else {
             // TIFFでは最後の行の後の終端を省けるが、`decode_g3`は必要とする。
             let end = [0x00, 0x10, 0x01].repeat(3);
@@ -714,6 +723,94 @@ impl<'a> Decompressor<'a> {
         buffer.extend(&pixels[..chunk.row * chunk.rows]);
         Ok(true)
     }
+}
+
+/// 同じ色が続く長さを読む。64以上の長さは、複数の符号の合計で表す。
+fn fax_run(reader: &mut impl BitReader, color: fax::Color) -> Option<u32> {
+    let mut sum = 0_u32;
+    loop {
+        let run = match color {
+            fax::Color::Black => black::decode(reader),
+            fax::Color::White => white::decode(reader),
+        }?;
+        sum = sum.saturating_add(run.into());
+        if run < 64 {
+            return Some(sum);
+        }
+    }
+}
+
+/// ファクスのG4(ITU-T T.6)で圧縮したデータを展開する。1行ごとに、色が変わる位置を白から順に`push_line`に渡す。
+///
+/// `fax`の`decode_g4`は、位置が後ろに戻る不正な符号を受け付け、時間がデータの長さの2乗に比例することがある。
+/// ここでは戻る符号を不正とし、位置を常に増やすため、時間はデータの長さと行の長さの合計に比例する。
+fn decode_g4(
+    input: impl Iterator<Item = u8>,
+    width: u32,
+    rows: u32,
+    mut push_line: impl FnMut(&[u32]),
+) -> Option<()> {
+    // 符号表は、最後の符号の後にもビットがあることを前提にしている。
+    let input = input.chain([0; 2]).map(Ok::<_, Infallible>);
+    let mut reader = ByteReader::new(input).ok()?;
+    let (mut reference, mut current) = (Vec::new(), Vec::new());
+    for _ in 0..rows {
+        // 次の色の始まり。行の最初の画素の前では`None`。
+        let mut position = None;
+        let mut color = fax::Color::White;
+        // `reference`のうち、`position`より後の最初の位置。
+        let mut next = 0;
+        while position.is_none_or(|position| position < width) {
+            while let (Some(changed), Some(position)) = (reference.get(next), position)
+                && *changed <= position
+            {
+                next += 1;
+            }
+            // 上の行で、今と逆の色に変わる位置(b1)。偶数番目は黒、奇数番目は白に変わる。
+            let index = next + usize::from((next % 2 == 0) != (color == fax::Color::White));
+            let changing = |index| reference.get(index).copied().unwrap_or(width);
+            let start = position.unwrap_or(0);
+            // 長さが0の色は、前後の同じ色をつなげて取り除く。
+            let mut change = |position: u32| {
+                if current.last() == Some(&position) {
+                    current.pop();
+                } else if position < width {
+                    current.push(position);
+                }
+            };
+            // 符号表は、続く5ビットを確かめずに`EOF`とみなす。
+            let is_end = reader.peek(12) == Some(EOL.data);
+            match mode::decode(&mut reader)? {
+                Mode::Pass => position = Some(changing(index + 1)),
+                Mode::Vertical(delta) => {
+                    let end = changing(index).checked_add_signed(delta.into())?;
+                    if end < start {
+                        return None;
+                    }
+                    change(end);
+                    color = !color;
+                    position = Some(end);
+                }
+                Mode::Horizontal => {
+                    let middle = start.saturating_add(fax_run(&mut reader, color)?);
+                    let end = middle.saturating_add(fax_run(&mut reader, !color)?);
+                    change(middle);
+                    change(end);
+                    position = Some(end);
+                }
+                // 終わりの符号の後の行は、すべて白とみなす。
+                Mode::EOF if is_end && position.is_none() => {
+                    reference.clear();
+                    break;
+                }
+                Mode::EOF | Mode::Extension => return None,
+            }
+        }
+        std::mem::swap(&mut reference, &mut current);
+        current.clear();
+        push_line(&reference);
+    }
+    Some(())
 }
 
 /// `PackBits`で圧縮したデータを、`len`バイトになるまで展開する。足りなければ`false`を返す。
@@ -767,6 +864,8 @@ fn unpack_lzw(mut data: &[u8], mut buffer: &mut [u8]) -> bool {
 struct Chunks<'a> {
     width: u32,
     height: u32,
+    /// タグに書かれた高さ。ストリップでは、画像より高いことがある。
+    full_height: u32,
     tiled: bool,
     /// 横に並ぶ数。
     across: usize,
@@ -780,7 +879,7 @@ impl<'a> Chunks<'a> {
     fn read(directory: &Directory<'a>, placement: Placement) -> Result<Self, ImageFileError> {
         let tile_offsets = directory.uints(tag::TILE_OFFSETS)?;
         let tiled = tile_offsets.len() > 0;
-        let (width, height, offsets, byte_counts) = if tiled {
+        let (width, full_height, offsets, byte_counts) = if tiled {
             (
                 directory.first(tag::TILE_WIDTH, 0)?,
                 directory.first(tag::TILE_LENGTH, 0)?,
@@ -788,13 +887,17 @@ impl<'a> Chunks<'a> {
                 directory.uints(tag::TILE_BYTE_COUNTS)?,
             )
         } else {
-            let rows = directory.first(tag::ROWS_PER_STRIP, u32::MAX)?;
             (
                 placement.width,
-                rows.min(placement.height),
+                directory.first(tag::ROWS_PER_STRIP, u32::MAX)?,
                 directory.uints(tag::STRIP_OFFSETS)?,
                 directory.uints(tag::STRIP_BYTE_COUNTS)?,
             )
+        };
+        let height = if tiled {
+            full_height
+        } else {
+            full_height.min(placement.height)
         };
         if width == 0 || height == 0 {
             return Err(invalid("区画の幅か高さが0です"));
@@ -810,6 +913,7 @@ impl<'a> Chunks<'a> {
         Ok(Self {
             width,
             height,
+            full_height,
             tiled,
             across: across as usize,
             down: down as usize,
@@ -896,7 +1000,7 @@ pub(super) fn load(data: &[u8]) -> Result<GraphImage, ImageFileError> {
             max_rows: if chunks.tiled || index / across + 1 < down {
                 chunks.height as usize
             } else {
-                (chunks.height as usize).next_multiple_of(16)
+                (chunks.full_height as usize).max((chunks.height as usize).next_multiple_of(16))
             },
             samples,
             depth: colors.depth,
