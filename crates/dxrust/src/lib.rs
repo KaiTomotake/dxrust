@@ -45,6 +45,7 @@ mod error;
 mod graphics;
 mod handle;
 mod instance;
+mod log;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing;
@@ -92,7 +93,7 @@ pub use dxrust_core::{
         VectorD,
     },
 };
-pub use error::{Error, GraphicsError, OsError, WindowError};
+pub use error::{Error, GraphicsError, LogError, OsError, WindowError};
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
 /// [`Dx::main_window_handle`]などが返す型の定義元です。
 pub use windows;

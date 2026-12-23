@@ -16,6 +16,7 @@
 | `crates/dxrust/src/callback.rs` | FFI境界で捕捉したpanicの保管と再開 |
 | `crates/dxrust/src/handle.rs` | 参照カウント式のハンドル |
 | `crates/dxrust/src/error.rs` | `Error`と、OSのエラーを包む`OsError` |
+| `crates/dxrust/src/log.rs` | ログファイルとデバッガーへの出力 |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示 |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -70,6 +71,12 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 `windows`クレートの`Result`は、`.os("失敗した操作の名前")`で`OsError`に変換します。
 `GraphicsError`への変換では、デバイスが失われたことを示すコードが`DeviceLost`になります。
 
+### ログ
+
+初期化と終了の経過のように、原因を調べるときに役立つ情報は、`self.log.add_system(format_args!(…))?`で出力します。
+書き込みの失敗は、呼び出した関数の`Error`として返します。失敗は戻り値で伝え、ログだけに出すことはしません。
+初期化と終了の失敗は、`DxBuilder::init`と`Inner::shut_down`がまとめて記録します。
+
 ### 描画
 
 `Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::screen`が現在の裏画面、
@@ -80,6 +87,8 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 
 `Dx`を使う試験は`crates/dxrust/tests/`に置き、最初に`let _lock = common::lock();`を書きます。
 設定は`common::builder()`から始めます。WARPで描画し、ウィンドウが前面になくても止まりません。
+ログは出力しません。`Dx::builder()`から始める試験では、`out_application_log_valid_flag(false)`を設定するか、
+一時フォルダーに出力します。
 画素は、`dxrust::testing::read_back_screen`で読み戻し、`common::assert_pixels`で比べます。
 
 `testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。
