@@ -1187,60 +1187,138 @@ fn 実際のタッチ操作を取得する() {
     unsafe { InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE) }.unwrap();
     let down = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
     let hold = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-    use dxrust::windows::Win32::UI::{
-        Input::Touch::{REGISTER_TOUCH_WINDOW_FLAGS, RegisterTouchWindow},
-        WindowsAndMessaging::{GetSystemMetrics, SM_DIGITIZER, SM_MAXIMUMTOUCHES, WindowFromPoint},
+    let _ = (down, hold, position);
+    drop(dx);
+    diagnose();
+}
+
+fn diagnose() {
+    use dxrust::windows::{
+        Win32::UI::{
+            Controls::*,
+            Input::{Pointer::*, Touch::*},
+            WindowsAndMessaging::*,
+        },
+        core::w,
     };
-    // 調査用。届いたメッセージを、条件を変えて表示する。
     let mut report = String::new();
-    // SAFETY: 状態を調べるだけである。
+    // SAFETY: 調査用。
     unsafe {
-        let point = POINT {
-            x: position.0,
-            y: position.1,
-        };
-        report += &format!(
-            "digitizer={:#x} touches={} over={}\n",
-            GetSystemMetrics(SM_DIGITIZER),
-            GetSystemMetrics(SM_MAXIMUMTOUCHES),
-            WindowFromPoint(point) == hwnd(&dx)
-        );
-    }
-    let log = Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::<
-        u32,
-        usize,
-    >::new()));
-    let sink = Rc::clone(&log);
-    set_message_hook(&dx, move |message, _| {
-        *sink.borrow_mut().entry(message).or_default() += 1;
-    });
-    for flags in [0, 2, 1, 3] {
-        // SAFETY: このスレッドのウィンドウである。
-        let registered =
-            unsafe { RegisterTouchWindow(hwnd(&dx), REGISTER_TOUCH_WINDOW_FLAGS(flags)) };
-        for moves in [false, true] {
-            log.borrow_mut().clear();
-            let first = inject_touch(position, down);
-            let mut last = position;
-            let mut failures = 0;
-            for step in 0..40 {
-                if moves {
-                    last = (position.0 + step * 2, position.1 + step);
-                }
-                failures += usize::from(inject_touch(last, hold).is_err());
-                process(&dx);
-                std::thread::sleep(Duration::from_millis(10));
+        // dxrustを使わない、OS標準のウィンドウ。
+        for touch in [false, true] {
+            let window = CreateWindowExW(
+                WS_EX_TOPMOST,
+                w!("STATIC"),
+                w!("x"),
+                WS_POPUP | WS_VISIBLE,
+                100,
+                100,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            foreground(window);
+            if touch {
+                RegisterTouchWindow(window, TWF_WANTPALM).unwrap();
             }
-            let up = inject_touch(last, POINTER_FLAG_UP);
-            for _ in 0..20 {
-                process(&dx);
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            let mut devices = 0;
+            let listed = GetPointerDevices(&mut devices, None);
             report += &format!(
-                "flags={flags} moves={moves} {registered:?} {first:?} failures={failures} {up:?} logs={} {:x?}\n",
-                dx.touch_input_log_num().unwrap(),
-                log.borrow()
+                "touch={touch} devices={devices} {listed:?} over={}\n",
+                WindowFromPoint(POINT { x: 200, y: 200 }) == window
             );
+            let device = CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE);
+            report += &format!("device={:?}\n", device.as_ref().map(|_| ()));
+            for synthetic in [false, true] {
+                let mut seen = std::collections::BTreeMap::<u32, usize>::new();
+                let mut results = std::collections::BTreeMap::<String, usize>::new();
+                for step in 0..60 {
+                    let flags = match step {
+                        0 => POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                        59 => POINTER_FLAG_UP,
+                        _ => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                    };
+                    let (x, y) = (200 + step.min(58), 200);
+                    let contact = POINTER_TOUCH_INFO {
+                        pointerInfo: POINTER_INFO {
+                            pointerType: PT_TOUCH,
+                            pointerFlags: flags,
+                            ptPixelLocation: POINT { x, y },
+                            ..Default::default()
+                        },
+                        touchMask: TOUCH_MASK_CONTACTAREA
+                            | TOUCH_MASK_ORIENTATION
+                            | TOUCH_MASK_PRESSURE,
+                        rcContact: RECT {
+                            left: x - 4,
+                            top: y - 4,
+                            right: x + 4,
+                            bottom: y + 4,
+                        },
+                        orientation: 90,
+                        pressure: 512,
+                        ..Default::default()
+                    };
+                    let result = if synthetic {
+                        let Ok(device) = &device else { continue };
+                        InjectSyntheticPointerInput(
+                            *device,
+                            &[POINTER_TYPE_INFO {
+                                r#type: PT_TOUCH,
+                                Anonymous: POINTER_TYPE_INFO_0 { touchInfo: contact },
+                            }],
+                        )
+                    } else {
+                        InjectTouchInput(&[contact])
+                    };
+                    *results.entry(format!("{result:?}")).or_default() += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        *seen.entry(message.message).or_default() += 1;
+                        DispatchMessageW(&message);
+                    }
+                }
+                report += &format!("synthetic={synthetic} {results:?} {seen:x?}\n");
+            }
+            // 比較のため、同じウィンドウにマウスの操作を送る。
+            SetCursorPos(210, 210).unwrap();
+            send_mouse(MOUSEEVENTF_LEFTDOWN, 0);
+            send_mouse(MOUSEEVENTF_LEFTUP, 0);
+            std::thread::sleep(Duration::from_millis(100));
+            let mut seen = Vec::new();
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                seen.push(message.message);
+            }
+            report += &format!("mouse {seen:x?}\n");
+            DestroyWindow(window).unwrap();
+        }
+        // カーソルの設定が、すぐに反映されるか。
+        for zero_move in [false, true] {
+            let (mut wrong, mut late) = (0, 0);
+            let mut examples = Vec::new();
+            for n in 0..20000 {
+                let to = (100 + n % 500, 100 + n % 300);
+                if zero_move && n % 10 == 0 {
+                    send_mouse(MOUSE_EVENT_FLAGS(0), 0);
+                }
+                let set = SetCursorPos(to.0, to.1);
+                let got = cursor();
+                if got != to {
+                    wrong += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                    late += usize::from(cursor() == to);
+                    examples.push((n, set.is_ok(), to, got, cursor()));
+                }
+            }
+            examples.truncate(4);
+            report +=
+                &format!("cursor zero_move={zero_move} wrong={wrong} late={late} {examples:?}\n");
         }
     }
     panic!("{report}");
