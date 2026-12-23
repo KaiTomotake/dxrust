@@ -34,7 +34,7 @@ pub fn lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// 試験用の設定。WARPで描画し、ウィンドウが前面になくても止まらず、垂直同期を待たない。
+/// 試験用の設定。WARPで描画し、ウィンドウが前面になくても止まらず、垂直同期を待たない。ログは出力しない。
 pub fn builder() -> DxBuilder {
     dxrust::Dx::builder()
         .window_mode(true)
@@ -42,6 +42,7 @@ pub fn builder() -> DxBuilder {
         .always_run_flag(true)
         .wait_vsync_flag(false)
         .use_direct3d11_warp_driver(true)
+        .out_application_log_valid_flag(false)
 }
 
 /// 全画素が`expected(x, y)`と完全に一致することを確かめる。

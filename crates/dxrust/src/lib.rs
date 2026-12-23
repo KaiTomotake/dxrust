@@ -47,6 +47,7 @@ mod file;
 mod graphics;
 mod handle;
 mod instance;
+mod log;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing;
@@ -104,7 +105,7 @@ pub use dxrust_core::{
         VectorD,
     },
 };
-pub use error::{Error, GraphicsError, OsError, WindowError};
+pub use error::{Error, GraphicsError, LogError, OsError, WindowError};
 pub use file::FindFiles;
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
 pub use window::{DefaultState, WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder};

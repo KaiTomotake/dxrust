@@ -382,6 +382,7 @@ fn 既定では大きさも位置も変えない() {
     let dx = Dx::builder()
         .window_mode(true)
         .not_draw(true)
+        .out_application_log_valid_flag(false)
         .init()
         .unwrap();
     // 試験の実行ファイルはDPIに対応していないため、等倍になる。

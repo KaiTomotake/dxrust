@@ -16,6 +16,7 @@
 | `crates/dxrust/src/callback.rs` | FFI境界で捕捉したpanicの保管と再開 |
 | `crates/dxrust/src/handle.rs` | 参照カウント式のハンドル |
 | `crates/dxrust/src/error.rs` | `Error`と、OSのエラーを包む`OsError` |
+| `crates/dxrust/src/log.rs` | ログファイルとデバッガーへの出力 |
 | `crates/dxrust/src/file.rs` | OSのファイルを開く処理と検索、読み込み方法の変更 |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
@@ -82,6 +83,12 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 `windows`クレートの`Result`は、`.os("失敗した操作の名前")`で`OsError`に変換します。
 `GraphicsError`への変換では、デバイスが失われたことを示すコードが`DeviceLost`になります。
 
+### ログ
+
+初期化と終了の経過のように、原因を調べるときに役立つ情報は、`self.log.add_system(format_args!(…))?`で出力します。
+書き込みの失敗は、呼び出した関数の`Error`として返します。失敗は戻り値で伝え、ログだけに出すことはしません。
+初期化と終了の失敗は、`DxBuilder::init`と`Inner::shut_down`がまとめて記録します。
+
 ### ファイルの読み込み
 
 ファイルを読む機能は、`std::fs`ではなく、`Dx::file_read_open`か`Dx::file_read_fully_load`を使います。
@@ -99,6 +106,8 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 `Dx`を使う試験は`crates/dxrust/tests/`に置き、最初に`let _lock = common::lock();`を書きます。
 設定は`common::builder()`から始めます。WARPで描画し、ウィンドウが前面になくても止まりません。
+ログは出力しません。`Dx::builder()`から始める試験では、`out_application_log_valid_flag(false)`を設定するか、
+一時フォルダーに出力します。
 画素は、`dxrust::testing::read_back_screen`で読み戻し、`common::assert_pixels`で比べます。
 
 `testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。

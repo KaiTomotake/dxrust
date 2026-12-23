@@ -239,8 +239,12 @@ fn 最小化中の変更を元に戻したときに反映する() {
 #[test]
 fn 既定の設定() {
     let _lock = common::lock();
-    // 描画だけは環境に依存しないように止める。
-    let dx = Dx::builder().not_draw(true).init().unwrap();
+    // 描画は環境に依存しないように止め、ログはカレントディレクトリを汚さないように止める。
+    let dx = Dx::builder()
+        .not_draw(true)
+        .out_application_log_valid_flag(false)
+        .init()
+        .unwrap();
     assert_eq!(text(&dx), "dxrust");
     assert_eq!(class_name(&dx), "dxrust");
     assert!(!dx.window_mode_flag());
