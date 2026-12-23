@@ -35,8 +35,12 @@ impl TempDir {
     fn new() -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!(
-            "dxrust-試験-{}-{}",
+            "dxrust-試験-{}-{}-{}",
             std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
             COUNT.fetch_add(1, Ordering::Relaxed)
         );
         let path = std::env::temp_dir().join(name);
@@ -436,6 +440,11 @@ fn 読み込み方法の破棄がpanicしても終了処理を終える() {
         file_error(dx.convert_full_path("a", None)),
         FileError::Io { .. }
     ));
+    // フルパスなら、カレントディレクトリは要らない。
+    assert_eq!(
+        dx.convert_full_path(r"C:\a", None),
+        Ok(PathBuf::from(r"C:\a"))
+    );
     assert_eq!(
         dx.end(),
         Err(Error::CallbackPanicked {
@@ -473,4 +482,24 @@ fn フルパスに変換する() {
         dx.convert_full_path("a", None),
         Ok(PathBuf::from(r"V:\root\a"))
     );
+}
+
+#[test]
+fn コールバックのpanicをフルパスの変換でも再開する() {
+    let _lock = common::lock();
+    let dx = common::builder().not_draw(true).init().unwrap();
+    dxrust::testing::set_message_hook(&dx, |id, _| {
+        // WM_APP
+        assert_ne!(id, 0x8000, "フック");
+    });
+    let hwnd = dx.main_window_handle().unwrap();
+    // SAFETY: ポインターを含まないメッセージを、このスレッドのウィンドウに送る。
+    unsafe {
+        dxrust::windows::Win32::UI::WindowsAndMessaging::SendMessageW(hwnd, 0x8000, None, None)
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dx.convert_full_path("a", Some(Path::new(r"C:\")))
+    }));
+    assert!(result.is_err());
+    assert!(dx.convert_full_path("a", Some(Path::new(r"C:\"))).is_ok());
 }

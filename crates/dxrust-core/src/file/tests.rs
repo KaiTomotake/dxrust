@@ -146,6 +146,24 @@ fn シークの範囲を先頭と終端に直す() {
 }
 
 #[test]
+fn トレイトのシークは先頭より前をエラーにする() {
+    let mut file = open("0123456789");
+    file.seek(SeekFrom::Start(4));
+    for position in [
+        SeekFrom::Current(-5),
+        SeekFrom::End(-11),
+        SeekFrom::Current(i64::MIN),
+    ] {
+        let error = Seek::seek(&mut file, position).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{position:?}");
+        assert_eq!(file.tell(), 4);
+    }
+    assert_eq!(Seek::seek(&mut file, SeekFrom::Current(-4)).unwrap(), 0);
+    assert_eq!(Seek::seek(&mut file, SeekFrom::End(-10)).unwrap(), 0);
+    assert_eq!(Seek::seek(&mut file, SeekFrom::Start(11)).unwrap(), 10);
+}
+
+#[test]
 fn 標準のトレイトでも読める() {
     let mut file = open("0123456789");
     assert_eq!(Seek::seek(&mut file, SeekFrom::Start(4)).unwrap(), 4);
@@ -195,6 +213,49 @@ fn 読み込みの失敗では位置が変わらず再試行できる() {
     should_fail.store(false, Ordering::Relaxed);
     assert_eq!(file.read(&mut buffer), Ok(10_000));
     assert_eq!(buffer, pattern(20_000)[10..10_010]);
+}
+
+#[test]
+fn 失敗した位置から読み直しても正しいデータを返す() {
+    // 読み込み元は、失敗するまでに100バイト進む。
+    let failing_file = |data: Vec<u8>| {
+        let should_fail = Arc::new(AtomicBool::new(false));
+        let mut has_advanced = false;
+        let file = open_with_hook(data, {
+            let should_fail = Arc::clone(&should_fail);
+            move |data, buffer| {
+                if !should_fail.load(Ordering::Relaxed) {
+                    return data.read(buffer);
+                }
+                if std::mem::replace(&mut has_advanced, true) {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                data.read(&mut buffer[..100])
+            }
+        });
+        (file, should_fail)
+    };
+    let data = pattern(40_000);
+
+    // 直前の読み込みが終わった位置で失敗する。
+    let (mut file, should_fail) = failing_file(data.clone());
+    let mut buffer = vec![0; 8192];
+    assert_eq!(file.read(&mut buffer), Ok(8192));
+    should_fail.store(true, Ordering::Relaxed);
+    assert!(file.read(&mut buffer).is_err());
+    should_fail.store(false, Ordering::Relaxed);
+    assert_eq!(file.read(&mut buffer), Ok(8192));
+    assert_eq!(buffer, data[8192..16384]);
+
+    // 前に読んだデータがバッファに残っているときに、離れた位置で失敗する。
+    let (mut file, should_fail) = failing_file(data.clone());
+    assert_eq!(file.read(&mut buffer[..10]), Ok(10));
+    file.seek(SeekFrom::Start(20_000));
+    should_fail.store(true, Ordering::Relaxed);
+    assert!(file.read(&mut buffer[..10]).is_err());
+    should_fail.store(false, Ordering::Relaxed);
+    assert_eq!(file.read(&mut buffer[..10]), Ok(10));
+    assert_eq!(buffer[..10], data[20_000..20_010]);
 }
 
 #[test]
@@ -300,6 +361,14 @@ fn 改行の種類によらず1行ずつ読む() {
     assert_eq!(lines(&mut open("a\n")), ["a"]);
     assert_eq!(lines(&mut open("a\r")), ["a"]);
     assert_eq!(lines(&mut open("\r\n")), [""]);
+    // `\r`で終わった行は、次の行が読めなくても返す。
+    let mut file = open(*b"a\r\xff");
+    file.set_format(Some(Utf8));
+    assert_eq!(file.gets().unwrap().as_deref(), Some("a"));
+    assert!(matches!(
+        file.gets(),
+        Err(FileError::InvalidCharacter { offset: 2, .. })
+    ));
     // 改行がバッファの境界にまたがる。
     let text = "x".repeat(8 * 1024 - 1);
     assert_eq!(
@@ -313,6 +382,8 @@ fn ヌル文字も文字として読む() {
     let mut file = open("a\0b\nc");
     file.set_format(Some(Utf8));
     assert_eq!(lines(&mut file), ["a\0b", "c"]);
+    // UTF-16としてもUTF-32としても読めなければ、UTF-8と判定する。
+    assert_eq!(lines(&mut open("a\0b\nc")), ["a\0b", "c"]);
 }
 
 #[test]
@@ -372,6 +443,21 @@ fn bomで形式を判定して読み飛ばす() {
     // 先頭以外のU+FEFFは文字。
     let mut file = open("a\u{feff}");
     assert_eq!(file.gets().unwrap().as_deref(), Some("a\u{feff}"));
+    let mut file = open("a\u{feff}b");
+    let text: String = std::iter::from_fn(|| file.getc().unwrap()).collect();
+    assert_eq!(text, "a\u{feff}b");
+    // 途中から読むときは、BOMと同じデータでも形式を判定しない。
+    let mut file = open(*b"x\xff\xfeab");
+    file.seek(SeekFrom::Start(1));
+    assert_eq!(file.gets(), Err(FileError::UnknownCharCodeFormat));
+    // 設定した形式のBOMだけを読み飛ばす。これはUTF-32LEのBOMでもある。
+    let mut file = open(*b"\xff\xfe\0\0a\0");
+    file.set_format(Some(Utf16Le));
+    assert_eq!(file.getc(), Ok(Some('\0')));
+    // BOMの直後で失敗したら、BOMの前に戻る。
+    let mut file = open(*b"\xef\xbb\xbf\xff");
+    assert!(file.getc().is_err());
+    assert_eq!(file.tell(), 0);
     // BOMだけなら、読む文字はない。
     let mut file = open(*b"\xef\xbb\xbf");
     assert_eq!(file.gets(), Ok(None));
@@ -400,7 +486,10 @@ fn bomがなければ内容で形式を判定する() {
         (Utf16Le, "あ\n"),
         // それぞれ、先に試す形式では読めない符号を含む。
         (Gb2312, "今天的天气很好"),
+        (Gb2312, "今天，天气很好！"),
         (Uhc, "죦가나다"),
+        (Utf32Le, "𠮷😀"),
+        (Utf32Be, "𠮷😀"),
         (Big5, "位置與光線"),
     ] {
         let expected: Vec<_> = text.lines().collect();
@@ -424,6 +513,13 @@ fn 判定した形式を使い続け設定で判定し直す() {
     assert_eq!(file.tell(), 0);
     file.seek(SeekFrom::Start(3));
     assert_eq!(file.gets().unwrap().as_deref(), Some("あ"));
+
+    // 終端で読んでも、形式は決まらない。
+    let mut file = open(*b"\x82\xa0");
+    file.seek(SeekFrom::End(0));
+    assert_eq!(file.gets(), Ok(None));
+    file.rewind().unwrap();
+    assert_eq!(file.getc(), Ok(Some('あ')));
 
     let mut file = open(*b"\x82\xa0\xe3\x81\x82");
     file.set_format(Some(ShiftJis));
@@ -452,6 +548,17 @@ fn 長いファイルは先頭の1mibで判定する() {
             offset: data.len() as u64 - 1
         })
     );
+    // 1MiBの境界で切れる文字の、残りのバイト数を変える。
+    for character in ["あ", "😀"] {
+        for shift in 0..character.len() {
+            let text = "a".repeat(shift) + &character.repeat(MIB / character.len() + 1);
+            // 失敗したときに、長い文章を表示しない。
+            assert!(
+                open(text.as_str()).gets().unwrap() == Some(text),
+                "{character} {shift}"
+            );
+        }
+    }
     // 境界より前の誤りは、途中で切れた文字とみなさない。
     let mut data = vec![b'a'; MIB + 1];
     data[MIB - 4] = 0xff;
@@ -529,6 +636,13 @@ fn 整数を読む() {
         ("08", "%i", 0, 1),
         ("19", "%i", 19, 2),
         ("-010", "%i", -8, 4),
+        ("0XfF", "%x", 255, 4),
+        ("0XfF", "%I", 255, 4),
+        ("12", "%D", 12, 2),
+        ("12", "%U", 12, 2),
+        ("12", "%O", 10, 2),
+        ("5", "%Ld", 5, 1),
+        ("5", "%Hd", 5, 1),
         ("9223372036854775807", "%I64d", i64::MAX, 19),
         ("-9223372036854775808", "%ld", i64::MIN, 20),
         ("5", "%hd", 5, 1),
@@ -595,7 +709,9 @@ fn 小数を読む() {
         ("5.", "%f", 5.0, 2),
         ("1e3", "%e", 1000.0, 3),
         ("1.25E-2x", "%g", 0.0125, 7),
-        ("1e+2", "%f", 100.0, 4),
+        ("1e+2", "%F", 100.0, 4),
+        ("1e+2", "%E", 100.0, 4),
+        ("1e+2", "%G", 100.0, 4),
         // 指数の数字がなければ、`e`の前まで。
         ("1e", "%f", 1.0, 1),
         ("1e+", "%f", 1.0, 1),
@@ -661,6 +777,9 @@ fn 文字列を読む() {
         assert_eq!(scan!(text, "%s", first), (Ok(Some(1)), 2));
         assert_eq!(first, "ab");
     }
+    // 全角の空白は、空白とみなさない。
+    assert_eq!(scan!("勇者　太郎 x", "%S", first), (Ok(Some(1)), 15));
+    assert_eq!(first, "勇者　太郎");
     assert_eq!(scan!("abcde", "%3s", first), (Ok(Some(1)), 3));
     assert_eq!(first, "abc");
 }
@@ -724,6 +843,11 @@ fn 書式の空白と文字を照合する() {
     assert_eq!(scan!("1,\r\n\t 2", "%d , %d", a, b), (Ok(Some(2)), 7));
     // 一致しない文字は読み進めない。原典は1文字を読み飛ばし、次の変換を続ける。
     assert_eq!(scan!("1;2", "%d,%d", a, b), (Ok(Some(1)), 1));
+    // 文字数の指定は、その変換だけに働く。
+    for (text, format) in [("12:34", "%2d:%2d"), ("12 34", "%2d%2d")] {
+        assert_eq!(scan!(text, format, a, b), (Ok(Some(2)), 5));
+        assert_eq!((a, b), (12, 34));
+    }
     assert_eq!(scan!("50%", "%d%%", a), (Ok(Some(1)), 3));
     assert_eq!(scan!("50 %7", "%d%%%d", a, b), (Ok(Some(2)), 5));
     assert_eq!(b, 7);
@@ -894,6 +1018,18 @@ fn 別のスレッドでの失敗とpanicをエラーにする() {
         file.read_async(3).unwrap().wait().unwrap_err(),
         panicked("位置0")
     );
+    // 破棄するともう一度panicする値。
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("破棄");
+        }
+    }
+    let file = open_with_hook("abc", |_, _| std::panic::panic_any(PanicOnDrop));
+    assert_eq!(
+        file.read_async(3).unwrap().wait().unwrap_err(),
+        panicked("文字列でないpanic")
+    );
     // 破棄したときは、panicを伝えない。
     let file = open_with_hook("abc", |_, _| std::panic::panic_any(1));
     drop(file.read_async(3).unwrap());
@@ -948,6 +1084,11 @@ fn windowsのパスをフルパスに変換する() {
         ("//server/share/a", r"C:\game", r"\\server\share\a"),
         (r"\a", r"\\server\share\b", r"\\server\share\a"),
         ("表\\ソ.txt", r"C:\予定", r"C:\予定\表\ソ.txt"),
+        // 途中の名前は、ドライブ名とみなさない。
+        (r"a\D:b", r"C:\game", r"C:\game\a\D:b"),
+        (r".\D:b", r"C:\game", r"C:\game\D:b"),
+        (r"C:\x\D:b", r"E:\", r"C:\x\D:b"),
+        (r"a\b:stream", r"C:\game", r"C:\game\a\b:stream"),
         // フルパスなら、基準のフォルダーは使わない。
         (r"D:\a", "", r"D:\a"),
     ] {

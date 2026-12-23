@@ -48,6 +48,11 @@ fn convert(time: SystemTime, zone: Option<&TIME_ZONE_INFORMATION>) -> Result<Dat
             Ok(after) => ticks(after),
             Err(before) => -ticks(before.duration()),
         };
+    convert_ticks(ticks, zone)
+}
+
+/// `ticks`は、1601年1月1日からの、100ナノ秒を単位とする時間。
+fn convert_ticks(ticks: i128, zone: Option<&TIME_ZONE_INFORMATION>) -> Result<DateData, Error> {
     // 負の値は、APIが受け付けない大きな値になる。
     let file_time = FILETIME {
         dwLowDateTime: ticks as u32,
@@ -146,12 +151,22 @@ mod tests {
 
     #[test]
     fn 扱えない日時をエラーにする() {
-        let before_1601 = UNIX_EPOCH.checked_sub(Duration::from_secs(11_644_473_601));
-        if let Some(time) = before_1601 {
-            assert!(matches!(
-                DateData::from_system_time(time),
-                Err(Error::DateTime(_))
-            ));
+        let utc = TIME_ZONE_INFORMATION::default();
+        // FileTimeToSystemTimeは、2^63以上の値を受け付けない。
+        for ticks in [1 << 63, -1] {
+            assert!(
+                matches!(convert_ticks(ticks, Some(&utc)), Err(Error::DateTime(_))),
+                "{ticks}"
+            );
         }
+        // 地方時が1601年より前になる。
+        let pacific = TIME_ZONE_INFORMATION {
+            Bias: 480,
+            ..Default::default()
+        };
+        assert!(matches!(
+            convert_ticks(0, Some(&pacific)),
+            Err(Error::DateTime(_))
+        ));
     }
 }

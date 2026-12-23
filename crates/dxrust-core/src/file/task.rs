@@ -6,7 +6,7 @@ type Outcome = Result<(FileRead, Vec<u8>), FileError>;
 
 /// 別のスレッドで進む読み込みです。[`FileRead::read_async`]で始めます。
 ///
-/// 破棄すると、読み込みが終わるのを待ってからファイルを閉じます。
+/// 破棄すると、読み込みが終わるのを待ってからファイルを閉じます。このとき、読んだデータもエラーも失われます。
 #[must_use = "`wait`を呼ぶまで、読んだデータを受け取れません"]
 pub struct FileReadTask {
     /// `wait`か破棄で取り出すまで`Some`。

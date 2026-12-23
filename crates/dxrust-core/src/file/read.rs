@@ -143,8 +143,11 @@ impl FileRead {
                 match character {
                     '\n' => break,
                     '\r' => {
-                        if let Some(('\n', length)) = file.peek_char(format)? {
-                            file.position += length;
+                        match file.peek_char(format) {
+                            Ok(Some(('\n', length))) => file.position += length,
+                            // 次の行の誤りは、次の行を読むときに返す。
+                            Ok(_) | Err(FileError::InvalidCharacter { .. }) => {}
+                            Err(error) => return Err(error),
                         }
                         break;
                     }
@@ -361,9 +364,23 @@ impl Read for FileRead {
     }
 }
 
-/// ほかのクレートに渡すための実装です。[`FileRead::seek`]と同じ動作をし、失敗しません。
+/// ほかのクレートに渡すための実装です。
+///
+/// [`FileRead::seek`]と異なり、先頭より前への移動は[`io::ErrorKind::InvalidInput`]のエラーにします。
+/// 終端より後への移動は、終端に直します。
 impl Seek for FileRead {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let is_negative = match position {
+            SeekFrom::Start(_) => false,
+            SeekFrom::End(offset) => offset < 0 && offset.unsigned_abs() > self.size,
+            SeekFrom::Current(offset) => offset < 0 && offset.unsigned_abs() > self.position,
+        };
+        if is_negative {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ファイルの先頭より前には移動できません",
+            ));
+        }
         Ok(FileRead::seek(self, position))
     }
 }

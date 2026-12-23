@@ -6,7 +6,7 @@ use std::{
     fmt,
     io,
     os::windows::{ffi::OsStringExt as _, fs::OpenOptionsExt as _},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -94,7 +94,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// ファイルを開けないときは[`FileError::Open`]を返します。
+    /// - ファイルを開けないときは[`FileError::Open`]。
+    /// - 開いた後に大きさを調べられないときは[`FileError::Io`]。
     pub fn file_read_open(&self, path: impl AsRef<Path>) -> Result<FileRead, Error> {
         let path = path.as_ref();
         let stream = self
@@ -108,7 +109,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// ファイルを開けないときは[`FileError::Open`]を返します。
+    /// - ファイルを開けないときは[`FileError::Open`]。
+    /// - 開いた後に大きさを調べられないときは[`FileError::Io`]。
     pub fn file_read_size(&self, path: impl AsRef<Path>) -> Result<u64, Error> {
         Ok(self.file_read_open(path)?.size())
     }
@@ -118,7 +120,7 @@ impl Dx {
     /// # Errors
     ///
     /// - ファイルを開けないときは[`FileError::Open`]。
-    /// - メモリを確保できないときと、読み込みに失敗したときは[`FileError::Io`]。
+    /// - 大きさを調べられないとき、メモリを確保できないとき、読み込みに失敗したときは[`FileError::Io`]。
     pub fn file_read_fully_load(&self, path: impl AsRef<Path>) -> Result<Vec<u8>, Error> {
         Ok(self.file_read_open(path)?.fully_load()?)
     }
@@ -128,6 +130,7 @@ impl Dx {
     /// `FileRead_findNext`の代わりに、返したイテレーターを使います。破棄すると検索を終えます。
     /// `pattern`の最後の部分では、`*`と`?`をワイルドカードとして使えます。
     /// 合うものがなければ、空のイテレーターを返します。順序は決まっていません。
+    /// 既定の読み込み方法では、Windowsの制限により、`pattern`が約260文字を超えると失敗することがあります。
     ///
     /// ```no_run
     /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
@@ -199,14 +202,18 @@ impl Dx {
     /// # Errors
     ///
     /// - 基準になるフォルダーが必要なのにフルパスでないときは[`Error::Core`]。
-    /// - カレントディレクトリを取得できないときは[`FileError::Io`]。
+    /// - 基準になるフォルダーが必要なのに、取得できないときは[`FileError::Io`]。
     pub fn convert_full_path(
         &self,
         src: impl AsRef<Path>,
         current_dir: Option<&Path>,
     ) -> Result<PathBuf, Error> {
+        self.enter();
+        let src = src.as_ref();
+        let needs_base = !matches!(src.components().next(), Some(Component::Prefix(_)));
         let current_dir = match current_dir {
             Some(current_dir) => current_dir.to_owned(),
+            None if !needs_base => PathBuf::new(),
             None => self
                 .stream_function()
                 .current_dir()
@@ -269,7 +276,7 @@ impl StreamFunction for ReadOnlyFileAccess {
         match unsafe { FindFirstFileW(&HSTRING::from(pattern), &mut data) } {
             Ok(handle) => Ok(Box::new(Find {
                 handle: FindHandle(handle),
-                next: Some(data),
+                next: Some(Ok(data)),
             })),
             Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
                 Ok(Box::new(std::iter::empty()))
@@ -292,8 +299,8 @@ impl Drop for FindHandle {
 
 struct Find {
     handle: FindHandle,
-    /// 次に返す情報。検索が終わったら`None`。
-    next: Option<WIN32_FIND_DATAW>,
+    /// 次に返す情報か、その取得に失敗した原因。検索が終わったら`None`。
+    next: Option<io::Result<WIN32_FIND_DATAW>>,
 }
 
 impl Iterator for Find {
@@ -301,16 +308,17 @@ impl Iterator for Find {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let info = file_info(self.next.as_ref()?);
+            let info = match self.next.take()? {
+                Ok(data) => file_info(&data),
+                Err(error) => return Some(Err(error)),
+            };
             let mut data = WIN32_FIND_DATAW::default();
             // SAFETY: ハンドルは有効で、`data`は書き込み可能である。
-            let result = unsafe { FindNextFileW(self.handle.0, &mut data) };
-            self.next = result.is_ok().then_some(data);
-            if let Err(error) = result
-                && error.code() != ERROR_NO_MORE_FILES.to_hresult()
-            {
-                return Some(Err(error.into()));
-            }
+            self.next = match unsafe { FindNextFileW(self.handle.0, &mut data) } {
+                Ok(()) => Some(Ok(data)),
+                Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => None,
+                Err(error) => Some(Err(error.into())),
+            };
             // そのフォルダー自身と親のフォルダーは除く。
             if info.name != "." && info.name != ".." {
                 return Some(Ok(info));
@@ -347,4 +355,50 @@ fn system_time(time: FILETIME) -> Option<SystemTime> {
     UNIX_EPOCH
         .checked_sub(Duration::from_secs(UNIX_EPOCH_SECONDS))?
         .checked_add(since_1601)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn file_time(ticks: u64) -> FILETIME {
+        FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        }
+    }
+
+    #[test]
+    fn 検索結果のデータを変換する() {
+        let mut data = WIN32_FIND_DATAW {
+            // FILE_ATTRIBUTE_DIRECTORYとFILE_ATTRIBUTE_HIDDEN
+            dwFileAttributes: 0x12,
+            // 2^32 + 5バイト
+            nFileSizeHigh: 1,
+            nFileSizeLow: 5,
+            ftCreationTime: file_time(0),
+            // Unixエポック
+            ftLastWriteTime: file_time(0x019D_B1DE_D53E_8000),
+            ..Default::default()
+        };
+        // 終端の後に、前の名前が残っている。
+        data.cFileName[..4].copy_from_slice(&[0x7d75, 0x61, 0, 0x62]);
+        assert_eq!(
+            file_info(&data),
+            FileInfo {
+                name: "絵a".into(),
+                is_dir: true,
+                size: 0x1_0000_0005,
+                creation_time: None,
+                last_write_time: Some(UNIX_EPOCH),
+            }
+        );
+        data.dwFileAttributes = 0x20;
+        data.ftCreationTime = file_time(1);
+        let info = file_info(&data);
+        assert!(!info.is_dir);
+        // 1601年1月1日の、100ナノ秒後。
+        let expected = UNIX_EPOCH - Duration::new(11_644_473_599, 999_999_900);
+        assert_eq!(info.creation_time, Some(expected));
+    }
 }

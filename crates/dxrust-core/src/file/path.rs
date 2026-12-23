@@ -1,4 +1,4 @@
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf, Prefix};
 
 use crate::Error;
 
@@ -35,10 +35,16 @@ pub fn convert_full_path(
     }
     push_names(&mut names, src);
 
-    let mut full = base.unwrap_or_default();
-    full.push(std::path::MAIN_SEPARATOR_STR);
-    full.extend(names);
-    Ok(full)
+    // `PathBuf::push`は、途中の`D:a`のような名前もドライブ名とみなし、それまでのパスを捨てる。
+    let mut full = base.unwrap_or_default().into_os_string();
+    if names.is_empty() {
+        full.push(MAIN_SEPARATOR_STR);
+    }
+    for name in names {
+        full.push(MAIN_SEPARATOR_STR);
+        full.push(name);
+    }
+    Ok(full.into())
 }
 
 /// ドライブ名などの、Windowsのパスの接頭辞。区切りの`/`は`\`に直す。
