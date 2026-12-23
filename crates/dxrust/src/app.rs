@@ -174,8 +174,8 @@ impl Inner {
 
     /// 終了処理。2回目以降は何もしない。
     fn shut_down(&self) -> Result<(), Error> {
-        self.sound.shut_down();
         self.release_window_hooks();
+        self.sound.shut_down();
         self.graphics.release();
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。

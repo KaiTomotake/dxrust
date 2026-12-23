@@ -466,17 +466,29 @@ fn 位置を変えた後と終わった後の位置を求める() {
 }
 
 #[test]
+fn 止めた後は位置を進めない() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[0; 100]), 1);
+    mixer.play(id, false, true);
+    render(&mut mixer, 10);
+    mixer.stop(id, false);
+    render(&mut mixer, 10);
+    for kind in [SoundCurrentTimeType::LowLevel, SoundCurrentTimeType::Soft] {
+        assert_eq!(mixer.position(id, kind, 20), 10);
+    }
+}
+
+#[test]
 fn 長く再生しても位置の記録が増え続けない() {
-    let (mut mixer, id) = mixer(sound(1, RATE, &[0; 7]), 1);
+    let (mut mixer, id) = mixer(sound(1, RATE, &[0; 10]), 1);
     mixer.play(id, true, true);
     for _ in 0..1000 {
         render(&mut mixer, 1);
     }
     let position = |played| mixer.position(id, SoundCurrentTimeType::LowLevel, played);
     // 995番目の出力の位置
-    assert_eq!(position(995), 995 % 7);
+    assert_eq!(position(995), 995 % 10);
     // 古い記録は残っていないため、残っている最も古い位置を返す。1000 - 64 = 936
-    assert_eq!(position(1), 936 % 7);
+    assert_eq!(position(1), 936 % 10);
 }
 
 #[test]
