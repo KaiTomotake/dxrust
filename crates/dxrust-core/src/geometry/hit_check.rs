@@ -34,7 +34,7 @@ impl Tolerance {
 
     /// 2つの図形の範囲を軸ごとに比べ、明らかに離れているかを返す。`radius`は半径の和。
     ///
-    /// 離れた組を、三角形との距離を計算する前に除く。
+    /// 離れた組を、三角形との距離を計算する前に除く。三角形のない組み合わせは、距離の計算が軽いので使わない。
     fn is_apart(&self, a: &[VectorD], b: &[VectorD], radius: f64) -> bool {
         let (a_min, a_max) = bounds(a);
         let (b_min, b_max) = bounds(b);

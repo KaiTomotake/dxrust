@@ -272,13 +272,6 @@ pub fn segment_triangle(
     tie: f64,
     contact: f64,
 ) -> Pair<OnTriangle> {
-    let crossing = crossing(segment, surface, tie);
-    if contact == 0.0
-        && let Some(pair) = crossing
-        && pair.distance_square == 0.0
-    {
-        return pair;
-    }
     let start = pair_from_segment(at(segment, 0.0), surface);
     let end = pair_from_segment(at(segment, 1.0), surface);
     let [edge0, edge1, edge2] = [0, 1, 2].map(|index| {
@@ -289,8 +282,13 @@ pub fn segment_triangle(
             other: on_edge(index, pair.other),
         }
     });
-    let crossing = crossing.unwrap_or(start);
-    select([crossing, start, end, edge0, edge1, edge2], tie, contact)
+    let crossing = crossing(segment, surface, tie).unwrap_or(start);
+    let mut selected = select([crossing, start, end, edge0, edge1, edge2], tie, contact);
+    if crossing.distance_square == 0.0 {
+        // 丸め誤差の範囲で始点に近い別の組を選んでも、貫いているときの距離は0にする。
+        selected.distance_square = 0.0;
+    }
+    selected
 }
 
 /// 2つの三角形の間の距離の2乗。

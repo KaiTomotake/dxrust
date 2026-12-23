@@ -457,6 +457,28 @@ test_both! {
         }
     }
 
+    fn 同じ平面の線分では始点を選ぶ<T>() {
+        // すべての点がz = x + yの平面にある。高さの丸め誤差で、線分が面を横切るように見える。
+        let line = segment::<T>([[-136623.0, 244039.0, 107416.0], [-39008.0, 628493.0, 589485.0]]);
+        let tri = triangle([
+            [64909.0, 973752.0, 1038661.0],
+            [-439914.0, -557101.0, -997015.0],
+            [70872.0, -786821.0, -715949.0],
+        ]);
+        let result = segment_triangle_analyse(line, tri);
+        assert_eq!((result.segment.t, result.segment.position), (real(0.0), line.start));
+    }
+
+    fn わずかに遠い始点は選ばない<T>() {
+        let slope = 64.0 * T::EPSILON.to_f64();
+        let line = segment::<T>([[0.0, 1.0 + slope, 0.0], [1.0, 1.0, 0.0]]);
+        let result = segment_triangle_analyse(line, triangle(FLOOR));
+        assert_eq!((result.segment.t, result.distance_square), (real(1.0), real(1.0)));
+        let below = segment([[-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]);
+        let result = segment_segment_analyse(line, below);
+        assert_eq!((result.segment_a.t, result.distance_square), (real(1.0), real(1.0)));
+    }
+
     fn つぶれた図形の距離<T>() {
         let p = [1.0, 2.0, 3.0];
         let dot = segment::<T>([p, p]);
@@ -689,12 +711,62 @@ test_both! {
         assert_eq!(hit_check_line_triangle(across(5.0), flat), None);
     }
 
+    fn 座標の範囲が重なる位置での三角形との隙間<T>() {
+        // 斜辺に沿って離すと、軸ごとの範囲は重なったままになる。斜辺までの距離は、隙間の√2倍になる。
+        let corner = [[0.0; 3], [4.0, 0.0, 0.0], [0.0, 0.0, 4.0]];
+        let unit = 5.0 * T::EPSILON.to_f64();
+        for shift in 0..3 {
+            let tri = triangle::<T>(corner.map(|p| turn(p, shift)));
+            for (gap, expected) in [
+                (0.0, true),
+                (2.0 * unit, true),
+                (7.0 * unit, false),
+                (0.001, false),
+                (0.1, false),
+            ] {
+                let q = 2.0 + gap;
+                let ends = [[q, -5.0, q], [q, 5.0, q]].map(|p| turn(p, shift));
+                let other = [[q, -5.0, q], [q, 5.0, q], [q + 1.0, 0.0, q + 1.0]];
+                let other = triangle(other.map(|p| turn(p, shift)));
+                let hits = [
+                    hit_check_line_triangle(segment(ends), tri).is_some(),
+                    hit_check_capsule_triangle(capsule(ends, 0.0), tri),
+                    hit_check_sphere_triangle(sphere(turn([q, 0.0, q], shift), 0.0), tri),
+                    hit_check_triangle_triangle(tri, other),
+                    hit_check_triangle_triangle(other, tri),
+                ];
+                assert_eq!(hits, [expected; 5], "隙間{gap}、軸{shift}");
+                let distance = 2.0_f64.sqrt() * gap;
+                assert_near(segment_triangle_min_length(segment(ends), tri), distance);
+                assert_near(triangle_triangle_min_length(tri, other), distance);
+            }
+        }
+        let flat = triangle::<T>([[0.0; 3], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0]]);
+        for (gap, expected) in [(0.0, true), (2.0 * unit, true), (7.0 * unit, false), (0.001, false)] {
+            let q = 2.0 + gap;
+            let other = triangle([[q, q, 0.0], [5.0, 1.0 + q, 0.0], [1.0 + q, 5.0, 0.0]]);
+            assert_eq!(hit_check_triangle_triangle_2d(flat, other), expected, "{gap}");
+            assert_eq!(hit_check_triangle_triangle_2d(other, flat), expected, "{gap}");
+        }
+    }
+
     fn 接しているとみなす始点を返す<T>() {
         // 始点は面から許容誤差の範囲で浮き、終点は面の上にある。
         let gap = 2.0 * 6.0 * T::EPSILON.to_f64();
         let start = point([0.0, gap, 0.0]);
         let line = Segment::new(start, point([2.0, 0.0, 0.0]));
         assert_eq!(hit_check_line_triangle(line, triangle::<T>(FLOOR)), Some(start));
+        // 許容誤差のすぐ内側の始点は返し、外側の始点から貫くときは面の上の位置を返す。
+        let from = |units: f64| {
+            let start = point::<T>([1.0, units * 6.0 * T::EPSILON.to_f64(), 1.0]);
+            let line = Segment::new(start, point([1.0, -6.0, 1.0]));
+            (start, hit_check_line_triangle(line, triangle(FLOOR)))
+        };
+        let (start, hit) = from(3.5);
+        assert_eq!(hit, Some(start));
+        for units in [5.0, 50.0] {
+            assert_vector(from(units).1.unwrap(), [1.0, 0.0, 1.0]);
+        }
         // 外側から入る線分では、辺に触れる位置を返す。
         let entering = segment::<T>([[1.0, gap, -8.0], [1.0, 0.0, 0.0]]);
         let hit = hit_check_line_triangle(entering, triangle(FLOOR)).unwrap();
@@ -840,7 +912,7 @@ test_both! {
             let y = 0.1 + 0.6 * f64::from(i) / 200.0;
             for (start, face) in [(-1.3 - y, minimum), (1.9 + y, maximum)] {
                 let line = segment([[start, y - 0.05, 0.3], [0.4, y, 0.45]]);
-                let Some(hit) = hit_check_line_cube(line, shape) else { continue };
+                let hit = hit_check_line_cube(line, shape).unwrap();
                 assert!((minimum..=maximum).contains(&hit.x) && (minimum..=maximum).contains(&hit.y));
                 // 入った面の座標との差は、始点に足す1回の積と和の丸めに収まる。
                 let near = |a: T, b: T| (a - b).to_f64().abs() <= 4.0 * T::EPSILON.to_f64();
@@ -1204,6 +1276,7 @@ test_both! {
                 hit_check_sphere_capsule::<T>(sphere(p, 1.0), capsule(line, 1.0)),
                 hit_check_sphere_capsule::<T>(sphere(o, 1.0), capsule(broken, 1.0)),
                 hit_check_sphere_capsule::<T>(sphere([0.0, -1.0, 0.0], 1.0), capsule(broken, 1.0)),
+                hit_check_sphere_capsule::<T>(sphere(o, 1.0), capsule([p, o], 1.0)),
                 hit_check_sphere_capsule::<T>(sphere(o, 1.0), capsule(line, bad)),
                 hit_check_sphere_triangle(sphere(p, 1.0), floor),
                 hit_check_sphere_triangle(sphere(FLOOR[0], 1.0), broken_floor),
@@ -1215,7 +1288,7 @@ test_both! {
                 hit_check_capsule_triangle(capsule([FLOOR[0]; 2], 1.0), broken_floor),
                 hit_check_capsule_triangle(capsule(line, bad), floor),
             ];
-            assert_eq!(checks, [false; 28], "{bad}");
+            assert_eq!(checks, [false; 29], "{bad}");
         }
     }
 
