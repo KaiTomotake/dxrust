@@ -1,0 +1,107 @@
+//! HLSLのコンパイル。
+
+use windows::{
+    Win32::Graphics::Direct3D::{
+        Fxc::{D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
+        ID3DBlob,
+    },
+    core::PCSTR,
+};
+
+use super::device::FeatureLevel;
+use crate::{
+    GraphicsError,
+    error::{OsError, required},
+};
+
+/// シェーダーの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    Vertex,
+    Pixel,
+}
+
+impl Stage {
+    /// `level`のデバイスで使えるシェーダーモデルを、終端付きで返す。
+    fn profile(self, level: FeatureLevel) -> &'static [u8] {
+        use FeatureLevel::*;
+        match (self, level) {
+            (Self::Vertex, Level9_1 | Level9_2) => b"vs_4_0_level_9_1\0",
+            (Self::Vertex, Level9_3) => b"vs_4_0_level_9_3\0",
+            (Self::Vertex, Level10_0) => b"vs_4_0\0",
+            (Self::Vertex, Level10_1) => b"vs_4_1\0",
+            (Self::Vertex, Level11_0 | Level11_1) => b"vs_5_0\0",
+            (Self::Pixel, Level9_1 | Level9_2) => b"ps_4_0_level_9_1\0",
+            (Self::Pixel, Level9_3) => b"ps_4_0_level_9_3\0",
+            (Self::Pixel, Level10_0) => b"ps_4_0\0",
+            (Self::Pixel, Level10_1) => b"ps_4_1\0",
+            (Self::Pixel, Level11_0 | Level11_1) => b"ps_5_0\0",
+        }
+    }
+
+    fn entry_point(self) -> &'static [u8] {
+        match self {
+            Self::Vertex => b"vs_main\0",
+            Self::Pixel => b"ps_main\0",
+        }
+    }
+}
+
+/// HLSLの`vs_main`または`ps_main`をコンパイルする。
+pub(super) fn compile(
+    source: &str,
+    stage: Stage,
+    level: FeatureLevel,
+) -> Result<Vec<u8>, GraphicsError> {
+    let mut code = None;
+    let mut messages = None;
+    // SAFETY: ソースは長さとともに渡し、名前は終端付きの定数である。出力先は書き込み可能である。
+    let result = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(stage.entry_point().as_ptr()),
+            PCSTR(stage.profile(level).as_ptr()),
+            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut messages),
+        )
+    };
+    if let Err(error) = result {
+        return Err(match messages {
+            Some(messages) => GraphicsError::ShaderCompile {
+                message: String::from_utf8_lossy(&bytes(&messages))
+                    .trim_end_matches(['\0', '\r', '\n'])
+                    .to_owned(),
+            },
+            None => OsError::new("D3DCompile", error.code()).into(),
+        });
+    }
+    Ok(bytes(&required(code, "D3DCompile")?))
+}
+
+fn bytes(blob: &ID3DBlob) -> Vec<u8> {
+    // SAFETY: ポインターと長さは同じブロブのもので、複製する間ブロブは生きている。
+    unsafe {
+        let data = blob.GetBufferPointer().cast::<u8>();
+        let len = blob.GetBufferSize();
+        if data.is_null() || len == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(data, len).to_vec()
+        }
+    }
+}
+
+/// 表示用のシェーダーを`level`向けにコンパイルできるかを調べる。
+#[cfg(feature = "testing")]
+pub(crate) fn compile_present_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
+    for stage in [Stage::Vertex, Stage::Pixel] {
+        compile(super::presenter::SHADER, stage, level)?;
+    }
+    Ok(())
+}

@@ -1,0 +1,98 @@
+//! `Dx`を使う試験の共通処理。
+//!
+//! 画素の読み戻しはライブラリの内部に触れるため、`dxrust::testing`にある。
+
+#![allow(dead_code, reason = "試験の実行ファイルごとに、使う関数が異なるため")]
+
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use dxrust::{
+    DxBuilder,
+    testing::Image,
+    windows::Win32::{
+        Foundation::{LPARAM, RECT, WPARAM},
+        UI::WindowsAndMessaging::{
+            GetClientRect,
+            MSG,
+            PM_REMOVE,
+            PeekMessageW,
+            PostMessageW,
+            WM_QUIT,
+        },
+    },
+};
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// `Dx`やOSの共有の状態を使う試験を、1つずつ実行するためのロックを得る。
+///
+/// ほかの試験が失敗した後も使える。`Dx`より先に宣言し、後に破棄されるようにする。
+pub fn lock() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 試験用の設定。WARPで描画し、ウィンドウが前面になくても止まらず、垂直同期を待たない。
+pub fn builder() -> DxBuilder {
+    dxrust::Dx::builder()
+        .window_mode(true)
+        .graph_mode(320, 240)
+        .always_run_flag(true)
+        .wait_vsync_flag(false)
+        .use_direct3d11_warp_driver(true)
+}
+
+/// 全画素が`expected(x, y)`と完全に一致することを確かめる。
+#[track_caller]
+pub fn assert_pixels(image: &Image, expected: impl Fn(u32, u32) -> [u8; 4]) {
+    assert_eq!(
+        image.pixels.len(),
+        image.width as usize * image.height as usize
+    );
+    for y in 0..image.height {
+        for x in 0..image.width {
+            assert_eq!(image.pixel(x, y), expected(x, y), "画素({x}, {y})");
+        }
+    }
+}
+
+/// クライアント領域の大きさを返す。
+pub fn client_size(dx: &dxrust::Dx) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: `rect`は書き込み可能である。
+    unsafe { GetClientRect(dx.main_window_handle().unwrap(), &mut rect) }.unwrap();
+    (rect.right, rect.bottom)
+}
+
+/// `dx`のウィンドウのキューにメッセージを入れる。
+pub fn post(dx: &dxrust::Dx, message: u32, wparam: usize) {
+    let hwnd = dx.main_window_handle().unwrap();
+    // SAFETY: ポインターを含まないメッセージだけを送る。
+    unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), LPARAM(0)) }.unwrap();
+}
+
+/// `delay`の後に、別のスレッドから`dx`のウィンドウのキューにメッセージを入れる。
+pub fn post_later(
+    dx: &dxrust::Dx,
+    delay: Duration,
+    message: u32,
+    wparam: usize,
+) -> std::thread::JoinHandle<()> {
+    // `HWND`は`Send`ではないが、数値として渡してよい。
+    let hwnd = dx.main_window_handle().unwrap().0 as usize;
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let hwnd = dxrust::windows::Win32::Foundation::HWND(hwnd as *mut _);
+        // SAFETY: ポインターを含まないメッセージだけを送る。
+        unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), LPARAM(0)) }.unwrap();
+    })
+}
+
+/// このスレッドのキューに`WM_QUIT`があれば取り除き、あったかを返す。
+pub fn take_quit_message() -> bool {
+    let mut message = MSG::default();
+    // SAFETY: `message`は書き込み可能である。
+    unsafe { PeekMessageW(&mut message, None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool()
+}

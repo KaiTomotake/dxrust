@@ -1,0 +1,218 @@
+use windows::{
+    Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG,
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    },
+    core::HRESULT,
+};
+
+/// dxrustの処理で起きるエラーです。
+///
+/// DxLibの`GetLastErrorCode`と`GetLastErrorMessage`に当たる情報は、各関数が返すこの値から得られます。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// すでに初期化されています。初期化できるのは、1つのプロセスで同時に1つだけです。
+    #[error("dxrustはすでに初期化されています")]
+    AlreadyInitialized,
+    /// 終了した[`Dx`](crate::Dx)、または別の[`Dx`](crate::Dx)で作ったハンドルを使いました。
+    #[error("終了したDx、または別のDxで作ったハンドルです")]
+    HandleOwnerMismatch,
+    /// コールバックの中で起きたpanicを、終了処理で検出しました。
+    #[error("コールバックがpanicしました: {message}")]
+    CallbackPanicked {
+        /// panicのメッセージ。文字列でない場合は、その旨を表す文です。
+        message: String,
+    },
+    /// COMの初期化に失敗しました。
+    #[error("COMを初期化できません")]
+    Com(#[source] OsError),
+    /// OSに依存しない処理のエラーです。
+    #[error(transparent)]
+    Core(#[from] dxrust_core::Error),
+    /// ウィンドウのエラーです。
+    #[error(transparent)]
+    Window(#[from] WindowError),
+    /// 描画のエラーです。
+    #[error(transparent)]
+    Graphics(#[from] GraphicsError),
+}
+
+/// ウィンドウの処理で起きるエラーです。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WindowError {
+    /// [`DxBuilder::not_win`](crate::DxBuilder::not_win)により、ウィンドウを使わない設定です。
+    #[error("ウィンドウを使わない設定です")]
+    Disabled,
+    /// ウィンドウはすでに破棄されています。
+    #[error("ウィンドウはすでに破棄されています")]
+    Destroyed,
+    /// OSの機能が失敗しました。
+    #[error(transparent)]
+    Os(#[from] OsError),
+}
+
+/// 描画の処理で起きるエラーです。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum GraphicsError {
+    /// [`DxBuilder::not_draw`](crate::DxBuilder::not_draw)などにより、描画を使わない設定です。
+    #[error("描画を使わない設定です")]
+    Disabled,
+    /// 指定したグラフィックスアダプターがありません。
+    #[error("指定したグラフィックスアダプターがありません")]
+    AdapterNotFound,
+    /// 垂直同期を待てるディスプレイがありません。
+    #[error("垂直同期を待てるディスプレイがありません")]
+    OutputNotFound,
+    /// ドライバーの更新や取り外しなどで、グラフィックスデバイスが失われました。
+    #[error("グラフィックスデバイスが失われました")]
+    DeviceLost(#[source] OsError),
+    /// シェーダーをコンパイルできません。
+    #[error("シェーダーをコンパイルできません: {message}")]
+    ShaderCompile {
+        /// コンパイラーのメッセージ。
+        message: String,
+    },
+    /// OSの機能が失敗しました。
+    #[error(transparent)]
+    Os(OsError),
+}
+
+impl From<OsError> for GraphicsError {
+    /// デバイスが失われたことを示すコードは`DeviceLost`に、ほかは`Os`にする。
+    fn from(error: OsError) -> Self {
+        let lost = [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ];
+        if lost.contains(&HRESULT(error.code)) {
+            Self::DeviceLost(error)
+        } else {
+            Self::Os(error)
+        }
+    }
+}
+
+/// OSの機能が返したエラーです。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{operation}が失敗しました(0x{code:08X}): {}", self.message())]
+pub struct OsError {
+    operation: &'static str,
+    code: i32,
+}
+
+impl OsError {
+    pub(crate) fn new(operation: &'static str, code: HRESULT) -> Self {
+        Self {
+            operation,
+            code: code.0,
+        }
+    }
+
+    /// 呼び出しスレッドの`GetLastError`の値から作ります。
+    pub(crate) fn last(operation: &'static str) -> Self {
+        Self::new(operation, windows::core::Error::from_thread().code())
+    }
+
+    /// 失敗した操作の名前を返します。
+    pub fn operation(&self) -> &'static str {
+        self.operation
+    }
+
+    /// `HRESULT`の値を返します。Win32のエラーコードは`HRESULT`に変換されています。
+    pub fn code(&self) -> i32 {
+        self.code
+    }
+
+    /// OSが用意している説明文を返します。説明がないコードでは空です。
+    pub fn message(&self) -> String {
+        HRESULT(self.code).message()
+    }
+}
+
+/// `windows`クレートの`Result`に、失敗した操作の名前を付けます。
+pub(crate) trait OsResultExt<T> {
+    fn os(self, operation: &'static str) -> Result<T, OsError>;
+}
+
+impl<T> OsResultExt<T> for windows::core::Result<T> {
+    fn os(self, operation: &'static str) -> Result<T, OsError> {
+        self.map_err(|error| OsError::new(operation, error.code()))
+    }
+}
+
+/// 成功を返したのに出力がない場合を、エラーとして扱います。
+pub(crate) fn required<T>(value: Option<T>, operation: &'static str) -> Result<T, OsError> {
+    value.ok_or_else(|| OsError::new(operation, windows::Win32::Foundation::E_POINTER))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use windows::Win32::Foundation::{E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, SetLastError};
+
+    use super::*;
+
+    #[test]
+    fn 操作の名前とhresultを保持する() {
+        let result: windows::core::Result<()> = Err(E_INVALIDARG.into());
+        let error = result.os("CreateTexture2D").unwrap_err();
+        assert_eq!(error.operation(), "CreateTexture2D");
+        assert_eq!(error.code() as u32, 0x8007_0057);
+        assert!(
+            error
+                .to_string()
+                .starts_with("CreateTexture2Dが失敗しました(0x80070057): ")
+        );
+    }
+
+    #[test]
+    fn win32のエラーコードをhresultに変換する() {
+        // SAFETY: スレッドごとの値を書き換えるだけで、前提条件はない。
+        unsafe { SetLastError(ERROR_CLASS_ALREADY_EXISTS) };
+        // HRESULT_FROM_WIN32(1410)
+        assert_eq!(OsError::last("RegisterClassExW").code() as u32, 0x8007_0582);
+    }
+
+    #[test]
+    fn 出力がなければエラーにする() {
+        assert_eq!(required(Some(3), "f"), Ok(3));
+        assert_eq!(
+            required::<i32>(None, "f").unwrap_err().code() as u32,
+            0x8000_4003
+        );
+    }
+
+    #[test]
+    fn デバイスが失われたことを区別する() {
+        let error = |code: u32| OsError::new("Present", HRESULT(code as i32));
+        // DEVICE_REMOVED、DEVICE_HUNG、DEVICE_RESET、DRIVER_INTERNAL_ERROR
+        for code in [0x887A_0005, 0x887A_0006, 0x887A_0007, 0x887A_0020] {
+            assert_eq!(
+                GraphicsError::from(error(code)),
+                GraphicsError::DeviceLost(error(code))
+            );
+        }
+        // INVALID_CALL、NOT_FOUND、E_INVALIDARG
+        for code in [0x887A_0001, 0x887A_0002, 0x8007_0057] {
+            assert_eq!(
+                GraphicsError::from(error(code)),
+                GraphicsError::Os(error(code))
+            );
+        }
+    }
+
+    #[test]
+    fn 原因をたどれる() {
+        let os = OsError::new("Present", E_INVALIDARG);
+        let error = Error::from(GraphicsError::DeviceLost(os.clone()));
+        assert_eq!(error.source().unwrap().to_string(), os.to_string());
+    }
+}

@@ -2,10 +2,11 @@
 
 DxLibを参考にした、Windows向けのRustのゲームライブラリです。描画にはDirect3D 11を使います。
 
-現在は準備段階で、使える機能はまだありません。
+現在は開発中です。使える機能は、初期化、ウィンドウ、メインループ、画面のクリアと表示です。
 
 - [ロードマップ](docs/roadmap.md)
 - [DxLibとの違い](docs/differences.md)
+- [内部の構成](docs/architecture.md)
 
 ## ライセンス
 
