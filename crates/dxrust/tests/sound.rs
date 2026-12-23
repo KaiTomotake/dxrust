@@ -351,6 +351,19 @@ fn 複製した音は独立している() {
     drop(sound);
     dx.play_sound_mem(&copy, PlayType::Back, true).unwrap();
     assert_next(&output, [100.0, 200.0, 100.0]);
+    // 読み込みのときの設定は、複製に影響しない。
+    let range = |sound: &Sound| dx.loop_area_sample_pos_sound_mem(sound).unwrap();
+    dx.set_create_sound_loop_area_sample_pos(Some(1..2))
+        .unwrap();
+    assert_eq!(
+        range(&dx.duplicate_sound_mem(&copy, 1).unwrap()),
+        area(0, 2)
+    );
+    dx.set_create_sound_ignore_loop_area_info(true);
+    assert_eq!(
+        range(&dx.duplicate_sound_mem(&copy, 1).unwrap()),
+        area(0, 2)
+    );
 }
 
 /// メモリの中のファイルを返す。
@@ -411,6 +424,9 @@ fn 決まった順にループ範囲を選ぶ() {
         assert_eq!(load(name), area(5, 6));
     }
     assert_eq!(load_image(), area(5, 6));
+    let format = SoundFormat::new(1000, 1, SampleFormat::U8);
+    let sound = dx.load_sound_mem_by_mem_image2(&[0; 10], format).unwrap();
+    assert_eq!(dx.loop_area_sample_pos_sound_mem(&sound), Ok(area(5, 6)));
 
     dx.set_create_sound_ignore_loop_area_info(true);
     assert!(dx.create_sound_ignore_loop_area_info());
@@ -523,6 +539,10 @@ fn 使わない読み込み処理を設定する() {
     );
     assert_eq!(
         data_error(dx.load_sound_mem_by_mem_image(&image)),
+        SoundDataError::UnknownFileFormat
+    );
+    assert_eq!(
+        data_error(dx.load_sound_mem2_by_mem_image(&image, &image)),
         SoundDataError::UnknownFileFormat
     );
     dx.set_disable_read_sound_function_mask(&[]);

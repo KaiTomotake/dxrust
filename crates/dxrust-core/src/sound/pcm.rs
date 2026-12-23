@@ -70,7 +70,16 @@ impl PcmSound {
     ///
     /// 2つの形式が異なるときは[`SoundDataError::FormatMismatch`]。
     pub fn with_intro(intro: Self, repeat: Self) -> Result<Self, SoundDataError> {
-        if intro.format != repeat.format {
+        // 2チャンネルまでの音では、配置の指定を使わない。
+        let effective = |format: SoundFormat| SoundFormat {
+            channel_mask: if format.channels > 2 {
+                format.channel_mask
+            } else {
+                0
+            },
+            ..format
+        };
+        if effective(intro.format) != effective(repeat.format) {
             return Err(SoundDataError::FormatMismatch);
         }
         Ok(Self {
@@ -202,11 +211,27 @@ mod tests {
         assert_eq!(read(&mut sound, 3, 2), [4, 5]);
         assert_eq!(read(&mut sound, 4, 1), [5]);
         // 端数を捨てたデータの後にも、正しくつながる。
-        let mut bytes = vec![1, 0, 7];
+        let bytes = vec![1, 0, 7];
         let format = SoundFormat::new(44100, 1, SampleFormat::I16);
-        let odd = PcmSound::new(format, std::mem::take(&mut bytes)).unwrap();
-        let mut sound = PcmSound::with_intro(odd, mono(&[4])).unwrap();
-        assert_eq!(read(&mut sound, 0, 2), [1, 4]);
+        let odd = PcmSound::new(format, bytes).unwrap();
+        let mut sound = PcmSound::with_intro(odd, mono(&[4, 5])).unwrap();
+        assert_eq!(read(&mut sound, 0, 3), [1, 4, 5]);
+        assert_eq!(read(&mut sound, 2, 1), [5]);
+    }
+
+    #[test]
+    fn 配置の指定が結果に影響するときだけ違う形式とみなす() {
+        for (channels, matches) in [(1, true), (2, true), (3, false)] {
+            let sound = |channel_mask| {
+                let format = SoundFormat {
+                    channel_mask,
+                    ..SoundFormat::new(44100, channels, SampleFormat::I16)
+                };
+                PcmSound::new(format, Vec::new()).unwrap()
+            };
+            let result = PcmSound::with_intro(sound(0), sound(0x7));
+            assert_eq!(result.is_ok(), matches, "{channels}");
+        }
     }
 
     #[test]

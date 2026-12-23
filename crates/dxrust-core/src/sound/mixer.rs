@@ -281,14 +281,17 @@ impl MixerSound {
     }
 
     fn play(&mut self, looping: bool, top_position: bool, frame: u64) {
-        let previous = self.current().map_or(0, Voice::position);
-        if !self.is_single() {
-            self.current = (self.current + 1) % self.voices.len();
-        }
-        let voice = &mut self.voices[self.current];
+        let previous = self.current().map_or(0, Voice::resume_position);
+        let index = if self.is_single() {
+            self.current
+        } else {
+            (self.current + 1) % self.voices.len()
+        };
+        let voice = &mut self.voices[index];
         if !top_position && voice.is_playing() {
             return;
         }
+        self.current = index;
 
         voice.params = self.params.clone();
         for (volume, next) in voice.params.volumes.iter_mut().zip(&mut self.next.volumes) {
@@ -297,18 +300,12 @@ impl MixerSound {
         voice.params.pan = self.next.pan.take().unwrap_or(self.params.pan);
         voice.params.frequency = self.next.frequency.take().unwrap_or(self.params.frequency);
 
-        // 終わりまで再生した後の続きは、先頭とする。
-        let end = self.loop_area.end.unwrap_or(self.total_samples);
-        let position = if top_position || previous >= self.total_samples || previous == end {
-            0
-        } else {
-            previous
-        };
+        let position = if top_position { 0 } else { previous };
         voice.play(position, looping, frame);
     }
 
     fn stop(&mut self, frame: u64) {
-        for voice in self.voices.iter_mut().filter(|voice| voice.is_playing()) {
+        for voice in &mut self.voices {
             voice.stop(frame);
         }
     }

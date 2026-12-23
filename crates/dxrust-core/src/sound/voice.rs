@@ -50,26 +50,17 @@ pub(super) struct Params {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Route {
     end: u64,
-    total: u64,
     /// 終わりに達したときに戻る位置。`None`なら再生を終える。
     restart: Option<u64>,
 }
 
 impl Route {
-    /// `position`から進んで、次に折り返す位置。
-    fn boundary(self, position: u64) -> u64 {
-        if position < self.end {
-            self.end
-        } else {
-            self.total
-        }
-    }
-
     /// `position`から`count`サンプル進んだ位置。再生を終えたら`Err`で終わりの位置を返す。
+    ///
+    /// 終わり以降の位置は、終わりに達したものとみなす。
     fn advance(self, position: u64, count: u128) -> Result<u64, u64> {
-        let boundary = self.boundary(position);
-        let target = u128::from(position) + count;
-        let Some(over) = target.checked_sub(boundary.into()) else {
+        let target = u128::from(position.min(self.end)) + count;
+        let Some(over) = target.checked_sub(self.end.into()) else {
             return Ok(target as u64);
         };
         match self.restart {
@@ -77,7 +68,7 @@ impl Route {
                 let length = u128::from(self.end - restart);
                 Ok(restart + (over % length) as u64)
             }
-            _ => Err(boundary),
+            _ => Err(self.end),
         }
     }
 }
@@ -97,7 +88,7 @@ struct Snapshot {
 enum State {
     Stopped,
     Playing,
-    /// 最後まで再生した。値は、音が終わった出力フレームの番号。
+    /// 最後まで再生した。値は、音が終わった出力フレームの番号。その後に止めたときは0。
     Finished(u64),
 }
 
@@ -145,6 +136,14 @@ impl Voice {
         self.position
     }
 
+    /// 続きから再生するときの位置。最後まで再生した後は、先頭とする。
+    pub(super) fn resume_position(&self) -> u64 {
+        match self.state {
+            State::Finished(_) => 0,
+            State::Stopped | State::Playing => self.position,
+        }
+    }
+
     /// 出力機器が`played`フレームを再生し終えた時点の位置。
     pub(super) fn played_position(&self, played: u64, out_rate: u32) -> u64 {
         let snapshot = self
@@ -175,8 +174,13 @@ impl Voice {
     }
 
     pub(super) fn stop(&mut self, frame: u64) {
-        self.state = State::Stopped;
-        self.move_to(self.position, frame);
+        if let State::Finished(_) = self.state {
+            self.state = State::Finished(0);
+            self.snapshots.clear();
+        } else {
+            self.state = State::Stopped;
+            self.move_to(self.position, frame);
+        }
     }
 
     pub(super) fn stop_at_loop_end(&mut self) {
@@ -208,8 +212,7 @@ impl Voice {
             area.start.or(self.looping.then_some(0))
         };
         Route {
-            end: area.end.unwrap_or(total),
-            total,
+            end: area.end.map_or(total, |end| end.min(total)),
             restart,
         }
     }
@@ -246,6 +249,18 @@ impl Voice {
             self.record(frame, 0, route);
             return;
         }
+        let mut finished = None;
+        if self.position >= route.end {
+            // 範囲の終わり以降から始めたか、再生中に範囲が手前に変わったか、長さが0の音。
+            match route.advance(self.position, 0) {
+                Ok(position) => self.position = position,
+                Err(end) => {
+                    self.position = end;
+                    finished = Some(0);
+                }
+            }
+            self.phase = 0;
+        }
         let frequency = self.params.frequency;
         self.record(frame, frequency, route);
 
@@ -254,14 +269,6 @@ impl Voice {
             self.reader.channel_mask,
             self.params.pan,
         );
-        let mut finished = None;
-        if self.position >= route.total {
-            // 長さが0の音か、供給元の終わりから始めた音。
-            match route.advance(self.position, 0) {
-                Ok(position) => self.position = position,
-                Err(_) => finished = Some(0),
-            }
-        }
         let mut current = None;
         if finished.is_none() {
             for (index, output) in output.iter_mut().enumerate() {
@@ -357,7 +364,6 @@ mod tests {
     fn 折り返しながら進む() {
         let route = Route {
             end: 10,
-            total: 12,
             restart: Some(4),
         };
         for (position, count, expected) in [
@@ -368,9 +374,10 @@ mod tests {
             (9, 7, 4),
             (9, 6, 9),
             (0, 1_000_001, 5),
-            // ループの終わりより後から始めると、音の終わりで戻る。
-            (10, 1, 11),
-            (10, 2, 4),
+            // 終わり以降の位置からは、すぐに戻る。
+            (10, 0, 4),
+            (12, 0, 4),
+            (12, 1, 5),
         ] {
             assert_eq!(
                 route.advance(position, count),
@@ -384,17 +391,15 @@ mod tests {
     fn 戻る位置がなければ終わる() {
         let route = Route {
             end: 10,
-            total: 12,
             restart: None,
         };
         assert_eq!(route.advance(0, 9), Ok(9));
         assert_eq!(route.advance(0, 10), Err(10));
         assert_eq!(route.advance(0, u128::from(u64::MAX) * 2), Err(10));
-        assert_eq!(route.advance(11, 1), Err(12));
+        assert_eq!(route.advance(11, 0), Err(10));
         // 長さが0の音は、繰り返せない。
         let empty = Route {
             end: 0,
-            total: 0,
             restart: Some(0),
         };
         assert_eq!(empty.advance(0, 0), Err(0));

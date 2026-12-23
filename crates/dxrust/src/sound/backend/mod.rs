@@ -56,7 +56,8 @@ pub(crate) trait OutputStream {
 pub(crate) trait Backend: Send + Sync {
     /// 機器を開いて`body`に渡し、`body`が戻ったら閉じる。音を出力するスレッドで呼ぶ。
     ///
-    /// 機器がブロックを再生し終えるたびに、`thread`の`unpark`を呼ぶ。
+    /// 機器がブロックを再生し終えるたびに、`thread`の`unpark`を呼ぶ。`body`の結果は、そのまま返す。
+    /// `Ok`を返すとすぐに呼び直されるため、`body`を呼ばずに`Ok`を返してはならない。
     fn run(
         &self,
         thread: Thread,
