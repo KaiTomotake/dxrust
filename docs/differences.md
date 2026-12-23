@@ -219,6 +219,23 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | パレットへの転送が正しいのは、`ARGB8`など成分が8ビットの32ビット形式かパレット形式を反転せずに転送するとき、`RGB8`か`BGR8`を左端の列から反転せずに転送するとき、同じパレットを持つ同じ形式どうしのときだけ | どの形式からも、最も近い色を選ぶ | ほかの場合は、原典がパレット番号を正しく求めないか、何も書かないため |
 | `BltBaseImageWithAlphaBlend`の転送元が`ARGB8`、`XRGB8`、`RGB8`、パレット以外の形式だと、何も描かずに成功を返す | どの形式も転送できる。転送先は`ARGB8`だけで、ほかは`ImageError::UnsupportedFormat`を返す | 描けないことに気付けないため |
 
+## ソフトウェア画像
+
+ソフトウェアイメージハンドルの関数の多くは、対応する基本イメージの関数を呼ぶだけなので、dxrustでは1組にまとめています。
+画素の操作と転送の違いは「基本イメージ」と「基本イメージの転送」、読み込みと保存の違いは「画像ファイル」に書いたとおりです。
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| ハンドルと`BASEIMAGE`で、同じ処理の関数が2組ある | `SoftImage`は`BaseImage`の別名。関数は1組だけ | 同じ機能を2通りに書かずに済み、片方だけを受け取る関数もなくなるため |
+| `DeleteSoftImage`と、全てを解放する`InitSoftImage` | `Drop`。全てを解放する関数はない | 使っている画像が、ほかの場所の呼び出しで無効にならないようにするため |
+| 形式ごとに`Make…SoftImage`がある | `SoftImage::new`に`ColorData`を渡す | 形式を値として扱えるようにするため |
+| `LoadARGB8ColorSoftImage`と`LoadXRGB8ColorSoftImage`は、読み込んだ後に形式を変える。変換に失敗しても成功を返す | `LoadImageOptions`の`color_data`で、どの形式にも変えられる。変換できなければ`Error`を返す | 同上。画素が不定のまま使われるのを防ぐため |
+| `LoadSoftImage`は、圧縮形式のまま読み込むことがある | 常に展開する。圧縮形式のまま読むには`create_graph_image_to_file`を使う | 画素を操作できる形にするため |
+| `…_Unsafe_XRGB8`と`…_Unsafe_ARGB8`は、ハンドル、形式、座標を確かめずに1画素を読み書きする | `color_rows`と`color_rows_mut`で、各行を`ColorU8`のスライスとして得る。形式は最初に1回だけ確かめる | 範囲外の読み書きを防ぎながら、速さを保つため |
+| `DrawPixelSoftImage_Unsafe_XRGB8`は、使わないビットに0を書く | `color_rows_mut`は、`ColorU8`の`a`をそのまま書く | 値の変換を省くため。使わないビットは、読んだ色と、ほかの形式への変換に影響しない |
+| `CheckPaletteSoftImage`は、1画素が1バイトなら`TRUE`を返す | `palette`は、パレットを持つ形式だけで`Some`を返す | 1バイトの成分が1つだけの形式と区別するため |
+| `CheckAlphaSoftImage`は、アルファを使うパレットと、`ARGBF32`や`ARGBF16`で`FALSE`を返す | `ColorData::has_alpha`は、どちらも`true`を返す | 実際の形式と合わせるため |
+
 ## 圧縮形式とミップマップ
 
 | DxLib | dxrust | 理由 |

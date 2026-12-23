@@ -52,6 +52,7 @@ mod image_wic;
 mod input;
 mod instance;
 mod log;
+mod soft_image;
 mod sound;
 mod system;
 #[cfg(feature = "testing")]
@@ -164,6 +165,7 @@ pub use input::{
     TouchInputData,
     TouchInputPoint,
 };
+pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, Sound};
 pub use system::{
     PcInfo,

@@ -23,6 +23,7 @@
 | `crates/dxrust/src/file.rs` | OSのファイルを開く処理と検索、読み込み方法の変更 |
 | `crates/dxrust/src/image.rs` | 画像ファイルの読み込みと保存、読み込み関数の登録 |
 | `crates/dxrust/src/image_wic.rs` | 組み込みの処理が対応しない画像の、OSの画像コーデック(WIC)による読み込み |
+| `crates/dxrust/src/soft_image.rs` | ソフトウェア画像。`BaseImage`の別名`SoftImage`だけを置き、処理は`dxrust-core`に書く |
 | `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
