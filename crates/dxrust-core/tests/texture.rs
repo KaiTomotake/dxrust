@@ -278,6 +278,32 @@ fn bc7は変換できない() {
 }
 
 #[test]
+fn 必要なバイト数を求める() {
+    let dxt1 = CompressedFormat::Dxt1.into();
+    // 8×4、4×2、2×1、1×1で、ブロックは2、1、1、1個。
+    assert_eq!(TextureImage::data_size(dxt1, 8, 4, 1, false), Ok(16));
+    assert_eq!(TextureImage::data_size(dxt1, 8, 4, 4, false), Ok(40));
+    assert_eq!(TextureImage::data_size(dxt1, 8, 4, 4, true), Ok(240));
+    // 3×2と1×1の画素で、1画素が3バイト。
+    let rgb8 = ColorData::RGB8.into();
+    assert_eq!(TextureImage::data_size(rgb8, 3, 2, 2, false), Ok(21));
+
+    let pal8 = ColorData::PAL8.into();
+    let result = TextureImage::data_size(pal8, 1, 1, 1, false);
+    assert_eq!(result, Err(ImageError::UnsupportedFormat));
+    let result = TextureImage::data_size(dxt1, 0, 4, 1, false);
+    let (width, height) = (0, 4);
+    assert_eq!(result, Err(ImageError::InvalidSize { width, height }));
+    let result = TextureImage::data_size(dxt1, 8, 4, 5, false);
+    assert_eq!(result, Err(ImageError::InvalidMipMapCount(5)));
+    // 最も大きい画像のバイト数は64ビットに収まるが、ミップマップを足すとあふれる。
+    let max = i32::MAX as u32;
+    let result = TextureImage::data_size(ColorData::ARGB8.into(), max, max, 2, false);
+    let (width, height) = (max, max);
+    assert_eq!(result, Err(ImageError::InvalidSize { width, height }));
+}
+
+#[test]
 fn 不正な引数を拒否する() {
     let new = |format: TextureFormat, width, height, mip_map_count, len| {
         TextureImage::new(format, width, height, mip_map_count, false, vec![0; len]).map(|_| ())

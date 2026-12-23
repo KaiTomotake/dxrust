@@ -12,6 +12,7 @@ publish.workspace = true
 testing = []
 
 [dependencies]
+dxrust-codec = { workspace = true }
 dxrust-core = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
