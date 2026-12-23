@@ -28,6 +28,7 @@ use dxrust::{
             MonitorFromPoint,
         },
         UI::WindowsAndMessaging::{
+            CREATESTRUCTW,
             DestroyWindow,
             GWL_STYLE,
             GetClassNameW,
@@ -51,9 +52,13 @@ use dxrust::{
             WM_ACTIVATEAPP,
             WM_APP,
             WM_CLOSE,
+            WM_NCCALCSIZE,
+            WM_NCCREATE,
             WM_SETTEXT,
+            WM_STYLECHANGING,
             WM_SYSCOMMAND,
             WM_WINDOWPOSCHANGED,
+            WM_WINDOWPOSCHANGING,
             WS_CAPTION,
             WS_VISIBLE,
         },
@@ -74,7 +79,8 @@ fn style(dx: &Dx) -> u32 {
     unsafe { GetWindowLongPtrW(dx.main_window_handle().unwrap(), GWL_STYLE) as u32 }
 }
 
-fn primary_monitor() -> Rect {
+/// プライマリモニターの全体と、タスクバーなどを除いた領域を返す。
+fn primary_areas() -> (Rect, Rect) {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -84,8 +90,12 @@ fn primary_monitor() -> Rect {
         let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
         assert!(GetMonitorInfoW(monitor, &mut info).as_bool());
     }
-    let area = info.rcMonitor;
-    Rect::new(area.left, area.top, area.right, area.bottom)
+    let rect = |area: RECT| Rect::new(area.left, area.top, area.right, area.bottom);
+    (rect(info.rcMonitor), rect(info.rcWork))
+}
+
+fn primary_monitor() -> Rect {
+    primary_areas().0
 }
 
 fn text(dx: &Dx) -> String {
@@ -122,11 +132,11 @@ fn ウィンドウモードの大きさと位置() {
     assert_eq!(style(&dx) & WS_CAPTION.0, WS_CAPTION.0);
     assert!(is_visible(&dx));
 
-    let (window, monitor) = (window_rect(&dx), primary_monitor());
+    let (window, work) = (window_rect(&dx), primary_areas().1);
     let margin = |low: i32, high: i32| (low - high).abs();
     // 端数があるため、左右と上下の余白の差は1以下になる。
-    assert!(margin(window.left - monitor.left, monitor.right - window.right) <= 1);
-    assert!(margin(window.top - monitor.top, monitor.bottom - window.bottom) <= 1);
+    assert!(margin(window.left - work.left, work.right - window.right) <= 1);
+    assert!(margin(window.top - work.top, work.bottom - window.bottom) <= 1);
 }
 
 #[test]
@@ -199,6 +209,7 @@ fn 最小化中の変更を元に戻したときに反映する() {
     show(&dx, SW_MINIMIZE);
     assert_eq!(dx.set_graph_mode(400, 300), Ok(()));
     assert!(is_minimized(&dx));
+    assert!(is_visible(&dx));
     show(&dx, SW_RESTORE);
     assert_eq!(common::client_size(&dx), (400, 300));
     assert_eq!(window_rect(&dx), expected);
@@ -206,6 +217,7 @@ fn 最小化中の変更を元に戻したときに反映する() {
     show(&dx, SW_MINIMIZE);
     assert_eq!(dx.change_window_mode(false), Ok(()));
     assert!(is_minimized(&dx));
+    assert!(is_visible(&dx));
     show(&dx, SW_RESTORE);
     assert_eq!(window_rect(&dx), primary_monitor());
     let (monitor, client) = (primary_monitor(), common::client_size(&dx));
@@ -629,20 +641,73 @@ fn コールバックの破棄で起きたpanicもエラーにする() {
 }
 
 #[test]
-fn コールバックの中で大きさを変えると後の指定が残る() {
+fn 変更中のコールバックで変えた設定が残る() {
     let _lock = common::lock();
-    let dx = Rc::new(common::builder().init().unwrap());
-    let inner = Rc::downgrade(&dx);
-    let called = Cell::new(false);
-    set_message_hook(&dx, move |message, _| {
-        if message == WM_WINDOWPOSCHANGED && !called.replace(true) {
-            inner.upgrade().unwrap().set_graph_mode(200, 150).unwrap();
-        }
-    });
-    assert_eq!(dx.set_graph_mode(400, 300), Ok(()));
-    assert_eq!(common::client_size(&dx), (200, 150));
-    let image = read_back_screen(&dx).unwrap();
-    assert_eq!((image.width, image.height), (200, 150));
+    // 位置が決まる前と後のメッセージ。
+    for target in [
+        WM_STYLECHANGING,
+        WM_WINDOWPOSCHANGING,
+        WM_NCCALCSIZE,
+        WM_WINDOWPOSCHANGED,
+    ] {
+        let run = |outer: fn(&Dx), nested: fn(&Dx)| {
+            let dx = Rc::new(common::builder().init().unwrap());
+            let weak = Rc::downgrade(&dx);
+            let called = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&called);
+            set_message_hook(&dx, move |message, _| {
+                if message == target && !flag.replace(true) {
+                    nested(&weak.upgrade().unwrap());
+                }
+            });
+            outer(&dx);
+            assert!(called.get());
+            dx
+        };
+        let resize_large = |dx: &Dx| dx.set_graph_mode(400, 300).unwrap();
+        let resize_small = |dx: &Dx| dx.set_graph_mode(200, 150).unwrap();
+        let full_screen = |dx: &Dx| dx.change_window_mode(false).unwrap();
+        let windowed = |dx: &Dx| dx.change_window_mode(true).unwrap();
+        let screen_size = |dx: &Dx| {
+            let image = read_back_screen(dx).unwrap();
+            (image.width, image.height)
+        };
+
+        let dx = run(resize_large, resize_small);
+        assert_eq!(common::client_size(&dx), (200, 150), "{target:#X}");
+        assert_eq!(screen_size(&dx), (200, 150));
+        drop(dx);
+
+        let dx = run(full_screen, windowed);
+        assert!(dx.window_mode_flag());
+        assert_eq!(common::client_size(&dx), (320, 240), "{target:#X}");
+        drop(dx);
+
+        let dx = run(resize_large, full_screen);
+        assert!(!dx.window_mode_flag());
+        assert_eq!(window_rect(&dx), primary_monitor(), "{target:#X}");
+        assert_eq!(screen_size(&dx), (400, 300));
+    }
+}
+
+#[test]
+fn 作成後の偽の作成メッセージを無視する() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let create = CREATESTRUCTW::default();
+    // SAFETY: `create`は、処理が終わるまで有効である。
+    unsafe {
+        SendMessageW(
+            dx.main_window_handle().unwrap(),
+            WM_NCCREATE,
+            None,
+            Some(LPARAM(&raw const create as isize)),
+        )
+    };
+    // ウィンドウとの対応が残り、閉じる操作を処理できる。
+    common::post(&dx, WM_CLOSE, 0);
+    assert_eq!(dx.process_message(), Ok(false));
+    assert!(dx.window_user_close_flag(false));
 }
 
 #[test]

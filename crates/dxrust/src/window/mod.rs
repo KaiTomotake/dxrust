@@ -82,6 +82,9 @@ const MAX_SCREEN_SIZE: u32 = 16384;
 /// 終端を除いたウィンドウクラス名の最大の長さ。UTF-16の要素数で数える。
 const MAX_CLASS_NAME: usize = 255;
 
+/// 配置のたびに設定を変えるコールバックがあっても、終わるようにするための回数の上限。
+const MAX_PLACEMENTS: u32 = 8;
+
 /// 初期化前の、ウィンドウとメッセージ処理の設定。
 #[derive(Debug, Clone)]
 pub(crate) struct WindowConfig {
@@ -343,7 +346,20 @@ impl Inner {
     }
 
     /// 現在の画面の大きさとモードに合わせて、ウィンドウの様式、位置、大きさを変える。
+    ///
+    /// 途中で呼ばれたコールバックが設定を変えると、古い設定で上書きしてしまうため、やり直す。
     fn apply_placement(&self) -> Result<(), WindowError> {
+        for _ in 0..MAX_PLACEMENTS {
+            let target = (self.window.window_mode(), self.window.screen_size());
+            self.place_window()?;
+            if target == (self.window.window_mode(), self.window.screen_size()) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn place_window(&self) -> Result<(), WindowError> {
         let hwnd = self.window.hwnd()?;
         // SAFETY: ウィンドウの位置を調べるだけで、必ずいずれかのモニターが返る。
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -446,13 +462,11 @@ fn set_restored_rect(hwnd: HWND, place: &Placement) -> Result<(), OsError> {
         SW_HIDE
     };
     placement.showCmd = show.0 as u32;
-    // この矩形だけは、タスクバーなどを除いた領域の左上を原点とする。
-    let (x, y) = place.workspace_origin;
     placement.rcNormalPosition = RECT {
-        left: place.rect.left - x,
-        top: place.rect.top - y,
-        right: place.rect.right - x,
-        bottom: place.rect.bottom - y,
+        left: place.workspace_rect.left,
+        top: place.workspace_rect.top,
+        right: place.workspace_rect.right,
+        bottom: place.workspace_rect.bottom,
     };
     // SAFETY: `placement`は、上で取得した値の一部を変えたものである。
     unsafe { SetWindowPlacement(hwnd, &placement) }.os("SetWindowPlacement")
@@ -461,8 +475,8 @@ fn set_restored_rect(hwnd: HWND, place: &Placement) -> Result<(), OsError> {
 struct Placement {
     style: WINDOW_STYLE,
     rect: Rect,
-    /// モニターの左上から見た、作業領域の左上の位置。
-    workspace_origin: (i32, i32),
+    /// 作業領域座標で表した`rect`。
+    workspace_rect: Rect,
 }
 
 impl WindowState {
@@ -475,25 +489,21 @@ impl WindowState {
         if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
             return Err(OsError::last("GetMonitorInfoW").into());
         }
-        let (area, work) = (info.rcMonitor, info.rcWork);
-        let workspace_origin = (work.left - area.left, work.top - area.top);
-        let area = Rect::new(area.left, area.top, area.right, area.bottom);
-        if self.window_mode() {
+        let [area, work] = [info.rcMonitor, info.rcWork]
+            .map(|rect| Rect::new(rect.left, rect.top, rect.right, rect.bottom));
+        let (style, rect) = if self.window_mode() {
             let style = placement::WINDOW_MODE_STYLE;
             let (width, height) = self.screen_size();
             let frame = placement::frame(style, width, height)?;
-            Ok(Placement {
-                style,
-                rect: placement::center(frame, area),
-                workspace_origin,
-            })
+            (style, placement::center(frame, (width, height), area, work))
         } else {
-            Ok(Placement {
-                style: placement::FULL_SCREEN_STYLE,
-                rect: area,
-                workspace_origin,
-            })
-        }
+            (placement::FULL_SCREEN_STYLE, area)
+        };
+        Ok(Placement {
+            style,
+            rect,
+            workspace_rect: placement::to_workspace(rect, area, work),
+        })
     }
 }
 

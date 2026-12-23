@@ -73,6 +73,13 @@ impl PanicStore {
     }
 }
 
+impl Drop for PanicStore {
+    /// 終了処理の後にコールバックがpanicした場合も、気付けるようにする。
+    fn drop(&mut self) {
+        self.report();
+    }
+}
+
 fn message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_owned()
@@ -159,5 +166,8 @@ mod tests {
         let store = PanicStore::default();
         store.catch(|| std::panic::panic_any(PanicOnDrop));
         assert_eq!(store.take_message().as_deref(), Some("文字列でないpanic"));
+        // 再開しないまま破棄した場合も同じ。
+        store.catch(|| std::panic::panic_any(PanicOnDrop));
+        drop(store);
     }
 }

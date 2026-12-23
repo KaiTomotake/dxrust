@@ -13,7 +13,10 @@ use dxrust::{
     Rect,
     SwapEffect,
     testing::{compile_shaders, compose, presentation, read_back_screen},
-    windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+    windows::Win32::{
+        Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+        UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow},
+    },
 };
 
 const BLUE: [u8; 4] = [10, 20, 200, 255];
@@ -204,6 +207,22 @@ fn 垂直同期を待つ反転() {
     for _ in 0..5 {
         assert_eq!(dx.screen_flip(), Ok(()));
     }
+}
+
+#[test]
+fn 最小化中の反転は垂直同期の周期だけ待つ() {
+    let _lock = common::lock();
+    let dx = common::builder().wait_vsync_flag(true).init().unwrap();
+    // SAFETY: このスレッドが作ったウィンドウである。
+    let _ = unsafe { ShowWindow(dx.main_window_handle().unwrap(), SW_MINIMIZE) };
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        // 待てない環境でも失敗にしない。
+        assert_eq!(dx.screen_flip(), Ok(()));
+    }
+    // 根拠は`垂直同期を待つ`と同じ。
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_millis() >= 18, "待たずに戻った: {elapsed:?}");
 }
 
 #[test]
