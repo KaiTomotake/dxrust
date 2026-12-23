@@ -106,7 +106,7 @@ impl CharCodeFormat {
     }
 
     /// `bytes`の文字を、位置とともに順に`action`へ渡します。
-    fn for_each_char(
+    pub(crate) fn for_each_char(
         self,
         bytes: &[u8],
         mut action: impl FnMut(usize, char) -> Result<(), CharCodeError>,
@@ -126,7 +126,7 @@ impl CharCodeFormat {
     }
 
     /// 先頭の1文字と、そのバイト数を返します。読めないときは`None`です。
-    fn first_char(self, bytes: &[u8]) -> Option<(char, usize)> {
+    pub(crate) fn first_char(self, bytes: &[u8]) -> Option<(char, usize)> {
         if let Some(table) = Table::of(self) {
             return table.first_char(bytes);
         }

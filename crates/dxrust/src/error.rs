@@ -38,6 +38,9 @@ pub enum Error {
     /// 描画のエラーです。
     #[error(transparent)]
     Graphics(#[from] GraphicsError),
+    /// 日時を変換できません。
+    #[error("日時を変換できません")]
+    DateTime(#[source] OsError),
 }
 
 impl From<dxrust_core::ImageError> for Error {
@@ -48,6 +51,12 @@ impl From<dxrust_core::ImageError> for Error {
 
 impl From<dxrust_core::CharCodeError> for Error {
     fn from(error: dxrust_core::CharCodeError) -> Self {
+        Self::Core(error.into())
+    }
+}
+
+impl From<dxrust_core::FileError> for Error {
+    fn from(error: dxrust_core::FileError) -> Self {
         Self::Core(error.into())
     }
 }
