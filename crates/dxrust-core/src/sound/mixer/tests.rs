@@ -1,0 +1,563 @@
+use super::*;
+use crate::{PcmSound, SampleFormat, SoundFormat, clamp_volume};
+
+const RATE: u32 = 1000;
+
+/// 16ビットの標本から音を作る。
+fn sound(channels: u16, rate: u32, values: &[i16]) -> PcmSound {
+    let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    PcmSound::new(SoundFormat::new(rate, channels, SampleFormat::I16), bytes).unwrap()
+}
+
+/// 標本を、16ビットの整数の単位で表す。
+fn unit(value: f32) -> f32 {
+    value * 32768.0
+}
+
+/// `voices`回まで重ねられる音を1つ登録したミキサーを作る。
+fn mixer(sound: PcmSound, voices: usize) -> (Mixer, SoundId) {
+    let mut mixer = Mixer::new(RATE);
+    let id = mixer.add(sound.clone(), vec![sound; voices - 1]);
+    (mixer, id)
+}
+
+fn render(mixer: &mut Mixer, count: usize) -> Vec<[f32; 2]> {
+    // 前の内容が残らないことも確かめる。
+    let mut output = vec![[7.0; 2]; count];
+    mixer.render(&mut output);
+    output.iter().map(|frame| frame.map(unit)).collect()
+}
+
+/// 左右に同じ値が出ることを確かめる。
+#[track_caller]
+fn assert_mono(mixer: &mut Mixer, expected: &[f32]) {
+    let output = render(mixer, expected.len());
+    for (index, (frame, &expected)) in output.iter().zip(expected).enumerate() {
+        for value in frame {
+            assert!((value - expected).abs() < 1e-3, "{index}: {output:?}");
+        }
+    }
+}
+
+#[test]
+fn 標本をそのまま再生して終わる() {
+    let (mut mixer, id) = mixer(sound(2, RATE, &[1, -2, 3, -4, i16::MIN, i16::MAX]), 1);
+    assert_eq!(render(&mut mixer, 1), [[0.0; 2]]);
+    mixer.play(id, false, true);
+    assert_eq!(
+        render(&mut mixer, 4),
+        [[1.0, -2.0], [3.0, -4.0], [-32768.0, 32767.0], [0.0, 0.0]]
+    );
+    assert_eq!(mixer.position(id, SoundCurrentTimeType::Soft, 0), 3);
+    assert!(!mixer.sound(id).unwrap().is_playing());
+    assert_eq!(mixer.mixed(), 5);
+}
+
+#[test]
+fn 分けて作っても結果が変わらない() {
+    let values: Vec<i16> = (0..2000).map(|v| v * 7).collect();
+    let run = |sizes: &[usize]| {
+        let (mut mixer, id) = mixer(sound(1, 700, &values), 1);
+        mixer.play(id, true, true);
+        let sizes = sizes.iter().cycle();
+        let mut output = Vec::new();
+        for &size in sizes {
+            if output.len() >= 6000 {
+                break;
+            }
+            output.extend(render(&mut mixer, size));
+        }
+        output.truncate(6000);
+        output
+    };
+    assert_eq!(run(&[6000]), run(&[1, 7, 441, 256, 3]));
+}
+
+#[test]
+fn 周波数の違いを線形に補う() {
+    // 半分の速さ。最後の標本の次は、無音とみなす。
+    let (mut mixer, id) = mixer(sound(1, 500, &[0, 100, 200]), 1);
+    mixer.play(id, false, true);
+    assert_mono(
+        &mut mixer,
+        &[0.0, 50.0, 100.0, 150.0, 200.0, 100.0, 0.0, 0.0],
+    );
+
+    // 2.5倍の速さ
+    let values: Vec<i16> = (0..10).map(|v| v * 10).collect();
+    let (mut mixer, id) = self::mixer(sound(1, 2500, &values), 1);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[0.0, 25.0, 50.0, 75.0, 0.0]);
+}
+
+#[test]
+fn 端数の誤差がたまらない() {
+    // 44100と48000の比は割り切れない。1秒後に、ちょうど44100サンプル進む。
+    let mut mixer = Mixer::new(48000);
+    let id = mixer.add(sound(1, 44100, &vec![0; 44100 * 3]), []);
+    mixer.play(id, false, true);
+    for second in 1..=2 {
+        mixer.render(&mut vec![[0.0; 2]; 48000]);
+        assert_eq!(
+            mixer.position(id, SoundCurrentTimeType::Soft, 0),
+            44100 * second
+        );
+    }
+}
+
+#[test]
+fn 再生中に周波数を変える() {
+    let values: Vec<i16> = (0..100).collect();
+    let (mut mixer, id) = mixer(sound(1, RATE, &values), 1);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[0.0, 1.0]);
+    mixer.sound_mut(id).unwrap().set_frequency(3000);
+    assert_eq!(mixer.sound(id).unwrap().frequency(), 3000);
+    assert_mono(&mut mixer, &[2.0, 5.0, 8.0]);
+    mixer.sound_mut(id).unwrap().set_frequency(u32::MAX);
+    assert_mono(&mut mixer, &[11.0, 0.0]);
+    assert_eq!(mixer.position(id, SoundCurrentTimeType::Soft, 0), 100);
+}
+
+#[test]
+fn 音量とパンを適用する() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[10000; 20]), 1);
+    mixer.play(id, true, true);
+    // -20デシベル
+    let sound = mixer.sound_mut(id).unwrap();
+    sound.set_volume(None, clamp_volume(8000)).unwrap();
+    assert_mono(&mut mixer, &[1000.0]);
+    // 右に寄せると、左が下がる。
+    mixer.sound_mut(id).unwrap().set_pan(2000);
+    let [left, right] = render(&mut mixer, 1)[0];
+    assert!((left - 100.0).abs() < 0.01 && (right - 1000.0).abs() < 0.01);
+    mixer.sound_mut(id).unwrap().set_pan(-10000);
+    let [left, right] = render(&mut mixer, 1)[0];
+    assert!((left - 1000.0).abs() < 0.01 && right == 0.0);
+    mixer
+        .sound_mut(id)
+        .unwrap()
+        .set_volume(None, -10000)
+        .unwrap();
+    assert_eq!(render(&mut mixer, 1), [[0.0; 2]]);
+}
+
+#[test]
+fn チャンネルごとに音量を変える() {
+    let (mut mixer, id) = mixer(sound(2, RATE, &[1000; 20]), 1);
+    mixer.play(id, true, true);
+    let sound = mixer.sound_mut(id).unwrap();
+    sound.set_volume(Some(1), -2000).unwrap();
+    assert_eq!((sound.volume(0), sound.volume(1)), (Ok(0), Ok(-2000)));
+    let [left, right] = render(&mut mixer, 1)[0];
+    assert!((left - 1000.0).abs() < 0.01 && (right - 100.0).abs() < 0.01);
+    let sound = mixer.sound_mut(id).unwrap();
+    let error = SoundDataError::ChannelNotFound {
+        channel: 2,
+        channels: 2,
+    };
+    assert_eq!(sound.set_volume(Some(2), 0), Err(error.clone()));
+    assert_eq!(sound.set_next_volume(Some(2), 0), Err(error.clone()));
+    assert_eq!(sound.volume(2), Err(error));
+}
+
+#[test]
+fn 複数の音を加える() {
+    let (mut mixer, first) = mixer(sound(1, RATE, &[30000, 1, 2]), 1);
+    let second = mixer.add(sound(1, RATE, &[20000, 10]), []);
+    assert_eq!(mixer.sound_count(), 2);
+    mixer.play(first, false, true);
+    mixer.play(second, false, true);
+    // 範囲を超えても、ここでは切り詰めない。
+    assert_mono(&mut mixer, &[50000.0, 11.0, 2.0, 0.0]);
+}
+
+#[test]
+fn 重ねられる数まで重ねて鳴らす() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 10, 100, 1000, 10000]), 2);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0]);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[11.0]);
+    // 3回目は、最も古い再生を止めて使う。
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[11.0, 110.0, 1100.0, 11000.0, 10000.0, 0.0]);
+}
+
+#[test]
+fn 止めた位置の続きから再生する() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3, 4, 5]), 3);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0, 2.0]);
+    mixer.stop(id, false);
+    assert_mono(&mut mixer, &[0.0, 0.0]);
+    assert_eq!(mixer.position(id, SoundCurrentTimeType::Soft, 0), 2);
+    mixer.play(id, false, false);
+    assert_mono(&mut mixer, &[3.0, 4.0, 5.0, 0.0]);
+    // 終わりまで再生した後は、先頭から始める。
+    mixer.play(id, false, false);
+    assert_mono(&mut mixer, &[1.0]);
+    // 先頭からの指定なら、止めた位置を使わない。
+    mixer.stop(id, false);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0]);
+}
+
+#[test]
+fn 続きからの指定では再生中の分を止めない() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3, 4]), 1);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0]);
+    mixer
+        .sound_mut(id)
+        .unwrap()
+        .set_next_volume(None, -10000)
+        .unwrap();
+    mixer.play(id, false, false);
+    assert_mono(&mut mixer, &[2.0]);
+    // 何もしなかった再生は、次の再生のための設定を使わない。
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[0.0]);
+}
+
+#[test]
+fn 重ねて鳴らす音をすべて止める() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1; 9]), 3);
+    mixer.play(id, true, true);
+    mixer.play(id, true, true);
+    assert_mono(&mut mixer, &[2.0]);
+    mixer.stop(id, false);
+    assert_mono(&mut mixer, &[0.0]);
+    assert!(!mixer.is_audible(id, 0));
+}
+
+#[test]
+fn 次の再生だけ設定を変える() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1000, 2000, 3000, 4000]), 1);
+    let sound = mixer.sound_mut(id).unwrap();
+    sound.set_next_volume(None, -2000).unwrap();
+    sound.set_next_pan(-10000);
+    sound.set_next_frequency(2000);
+    // 再生するまでは、今の設定のまま。
+    assert_eq!(
+        (sound.volume(0), sound.pan(), sound.frequency()),
+        (Ok(0), 0, 1000)
+    );
+    mixer.play(id, false, true);
+    let sound = mixer.sound(id).unwrap();
+    assert_eq!(
+        (sound.volume(0), sound.pan(), sound.frequency()),
+        (Ok(-2000), -10000, 2000)
+    );
+    let output = render(&mut mixer, 3);
+    for (frame, expected) in output.iter().zip([100.0, 300.0, 0.0]) {
+        assert!(
+            (frame[0] - expected).abs() < 0.01 && frame[1] == 0.0,
+            "{output:?}"
+        );
+    }
+    mixer.play(id, false, true);
+    let sound = mixer.sound(id).unwrap();
+    assert_eq!(
+        (sound.volume(0), sound.pan(), sound.frequency()),
+        (Ok(0), 0, 1000)
+    );
+    assert_mono(&mut mixer, &[1000.0, 2000.0]);
+}
+
+#[test]
+fn 全体を繰り返す() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3]), 1);
+    mixer.play(id, true, true);
+    assert_mono(&mut mixer, &[1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0]);
+    assert_eq!(mixer.position(id, SoundCurrentTimeType::Soft, 0), 1);
+}
+
+#[test]
+fn 繰り返しの継ぎ目を補う() {
+    let (mut mixer, id) = mixer(sound(1, 500, &[100, 200]), 1);
+    mixer.play(id, true, true);
+    assert_mono(&mut mixer, &[100.0, 150.0, 200.0, 150.0, 100.0, 150.0]);
+}
+
+#[test]
+fn ループ範囲を繰り返す() {
+    let area = |start, end| LoopArea { start, end };
+    // (範囲, 繰り返す再生か, 期待する標本)
+    let cases: [(LoopArea, bool, [f32; 8]); 7] = [
+        // 戻る位置を設定すると、繰り返さない再生でも繰り返す。
+        (
+            area(Some(1), Some(3)),
+            false,
+            [1.0, 2.0, 3.0, 2.0, 3.0, 2.0, 3.0, 2.0],
+        ),
+        (
+            area(Some(1), Some(3)),
+            true,
+            [1.0, 2.0, 3.0, 2.0, 3.0, 2.0, 3.0, 2.0],
+        ),
+        (
+            area(Some(2), None),
+            false,
+            [1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0],
+        ),
+        (
+            area(Some(0), None),
+            false,
+            [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+        ),
+        // 終わりだけを設定した場合
+        (
+            area(None, Some(3)),
+            false,
+            [1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ),
+        (
+            area(None, Some(3)),
+            true,
+            [1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0],
+        ),
+        (
+            area(None, None),
+            false,
+            [1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0],
+        ),
+    ];
+    for (area, looping, expected) in cases {
+        let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3, 4]), 3);
+        mixer.set_loop_area(id, area).unwrap();
+        assert_eq!(mixer.sound(id).unwrap().loop_area(), area);
+        mixer.play(id, looping, true);
+        assert_mono(&mut mixer, &expected);
+    }
+}
+
+#[test]
+fn 前奏の後を繰り返す() {
+    let sound = PcmSound::with_intro(sound(1, RATE, &[1, 2, 3]), sound(1, RATE, &[4, 5])).unwrap();
+    let area = sound.loop_area().unwrap();
+    let (mut mixer, id) = mixer(sound, 1);
+    mixer.set_loop_area(id, area).unwrap();
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 5.0, 4.0]);
+}
+
+#[test]
+fn 今の周回の終わりで止める() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3, 4]), 2);
+    mixer.play(id, true, true);
+    assert_mono(&mut mixer, &[1.0, 2.0, 3.0, 4.0, 1.0]);
+    mixer.stop(id, true);
+    assert!(mixer.is_audible(id, 0));
+    assert_mono(&mut mixer, &[2.0, 3.0, 4.0, 0.0]);
+
+    mixer.set_loop_area(id, (1..3).into()).unwrap();
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0, 2.0, 3.0, 2.0]);
+    mixer.stop(id, true);
+    assert_mono(&mut mixer, &[3.0, 0.0]);
+    // 終わりから続けると、先頭に戻る。次の再生には、止める指定を引き継がない。
+    mixer.play(id, false, false);
+    assert_mono(&mut mixer, &[1.0, 2.0, 3.0, 2.0, 3.0, 2.0]);
+}
+
+#[test]
+fn ループ範囲を設定した音は重ねない() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 10, 100, 1000]), 3);
+    mixer.play(id, true, true);
+    assert_mono(&mut mixer, &[1.0]);
+    mixer.play(id, true, true);
+    assert_mono(&mut mixer, &[11.0]);
+    // 最後に始めた再生だけが、止まらずに続く。
+    mixer.set_loop_area(id, (0..2).into()).unwrap();
+    assert_mono(&mut mixer, &[10.0, 1.0]);
+    mixer.play(id, true, true);
+    assert_mono(&mut mixer, &[1.0, 10.0]);
+    // 解除すると、また重ねて鳴らせる。
+    mixer.set_loop_area(id, LoopArea::default()).unwrap();
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[2.0, 20.0, 200.0]);
+}
+
+#[test]
+fn 合わないループ範囲を拒否する() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3, 4]), 1);
+    mixer.set_loop_area(id, (1..4).into()).unwrap();
+    assert_eq!(
+        mixer.set_loop_area(id, (1..5).into()),
+        Err(SoundDataError::PositionOutOfRange {
+            position: 5,
+            total: 4
+        })
+    );
+    // 失敗したときは、元の範囲のまま。
+    assert_eq!(mixer.sound(id).unwrap().loop_area(), (1..4).into());
+}
+
+#[test]
+fn 再生位置を変える() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3, 4]), 3);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0]);
+    mixer.set_position(id, 3).unwrap();
+    assert_eq!(mixer.position(id, SoundCurrentTimeType::Soft, 0), 3);
+    assert_mono(&mut mixer, &[4.0, 0.0]);
+    // 止まっている音では、次の「続きから」の位置になる。
+    mixer.set_position(id, 1).unwrap();
+    assert_mono(&mut mixer, &[0.0]);
+    mixer.play(id, false, false);
+    assert_mono(&mut mixer, &[2.0]);
+    for position in [4, u64::MAX] {
+        assert_eq!(
+            mixer.set_position(id, position),
+            Err(SoundDataError::PositionOutOfRange { position, total: 4 })
+        );
+    }
+}
+
+#[test]
+fn ループの終わりより後から再生する() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3, 4, 5]), 1);
+    mixer.set_loop_area(id, (1..3).into()).unwrap();
+    mixer.set_position(id, 3).unwrap();
+    mixer.play(id, true, true);
+    mixer.set_position(id, 3).unwrap();
+    assert_mono(&mut mixer, &[4.0, 5.0, 2.0, 3.0, 2.0]);
+}
+
+#[test]
+fn 機器が再生し終えた位置を求める() {
+    let kind = SoundCurrentTimeType::LowLevel;
+    let (mut mixer, id) = mixer(sound(1, 500, &[0; 10]), 1);
+    render(&mut mixer, 10);
+    mixer.play(id, true, true);
+    render(&mut mixer, 10);
+    // 再生を始めた音が、まだ機器に届いていない間は、始めの位置とする。
+    assert_eq!(mixer.position(id, kind, 0), 0);
+    assert_eq!(mixer.position(id, kind, 10), 0);
+    assert_eq!(mixer.position(id, kind, 11), 0);
+    assert_eq!(mixer.position(id, kind, 12), 1);
+    assert_eq!(mixer.position(id, kind, 19), 4);
+    assert_eq!(mixer.position(id, SoundCurrentTimeType::Soft, 12), 5);
+    // 速さを変えても、変える前に混ぜた分は前の速さで数える。
+    mixer.sound_mut(id).unwrap().set_frequency(2000);
+    render(&mut mixer, 10);
+    assert_eq!(mixer.position(id, kind, 18), 4);
+    assert_eq!(mixer.position(id, kind, 22), 9);
+    // 折り返した後
+    assert_eq!(mixer.position(id, kind, 23), 1);
+}
+
+#[test]
+fn 位置を変えた後と終わった後の位置を求める() {
+    let kind = SoundCurrentTimeType::LowLevel;
+    let (mut mixer, id) = mixer(sound(1, RATE, &[0; 20]), 1);
+    mixer.play(id, false, true);
+    render(&mut mixer, 10);
+    mixer.set_position(id, 15).unwrap();
+    assert_eq!(mixer.position(id, kind, 5), 15);
+    render(&mut mixer, 10);
+    assert_eq!(mixer.position(id, kind, 12), 17);
+    assert_eq!(mixer.position(id, kind, 15), 20);
+    assert_eq!(mixer.position(id, kind, 100), 20);
+    // 混ぜ終えた音も、機器が再生し終えるまでは鳴っている。
+    assert!(mixer.is_audible(id, 14));
+    assert!(!mixer.is_audible(id, 15));
+}
+
+#[test]
+fn 長く再生しても位置の記録が増え続けない() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[0; 7]), 1);
+    mixer.play(id, true, true);
+    for _ in 0..1000 {
+        render(&mut mixer, 1);
+    }
+    // 995番目の出力の位置
+    assert_eq!(
+        mixer.position(id, SoundCurrentTimeType::LowLevel, 995),
+        995 % 7
+    );
+}
+
+#[test]
+fn 一時停止中は位置を進めない() {
+    let kind = SoundCurrentTimeType::LowLevel;
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3]), 1);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0]);
+    mixer.set_paused(true);
+    assert_mono(&mut mixer, &[0.0; 10]);
+    assert!(mixer.is_audible(id, 11));
+    assert_eq!(mixer.position(id, kind, 11), 1);
+    mixer.set_paused(false);
+    assert_mono(&mut mixer, &[2.0, 3.0, 0.0]);
+    assert_eq!(mixer.position(id, kind, 12), 2);
+}
+
+#[test]
+fn 音を破棄する() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3]), 1);
+    mixer.play(id, false, true);
+    assert!(mixer.release(id).is_some());
+    assert!(mixer.release(id).is_none());
+    assert!(mixer.sound(id).is_none());
+    assert_mono(&mut mixer, &[0.0]);
+    // 登録していない音を操作しても、何も起きない。
+    mixer.play(id, false, true);
+    mixer.stop(id, false);
+    assert_eq!(mixer.set_position(id, 0), Ok(()));
+    assert_eq!(mixer.set_loop_area(id, LoopArea::default()), Ok(()));
+    assert_eq!(mixer.position(id, SoundCurrentTimeType::Soft, 0), 0);
+    assert!(!mixer.is_audible(id, 0));
+}
+
+#[test]
+fn 鳴り終わってから破棄する() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3]), 2);
+    mixer.sound_mut(id).unwrap().set_delete_on_finish(true);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0]);
+    assert!(mixer.release(id).is_none());
+    assert_eq!(mixer.sound_count(), 1);
+    assert_mono(&mut mixer, &[2.0, 3.0, 0.0]);
+    assert_eq!(mixer.sound_count(), 0);
+
+    // 鳴っていなければ、すぐに破棄する。
+    let id = mixer.add(sound(1, RATE, &[1]), []);
+    mixer.sound_mut(id).unwrap().set_delete_on_finish(true);
+    assert!(mixer.release(id).is_some());
+}
+
+#[test]
+fn すべての音を止める() {
+    let (mut mixer, first) = mixer(sound(1, RATE, &[1; 9]), 1);
+    let second = mixer.add(sound(1, RATE, &[2; 9]), []);
+    mixer.sound_mut(second).unwrap().set_delete_on_finish(true);
+    mixer.play(first, true, true);
+    mixer.play(second, true, true);
+    mixer.release(second);
+    assert_mono(&mut mixer, &[3.0]);
+    mixer.stop_all();
+    assert_mono(&mut mixer, &[0.0]);
+    assert_eq!(mixer.sound_count(), 1);
+}
+
+#[test]
+fn 長さが0の音はすぐに終わる() {
+    for looping in [false, true] {
+        let (mut mixer, id) = mixer(sound(1, RATE, &[]), 1);
+        mixer.play(id, looping, true);
+        assert_mono(&mut mixer, &[0.0, 0.0]);
+        assert!(!mixer.is_audible(id, 0));
+    }
+}
+
+#[test]
+fn 時間とサンプル数を音の周波数で変換する() {
+    let (mixer, id) = mixer(sound(2, 44100, &[0; 88200]), 1);
+    let sound = mixer.sound(id).unwrap();
+    assert_eq!((sound.samples_per_sec(), sound.channels()), (44100, 2));
+    assert_eq!(sound.total_samples(), 44100);
+    assert_eq!(sound.time_to_samples(500), 22050);
+    assert_eq!(sound.samples_to_time(44100), 1000);
+}

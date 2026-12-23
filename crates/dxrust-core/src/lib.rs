@@ -11,6 +11,7 @@ pub mod math;
 mod private_profile;
 mod random;
 mod rect;
+mod sound;
 
 pub use charcode::{CharCodeError, CharCodeFormat, convert_string_char_code_format};
 pub use color::{
@@ -54,3 +55,24 @@ pub use image::{
 pub use private_profile::PrivateProfile;
 pub use random::RandHandle;
 pub use rect::Rect;
+pub use sound::{
+    LoopArea,
+    MAX_CHANNELS,
+    MIN_VOLUME,
+    Mixer,
+    MixerSound,
+    OutputClock,
+    PcmSound,
+    PlayType,
+    SampleFormat,
+    SampleSource,
+    SoundCurrentTimeType,
+    SoundDataError,
+    SoundFormat,
+    SoundId,
+    VolumeCurve,
+    clamp_pan,
+    clamp_volume,
+    milli_seconds_to_samples,
+    samples_to_milli_seconds,
+};

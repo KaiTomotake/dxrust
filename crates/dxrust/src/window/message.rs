@@ -73,8 +73,10 @@ impl Inner {
             }
             let paused = !self.window.active.get() || self.window.is_minimized();
             if !paused || self.window.always_run.get() || self.panics.is_pending() {
+                self.sound.set_paused(false);
                 return Ok(true);
             }
+            self.sound.set_paused(true);
             // SAFETY: ハンドルを渡さず、このスレッドのメッセージだけを待つ。
             let waited = unsafe {
                 MsgWaitForMultipleObjectsEx(None, PAUSE_INTERVAL, QS_ALLINPUT, MWMO_INPUTAVAILABLE)

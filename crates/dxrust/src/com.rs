@@ -37,6 +37,11 @@ impl Com {
         }
     }
 
+    /// 音の出力など、ウィンドウを持たないスレッドで、マルチスレッドアパートメントに参加する。
+    pub(crate) fn initialize_multithreaded() -> Result<Rc<Self>, OsError> {
+        Self::enter(COINIT_MULTITHREADED)
+    }
+
     fn enter(mode: COINIT) -> Result<Rc<Self>, OsError> {
         // SAFETY: 予約済みの引数はNoneで、成功時は`Drop`で同じスレッドから1回だけ終了する。
         let result = unsafe { CoInitializeEx(None, mode) };

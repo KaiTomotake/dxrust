@@ -1,0 +1,416 @@
+//! 音の読み込みと複製。
+
+use std::{
+    ffi::OsString,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+use dxrust_core::{FileError, LoopArea, PcmSound, SoundDataError, SoundFormat};
+
+use super::{CreateLoopArea, Sound, SoundResource};
+use crate::{CoreError, Dx, Error, ResourceId, handle::Handle};
+
+/// 同時に重ねて再生できる数を指定しないときの値。原典と同じ。
+const DEFAULT_BUFFER_NUM: usize = 3;
+
+/// 同時に重ねて再生できる最大の数。原典と同じ。
+const MAX_BUFFER_NUM: usize = 10;
+
+/// 音声ファイルを読む処理です。DxLibの`DX_READSOUNDFUNCTION_…`に当たります。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReadSoundFunction {
+    /// 圧縮していない音を、dxrustが読む処理。WAVファイルを扱います。
+    Pcm,
+}
+
+fn check_buffer_num(buffer_num: usize) -> Result<(), Error> {
+    if (1..=MAX_BUFFER_NUM).contains(&buffer_num) {
+        Ok(())
+    } else {
+        Err(CoreError::invalid_argument("buffer_num", "1から10までにしてください").into())
+    }
+}
+
+/// ループ範囲を書いたファイルのパスを作る。`music.wav`なら`music_loop.txt`になる。
+fn loop_text_path(path: &Path) -> PathBuf {
+    let mut name = path.file_stem().map(OsString::from).unwrap_or_default();
+    name.push("_loop.txt");
+    path.with_file_name(name)
+}
+
+/// 音の読み込みの関数です。
+///
+/// 読み込めるのは、WAVファイル(RIFFとRF64)の、整数と浮動小数点数の圧縮していない音です。
+///
+/// 音には、読み込むときに次の順でループ範囲を設定します。先に見つけたものだけを使います。
+///
+/// 1. [`Dx::set_create_sound_loop_area_time_pos`]か[`Dx::set_create_sound_loop_area_sample_pos`]で設定した範囲
+/// 2. ファイルから読むときは、同じフォルダーの`ファイル名_loop.txt`(`music.wav`なら`music_loop.txt`)に書いた範囲
+/// 3. 音声ファイルの中に書かれた範囲(`smpl`チャンク)
+///
+/// テキストファイルには、サンプル数で`LOOPSTART=始まり`に続けて、`LOOPEND=終わり`か`LOOPLENGTH=長さ`と書きます。
+///
+/// 出力機器がなくても、読み込みと、長さなどの取得はできます。
+impl Dx {
+    /// 音声ファイルを読み込みます。`LoadSoundMem`に当たります。
+    ///
+    /// 同時に3つまで重ねて再生できます。
+    ///
+    /// ```no_run
+    /// use dxrust::PlayType;
+    ///
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// let shot = dx.load_sound_mem("shot.wav")?;
+    /// dx.play_sound_mem(&shot, PlayType::Back, true)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - ファイルを読めないときは[`FileError`]。
+    /// - 音のデータを扱えないときは[`SoundDataError`]。
+    /// - ループ範囲を書いたテキストが不正なときと、範囲が音の長さに合わないときも[`SoundDataError`]。
+    /// - 音を出力するスレッドを作れないときは[`SoundError::CreateThread`](crate::SoundError::CreateThread)。
+    pub fn load_sound_mem(&self, path: impl AsRef<Path>) -> Result<Sound, Error> {
+        self.load_sound_mem_base(path, DEFAULT_BUFFER_NUM)
+    }
+
+    /// 同時に重ねて再生できる数を指定して、音声ファイルを読み込みます。
+    /// `LoadSoundMemBase`と`LoadSoundMemToBufNumSitei`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// `buffer_num`が1から10までにないときは[`Error::Core`]。ほかは[`Dx::load_sound_mem`]と同じです。
+    pub fn load_sound_mem_base(
+        &self,
+        path: impl AsRef<Path>,
+        buffer_num: usize,
+    ) -> Result<Sound, Error> {
+        self.enter();
+        check_buffer_num(buffer_num)?;
+        let path = path.as_ref();
+        let data = self.read_sound(self.file_read_fully_load(path)?)?;
+        // 使わないときは、テキストファイルを開かない。
+        let create = &self.enter().sound.create;
+        let needs_text = !create.ignore_loop_area.get() && create.loop_area.borrow().is_none();
+        let text_area = if needs_text {
+            self.read_loop_text(path)?
+        } else {
+            None
+        };
+        let area = text_area.or(data.loop_area());
+        self.create_sound(data, buffer_num, area)
+    }
+
+    /// 前奏と、その後に繰り返す部分の2つの音声ファイルから、1つの音を作ります。`LoadSoundMem2`に当たります。
+    ///
+    /// 再生すると、`intro`を1回再生した後、`repeat`を繰り返します。重ねて再生することはできません。
+    /// ファイルに書かれたループ範囲と、読み込みのときのループ範囲の設定は使いません。
+    ///
+    /// # Errors
+    ///
+    /// 2つの音の形式が異なるときは[`SoundDataError::FormatMismatch`]。ほかは[`Dx::load_sound_mem`]と同じです。
+    pub fn load_sound_mem2(
+        &self,
+        intro: impl AsRef<Path>,
+        repeat: impl AsRef<Path>,
+    ) -> Result<Sound, Error> {
+        let intro = self.read_sound(self.file_read_fully_load(intro)?)?;
+        let repeat = self.read_sound(self.file_read_fully_load(repeat)?)?;
+        self.create_sound2(intro, repeat)
+    }
+
+    /// メモリにある音声ファイルの内容から、音を作ります。`LoadSoundMemByMemImage`に当たります。
+    ///
+    /// 同時に3つまで重ねて再生できます。内容は複製するため、戻った後に`file_image`を破棄できます。
+    ///
+    /// # Errors
+    ///
+    /// ファイルとテキストのエラーを除き、[`Dx::load_sound_mem`]と同じです。
+    pub fn load_sound_mem_by_mem_image(&self, file_image: &[u8]) -> Result<Sound, Error> {
+        self.load_sound_mem_by_mem_image_base(file_image, DEFAULT_BUFFER_NUM)
+    }
+
+    /// 同時に重ねて再生できる数を指定して、メモリにある音声ファイルの内容から、音を作ります。
+    /// `LoadSoundMemByMemImageBase`と`LoadSoundMemByMemImageToBufNumSitei`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// `buffer_num`が1から10までにないときは[`Error::Core`]。
+    /// ほかは[`Dx::load_sound_mem_by_mem_image`]と同じです。
+    pub fn load_sound_mem_by_mem_image_base(
+        &self,
+        file_image: &[u8],
+        buffer_num: usize,
+    ) -> Result<Sound, Error> {
+        self.enter();
+        check_buffer_num(buffer_num)?;
+        let data = self.read_sound(file_image.to_vec())?;
+        let area = data.loop_area();
+        self.create_sound(data, buffer_num, area)
+    }
+
+    /// 標本だけのデータと、その形式から、音を作ります。`LoadSoundMemByMemImage2`に当たります。
+    ///
+    /// 重ねて再生することはできません。`samples`が標本の組の途中で終わる場合は、最後の組を捨てます。
+    ///
+    /// ```no_run
+    /// use dxrust::{PlayType, SampleFormat, SoundFormat};
+    ///
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// // 440Hzの音を1秒間鳴らす。
+    /// let samples: Vec<u8> = (0..44100)
+    ///     .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 44100.0).sin())
+    ///     .flat_map(|value| ((value * 8000.0) as i16).to_le_bytes())
+    ///     .collect();
+    /// let format = SoundFormat::new(44100, 1, SampleFormat::I16);
+    /// let tone = dx.load_sound_mem_by_mem_image2(&samples, format)?;
+    /// dx.play_sound_mem(&tone, PlayType::Normal, true)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// 形式を扱えないときは[`SoundDataError::UnsupportedFormat`]。
+    /// ほかは[`Dx::load_sound_mem_by_mem_image`]と同じです。
+    pub fn load_sound_mem_by_mem_image2(
+        &self,
+        samples: &[u8],
+        format: SoundFormat,
+    ) -> Result<Sound, Error> {
+        self.enter();
+        self.create_sound(PcmSound::new(format, samples.to_vec())?, 1, None)
+    }
+
+    /// メモリにある2つの音声ファイルの内容から、1つの音を作ります。`LoadSoundMem2ByMemImage`に当たります。
+    ///
+    /// 再生の仕方は[`Dx::load_sound_mem2`]と同じです。
+    ///
+    /// # Errors
+    ///
+    /// ファイルのエラーを除き、[`Dx::load_sound_mem2`]と同じです。
+    pub fn load_sound_mem2_by_mem_image(
+        &self,
+        intro_image: &[u8],
+        repeat_image: &[u8],
+    ) -> Result<Sound, Error> {
+        self.enter();
+        let intro = self.read_sound(intro_image.to_vec())?;
+        let repeat = self.read_sound(repeat_image.to_vec())?;
+        self.create_sound2(intro, repeat)
+    }
+
+    /// 埋め込まれたリソースの音声ファイルから、音を作ります。`LoadSoundMemByResource`に当たります。
+    ///
+    /// リソースの指定の仕方は[`Dx::resource_info`]と同じです。
+    ///
+    /// # Errors
+    ///
+    /// リソースを読めないときは、[`Dx::resource_info`]と同じエラー。
+    /// ほかは[`Dx::load_sound_mem_by_mem_image_base`]と同じです。
+    pub fn load_sound_mem_by_resource<'a>(
+        &self,
+        name: impl Into<ResourceId<'a>>,
+        kind: impl Into<ResourceId<'a>>,
+        buffer_num: usize,
+    ) -> Result<Sound, Error> {
+        self.load_sound_mem_by_mem_image_base(self.resource_info(name, kind)?, buffer_num)
+    }
+
+    /// 音を複製します。`DuplicateSoundMem`に当たります。
+    ///
+    /// 音のデータは共有するため、メモリはほとんど増えません。音のデータとループ範囲だけを引き継ぎ、音量や
+    /// パンなどの設定と、再生の状態は引き継ぎません。
+    ///
+    /// # Errors
+    ///
+    /// `buffer_num`が1から10までにないときは[`Error::Core`]。
+    pub fn duplicate_sound_mem(&self, sound: &Sound, buffer_num: usize) -> Result<Sound, Error> {
+        let inner = self.enter();
+        check_buffer_num(buffer_num)?;
+        let area = sound.with(inner, |sound| sound.loop_area())?;
+        let data = sound.0.get(inner)?.data.clone();
+        self.register_sound(data, buffer_num, area)
+    }
+
+    fn read_sound(&self, bytes: Vec<u8>) -> Result<PcmSound, Error> {
+        let disabled = &self.enter().sound.create.disabled_functions;
+        if disabled.borrow().contains(&ReadSoundFunction::Pcm) {
+            return Err(SoundDataError::UnknownFileFormat.into());
+        }
+        Ok(PcmSound::from_wav(bytes)?)
+    }
+
+    /// ループ範囲を書いたファイルを読む。ファイルがなければ`None`を返す。
+    fn read_loop_text(&self, path: &Path) -> Result<Option<LoopArea>, Error> {
+        match self.file_read_fully_load(loop_text_path(path)) {
+            Ok(text) => Ok(Some(LoopArea::parse_text(&text)?)),
+            Err(Error::Core(CoreError::File(FileError::Open { source, .. })))
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 読み込みのときの設定を適用して、音を登録する。`area`は、音声ファイルなどで指定された範囲。
+    fn create_sound(
+        &self,
+        data: PcmSound,
+        buffer_num: usize,
+        area: Option<LoopArea>,
+    ) -> Result<Sound, Error> {
+        let create = &self.enter().sound.create;
+        let area = if create.ignore_loop_area.get() {
+            None
+        } else {
+            let samples =
+                |time| dxrust_core::milli_seconds_to_samples(data.format().samples_per_sec, time);
+            match &*create.loop_area.borrow() {
+                Some(CreateLoopArea::Time(time)) => {
+                    Some((samples(time.start)..samples(time.end)).into())
+                }
+                Some(CreateLoopArea::Samples(range)) => Some(range.clone().into()),
+                None => area,
+            }
+        };
+        self.register_sound(data, buffer_num, area.unwrap_or_default())
+    }
+
+    fn create_sound2(&self, intro: PcmSound, repeat: PcmSound) -> Result<Sound, Error> {
+        let data = PcmSound::with_intro(intro, repeat)?;
+        let area = data.loop_area().unwrap_or_default();
+        self.register_sound(data, 1, area)
+    }
+
+    fn register_sound(
+        &self,
+        data: PcmSound,
+        buffer_num: usize,
+        area: LoopArea,
+    ) -> Result<Sound, Error> {
+        let inner = self.enter();
+        inner.sound.start()?;
+        let others = vec![data.clone(); buffer_num - 1];
+        let shared = std::sync::Arc::clone(&inner.sound.shared);
+        let id = shared.mixer().add(data.clone(), others);
+        // ループ範囲の設定に失敗したときは、ここで破棄する。
+        let sound = Sound(Handle::new(inner, SoundResource { id, data, shared }));
+        sound.with_mixer(inner, |mixer, id| mixer.set_loop_area(id, area))??;
+        Ok(sound)
+    }
+}
+
+/// 音を読み込むときの設定の関数です。すでに読み込んだ音には影響しません。
+impl Dx {
+    /// 読み込む音に設定するループ範囲を、ミリ秒で指定します。`SetCreateSoundLoopAreaTimePos`に当たります。
+    ///
+    /// `None`にすると、指定をやめます。[`Dx::set_create_sound_loop_area_sample_pos`]の指定を置き換えます。
+    ///
+    /// # Errors
+    ///
+    /// 始まりが終わりより前にないときは[`SoundDataError::EmptyLoopArea`]。
+    pub fn set_create_sound_loop_area_time_pos(
+        &self,
+        area: Option<Range<u64>>,
+    ) -> Result<(), Error> {
+        self.set_create_loop_area(area, CreateLoopArea::Time)
+    }
+
+    /// [`Dx::set_create_sound_loop_area_time_pos`]で設定した範囲を返します。
+    /// `GetCreateSoundLoopAreaTimePos`に当たります。
+    pub fn create_sound_loop_area_time_pos(&self) -> Option<Range<u64>> {
+        match &*self.enter().sound.create.loop_area.borrow() {
+            Some(CreateLoopArea::Time(area)) => Some(area.clone()),
+            _ => None,
+        }
+    }
+
+    /// 読み込む音に設定するループ範囲を、サンプル数で指定します。`SetCreateSoundLoopAreaSamplePos`に当たります。
+    ///
+    /// `None`にすると、指定をやめます。[`Dx::set_create_sound_loop_area_time_pos`]の指定を置き換えます。
+    ///
+    /// # Errors
+    ///
+    /// 始まりが終わりより前にないときは[`SoundDataError::EmptyLoopArea`]。
+    pub fn set_create_sound_loop_area_sample_pos(
+        &self,
+        area: Option<Range<u64>>,
+    ) -> Result<(), Error> {
+        self.set_create_loop_area(area, CreateLoopArea::Samples)
+    }
+
+    /// [`Dx::set_create_sound_loop_area_sample_pos`]で設定した範囲を返します。
+    /// `GetCreateSoundLoopAreaSamplePos`に当たります。
+    pub fn create_sound_loop_area_sample_pos(&self) -> Option<Range<u64>> {
+        match &*self.enter().sound.create.loop_area.borrow() {
+            Some(CreateLoopArea::Samples(area)) => Some(area.clone()),
+            _ => None,
+        }
+    }
+
+    fn set_create_loop_area(
+        &self,
+        area: Option<Range<u64>>,
+        unit: fn(Range<u64>) -> CreateLoopArea,
+    ) -> Result<(), Error> {
+        let create = &self.enter().sound.create;
+        if let Some(Range { start, end }) = area.clone().filter(Range::is_empty) {
+            return Err(SoundDataError::EmptyLoopArea { start, end }.into());
+        }
+        *create.loop_area.borrow_mut() = area.map(unit);
+        Ok(())
+    }
+
+    /// 読み込む音に、ループ範囲を設定しないようにします。`SetCreateSoundIgnoreLoopAreaInfo`に当たります。
+    ///
+    /// `true`にすると、音声ファイルとテキストファイルに書かれた範囲と、
+    /// [`Dx::set_create_sound_loop_area_time_pos`]などで設定した範囲を、すべて無視します。既定値は`false`です。
+    pub fn set_create_sound_ignore_loop_area_info(&self, ignore: bool) {
+        self.enter().sound.create.ignore_loop_area.set(ignore);
+    }
+
+    /// [`Dx::set_create_sound_ignore_loop_area_info`]の設定を返します。
+    /// `GetCreateSoundIgnoreLoopAreaInfo`に当たります。
+    pub fn create_sound_ignore_loop_area_info(&self) -> bool {
+        self.enter().sound.create.ignore_loop_area.get()
+    }
+
+    /// 音声ファイルを読むときに使わない処理を設定します。`SetDisableReadSoundFunctionMask`に当たります。
+    ///
+    /// 前の設定を置き換えます。既定では、すべての処理を使います。
+    pub fn set_disable_read_sound_function_mask(&self, functions: &[ReadSoundFunction]) {
+        *self.enter().sound.create.disabled_functions.borrow_mut() = functions.to_vec();
+    }
+
+    /// 音声ファイルを読むときに使わない処理を返します。`GetDisableReadSoundFunctionMask`に当たります。
+    pub fn disable_read_sound_function_mask(&self) -> Vec<ReadSoundFunction> {
+        self.enter()
+            .sound
+            .create
+            .disabled_functions
+            .borrow()
+            .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ループ範囲のファイル名を作る() {
+        for (path, expected) in [
+            ("music.wav", "music_loop.txt"),
+            (r"C:\音\曲.v2.wav", r"C:\音\曲.v2_loop.txt"),
+            (r"a.b\music", r"a.b\music_loop.txt"),
+        ] {
+            assert_eq!(loop_text_path(Path::new(path)), Path::new(expected));
+        }
+    }
+}

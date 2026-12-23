@@ -9,18 +9,10 @@ use crate::{Error, app::Inner, com::Com, instance::InstanceId};
 /// 参照カウント式のハンドル。最後の値が破棄されると、資源を解放する。
 ///
 /// `Rc`を持つため`Send`でも`Sync`でもない。`Dx`より後に破棄してもよい。
-#[cfg_attr(
-    not(feature = "testing"),
-    expect(dead_code, reason = "最初に資源を持つ作業単位が使い始める")
-)]
 pub(crate) struct Handle<T> {
     shared: Rc<Shared<T>>,
 }
 
-#[cfg_attr(
-    not(feature = "testing"),
-    expect(dead_code, reason = "最初に資源を持つ作業単位が使い始める")
-)]
 struct Shared<T> {
     // フィールドは宣言順に破棄される。COMオブジェクトを、COMの終了より先に解放する。
     resource: T,
@@ -28,10 +20,6 @@ struct Shared<T> {
     owner: InstanceId,
 }
 
-#[cfg_attr(
-    not(feature = "testing"),
-    expect(dead_code, reason = "最初に資源を持つ作業単位が使い始める")
-)]
 impl<T> Handle<T> {
     /// `inner`が所有者となるハンドルを作る。
     pub(crate) fn new(inner: &Inner, resource: T) -> Self {
