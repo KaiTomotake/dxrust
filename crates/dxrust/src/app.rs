@@ -4,6 +4,7 @@ use crate::{
     Error,
     callback::PanicStore,
     com::Com,
+    file::{FileConfig, FileState},
     graphics::{GraphicsConfig, GraphicsState},
     instance::{self, InstanceId, InstanceSlot},
     log::{LogConfig, LogState},
@@ -19,6 +20,7 @@ pub struct DxBuilder {
     pub(crate) window: WindowConfig,
     pub(crate) graphics: GraphicsConfig,
     pub(crate) log: LogConfig,
+    pub(crate) file: FileConfig,
 }
 
 impl DxBuilder {
@@ -49,6 +51,7 @@ impl DxBuilder {
                 window: WindowState::new(&self.window),
                 graphics: GraphicsState::new(&self.graphics),
                 log,
+                file: FileState::new(&self.file),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
                 com,
@@ -142,6 +145,7 @@ pub(crate) struct Inner {
     pub(crate) window: WindowState,
     pub(crate) graphics: GraphicsState,
     pub(crate) log: LogState,
+    pub(crate) file: FileState,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
     // フィールドは宣言順に破棄される。COM、初期化の権利の順に最後まで残す。
@@ -163,6 +167,7 @@ impl Inner {
         self.graphics.release();
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。
+        self.release_stream_function();
         #[cfg(feature = "testing")]
         {
             let hook = self.message_hook.borrow_mut().take();
