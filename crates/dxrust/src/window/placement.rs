@@ -298,12 +298,17 @@ impl Placement {
             let client = layout.target_client();
             let frame = layout.frame(client)?;
             match origin {
-                Some((left, top)) => Rect::new(
-                    left,
-                    top,
-                    left.saturating_add(frame.width() as i32),
-                    top.saturating_add(frame.height() as i32),
-                ),
+                Some((left, top)) => {
+                    // 座標があふれて大きさが変わらないように、OSが扱える範囲より広い範囲に収める。
+                    let limit = |value: i32| value.clamp(i32::MIN / 2, i32::MAX / 2);
+                    let (left, top) = (limit(left), limit(top));
+                    Rect::new(
+                        left,
+                        top,
+                        left + frame.width() as i32,
+                        top + frame.height() as i32,
+                    )
+                }
                 None => center(frame, client, monitor, work),
             }
         } else {
@@ -315,12 +320,7 @@ impl Placement {
             style: layout.window_style(),
             ex_style,
             rect,
-            workspace_rect: Rect::new(
-                rect.left.saturating_sub(x),
-                rect.top.saturating_sub(y),
-                rect.right.saturating_sub(x),
-                rect.bottom.saturating_sub(y),
-            ),
+            workspace_rect: Rect::new(rect.left - x, rect.top - y, rect.right - x, rect.bottom - y),
         })
     }
 }
@@ -385,6 +385,19 @@ mod tests {
             (frame.width(), frame.height())
         );
         (rect.left, rect.top)
+    }
+
+    #[test]
+    fn 座標があふれる位置でも大きさを保つ() {
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        let work = Rect::new(60, 40, 1920, 1080);
+        let size = |rect: Rect| (rect.width(), rect.height());
+        let normal = Placement::new(&layout(), Some((0, 0)), monitor, work).unwrap();
+        for value in [i32::MIN, i32::MIN + 1, i32::MAX - 1, i32::MAX] {
+            let placed = Placement::new(&layout(), Some((value, value)), monitor, work).unwrap();
+            assert_eq!(size(placed.rect), size(normal.rect), "{value}");
+            assert_eq!(size(placed.workspace_rect), size(normal.rect), "{value}");
+        }
     }
 
     #[test]

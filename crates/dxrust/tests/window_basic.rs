@@ -9,7 +9,7 @@ mod common;
 use std::{
     cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
@@ -51,6 +51,7 @@ use dxrust::{
                     INPUT,
                     INPUT_0,
                     INPUT_KEYBOARD,
+                    INPUT_MOUSE,
                     KEYBD_EVENT_FLAGS,
                     KEYBDINPUT,
                     KEYEVENTF_KEYUP,
@@ -67,14 +68,17 @@ use dxrust::{
                     CallNextHookEx,
                     CreateIcon,
                     DestroyIcon,
+                    DestroyWindow,
                     GCLP_HICON,
                     GW_HWNDNEXT,
                     GWL_EXSTYLE,
                     GWL_STYLE,
                     GetClassLongPtrW,
+                    GetForegroundWindow,
                     GetWindow,
                     GetWindowLongPtrW,
                     GetWindowRect,
+                    HHOOK,
                     HICON,
                     IDI_APPLICATION,
                     IsIconic,
@@ -82,6 +86,7 @@ use dxrust::{
                     IsZoomed,
                     KBDLLHOOKSTRUCT,
                     LoadIconW,
+                    PostMessageW,
                     RT_GROUP_ICON,
                     RT_ICON,
                     SC_KEYMENU,
@@ -91,6 +96,7 @@ use dxrust::{
                     SWP_NOACTIVATE,
                     SWP_NOZORDER,
                     SendMessageW,
+                    SetForegroundWindow,
                     SetWindowPos,
                     SetWindowsHookExW,
                     UnhookWindowsHookEx,
@@ -242,8 +248,40 @@ fn drag(dx: &Dx, edge: u32, rect: Rect) -> Rect {
     to_rect(rect)
 }
 
-fn assert_disabled<T: std::fmt::Debug + PartialEq>(result: Result<T, Error>) {
-    assert_eq!(result, Err(Error::Window(WindowError::Disabled)));
+/// ウィンドウが必要な関数が、すべて`error`を返すことを確かめる。
+fn assert_window_error(dx: &Dx, error: &WindowError) {
+    fn check<T: std::fmt::Debug + PartialEq>(result: Result<T, Error>, error: &WindowError) {
+        assert!(
+            matches!(&result, Err(Error::Window(actual)) if actual == error),
+            "{result:?}"
+        );
+    }
+    check(dx.window_client_rect(), error);
+    check(dx.window_frame_rect(), error);
+    check(dx.window_size(), error);
+    check(dx.window_size_extend_rate(), error);
+    check(dx.window_position(), error);
+    check(dx.window_edge_width(), error);
+    check(dx.set_window_icon_id(0), error);
+    check(
+        dx.set_window_icon_handle(HICON(std::ptr::dangling_mut())),
+        error,
+    );
+    check(dx.set_window_style_mode(WindowStyleMode::Default), error);
+    check(dx.set_window_style_mode(WindowStyleMode::NoTitleBar), error);
+    check(dx.set_window_z_order(WindowZOrder::Top, true), error);
+    check(dx.set_window_size_change_enable_flag(true, true), error);
+    check(dx.set_window_size_extend_rate(1.0, 1.0), error);
+    check(dx.set_window_size(10, 10), error);
+    check(dx.set_window_position(0, 0), error);
+    check(dx.set_sys_command_off_flag(true), error);
+    check(dx.set_window_visible_flag(false), error);
+    check(dx.set_window_minimize_flag(true), error);
+    check(dx.set_use_borderless_window_flag(true), error);
+    check(dx.set_window_max_size(10, 10), error);
+    check(dx.set_window_min_size(10, 10), error);
+    assert!(!dx.window_min_size_flag());
+    assert!(!dx.window_max_size_flag());
 }
 
 #[test]
@@ -384,9 +422,10 @@ fn 位置を変える() {
     let window = window_rect(&dx);
     assert_eq!((window.left, window.top), (77, 88));
 
-    // フルスクリーンでは、次にウィンドウモードに戻したときだけ使う。
+    // フルスクリーンでは、次にウィンドウモードに戻したときだけ使う。間にほかの設定を変えても残る。
     dx.change_window_mode(false).unwrap();
     assert_eq!(dx.set_window_position(55, 66), Ok(()));
+    dx.set_graph_mode(300, 200).unwrap();
     assert_eq!(window_rect(&dx), primary_areas().0);
     dx.change_window_mode(true).unwrap();
     let window = window_rect(&dx);
@@ -394,6 +433,21 @@ fn 位置を変える() {
     dx.change_window_mode(false).unwrap();
     dx.change_window_mode(true).unwrap();
     assert_centered(&dx);
+}
+
+#[test]
+fn 極端な位置でも大きさを保つ() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    for value in [i32::MAX, i32::MAX - 100, i32::MIN, i32::MIN + 100] {
+        assert_eq!(dx.set_window_position(value, value), Ok(()));
+        assert_eq!(common::client_size(&dx), (320, 240), "{value}");
+    }
+    dx.set_window_position(10, 20).unwrap();
+    assert_eq!(dx.window_position(), Ok((10, 20)));
+    drop(dx);
+    let builder = common::builder().window_init_position(i32::MAX, i32::MIN);
+    assert_eq!(common::client_size(&builder.init().unwrap()), (320, 240));
 }
 
 #[test]
@@ -425,6 +479,14 @@ fn 様式を変える() {
         assert!(is_visible(&dx));
         assert_centered(&dx);
     }
+
+    // 最小化している間に変えても、最小化したままにする。
+    dx.set_window_minimize_flag(true).unwrap();
+    dx.set_window_style_mode(NoTitleBar).unwrap();
+    assert!(is_minimized(&dx));
+    dx.set_window_minimize_flag(false).unwrap();
+    assert_eq!(style(&dx) & mask.0, WS_SYSMENU.0);
+    dx.set_window_style_mode(Default).unwrap();
 
     // 今と同じ様式なら動かさない。
     dx.set_window_position(3, 4).unwrap();
@@ -490,6 +552,38 @@ fn 最大化した状態から始まる様式() {
     assert!(is_visible(&dx) && is_maximized(&dx));
     drop(dx);
 
+    // 表示する前に様式を戻したら、最大化しない。
+    let dx = common::builder().window_visible_flag(false).init().unwrap();
+    dx.set_window_style_mode(WindowStyleMode::StartMaximized)
+        .unwrap();
+    dx.set_window_style_mode(WindowStyleMode::Default).unwrap();
+    dx.set_window_visible_flag(true).unwrap();
+    assert!(is_visible(&dx) && !is_maximized(&dx));
+    assert_eq!(common::client_size(&dx), (320, 240));
+    drop(dx);
+    let dx = builder().init().unwrap();
+    dx.set_window_visible_flag(false).unwrap();
+    dx.set_graph_mode(300, 200).unwrap();
+    dx.set_window_style_mode(WindowStyleMode::NoTitleBar)
+        .unwrap();
+    dx.set_window_visible_flag(true).unwrap();
+    assert!(!is_maximized(&dx));
+    assert_eq!(common::client_size(&dx), (300, 200));
+    drop(dx);
+
+    // 隠している間に最小化と最大化の両方を設定した場合。
+    for minimize in [false, true] {
+        let dx = common::builder().window_visible_flag(false).init().unwrap();
+        dx.set_window_style_mode(WindowStyleMode::StartMaximized)
+            .unwrap();
+        dx.set_window_minimize_flag(true).unwrap();
+        dx.set_window_minimize_flag(minimize).unwrap();
+        dx.set_window_visible_flag(true).unwrap();
+        assert_eq!(is_minimized(&dx), minimize);
+        dx.set_window_minimize_flag(false).unwrap();
+        assert!(is_maximized(&dx));
+    }
+
     // 表示する前にフルスクリーンにしたら、最大化しない。
     let dx = common::builder().window_visible_flag(false).init().unwrap();
     dx.set_window_style_mode(WindowStyleMode::StartMaximized)
@@ -498,6 +592,73 @@ fn 最大化した状態から始まる様式() {
     dx.set_window_visible_flag(true).unwrap();
     assert!(is_visible(&dx) && !is_maximized(&dx));
     assert_eq!(window_rect(&dx), primary_areas().0);
+}
+
+#[test]
+fn すぐに最大化できないときは後で最大化する() {
+    let _lock = common::lock();
+    let screen = primary_areas().0;
+    let start = WindowStyleMode::StartMaximized;
+
+    // フルスクリーンでは、ウィンドウモードに戻したとき。
+    let dx = common::builder().init().unwrap();
+    dx.change_window_mode(false).unwrap();
+    dx.set_window_style_mode(start).unwrap();
+    assert!(!is_maximized(&dx));
+    assert_eq!(window_rect(&dx), screen);
+    dx.change_window_mode(true).unwrap();
+    assert!(is_maximized(&dx));
+    command(&dx, SC_RESTORE);
+    assert_eq!(common::client_size(&dx), (320, 240));
+    // 最大化を解除していても、フルスクリーンから戻すと最大化する。
+    dx.change_window_mode(false).unwrap();
+    assert!(!is_maximized(&dx));
+    dx.change_window_mode(true).unwrap();
+    assert!(is_maximized(&dx));
+    drop(dx);
+
+    let builder = || common::builder().window_mode(false);
+    let dx = builder().window_style_mode(start).init().unwrap();
+    assert!(!is_maximized(&dx));
+    assert_eq!(window_rect(&dx), screen);
+    dx.change_window_mode(true).unwrap();
+    assert!(is_maximized(&dx));
+    drop(dx);
+
+    // 最小化中は、元に戻したとき。
+    let dx = common::builder().init().unwrap();
+    dx.set_window_minimize_flag(true).unwrap();
+    dx.set_window_style_mode(start).unwrap();
+    assert!(is_minimized(&dx));
+    dx.set_window_minimize_flag(false).unwrap();
+    assert!(is_maximized(&dx));
+    // 最大化したまま最小化し、様式を戻した場合は、最大化しない。
+    dx.set_window_minimize_flag(true).unwrap();
+    dx.set_window_style_mode(WindowStyleMode::Default).unwrap();
+    dx.set_window_minimize_flag(false).unwrap();
+    assert!(!is_maximized(&dx) && !is_minimized(&dx));
+    assert_eq!(common::client_size(&dx), (320, 240));
+}
+
+#[test]
+fn 最大化から始まる様式では設定を変えても最大化したままにする() {
+    let _lock = common::lock();
+    let builder = common::builder().window_style_mode(WindowStyleMode::StartMaximized);
+    let dx = builder.init().unwrap();
+    let maximized = client_rect(&dx);
+    dx.set_window_position(10, 20).unwrap();
+    assert!(is_maximized(&dx));
+    assert_eq!(client_rect(&dx), maximized);
+    dx.set_window_size_extend_rate(1.25, 1.5).unwrap();
+    dx.set_window_position(10, 20).unwrap();
+    assert!(is_maximized(&dx));
+    // 同じ様式を設定しても、解除した最大化は戻らない。
+    command(&dx, SC_RESTORE);
+    dx.set_window_style_mode(WindowStyleMode::StartMaximized)
+        .unwrap();
+    assert!(!is_maximized(&dx));
+    assert_eq!(dx.window_position(), Ok((10, 20)));
+    assert_eq!(common::client_size(&dx), (400, 360));
 }
 
 #[test]
@@ -532,6 +693,14 @@ fn 最大化と解除() {
         assert_eq!(common::client_size(&dx), size);
     }
 
+    // 境界なし表示では、最大化する前の左上を保つ。
+    dx.set_window_position(40, 50).unwrap();
+    command(&dx, SC_MAXIMIZE);
+    dx.set_use_borderless_window_flag(true).unwrap();
+    assert!(!is_maximized(&dx));
+    assert_eq!(window_rect(&dx), Rect::new(40, 50, 240, 200));
+    dx.set_use_borderless_window_flag(false).unwrap();
+
     // フルスクリーンから戻すと、通常の大きさになる。
     command(&dx, SC_MAXIMIZE);
     dx.change_window_mode(false).unwrap();
@@ -558,6 +727,24 @@ fn 最大化から最小化した場合も指定した矩形に戻る() {
     assert!(!is_maximized(&dx) && !is_minimized(&dx));
     assert_eq!(dx.window_position(), Ok((21, 22)));
     assert_eq!(common::client_size(&dx), (320, 240));
+
+    // 最小化したまま隠した場合。表示する前か後に、最小化を解除する。
+    for restore_first in [true, false] {
+        command(&dx, SC_MAXIMIZE);
+        command(&dx, SC_MINIMIZE);
+        dx.set_window_visible_flag(false).unwrap();
+        dx.set_window_position(5, 6).unwrap();
+        assert!(!is_visible(&dx));
+        if restore_first {
+            dx.set_window_minimize_flag(false).unwrap();
+        }
+        dx.set_window_visible_flag(true).unwrap();
+        assert_eq!(is_minimized(&dx), !restore_first);
+        dx.set_window_minimize_flag(false).unwrap();
+        assert!(is_visible(&dx) && !is_maximized(&dx) && !is_minimized(&dx));
+        assert_eq!(dx.window_position(), Ok((5, 6)));
+        assert_eq!(common::client_size(&dx), (320, 240));
+    }
 }
 
 #[test]
@@ -632,6 +819,13 @@ fn 比率で大きさを変える() {
     assert_eq!(dx.window_size_extend_rate(), Ok((1.25, 1.0)));
     dx.set_window_minimize_flag(false).unwrap();
     assert_eq!(common::client_size(&dx), (250, 300));
+
+    // 最小化中に同じ比率を設定しても、動かさない。
+    dx.set_window_position(5, 6).unwrap();
+    dx.set_window_minimize_flag(true).unwrap();
+    dx.set_window_size_extend_rate(1.25, 1.0).unwrap();
+    dx.set_window_minimize_flag(false).unwrap();
+    assert_eq!(dx.window_position(), Ok((5, 6)));
 }
 
 #[test]
@@ -703,6 +897,19 @@ fn 画面を合わせない設定で大きさを変える() {
     dx.change_window_mode(true).unwrap();
     assert_eq!(common::client_size(&dx), (200, 170));
 
+    // フルスクリーンで起動しても、設定した大きさが残る。
+    drop(dx);
+    let dx = common::builder()
+        .window_mode(false)
+        .window_size_change_enable_flag(false, false)
+        .window_size(200, 100)
+        .init()
+        .unwrap();
+    assert_eq!(window_rect(&dx), primary_areas().0);
+    dx.change_window_mode(true).unwrap();
+    assert_eq!(common::client_size(&dx), (200, 100));
+    dx.set_graph_mode(500, 400).unwrap();
+
     // 合わせる設定に戻すと、比率で決まる大きさになる。
     dx.set_window_size_change_enable_flag(false, true).unwrap();
     assert_eq!(common::client_size(&dx), (500, 400));
@@ -753,6 +960,12 @@ fn 枠をつかんで縦横比を保つ() {
     // 変えた比率は、次に配置するときも使う。
     dx.set_graph_mode(200, 200).unwrap();
     assert_eq!(common::client_size(&dx), (250, 250));
+
+    // 操作で変えた比率は、後で設定した比率を上書きしない。
+    dx.set_window_size_extend_rate(1.2501, 1.2501).unwrap();
+    send(&dx, WM_EXITSIZEMOVE, 0);
+    assert_eq!(dx.window_size_extend_rate(), Ok((1.2501, 1.2501)));
+    dx.set_window_size_extend_rate(1.25, 1.25).unwrap();
 
     // 途中で取り消すと、大きさも比率も変わらない。
     let before = window_rect(&dx);
@@ -1064,6 +1277,13 @@ fn 隠している間の最小化は表示したときに反映する() {
     assert!(!is_visible(&dx));
     dx.set_window_visible_flag(true).unwrap();
     assert!(is_visible(&dx) && is_minimized(&dx));
+
+    // 最小化したまま隠し、解除を取り消した場合。
+    dx.set_window_visible_flag(false).unwrap();
+    dx.set_window_minimize_flag(false).unwrap();
+    dx.set_window_minimize_flag(true).unwrap();
+    dx.set_window_visible_flag(true).unwrap();
+    assert!(is_minimized(&dx));
     drop(dx);
 
     // 表示する前に取り消した場合。
@@ -1128,7 +1348,7 @@ impl Other {
 impl Drop for Other {
     fn drop(&mut self) {
         // SAFETY: このスレッドが作ったウィンドウである。
-        let _ = unsafe { dxrust::windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+        let _ = unsafe { DestroyWindow(self.0) };
     }
 }
 
@@ -1148,6 +1368,11 @@ fn 奥行きを変える() {
     assert!(is_above(hwnd(&dx), other.0));
     // 最前面に固定しているときは、固定したまま一番手前に出る。
     dx.set_window_z_order(WindowZOrder::Top, false).unwrap();
+    assert!(topmost(&dx));
+    // フルスクリーンにしている間だけ、固定をやめる。
+    dx.change_window_mode(false).unwrap();
+    assert!(!topmost(&dx));
+    dx.change_window_mode(true).unwrap();
     assert!(topmost(&dx));
 
     dx.set_window_z_order(WindowZOrder::Normal, false).unwrap();
@@ -1204,6 +1429,11 @@ fn 奥行きの変更でアクティブにする() {
     activate_other();
     dx.set_window_z_order(WindowZOrder::Bottom, true).unwrap();
     assert_eq!(active(), other.0);
+    // 隠しているウィンドウは、アクティブにしない。
+    dx.set_window_visible_flag(false).unwrap();
+    activate_other();
+    dx.set_window_z_order(WindowZOrder::Top, true).unwrap();
+    assert_eq!(active(), other.0);
 }
 
 #[test]
@@ -1258,7 +1488,11 @@ fn アクティブ状態のコールバックの寿命() {
     assert_eq!(Rc::strong_count(&calls), 1);
 
     // panicは、次に呼んだ関数から再開する。
-    dx.set_active_state_change_callback(|_| panic!("状態の変化"));
+    let count = Rc::clone(&calls);
+    dx.set_active_state_change_callback(move |_| {
+        count.set(count.get() + 1);
+        panic!("状態の変化");
+    });
     let window = hwnd(&dx);
     // `Dx`の関数を呼ぶと再開するため、直接送る。2回目は、panicが残っているため呼ばない。
     for active in [0, 1] {
@@ -1268,6 +1502,7 @@ fn アクティブ状態のコールバックの寿命() {
     let payload = catch_unwind(AssertUnwindSafe(|| dx.window_active_flag())).unwrap_err();
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"状態の変化"));
     assert!(dx.window_active_flag());
+    assert_eq!(calls.get(), 2);
 
     // 終了処理では呼ばずに手放す。
     let called = Rc::new(Cell::new(false));
@@ -1279,15 +1514,43 @@ fn アクティブ状態のコールバックの寿命() {
 }
 
 #[test]
+fn アクティブ状態のコールバックの破棄で起きたpanicもエラーにする() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("破棄");
+        }
+    }
+
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let guard = PanicOnDrop;
+    dx.set_active_state_change_callback(move |_| {
+        let _ = &guard;
+    });
+    assert_eq!(
+        dx.end(),
+        Err(Error::CallbackPanicked {
+            message: "破棄".to_owned()
+        })
+    );
+    // 終了処理は最後まで行われ、もう一度初期化できる。
+    assert!(!Dx::is_init());
+    common::builder().init().unwrap();
+}
+
+#[test]
 fn 処理が止まったことを記録する() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
+    dx.process_message().unwrap();
     // 常に実行する設定では止まらない。
     send(&dx, WM_ACTIVATE, 0);
     dx.process_message().unwrap();
     assert!(!dx.no_active_state(false));
 
     dx.set_always_run_flag(false);
+    send(&dx, WM_ACTIVATE, 0);
     let sender = common::post_later(&dx, Duration::from_millis(50), WM_ACTIVATE, 1);
     assert_eq!(dx.process_message(), Ok(true));
     sender.join().unwrap();
@@ -1339,8 +1602,17 @@ fn アイコンをハンドルで設定する() {
     unsafe { DestroyIcon(icon) }.unwrap();
 }
 
+/// 試験が終わると消すファイル。
+struct TemporaryFile(PathBuf);
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// `path`の実行ファイルに、番号3のアイコンのリソースを加える。
-fn add_icon_resource(path: &Path) {
+fn add_icon_resource(path: &Path) -> dxrust::windows::core::Result<()> {
     // BITMAPINFOHEADER。高さは、画像とマスクを合わせた値にする。
     let mut image = Vec::new();
     for value in [40_u32, 16, 32, 0x0001_0001, 0, 0, 0, 0, 0, 0] {
@@ -1357,10 +1629,10 @@ fn add_icon_resource(path: &Path) {
     group.extend((image.len() as u32).to_le_bytes());
     group.extend(1_u16.to_le_bytes());
 
-    let path: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
     // SAFETY: 名前は終端付きで、データは呼び出しの間有効である。
     unsafe {
-        let update = BeginUpdateResourceW(PCWSTR(path.as_ptr()), false).unwrap();
+        let update = BeginUpdateResourceW(PCWSTR(name.as_ptr()), false)?;
         for (kind, id, data) in [(RT_ICON, 1, &image), (RT_GROUP_ICON, 3, &group)] {
             UpdateResourceW(
                 update,
@@ -1369,10 +1641,9 @@ fn add_icon_resource(path: &Path) {
                 0,
                 Some(data.as_ptr().cast()),
                 data.len() as u32,
-            )
-            .unwrap();
+            )?;
         }
-        EndUpdateResourceW(update, false).unwrap();
+        EndUpdateResourceW(update, false)
     }
 }
 
@@ -1405,19 +1676,27 @@ fn アイコンをリソースの番号で設定する() {
 
     // リソースを加えた写しで、同じ試験を実行する。
     let name = format!("dxrust-icon-{}.exe", std::process::id());
-    let path = std::env::temp_dir().join(name);
-    std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
-    add_icon_resource(&path);
-    let output = std::process::Command::new(&path)
+    let file = TemporaryFile(std::env::temp_dir().join(name));
+    // 作った直後の写しをウイルス対策ソフトが開いていると書き込めないため、写しからやり直す。
+    let mut result = Ok(());
+    for _ in 0..10 {
+        std::fs::copy(std::env::current_exe().unwrap(), &file.0).unwrap();
+        result = add_icon_resource(&file.0);
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    result.unwrap();
+    let output = std::process::Command::new(&file.0)
         .args([
             "--exact",
             "アイコンをリソースの番号で設定する",
             "--nocapture",
         ])
         .env(CHILD, "1")
-        .output();
-    let _ = std::fs::remove_file(&path);
-    let output = output.unwrap();
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{text}");
     assert!(text.contains("1 passed"), "{text}");
@@ -1477,53 +1756,114 @@ fn press(dx: &Dx, modifier: VIRTUAL_KEY, key: VIRTUAL_KEY) -> Vec<u16> {
     KEYS.take()
 }
 
-#[test]
-fn ほかのアプリへの切り替えを止める() {
-    let _lock = common::lock();
-    let dx = common::builder().init().unwrap();
-    // フックは後に設定した方から呼ばれるため、ライブラリが止めたキーはここに届かない。
-    // SAFETY: `record_key`は、フックを外すまで有効である。
-    let hook = unsafe {
-        let module: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        SetWindowsHookExW(WH_KEYBOARD_LL, Some(record_key), Some(module), 0).unwrap()
+/// ウィンドウを前面に出す。
+fn bring_to_front(hwnd: HWND) {
+    // OSは、最後に入力を送ったプロセスに、前面のウィンドウの変更を許す。
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        ..Default::default()
     };
-    let switches = [
+    // SAFETY: 何も動かさないマウスの入力を送り、このスレッドのウィンドウを前面に出すだけである。
+    unsafe {
+        assert_eq!(SendInput(&[input], size_of::<INPUT>() as i32), 1);
+        let _ = SetForegroundWindow(hwnd);
+        assert_eq!(GetForegroundWindow(), hwnd);
+    }
+}
+
+/// メニューが開いたら、すぐに閉じる。開いた回数を返す。
+///
+/// メニューは、次の入力があるまで処理を戻さないため、閉じないと試験が終わらない。
+fn close_menus(dx: &Dx) -> Rc<Cell<u32>> {
+    let opened = Rc::new(Cell::new(0));
+    let (count, window) = (Rc::clone(&opened), hwnd(dx));
+    set_message_hook(dx, move |message, _| {
+        if message == WM_ENTERMENULOOP {
+            count.set(count.get() + 1);
+            // SAFETY: ポインターを含まないメッセージだけを送る。
+            unsafe { PostMessageW(Some(window), WM_CANCELMODE, WPARAM(0), LPARAM(0)) }.unwrap();
+        }
+    });
+    opened
+}
+
+/// 試験用のフック。破棄すると外す。
+struct KeyRecorder(HHOOK);
+
+impl KeyRecorder {
+    fn new() -> Self {
+        // SAFETY: `record_key`は、フックを外すまで有効である。
+        let hook = unsafe {
+            let module: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(record_key), Some(module), 0)
+        };
+        Self(hook.unwrap())
+    }
+}
+
+impl Drop for KeyRecorder {
+    fn drop(&mut self) {
+        // SAFETY: `new`で設定したフックを1回だけ外す。
+        let _ = unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+#[track_caller]
+fn assert_switches(dx: &Dx, blocked: bool) {
+    for (modifier, key) in [
         (VK_MENU, VK_TAB),
         (VK_MENU, VK_ESCAPE),
         (VK_MENU, VK_F4),
         (VK_CONTROL, VK_ESCAPE),
-    ];
-    let check = |blocked: bool| {
-        send(&dx, WM_ACTIVATE, 1);
-        for (modifier, key) in switches {
-            let expected = if blocked { vec![] } else { vec![key.0] };
-            assert_eq!(press(&dx, modifier, key), expected, "{modifier:?} {key:?}");
-        }
-    };
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        check(false);
-        assert_eq!(dx.set_sys_command_off_flag(true), Ok(()));
-        assert_eq!(dx.set_sys_command_off_flag(true), Ok(()));
-        check(true);
-        // ほかのキーは止めない。
-        assert_eq!(press(&dx, VK_MENU, VK_F13), [VK_F13.0]);
-        assert_eq!(press(&dx, VK_CONTROL, VK_F4), [VK_F4.0]);
-        // アクティブでない間は止めない。
-        send(&dx, WM_ACTIVATE, 0);
-        assert_eq!(press(&dx, VK_MENU, VK_TAB), [VK_TAB.0]);
-        check(true);
-        assert_eq!(dx.set_sys_command_off_flag(false), Ok(()));
-        check(false);
-        // 非アクティブのときに有効にしても、アクティブになってから止める。
-        send(&dx, WM_ACTIVATE, 0);
+    ] {
+        let expected = if blocked { vec![] } else { vec![key.0] };
+        assert_eq!(press(dx, modifier, key), expected, "{modifier:?} {key:?}");
+    }
+}
+
+#[test]
+fn ほかのアプリへの切り替えを止める() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    close_menus(&dx);
+    // フックは後に設定した方から呼ばれるため、ライブラリが止めたキーはここに届かない。
+    let _recorder = KeyRecorder::new();
+    let other = Other::new();
+    bring_to_front(hwnd(&dx));
+    assert_switches(&dx, false);
+    assert_eq!(dx.set_sys_command_off_flag(true), Ok(()));
+    assert_eq!(dx.set_sys_command_off_flag(true), Ok(()));
+    assert_switches(&dx, true);
+    // ほかのキーは止めない。
+    assert_eq!(press(&dx, VK_MENU, VK_F13), [VK_F13.0]);
+    assert_eq!(press(&dx, VK_CONTROL, VK_F4), [VK_F4.0]);
+    // 前面にない間は止めない。
+    bring_to_front(other.0);
+    assert_switches(&dx, false);
+    bring_to_front(hwnd(&dx));
+    assert_switches(&dx, true);
+    assert_eq!(dx.set_sys_command_off_flag(false), Ok(()));
+    assert_switches(&dx, false);
+}
+
+#[test]
+fn 前面にないまま起動しても切り替えを止めない() {
+    let _lock = common::lock();
+    for builder in [
+        common::builder().window_visible_flag(false),
+        common::builder().window_minimize_flag(true),
+    ] {
+        let other = Other::new();
+        let dx = builder.init().unwrap();
+        close_menus(&dx);
+        let _recorder = KeyRecorder::new();
+        bring_to_front(other.0);
         dx.set_sys_command_off_flag(true).unwrap();
-        assert_eq!(press(&dx, VK_MENU, VK_TAB), [VK_TAB.0]);
-        check(true);
-    }));
-    // SAFETY: 上で設定したフックを1回だけ外す。
-    unsafe { UnhookWindowsHookEx(hook) }.unwrap();
-    if let Err(payload) = result {
-        std::panic::resume_unwind(payload);
+        assert_switches(&dx, false);
+        dx.set_window_visible_flag(true).unwrap();
+        dx.set_window_minimize_flag(false).unwrap();
+        bring_to_front(hwnd(&dx));
+        assert_switches(&dx, true);
     }
 }
 
@@ -1531,19 +1871,7 @@ fn ほかのアプリへの切り替えを止める() {
 fn 切り替えを止めている間はキーでメニューを開かない() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
-    let opened = Rc::new(Cell::new(0));
-    let (count, window) = (Rc::clone(&opened), hwnd(&dx));
-    set_message_hook(&dx, move |message, _| {
-        if message == WM_ENTERMENULOOP {
-            count.set(count.get() + 1);
-            // 開いたメニューを、すぐに閉じる。
-            // SAFETY: ポインターを含まないメッセージだけを送る。
-            unsafe {
-                use dxrust::windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-                PostMessageW(Some(window), WM_CANCELMODE, WPARAM(0), LPARAM(0)).unwrap();
-            }
-        }
-    });
+    let (opened, window) = (close_menus(&dx), hwnd(&dx));
     // Alt+スペースと同じ通知を送る。
     let press_alt_space = || {
         // SAFETY: ポインターを含まないメッセージだけを送る。
@@ -1597,27 +1925,13 @@ fn デスクトップの情報を返す() {
 fn ウィンドウがない場合() {
     let _lock = common::lock();
     let dx = common::builder().not_win(true).init().unwrap();
-    assert_disabled(dx.window_client_rect());
-    assert_disabled(dx.window_frame_rect());
-    assert_disabled(dx.window_size());
-    assert_disabled(dx.window_size_extend_rate());
-    assert_disabled(dx.window_position());
-    assert_disabled(dx.window_edge_width());
-    assert_disabled(dx.set_window_icon_id(0));
-    assert_disabled(dx.set_window_icon_handle(HICON(std::ptr::dangling_mut())));
-    assert_disabled(dx.set_window_style_mode(WindowStyleMode::Default));
-    assert_disabled(dx.set_window_style_mode(WindowStyleMode::NoTitleBar));
-    assert_disabled(dx.set_window_z_order(WindowZOrder::Top, true));
-    assert_disabled(dx.set_window_size_change_enable_flag(true, true));
-    assert_disabled(dx.set_window_size_extend_rate(1.0, 1.0));
-    assert_disabled(dx.set_window_size(10, 10));
-    assert_disabled(dx.set_window_position(0, 0));
-    assert_disabled(dx.set_sys_command_off_flag(true));
-    assert_disabled(dx.set_window_visible_flag(false));
-    assert_disabled(dx.set_window_minimize_flag(true));
-    assert_disabled(dx.set_use_borderless_window_flag(true));
-    assert!(!dx.window_min_size_flag());
-    assert!(!dx.window_max_size_flag());
+    assert_window_error(&dx, &WindowError::Disabled);
+    drop(dx);
+
+    let dx = common::builder().init().unwrap();
+    // SAFETY: このスレッドが作ったウィンドウである。
+    unsafe { DestroyWindow(hwnd(&dx)) }.unwrap();
+    assert_window_error(&dx, &WindowError::Destroyed);
 }
 
 #[test]
@@ -1664,11 +1978,13 @@ fn 変更中のコールバックで変えた設定が残る() {
 #[test]
 fn 関数の中で起きたpanicをその関数で再開する() {
     let _lock = common::lock();
-    let calls: [fn(&Dx); 7] = [
+    let calls: [fn(&Dx); 9] = [
         |dx| drop(dx.set_window_style_mode(WindowStyleMode::NoTitleBar)),
         |dx| drop(dx.set_window_z_order(WindowZOrder::Bottom, false)),
         |dx| drop(dx.set_window_size_change_enable_flag(true, true)),
         |dx| drop(dx.set_window_size(100, 100)),
+        |dx| drop(dx.set_window_size_extend_rate(1.5, 1.5)),
+        |dx| drop(dx.set_window_visible_flag(false)),
         |dx| drop(dx.set_window_position(1, 1)),
         |dx| drop(dx.set_window_minimize_flag(true)),
         |dx| drop(dx.set_use_borderless_window_flag(true)),

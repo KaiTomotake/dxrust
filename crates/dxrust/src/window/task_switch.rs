@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use windows::Win32::{
-    Foundation::{LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState,
@@ -16,6 +16,7 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx,
+            GetForegroundWindow,
             HC_ACTION,
             HHOOK,
             KBDLLHOOKSTRUCT,
@@ -31,45 +32,50 @@ use super::instance;
 use crate::{WindowError, error::OsResultExt as _};
 
 thread_local! {
-    /// キー操作を止めるか。フックは、設定したスレッドで呼ばれる。
-    static BLOCKING: Cell<bool> = const { Cell::new(false) };
+    /// キー操作を止める間、前面にあるかを調べるウィンドウ。フックは、設定したスレッドで呼ばれる。
+    static TARGET: Cell<Option<HWND>> = const { Cell::new(None) };
 }
 
 /// 有効な間、切り替えのキー操作を止めるフック。破棄すると外す。
 pub(super) struct TaskSwitchBlock(HHOOK);
 
 impl TaskSwitchBlock {
-    /// フックを設定する。`active`は、メインウィンドウがアクティブかどうか。
-    pub(super) fn new(active: bool) -> Result<Self, WindowError> {
+    /// フックを設定する。`window`が前面にある間だけ、キー操作を止める。
+    pub(super) fn new(window: HWND) -> Result<Self, WindowError> {
         let instance = instance()?;
         // SAFETY: `keyboard_proc`は、このプロセスが終わるまで有効な関数である。
         let hook =
             unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance), 0) }
                 .os("SetWindowsHookExW")?;
-        set_active(active);
+        TARGET.set(Some(window));
         Ok(Self(hook))
     }
 }
 
 impl Drop for TaskSwitchBlock {
     fn drop(&mut self) {
-        set_active(false);
+        TARGET.set(None);
         // 失敗するのは、OSがすでにフックを外しているときだけなので、無視する。
         // SAFETY: `new`で得たフックで、ここで1回だけ外す。
         let _ = unsafe { UnhookWindowsHookEx(self.0) };
     }
 }
 
-/// キー操作を止めるかを変える。
-pub(super) fn set_active(active: bool) {
-    BLOCKING.set(active);
+/// 対象のウィンドウが前面にあるかを調べる。
+///
+/// キー操作はOS全体に影響するため、通知から記録したアクティブ状態ではなく、OSの状態を使う。
+fn is_target_foreground() -> bool {
+    // SAFETY: 前面のウィンドウを調べるだけで、前提条件はない。
+    TARGET
+        .get()
+        .is_some_and(|target| unsafe { GetForegroundWindow() } == target)
 }
 
 /// # Safety
 ///
 /// `WH_KEYBOARD_LL`のフックとして、OSだけが呼ぶ。
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && BLOCKING.get() {
+    if code == HC_ACTION as i32 && is_target_foreground() {
         // SAFETY: `HC_ACTION`のとき、`lparam`は有効な`KBDLLHOOKSTRUCT`を指す。
         let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         // 送り元によっては`LLKHF_ALTDOWN`が付かないため、キーの状態も調べる。

@@ -53,6 +53,7 @@ use windows::{
             SHOW_WINDOW_CMD,
             SW_HIDE,
             SW_MINIMIZE,
+            SW_RESTORE,
             SW_SHOW,
             SW_SHOWMAXIMIZED,
             SW_SHOWMINNOACTIVE,
@@ -269,8 +270,10 @@ pub(crate) struct WindowState {
     dragged: Cell<Option<((u32, u32), f64)>>,
     z_order: Cell<WindowZOrder>,
     visible: Cell<bool>,
-    /// 隠れている間に決まった、次に表示するときの方法。
-    pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
+    /// 隠れている間に決まった、次に表示するときに最小化するか。
+    pending_minimize: Cell<Option<bool>>,
+    /// 隠れている間に決まった、次に表示するときに最大化するか。
+    pending_maximize: Cell<Option<bool>>,
     maximize_button: Cell<WindowMaximizeButtonBehavior>,
     maximize_button_pressed: Cell<bool>,
     always_run: Cell<bool>,
@@ -302,7 +305,8 @@ impl WindowState {
             dragged: Cell::new(None),
             z_order: Cell::new(config.z_order),
             visible: Cell::new(config.visible),
-            pending_show: Cell::new(None),
+            pending_minimize: Cell::new(None),
+            pending_maximize: Cell::new(None),
             maximize_button: Cell::default(),
             maximize_button_pressed: Cell::new(false),
             always_run: Cell::new(config.always_run),
@@ -475,10 +479,10 @@ impl Inner {
                 }
             }
         } else if config.minimized {
-            self.window.pending_show.set(Some(SW_MINIMIZE));
+            self.window.pending_minimize.set(Some(true));
         }
         if hwnd.is_some() && config.z_order != WindowZOrder::Normal {
-            self.apply_z_order(false)?;
+            self.apply_z_order(config.z_order, false)?;
         }
         // 初期位置は、作成したときだけ使う。
         self.window.position.set(Position::Center);
@@ -533,7 +537,8 @@ impl Inner {
         self.window.hwnd()?;
         let old = self.window.layout.get();
         self.window.update_layout(change);
-        self.window.revision.update(|value| value.wrapping_add(1));
+        let revision = self.window.revision.get().wrapping_add(1);
+        self.window.revision.set(revision);
         // フルスクリーンの間は、ウィンドウモードに戻すときの位置だけを覚える。
         if old.window_mode || matches!(position, Position::At(..)) {
             self.window.position.set(position);
@@ -541,7 +546,10 @@ impl Inner {
         if old.window_mode
             && let Err(error) = self.apply_placement()
         {
-            self.window.layout.set(old);
+            // 途中で呼ばれたコールバックが設定を変えていれば、その設定を消さないように、戻さない。
+            if self.window.revision.get() == revision {
+                self.window.layout.set(old);
+            }
             return Err(error);
         }
         Ok(())
@@ -599,6 +607,9 @@ impl Inner {
                 .update_layout(|current| current.client_size = layout.target_client());
         }
         let maximize = zoomed && layout.keeps_maximized();
+        if !layout.keeps_maximized() {
+            self.window.pending_maximize.set(None);
+        }
 
         let ex_style = place.ex_style.0 | (old_ex_style & !WS_EX_TOOLWINDOW.0);
         if ex_style != old_ex_style {
@@ -608,7 +619,10 @@ impl Inner {
         let kept = old_style & (WS_VISIBLE.0 | WS_MINIMIZE.0);
         let moved = set_window_long(hwnd, GWL_STYLE, place.style.0 | kept).and_then(|()| {
             if minimized {
-                return set_restored_rect(hwnd, &place, layout.keeps_maximized());
+                if !set_restored_rect(hwnd, &place, layout.keeps_maximized())? {
+                    self.window.pending_maximize.set(Some(false));
+                }
+                return Ok(());
             }
             // SAFETY: このスレッドが作ったウィンドウである。
             unsafe {
@@ -629,23 +643,54 @@ impl Inner {
             let _ = set_window_long(hwnd, GWL_STYLE, old_style);
             let _ = set_window_long(hwnd, GWL_EXSTYLE, old_ex_style);
         } else if maximize {
-            self.show(SW_SHOWMAXIMIZED);
+            self.maximize()?;
         }
         Ok(moved?)
     }
 
-    /// ウィンドウの表示状態を変える。隠れているときは、次に表示するときまで遅らせる。
-    fn show(&self, command: SHOW_WINDOW_CMD) {
-        let Some(hwnd) = self.window.hwnd.get() else {
-            return;
-        };
-        // SAFETY: 表示状態を調べるだけである。
-        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            // SAFETY: このスレッドが作ったウィンドウである。戻り値は以前の表示状態で、失敗ではない。
-            let _ = unsafe { ShowWindow(hwnd, command) };
+    /// ウィンドウを最大化する。最小化しているときは元に戻したとき、隠れているときは次に表示したときに
+    /// 反映する。
+    fn maximize(&self) -> Result<(), WindowError> {
+        let hwnd = self.window.hwnd()?;
+        if !self.window.is_visible() {
+            self.window.pending_maximize.set(Some(true));
+        } else if self.window.is_minimized() {
+            let mut placement = window_placement(hwnd)?;
+            placement.flags |= WPF_RESTORETOMAXIMIZED;
+            placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+            // SAFETY: `placement`は、上で取得した値の一部を変えたものである。
+            unsafe { SetWindowPlacement(hwnd, &placement) }.os("SetWindowPlacement")?;
         } else {
-            self.window.pending_show.set(Some(command));
+            show_window(hwnd, SW_SHOWMAXIMIZED);
         }
+        Ok(())
+    }
+
+    /// 隠れているウィンドウを、隠れている間に決まった状態で表示する。
+    fn reveal(&self) -> Result<(), WindowError> {
+        let hwnd = self.window.hwnd()?;
+        let minimize = self.window.pending_minimize.take();
+        let minimized = self.window.is_minimized();
+        match (self.window.pending_maximize.take(), minimize) {
+            (Some(maximize), _) => {
+                if maximize {
+                    show_window(hwnd, SW_SHOWMAXIMIZED);
+                } else {
+                    // 最小化を解除すると、最小化する前の最大化した状態に戻ることがある。
+                    show_window(hwnd, SW_RESTORE);
+                    if self.window.is_zoomed() {
+                        show_window(hwnd, SW_RESTORE);
+                    }
+                }
+                if minimize.unwrap_or(minimized) {
+                    show_window(hwnd, SW_MINIMIZE);
+                }
+            }
+            (None, Some(true)) => show_window(hwnd, SW_MINIMIZE),
+            (None, Some(false)) => show_window(hwnd, SW_RESTORE),
+            (None, None) => show_window(hwnd, SW_SHOW),
+        }
+        Ok(())
     }
 
     fn change_window_mode(&self, window_mode: bool) -> Result<(), Error> {
@@ -659,9 +704,6 @@ impl Inner {
         self.window.revision.update(|value| value.wrapping_add(1));
         if !window_mode {
             self.window.position.set(Position::Center);
-            if self.window.pending_show.get() == Some(SW_SHOWMAXIMIZED) {
-                self.window.pending_show.set(None);
-            }
         }
         if let Err(error) = self.apply_placement() {
             self.window
@@ -669,8 +711,12 @@ impl Inner {
             return Err(error.into());
         }
         // フルスクリーンでは、奥行きの設定によらず手前に出す。
-        if self.window.z_order.get() != WindowZOrder::Normal {
-            self.apply_z_order(false)?;
+        let order = self.window.z_order.get();
+        if order != WindowZOrder::Normal {
+            self.apply_z_order(order, false)?;
+        }
+        if self.window.layout.get().keeps_maximized() {
+            self.maximize()?;
         }
         Ok(())
     }
@@ -687,11 +733,18 @@ impl Inner {
             layout.screen_size = (width, height);
         });
         // 途中で呼ばれたコールバックが大きさを変えていれば、後から設定された方を残す。
-        if applied.is_ok() && self.window.screen_size() == (width, height) {
+        // 失敗したときは、設定が元に戻っていなければ、画面も合わせる。
+        if self.window.screen_size() == (width, height) {
             self.graphics.replace_screen(screen);
         }
         Ok(applied?)
     }
+}
+
+fn show_window(hwnd: HWND, command: SHOW_WINDOW_CMD) {
+    // SAFETY: 表示状態を変えるだけで、無効なハンドルでは何もしない。戻り値は以前の表示状態で、
+    // 失敗ではない。
+    let _ = unsafe { ShowWindow(hwnd, command) };
 }
 
 fn set_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: u32) -> Result<(), OsError> {
@@ -722,7 +775,13 @@ fn window_placement(hwnd: HWND) -> Result<WINDOWPLACEMENT, OsError> {
 /// 最小化しているウィンドウの、元に戻したときの矩形を設定する。
 ///
 /// 最小化中の`SetWindowPos`は、元に戻したときの矩形を変えない。
-fn set_restored_rect(hwnd: HWND, place: &Placement, keeps_maximized: bool) -> Result<(), OsError> {
+///
+/// 隠れているために、最大化に戻る状態を解除できなければ`false`を返す。
+fn set_restored_rect(
+    hwnd: HWND,
+    place: &Placement,
+    keeps_maximized: bool,
+) -> Result<bool, OsError> {
     let mut placement = window_placement(hwnd)?;
     if !keeps_maximized {
         // 最大化した状態から最小化したウィンドウも、設定した矩形に戻るようにする。
@@ -744,22 +803,23 @@ fn set_restored_rect(hwnd: HWND, place: &Placement, keeps_maximized: bool) -> Re
     };
     // 閉じるボタンで隠したウィンドウを、表示しないようにする。
     // SAFETY: 表示状態を調べるだけである。
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        return set(SW_HIDE);
-    }
-    set(SW_SHOWMINNOACTIVE)?;
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    set(if visible { SW_SHOWMINNOACTIVE } else { SW_HIDE })?;
     if keeps_maximized
         || !window_placement(hwnd)?
             .flags
             .contains(WPF_RESTORETOMAXIMIZED)
     {
-        return Ok(());
+        return Ok(true);
     }
     // フラグを外しても、最大化に戻る状態が残ることがある。その場合は、いったん最大化に戻し、
     // 最大化を解除してから、もう一度最小化する。
-    set(SW_SHOWNOACTIVATE)?;
-    set(SW_SHOWNOACTIVATE)?;
-    set(SW_SHOWMINNOACTIVE)
+    if visible {
+        set(SW_SHOWNOACTIVATE)?;
+        set(SW_SHOWNOACTIVATE)?;
+        set(SW_SHOWMINNOACTIVE)?;
+    }
+    Ok(visible)
 }
 
 /// モニターの全体と、タスクバーなどを除いた領域を返す。
@@ -902,6 +962,7 @@ impl Dx {
     /// # Errors
     ///
     /// ウィンドウがないときと、変更に失敗したときは[`Error::Window`]を返します。失敗したときは元のモードのままです。
+    /// ただし、奥行きや最大化だけを反映できなかったときは、新しいモードになっています。
     pub fn change_window_mode(&self, window_mode: bool) -> Result<(), Error> {
         let result = self.enter().change_window_mode(window_mode);
         self.enter();

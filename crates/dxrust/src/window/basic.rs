@@ -27,14 +27,11 @@ use windows::{
                 SW_HIDE,
                 SW_MINIMIZE,
                 SW_RESTORE,
-                SW_SHOW,
-                SW_SHOWMAXIMIZED,
                 SWP_NOACTIVATE,
                 SWP_NOMOVE,
                 SWP_NOSIZE,
                 SetClassLongPtrW,
                 SetWindowPos,
-                ShowWindow,
                 WM_SYSCOMMAND,
             },
         },
@@ -48,7 +45,8 @@ use super::{
     instance,
     message::Message,
     placement::{Layout, Position},
-    task_switch::{self, TaskSwitchBlock},
+    show_window,
+    task_switch::TaskSwitchBlock,
     to_rect,
     validate_extend_rate,
     validate_screen_size,
@@ -74,6 +72,8 @@ pub enum WindowStyleMode {
     /// タイトルバーと枠がありません。1、2番に当たります。
     NoTitleBar,
     /// 小さいタイトルバーを持ち、タスクバーに表示されません。3番に当たります。
+    ///
+    /// 表示している間にこの様式に変えると、いったん隠して表示し直すまで、タスクバーに残ることがあります。
     ToolWindow,
     /// タイトルバーと枠がなく、タスクバーに表示されません。4番に当たります。
     ToolWindowNoTitleBar,
@@ -83,6 +83,9 @@ pub enum WindowStyleMode {
     MaximizeButton,
     /// [`MaximizeButton`](Self::MaximizeButton)と同じ見た目で、最大化した状態から始まります。
     /// 8番に当たります。
+    ///
+    /// 最大化している間に大きさや位置などを変えても、最大化したままです。変更は、最大化を解除したときに
+    /// 現れます。フルスクリーンからウィンドウモードに戻したときも、最大化します。
     StartMaximized,
     /// タイトルバーがあり、ボタンがありません。11番に当たります。
     TitleBarOnly,
@@ -222,7 +225,7 @@ impl WindowState {
             || self.fixed_image_size(self.client_size()?).is_some())
     }
 
-    fn is_visible(&self) -> bool {
+    pub(super) fn is_visible(&self) -> bool {
         // SAFETY: 表示状態を調べるだけで、無効なハンドルではFALSEが返る。
         self.hwnd
             .get()
@@ -231,11 +234,15 @@ impl WindowState {
 }
 
 impl Inner {
-    /// 奥行きの設定を反映する。フルスクリーンでは、常に通常の設定として扱う。
-    pub(super) fn apply_z_order(&self, activate: bool) -> Result<(), WindowError> {
+    /// 奥行きを変える。フルスクリーンでは、常に通常の設定として扱う。
+    pub(super) fn apply_z_order(
+        &self,
+        order: WindowZOrder,
+        activate: bool,
+    ) -> Result<(), WindowError> {
         let hwnd = self.window.hwnd()?;
         let order = if self.window.window_mode() {
-            self.window.z_order.get()
+            order
         } else {
             WindowZOrder::Normal
         };
@@ -291,8 +298,8 @@ impl Inner {
             return Ok(());
         }
         self.change_layout(Position::Center, |layout| layout.style = style)?;
-        if self.window.layout.get().keeps_maximized() && !self.window.is_minimized() {
-            self.show(SW_SHOWMAXIMIZED);
+        if self.window.layout.get().keeps_maximized() {
+            self.maximize()?;
         }
         Ok(())
     }
@@ -320,27 +327,22 @@ impl Inner {
         if self.window.visible.replace(visible) == visible {
             return Ok(());
         }
-        let command = if !visible {
-            SW_HIDE
-        } else if self.window.quit.get() {
+        if !visible {
+            show_window(hwnd, SW_HIDE);
+        } else if !self.window.quit.get() {
             // 閉じて隠したウィンドウは、表示し直さない。
-            return Ok(());
-        } else {
-            self.window.pending_show.take().unwrap_or(SW_SHOW)
-        };
-        // SAFETY: このスレッドが作ったウィンドウである。戻り値は以前の表示状態で、失敗ではない。
-        let _ = unsafe { ShowWindow(hwnd, command) };
+            self.reveal()?;
+        }
         Ok(())
     }
 
     fn set_window_minimized(&self, minimize: bool) -> Result<(), WindowError> {
-        self.window.hwnd()?;
-        if self.window.is_minimized() != minimize {
-            self.show(if minimize { SW_MINIMIZE } else { SW_RESTORE });
-        } else if self.window.pending_show.get() == Some(SW_MINIMIZE)
-            || self.window.pending_show.get() == Some(SW_RESTORE)
-        {
-            self.window.pending_show.set(None);
+        let hwnd = self.window.hwnd()?;
+        let change = (self.window.is_minimized() != minimize).then_some(minimize);
+        if !self.window.is_visible() {
+            self.window.pending_minimize.set(change);
+        } else if let Some(minimize) = change {
+            show_window(hwnd, if minimize { SW_MINIMIZE } else { SW_RESTORE });
         }
         Ok(())
     }
@@ -349,7 +351,7 @@ impl Inner {
         icon.validate()?;
         let hwnd = self.window.hwnd()?;
         let icon = icon.load(instance()?).map_err(WindowError::from)?;
-        // SAFETY: アイコンのハンドルを設定するだけで、有効かどうかはOSが確かめる。
+        // SAFETY: ハンドルの値を設定するだけで、メモリを参照しない。無効な値は、OSが使うときに失敗する。
         unsafe {
             // 以前の値が0の場合と失敗を区別するため、先にエラーを消す。
             SetLastError(WIN32_ERROR(0));
@@ -365,7 +367,6 @@ impl Inner {
 
     /// アクティブ状態が変わったときの処理をする。
     pub(super) fn active_state_changed(&self, active: bool) {
-        task_switch::set_active(active && self.window.task_switch.borrow().is_some());
         if self.panics.is_pending() {
             return;
         }
@@ -482,7 +483,7 @@ impl DxBuilder {
     /// メインウィンドウのアイコンを、ハンドルで設定します。
     /// [`Dx::set_window_icon_handle`]を参照してください。
     ///
-    /// 無効なハンドルでは、[`DxBuilder::init`]が`Error`を返します。
+    /// ハンドルが0だと、[`DxBuilder::init`]が`Error`を返します。
     pub fn window_icon_handle(mut self, icon: HICON) -> Self {
         self.window.icon = WindowIcon::Handle(icon.0 as isize);
         self
@@ -547,6 +548,9 @@ impl Dx {
     /// 引数は、アクティブになったときが`true`、非アクティブになったときが`false`です。
     /// 前に設定した関数は破棄します。終了処理の間は呼びません。
     ///
+    /// 関数の中で`Dx`を使うときは、`Rc<Dx>`ではなく`Weak<Dx>`を持たせてください。`Rc<Dx>`を持たせると、
+    /// 互いに参照し合うため、`Dx`が解放されません。
+    ///
     /// 関数の中でpanicすると、そのとき実行している`Dx`の関数か、次に呼んだ`Dx`の関数から再開します。
     pub fn set_active_state_change_callback(&self, callback: impl Fn(bool) + 'static) {
         let callback: ActiveCallback = Rc::new(callback);
@@ -581,6 +585,7 @@ impl Dx {
     /// # Errors
     ///
     /// ハンドルが0のときは[`Error::Core`]、ウィンドウがないときは[`Error::Window`]を返します。
+    /// ほかの無効なハンドルは検出できず、アイコンが表示されないことがあります。
     pub fn set_window_icon_handle(&self, icon: HICON) -> Result<(), Error> {
         let result = self
             .enter()
@@ -592,8 +597,9 @@ impl Dx {
     /// メインウィンドウの様式を変えます。`SetWindowStyleMode`に当たります。
     ///
     /// ウィンドウは画面の中央に移り、最大化は解除されます。
-    /// [`WindowStyleMode::StartMaximized`]に変えると、最大化します。フルスクリーンでは、
-    /// ウィンドウモードに戻したときに反映します。今と同じ様式なら何もしません。
+    /// [`WindowStyleMode::StartMaximized`]に変えると、最大化します。最小化しているときは元に戻したとき、
+    /// 隠しているときは表示したときに最大化します。フルスクリーンでは、ウィンドウモードに戻したときに
+    /// 反映します。今と同じ様式なら何もしません。
     ///
     /// # Errors
     ///
@@ -615,9 +621,12 @@ impl Dx {
     pub fn set_window_z_order(&self, order: WindowZOrder, activate: bool) -> Result<(), Error> {
         let inner = self.enter();
         inner.window.hwnd()?;
-        inner.window.z_order.set(order);
+        // 固定したまま手前に出したときは、固定した設定が続く。
+        if order != WindowZOrder::Top || inner.window.z_order.get() != WindowZOrder::Topmost {
+            inner.window.z_order.set(order);
+        }
         let result = if inner.window.window_mode() {
-            inner.apply_z_order(activate)
+            inner.apply_z_order(order, activate)
         } else {
             Ok(())
         };
@@ -663,7 +672,8 @@ impl Dx {
     /// `SetWindowSizeExtendRate`に当たります。
     ///
     /// クライアント領域は、描画画面の大きさに比率を掛け、端数を切り捨てた大きさになります。
-    /// 1より小さくも、16384より大きくもなりません。ウィンドウは画面の中央に移り、最大化は解除されます。
+    /// 1より小さくも、16384より大きくもなりません。ウィンドウは画面の中央に移り、最大化は、
+    /// 様式が[`WindowStyleMode::StartMaximized`]でなければ解除されます。
     /// 今と同じ比率なら何もしません。フルスクリーンでは、ウィンドウモードに戻したときに反映します。
     ///
     /// # Errors
@@ -699,6 +709,9 @@ impl Dx {
     /// 画面を合わせない設定では、位置を変えずに大きさだけを変えます。描画画面に比率を掛けた大きさ、
     /// [`Dx::set_window_max_size`]、[`Dx::set_window_min_size`]の範囲に収めます。
     ///
+    /// 枠をつかんで大きさを変えられるウィンドウは、OSが、タイトルバーのボタンが収まる大きさから
+    /// デスクトップの大きさまでに制限します。
+    ///
     /// # Errors
     ///
     /// - 幅と高さが1以上16384以下でないときは[`Error::Core`]。
@@ -729,10 +742,12 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 幅と高さが1以上16384以下でないときは[`Error::Core`]を返します。
+    /// - 幅と高さが1以上16384以下でないときは[`Error::Core`]。
+    /// - ウィンドウがないときは[`Error::Window`]。
     pub fn set_window_max_size(&self, width: u32, height: u32) -> Result<(), Error> {
         let inner = self.enter();
         validate_screen_size(width, height)?;
+        inner.window.hwnd()?;
         inner
             .window
             .update_layout(|layout| layout.max_size = Some((width, height)));
@@ -745,10 +760,12 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 幅と高さが1以上16384以下でないときは[`Error::Core`]を返します。
+    /// - 幅と高さが1以上16384以下でないときは[`Error::Core`]。
+    /// - ウィンドウがないときは[`Error::Window`]。
     pub fn set_window_min_size(&self, width: u32, height: u32) -> Result<(), Error> {
         let inner = self.enter();
         validate_screen_size(width, height)?;
+        inner.window.hwnd()?;
         inner
             .window
             .update_layout(|layout| layout.min_size = Some((width, height)));
@@ -757,7 +774,8 @@ impl Dx {
 
     /// 枠を含めたウィンドウの左上の位置を、画面座標で変えます。`SetWindowPosition`に当たります。
     ///
-    /// 最大化は解除されます。フルスクリーンでは、次にウィンドウモードに戻したときの位置になります。
+    /// 最大化は、様式が[`WindowStyleMode::StartMaximized`]でなければ解除されます。
+    /// フルスクリーンでは、次にウィンドウモードに戻したときの位置になります。
     ///
     /// # Errors
     ///
@@ -801,7 +819,7 @@ impl Dx {
 
     /// ほかのアプリへの切り替えを無効にするかを設定します。`SetSysCommandOffFlag`に当たります。
     ///
-    /// `true`にすると、メインウィンドウがアクティブな間、Alt+Tab、Alt+Esc、Ctrl+Esc、Alt+F4の
+    /// `true`にすると、メインウィンドウが前面にある間、Alt+Tab、Alt+Esc、Ctrl+Esc、Alt+F4の
     /// 操作と、キーでウィンドウのメニューを開く操作を止めます。既定値は`false`です。
     ///
     /// キー操作はOSの全体から受け取るため、[`Dx::process_message`]を呼ぶ間隔が長いと、
@@ -812,10 +830,10 @@ impl Dx {
     /// ウィンドウがないときと、設定に失敗したときは[`Error::Window`]を返します。
     pub fn set_sys_command_off_flag(&self, off: bool) -> Result<(), Error> {
         let window = &self.enter().window;
-        window.hwnd()?;
+        let hwnd = window.hwnd()?;
         let enabled = window.task_switch.borrow().is_some();
         if off && !enabled {
-            let block = TaskSwitchBlock::new(window.active.get())?;
+            let block = TaskSwitchBlock::new(hwnd)?;
             window.task_switch.replace(Some(block));
         } else if !off {
             window.task_switch.replace(None);
@@ -869,7 +887,8 @@ impl Dx {
     /// 境界なし表示にするかを設定します。`SetUseBorderlessWindowFlag`に当たります。
     ///
     /// `true`にすると、タイトルバーと枠を隠し、ウィンドウ全体をクライアント領域にします。影と、
-    /// 最小化などの動きは残ります。ウィンドウの左上の位置は変わらず、最大化は解除されます。
+    /// 最小化などの動きは残ります。ウィンドウの左上の位置は変わりません。
+    /// 最大化は、様式が[`WindowStyleMode::StartMaximized`]でなければ解除されます。
     ///
     /// # Errors
     ///
