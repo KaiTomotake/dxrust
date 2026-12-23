@@ -12,6 +12,7 @@ use super::{
     GraphImage,
     ImageFileError,
     ImageSize,
+    MAX_PIXELS,
     check_size,
     jpeg,
     reserve,
@@ -122,14 +123,8 @@ impl<'a> Directory<'a> {
         if self.big { 20 } else { 12 }
     }
 
-    /// 8バイト以下の整数。
     fn uint(&self, bytes: &[u8]) -> u64 {
-        let push = |value: u64, byte: &u8| value << 8 | u64::from(*byte);
-        if self.little {
-            bytes.iter().rev().fold(0, push)
-        } else {
-            bytes.iter().fold(0, push)
-        }
+        read_uint(bytes, self.little)
     }
 
     /// タグの値の型と、値を並べたデータ。
@@ -161,11 +156,9 @@ impl<'a> Directory<'a> {
         Ok(Some((kind, values)))
     }
 
-    /// 整数の値。タグがなければ空にする。
-    fn uints(&self, tag: u16) -> Result<Vec<u64>, ImageFileError> {
-        let Some((kind, values)) = self.find(tag)? else {
-            return Ok(Vec::new());
-        };
+    /// 整数の値の並び。タグがなければ空にする。
+    fn uints(&self, tag: u16) -> Result<Uints<'a>, ImageFileError> {
+        let (kind, bytes) = self.find(tag)?.unwrap_or((1, &[]));
         let size = match kind {
             1 => 1,
             3 => 2,
@@ -173,15 +166,16 @@ impl<'a> Directory<'a> {
             16 => 8,
             _ => return Err(invalid("タグの型が不正です")),
         };
-        Ok(values
-            .chunks_exact(size)
-            .map(|value| self.uint(value))
-            .collect())
+        Ok(Uints {
+            bytes,
+            size,
+            little: self.little,
+        })
     }
 
     /// 最初の整数の値。タグがなければ`default`にする。
     fn first(&self, tag: u16, default: u32) -> Result<u32, ImageFileError> {
-        let value = self.uints(tag)?.first().copied();
+        let value = self.uints(tag)?.get(0);
         let value = value.unwrap_or(default.into()).try_into();
         value.map_err(|_| invalid("タグの値が大きすぎます"))
     }
@@ -199,6 +193,40 @@ impl<'a> Directory<'a> {
         Ok(kind == 5
             && values.len() == expected.len() * 8
             && values.as_chunks().0.iter().zip(expected).all(close))
+    }
+}
+
+/// 8バイト以下の整数。
+fn read_uint(bytes: &[u8], little: bool) -> u64 {
+    let push = |value: u64, byte: &u8| value << 8 | u64::from(*byte);
+    if little {
+        bytes.iter().rev().fold(0, push)
+    } else {
+        bytes.iter().fold(0, push)
+    }
+}
+
+/// ファイルの中に並ぶ整数。壊れた個数で大量のメモリを使わないように、複製せずに参照する。
+struct Uints<'a> {
+    bytes: &'a [u8],
+    /// 1つの値のバイト数。
+    size: usize,
+    little: bool,
+}
+
+impl Uints<'_> {
+    fn len(&self) -> usize {
+        self.bytes.len() / self.size
+    }
+
+    fn get(&self, index: usize) -> Option<u64> {
+        let bytes = self.bytes.chunks_exact(self.size).nth(index)?;
+        Some(read_uint(bytes, self.little))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> {
+        let values = self.bytes.chunks_exact(self.size);
+        values.map(|value| read_uint(value, self.little))
     }
 }
 
@@ -330,7 +358,7 @@ impl Colors {
 
         // 1は符号なし整数、4は未定義。
         let formats = directory.uints(tag::SAMPLE_FORMAT)?;
-        if formats.iter().any(|format| ![1, 4].contains(format)) {
+        if formats.iter().any(|format| ![1, 4].contains(&format)) {
             return Err(unsupported("成分の型"));
         }
         let photometric = match directory.first(tag::PHOTOMETRIC_INTERPRETATION, u32::MAX)? {
@@ -347,7 +375,7 @@ impl Colors {
         }
 
         let depths = directory.uints(tag::BITS_PER_SAMPLE)?;
-        let depth = depths.first().copied().unwrap_or(1);
+        let depth = depths.get(0).unwrap_or(1);
         let (color_samples, supported): (_, &[u64]) = match photometric {
             WhiteIsZero | BlackIsZero => (1, &[1, 2, 4, 8, 16]),
             Palette => (1, &[1, 2, 4, 8]),
@@ -355,7 +383,7 @@ impl Colors {
             Cmyk => (4, &[8, 16]),
             YCbCr => (3, &[8]),
         };
-        if !supported.contains(&depth) || depths.iter().any(|other| *other != depth) {
+        if !supported.contains(&depth) || depths.iter().any(|other| other != depth) {
             return Err(unsupported("成分のビット数"));
         }
         let samples = directory.first(tag::SAMPLES_PER_PIXEL, 1)? as usize;
@@ -363,7 +391,7 @@ impl Colors {
             return Err(unsupported("成分の数"));
         }
 
-        let extra = directory.uints(tag::EXTRA_SAMPLES)?.first().copied();
+        let extra = directory.uints(tag::EXTRA_SAMPLES)?.get(0);
         let alpha = match (photometric, extra) {
             _ if samples == color_samples => Alpha::None,
             (Palette | Cmyk | YCbCr, _) => Alpha::None,
@@ -380,7 +408,7 @@ impl Colors {
                 return Err(invalid("ColorMapの長さがビット数に合いません"));
             }
             // 仕様に反して、8ビットの値を書くソフトウェアがある。
-            let shift = if map.iter().all(|value| *value < 256) {
+            let shift = if map.iter().all(|value| value < 256) {
                 0
             } else {
                 8
@@ -476,14 +504,14 @@ struct Decompressor<'a> {
     little: bool,
     /// JPEGの全ての区画に共通する表。
     jpeg_tables: Option<&'a [u8]>,
-    /// JPEGの成分を、YCbCrからRGBに変換するか。
-    jpeg_to_rgb: bool,
 }
 
 /// ストリップかタイルのデータの大きさ。
 struct Chunk {
     width: usize,
     rows: usize,
+    /// JPEGの高さの上限。最後のストリップでは、書かれた高さがはみ出す部分を含むことがある。
+    max_rows: usize,
     /// 1画素の成分の数。面ごとに分けた形式では1になる。
     samples: usize,
     depth: u8,
@@ -525,17 +553,29 @@ impl<'a> Decompressor<'a> {
             predicted,
             little: directory.little,
             jpeg_tables: directory.find(tag::JPEG_TABLES)?.map(|(_, tables)| tables),
-            jpeg_to_rgb: false,
         })
     }
 
-    fn decompress(&self, data: &'a [u8], chunk: &Chunk) -> Result<Cow<'a, [u8]>, ImageFileError> {
+    fn decompress(&self, input: &'a [u8], chunk: &Chunk) -> Result<Cow<'a, [u8]>, ImageFileError> {
         let corrupt = invalid("圧縮したデータが壊れています");
         let len = chunk
             .row
             .checked_mul(chunk.rows)
             .ok_or(invalid("区画が大きすぎます"))?;
-        let mut data = Cow::Borrowed(data);
+        let mut data = Cow::Borrowed(input);
+        match self.compression {
+            Compression::None => {
+                let short = invalid("区画のデータが大きさに対して足りません");
+                data = Cow::Borrowed(input.get(..len).ok_or(short)?);
+            }
+            // どの方法でも、1バイトから展開できる長さは4096バイトに届かない。
+            Compression::Lzw | Compression::Deflate | Compression::PackBits
+                if len / 4096 > data.len() =>
+            {
+                return Err(corrupt);
+            }
+            _ => {}
+        }
         // JPEGのデータは、ビットの順序のタグに従わない。
         if self.reversed_bits && self.compression != Compression::Jpeg {
             let mut reversed = Vec::new();
@@ -544,11 +584,7 @@ impl<'a> Decompressor<'a> {
             data = Cow::Owned(reversed);
         }
         if self.compression == Compression::None {
-            return if data.len() < len {
-                Err(invalid("区画のデータが大きさに対して足りません"))
-            } else {
-                Ok(data)
-            };
+            return Ok(data);
         }
 
         let mut buffer = Vec::new();
@@ -583,6 +619,17 @@ impl<'a> Decompressor<'a> {
             }
         }
         Ok(buffer.into())
+    }
+
+    /// 展開に使うデータのうち、展開後の大きさを超えるバイト数。
+    fn excess_input(&self, input: &[u8], chunk: &Chunk) -> u64 {
+        if self.compression == Compression::None {
+            // 展開後の大きさの分だけを使う。
+            return 0;
+        }
+        let tables = self.jpeg_tables.map_or(0, <[u8]>::len);
+        let used = input.len() as u64 + tables as u64;
+        used.saturating_sub(chunk.row as u64 * chunk.rows as u64)
     }
 
     /// 左の画素との差分を、元の値に戻す。
@@ -655,15 +702,15 @@ impl<'a> Decompressor<'a> {
             Some(_) => return Err(invalid("JPEGTablesの終わりがありません")),
             None => Cow::Borrowed(data),
         };
-        let decoded = jpeg::decode_raw(&joined, self.jpeg_to_rgb).map_err(|error| match error {
+        let decoded = jpeg::decode_raw(&joined, |(width, height), samples| {
+            (width as usize, samples) == (chunk.width, chunk.samples)
+                && (chunk.rows..=chunk.max_rows).contains(&(height as usize))
+        });
+        let pixels = decoded.map_err(|error| match error {
             ImageFileError::Unsupported { reason, .. } => unsupported(reason),
             ImageFileError::Image(_) => error,
-            _ => invalid("JPEGで圧縮したデータが壊れています"),
-        });
-        let (width, rows, samples, pixels) = decoded?;
-        if (width, samples) != (chunk.width, chunk.samples) || rows < chunk.rows {
-            return Err(invalid("JPEGの大きさがタグの値と異なります"));
-        }
+            _ => invalid("JPEGで圧縮したデータが壊れているか、大きさがタグの値と異なります"),
+        })?;
         buffer.extend(&pixels[..chunk.row * chunk.rows]);
         Ok(true)
     }
@@ -717,47 +764,71 @@ fn unpack_lzw(mut data: &[u8], mut buffer: &mut [u8]) -> bool {
 }
 
 /// 画像を分割した区画の並び方。ストリップは、画像と同じ幅のタイルとみなす。
-struct Chunks {
+struct Chunks<'a> {
     width: u32,
     height: u32,
     tiled: bool,
-    offsets: Vec<u64>,
-    byte_counts: Vec<u64>,
+    /// 横に並ぶ数。
+    across: usize,
+    /// 縦に並ぶ数。
+    down: usize,
+    offsets: Uints<'a>,
+    byte_counts: Uints<'a>,
 }
 
-impl Chunks {
-    fn read(directory: &Directory<'_>, placement: Placement) -> Result<Self, ImageFileError> {
-        let offsets = directory.uints(tag::TILE_OFFSETS)?;
-        let chunks = if offsets.is_empty() {
-            let rows = directory.first(tag::ROWS_PER_STRIP, u32::MAX)?;
-            Self {
-                width: placement.width,
-                height: rows.min(placement.height),
-                tiled: false,
-                offsets: directory.uints(tag::STRIP_OFFSETS)?,
-                byte_counts: directory.uints(tag::STRIP_BYTE_COUNTS)?,
-            }
+impl<'a> Chunks<'a> {
+    fn read(directory: &Directory<'a>, placement: Placement) -> Result<Self, ImageFileError> {
+        let tile_offsets = directory.uints(tag::TILE_OFFSETS)?;
+        let tiled = tile_offsets.len() > 0;
+        let (width, height, offsets, byte_counts) = if tiled {
+            (
+                directory.first(tag::TILE_WIDTH, 0)?,
+                directory.first(tag::TILE_LENGTH, 0)?,
+                tile_offsets,
+                directory.uints(tag::TILE_BYTE_COUNTS)?,
+            )
         } else {
-            Self {
-                width: directory.first(tag::TILE_WIDTH, 0)?,
-                height: directory.first(tag::TILE_LENGTH, 0)?,
-                tiled: true,
-                offsets,
-                byte_counts: directory.uints(tag::TILE_BYTE_COUNTS)?,
-            }
+            let rows = directory.first(tag::ROWS_PER_STRIP, u32::MAX)?;
+            (
+                placement.width,
+                rows.min(placement.height),
+                directory.uints(tag::STRIP_OFFSETS)?,
+                directory.uints(tag::STRIP_BYTE_COUNTS)?,
+            )
         };
-        check_size(chunks.width, chunks.height)?;
-        Ok(chunks)
+        if width == 0 || height == 0 {
+            return Err(invalid("区画の幅か高さが0です"));
+        }
+        let across = placement.width.div_ceil(width);
+        let down = placement.height.div_ceil(height);
+        // 画像からはみ出す部分も展開するため、はみ出す量を制限する。
+        let padded = |count: u32, size: u32| u64::from(count) * u64::from(size);
+        let pixels = padded(across, width).checked_mul(padded(down, height));
+        if pixels.is_none_or(|pixels| pixels > MAX_PIXELS * 2) {
+            return Err(invalid("区画が画像に対して大きすぎます"));
+        }
+        Ok(Self {
+            width,
+            height,
+            tiled,
+            across: across as usize,
+            down: down as usize,
+            offsets,
+            byte_counts,
+        })
     }
 
     /// `index`番目の区画のデータ。
-    fn data<'a>(&self, data: &'a [u8], index: usize) -> Result<&'a [u8], ImageFileError> {
+    fn data(&self, file: &'a [u8], index: usize) -> Result<&'a [u8], ImageFileError> {
         let missing = invalid("区画の数が画像の大きさに対して足りません");
-        let (Some(offset), Some(len)) = (self.offsets.get(index), self.byte_counts.get(index))
-        else {
-            return Err(missing);
-        };
-        slice(data, *offset, *len)
+        match (self.offsets.get(index), self.byte_counts.get(index)) {
+            (Some(offset), Some(len)) => slice(file, offset, len),
+            // 区画が1つだけなら、長さを省くソフトウェアがある。
+            (Some(offset), None) if self.offsets.len() == 1 && self.byte_counts.len() == 0 => {
+                slice(file, offset, (file.len() as u64).saturating_sub(offset))
+            }
+            _ => Err(missing),
+        }
     }
 }
 
@@ -765,18 +836,21 @@ impl Chunks {
 fn read_encoding<'a>(
     directory: &Directory<'a>,
 ) -> Result<(Colors, Decompressor<'a>, bool), ImageFileError> {
-    let mut colors = Colors::read(directory)?;
-    let mut decompressor = Decompressor::read(directory, &colors)?;
+    let colors = Colors::read(directory)?;
+    let decompressor = Decompressor::read(directory, &colors)?;
     // 1なら1画素の成分を続けて並べ、2なら成分ごとに面を分ける。
-    let planar = colors.samples > 1 && directory.first(tag::PLANAR_CONFIGURATION, 1)? == 2;
-    if colors.photometric == Photometric::YCbCr {
-        if decompressor.compression == Compression::Jpeg && !planar && colors.samples == 3 {
-            // JPEGの展開が、間引いた色差の補間とRGBへの変換も行う。
-            colors.photometric = Photometric::Rgb;
-            decompressor.jpeg_to_rgb = true;
-        } else if directory.uints(tag::YCBCR_SUB_SAMPLING)? != [1, 1] {
-            return Err(unsupported("色差を間引いたYCbCr"));
-        }
+    let planar = match directory.first(tag::PLANAR_CONFIGURATION, 1)? {
+        _ if colors.samples == 1 => false,
+        1 => false,
+        2 => true,
+        _ => return Err(invalid("成分の並べ方が不正です")),
+    };
+    // 面を分けないJPEGでは、間引いた色差をJPEGの展開が補間する。
+    if colors.photometric == Photometric::YCbCr
+        && (planar || decompressor.compression != Compression::Jpeg)
+        && !directory.uints(tag::YCBCR_SUB_SAMPLING)?.iter().eq([1, 1])
+    {
+        return Err(unsupported("色差を間引いたYCbCr"));
     }
     Ok((colors, decompressor, planar))
 }
@@ -799,8 +873,8 @@ pub(super) fn load(data: &[u8]) -> Result<GraphImage, ImageFileError> {
     let samples = colors.samples / planes;
     let row_bits = u64::from(chunks.width) * samples as u64 * u64::from(colors.depth);
     let row = usize::try_from(row_bits.div_ceil(8)).map_err(|_| invalid("区画が大きすぎます"))?;
-    let across = placement.width.div_ceil(chunks.width) as usize;
-    let down = placement.height.div_ceil(chunks.height) as usize;
+    let (across, down) = (chunks.across, chunks.down);
+    let mut excess = 0;
     let from_bytes = if directory.little {
         u16::from_le_bytes
     } else {
@@ -819,14 +893,25 @@ pub(super) fn load(data: &[u8]) -> Result<GraphImage, ImageFileError> {
             } else {
                 visible_rows
             },
+            max_rows: if chunks.tiled || index / across + 1 < down {
+                chunks.height as usize
+            } else {
+                (chunks.height as usize).next_multiple_of(16)
+            },
             samples,
             depth: colors.depth,
             row,
         };
         let surfaces = (0..planes)
             .map(|plane| {
-                let data = chunks.data(data, plane * across * down + index)?;
-                decompressor.decompress(data, &chunk)
+                let input = chunks.data(data, plane * across * down + index)?;
+                // 多くの区画が同じ大きなデータを指すファイルで、処理が終わらなくなるのを防ぐ。
+                // 展開後の大きさまでの分は、画像の大きさで制限されている。
+                excess += decompressor.excess_input(input, &chunk);
+                if excess > data.len() as u64 * 64 {
+                    return Err(invalid("区画のデータが重なりすぎています"));
+                }
+                decompressor.decompress(input, &chunk)
             })
             .collect::<Result<Vec<_>, _>>()?;
         for y in 0..visible_rows {

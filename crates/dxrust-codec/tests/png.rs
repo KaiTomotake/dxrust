@@ -361,6 +361,18 @@ fn 不正なデータを調べる() {
         file[index] ^= 1;
         assert_invalid_data(&file);
     }
+    // 透明にする色と、使わないチャンクのCRC。
+    for kind in [b"tRNS", b"tEXt"] {
+        let mut broken = Png::new(2, 8, RGB, &[&[1; 6]]).with(kind, &[0, 1, 0, 1, 0, 1]);
+        base_image(&broken.build());
+        *broken.chunks.last_mut().unwrap() ^= 1;
+        assert_invalid_data(&broken.build());
+    }
+    // 展開した画素の検査値(Adler-32)。
+    let mut data = zlib_stored(&valid.data);
+    *data.last_mut().unwrap() ^= 1;
+    let parts = [valid.header(), chunk(b"IDAT", &data), chunk(b"IEND", b"")];
+    assert_invalid_data(&parts.concat());
     // 圧縮したデータのヘッダーが不正。
     let mut broken = valid.header();
     broken.extend(chunk(b"IDAT", &[0; 16]));

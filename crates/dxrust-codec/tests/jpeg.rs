@@ -258,8 +258,20 @@ fn 読めないデータを調べる() {
     let mut deep = edit(1, 0xc1);
     deep[frame + 4] = 12;
     assert_unsupported(&deep);
-    // 高さと幅が0。
-    assert_invalid_size(&edit(6, 0));
+    // ほかの方式。`SOF4`、`SOF8`、`SOF12`の番号は、別のマーカーを表す。
+    for marker in [0xc3, 0xc5, 0xc6, 0xc7, 0xcb, 0xcd, 0xce, 0xcf] {
+        assert_unsupported(&edit(1, marker));
+    }
+    // 横の比率が3。仕様では正しいが、`zune-jpeg`が対応していない。
+    assert_unsupported(&edit(11, 0x31));
+    let sampling = [(3, 1), (1, 1), (1, 1)];
+    let blocks = [(0, 1), (0, 2), (0, 3), (1, 128), (2, 128)];
+    assert_unsupported(&jpeg(&[jpeg_scan(24, 8, &sampling, flat_blocks(&blocks))]));
+    // 仕様に反する比率。
+    assert_invalid_data(&edit(11, 0x51));
+    // 高さが0の画像は、画素の後のマーカーで高さを指定する。
+    assert_unsupported(&edit(6, 0));
+    // 幅が0。
     assert_invalid_data(&edit(8, 0));
     // 65535×65535は、画素数の上限を超える。
     let mut large = valid.clone();
@@ -409,12 +421,13 @@ fn 大きさと間引き方を保存する() {
 
 #[test]
 fn 画質を指定する() {
-    // T.81の付属書Kの表の、輝度と色差の先頭の4つ。ジグザグの順に並ぶ。
-    let (luma, chroma) = ([16, 11, 12, 14], [17, 18, 18, 24]);
+    // T.81の付属書Kの表の、輝度と色差の先頭の6つ。ジグザグの順に並ぶ。
+    let (luma, chroma) = ([16, 11, 12, 14, 12, 10], [17, 18, 18, 24, 21, 24]);
     // libjpegが、画質から求める倍率(%)。
     let cases = [
         (0, 5000),
         (1, 5000),
+        (2, 2500),
         (25, 200),
         (49, 102),
         (50, 100),
@@ -427,13 +440,13 @@ fn 画質を指定する() {
     let mut previous: Option<usize> = None;
     for (quality, scale) in cases {
         let file = encode(&source, quality, JpegSampling::Sample1x1).unwrap();
-        let mut tables = [[0; 4]; 2];
+        let mut tables = [[0; 6]; 2];
         for (_, data) in segments(&file).iter().filter(|(m, _)| *m == 0xdb) {
             for table in data.chunks(65) {
-                tables[usize::from(table[0])].copy_from_slice(&table[1..5]);
+                tables[usize::from(table[0])].copy_from_slice(&table[1..7]);
             }
         }
-        let expected = |base: [i32; 4]| base.map(|v| ((v * scale + 50) / 100).clamp(1, 255) as u8);
+        let expected = |base: [i32; 6]| base.map(|v| ((v * scale + 50) / 100).clamp(1, 255) as u8);
         assert_eq!(tables, [expected(luma), expected(chroma)], "画質{quality}");
         // 画質が高いほど大きくなる。
         assert!(previous.is_none_or(|len| len <= file.len()));

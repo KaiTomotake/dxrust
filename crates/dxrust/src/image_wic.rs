@@ -78,6 +78,7 @@ fn read_source(source: &IWICBitmapSource) -> Result<GraphImage, Error> {
         .map_err(|_| ImageError::OutOfMemory { bytes })?;
     pixels.resize(bytes, 0);
     // SAFETY: 範囲をnullにすると全体を表す。バッファーは、全ての行を収める長さがある。
+    // `check_size`により長さは2の30乗以下なので、`windows`クレートの中の`u32`への変換も失敗しない。
     unsafe { converted.CopyPixels(std::ptr::null(), stride, &mut pixels) }
         .os("IWICBitmapSource::CopyPixels")
         .map_err(Error::Wic)?;
@@ -109,7 +110,8 @@ fn with_frame<T>(
     }
     let open = || -> Result<_, OsError> {
         // SAFETY: `_com`によりCOMは初期化されている。`stream`は`data`を複製せずに参照するが、`stream`と、
-        // それを使うデコーダーとフレームは、`data`の借用が続くこの関数の中で破棄する。
+        // それを使うデコーダーとフレームは、`data`の借用が続く`with_frame`の中で破棄する。`read`はフレームを
+        // 借りるだけで、その結果にCOMオブジェクトを含めない。
         unsafe {
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)

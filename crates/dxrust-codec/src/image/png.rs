@@ -5,6 +5,7 @@ use std::io::{Cursor, ErrorKind};
 use dxrust_core::{BaseImage, ColorData, ColorU8, ImageData, ImageError, Palette};
 use png::{
     ColorType,
+    DecodeOptions,
     Decoder,
     DecodingError,
     DeflateCompression,
@@ -45,10 +46,16 @@ fn decode_error(error: DecodingError) -> ImageFileError {
 }
 
 fn decoder(data: &[u8]) -> Decoder<Cursor<&[u8]>> {
-    // 画像の大きさは`check_size`で制限する。使わないチャンクは展開しない。
-    let mut decoder = Decoder::new_with_limits(Cursor::new(data), Limits { bytes: usize::MAX });
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
+    let mut options = DecodeOptions::default();
+    // 既定値では、画素のデータと、透明にする色などの補助的なチャンクの誤りを見逃す。
+    options.set_ignore_adler32(false);
+    options.set_skip_ancillary_crc_failures(false);
+    // 使わないチャンクは展開しない。小さなデータから大量のメモリを使うのを防ぐ。
+    options.set_ignore_text_chunk(true);
+    options.set_ignore_iccp_chunk(true);
+    let mut decoder = Decoder::new_with_options(Cursor::new(data), options);
+    // 画像の大きさは`check_size`で制限する。
+    decoder.set_limits(Limits { bytes: usize::MAX });
     decoder
 }
 

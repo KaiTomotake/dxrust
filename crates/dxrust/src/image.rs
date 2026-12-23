@@ -333,6 +333,7 @@ impl Dx {
     ///
     /// アルファは保存しません。`quality`は画質で、大きいほど元の画像に近く、ファイルも大きくなります。
     /// 0は1と同じです。`sampling`は、色差の成分の間引き方です。
+    /// 幅か高さが65500を超えるファイルは、DxLibなどのlibjpegを使うソフトウェアでは読めません。
     /// 同じ名前のファイルがあれば上書きします。
     ///
     /// # Errors
@@ -369,7 +370,7 @@ impl Dx {
     ///
     /// - ファイルを読めないとき: [`FileError`]
     /// - JPEGファイルでないとき: [`ImageFileError::UnknownFormat`]
-    /// - 画素のデータより前で終わっているか、マーカーが不正なとき: その原因を表す[`ImageFileError`]
+    /// - Exif情報か画素のデータが見つかる前に終わっているか、マーカーが不正なとき: その原因を表す[`ImageFileError`]
     #[doc(alias = "ReadJpegExif")]
     pub fn read_jpeg_exif(&self, path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, Error> {
         let file = self.file_read_fully_load(path)?;

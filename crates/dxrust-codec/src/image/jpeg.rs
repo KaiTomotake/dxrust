@@ -21,14 +21,50 @@ const fn unsupported(reason: &'static str) -> ImageFileError {
     }
 }
 
-fn decode_error(error: DecodeErrors) -> ImageFileError {
-    match error {
-        error if error.is_recoverable_eof() => ImageFileError::Truncated { format: FORMAT },
-        DecodeErrors::Unsupported(_) => unsupported("符号化の方式"),
-        _ => ImageFileError::InvalidData {
+/// `data`を読めなかった原因。
+fn decode_error(data: &[u8], error: DecodeErrors) -> ImageFileError {
+    if error.is_recoverable_eof() {
+        return ImageFileError::Truncated { format: FORMAT };
+    }
+    if let DecodeErrors::Unsupported(_) = error {
+        return unsupported("符号化の方式");
+    }
+    // `zune-jpeg`は、対応していない機能と、壊れたデータを区別しないことがある。
+    unsupported_reason(data).map_or(
+        ImageFileError::InvalidData {
             format: FORMAT,
             reason: "マーカーか圧縮したデータが壊れています",
         },
+        unsupported,
+    )
+}
+
+/// 仕様では正しいが、`zune-jpeg`が対応していない機能を使っていれば、その説明を返す。
+fn unsupported_reason(data: &[u8]) -> Option<&'static str> {
+    let mut reader = Reader::new(FORMAT, data.strip_prefix(SIGNATURE)?);
+    loop {
+        let (marker, segment) = next_segment(&mut reader).ok()??;
+        return match (marker, segment) {
+            // DHT、JPG、DAC
+            (0xc4 | 0xc8 | 0xcc, _) => continue,
+            // ベースライン、拡張、段階的な方式
+            (0xc0..=0xc2, [depth, _, _, _, _, _, components @ ..]) => {
+                let mut sampling = components
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|[_, ratio, _]| ratio >> 4);
+                if *depth != 8 {
+                    Some("成分のビット数")
+                } else if sampling.any(|horizontal| horizontal == 3) {
+                    Some("成分の間引き方")
+                } else {
+                    None
+                }
+            }
+            (0xc3..=0xcf, _) => Some("符号化の方式"),
+            _ => continue,
+        };
     }
 }
 
@@ -42,10 +78,14 @@ fn open(data: &[u8]) -> Result<(Decoder<'_>, ImageSize, u8), ImageFileError> {
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     // データが途中で終わったときに、残りを灰色で埋めずに`Error`を返させる。
     decoder.set_incremental_mode(true);
-    decoder.decode_headers().map_err(decode_error)?;
+    decoder
+        .decode_headers()
+        .map_err(|error| decode_error(data, error))?;
     let info = decoder.info().ok_or(unsupported("ヘッダーの内容"))?;
     let (width, height) = (info.width.into(), info.height.into());
-    // 高さが0で、後から`DNL`で指定する画像も、ここで`Error`になる。
+    if height == 0 {
+        return Err(unsupported("画素の後にある高さの指定"));
+    }
     check_size(width, height)?;
     if info.pixel_density != 8 {
         return Err(unsupported("成分のビット数"));
@@ -56,8 +96,9 @@ fn open(data: &[u8]) -> Result<(Decoder<'_>, ImageSize, u8), ImageFileError> {
     Ok((decoder, (width, height), info.components))
 }
 
-/// `color_space`に変換した画素を、余白なしで返す。
+/// `color_space`に変換した画素を、余白なしで返す。`data`は、`decoder`が読んでいる内容。
 fn decode(
+    data: &[u8],
     mut decoder: Decoder<'_>,
     (width, height): ImageSize,
     color_space: ColorSpace,
@@ -68,7 +109,9 @@ fn decode(
     let mut pixels = Vec::new();
     reserve(&mut pixels, len)?;
     pixels.resize(len, 0);
-    decoder.decode_into(&mut pixels).map_err(decode_error)?;
+    decoder
+        .decode_into(&mut pixels)
+        .map_err(|error| decode_error(data, error))?;
     Ok(pixels)
 }
 
@@ -83,7 +126,7 @@ pub(super) fn load(data: &[u8]) -> Result<GraphImage, ImageFileError> {
     } else {
         (ColorSpace::RGB, ColorData::RGB8)
     };
-    let mut pixels = decode(decoder, (width, height), color_space)?;
+    let mut pixels = decode(data, decoder, (width, height), color_space)?;
     if components != 1 {
         // `RGB8`は、メモリ上では青、緑、赤の順に並ぶ。
         for [r, _, b] in pixels.as_chunks_mut().0 {
@@ -98,21 +141,28 @@ pub(super) fn load(data: &[u8]) -> Result<GraphImage, ImageFileError> {
     Ok(image.into())
 }
 
-/// TIFFの中のJPEGを展開し、幅、高さ、成分の数、画素を返す。
+/// TIFFの中のJPEGを展開し、画素を返す。
 ///
-/// 色の表し方はTIFFのタグが決める。`to_rgb`なら成分をYCbCrとみなしてRGBに変換し、そうでなければ、
-/// 成分の値をそのまま返す。
+/// 色の表し方はTIFFのタグが決めるため、間引いた色差を補間するだけで、成分の値を変換しない。
+/// 大きさと成分の数を`is_expected`に渡し、`false`なら、展開せずに`Error`を返す。
 pub(super) fn decode_raw(
     data: &[u8],
-    to_rgb: bool,
-) -> Result<(usize, usize, usize, Vec<u8>), ImageFileError> {
-    let (decoder, (width, height), components) = open(data)?;
-    let color_space = match decoder.input_colorspace() {
-        Some(color_space) if !to_rgb => color_space,
-        _ => ColorSpace::RGB,
-    };
-    let pixels = decode(decoder, (width, height), color_space)?;
-    Ok((width as usize, height as usize, components.into(), pixels))
+    is_expected: impl FnOnce(ImageSize, usize) -> bool,
+) -> Result<Vec<u8>, ImageFileError> {
+    let (decoder, size, components) = open(data)?;
+    if !is_expected(size, components.into()) {
+        return Err(ImageFileError::InvalidData {
+            format: FORMAT,
+            reason: "大きさか成分の数が不正です",
+        });
+    }
+    let color_space = decoder.input_colorspace();
+    decode(
+        data,
+        decoder,
+        size,
+        color_space.ok_or(unsupported("色の表し方"))?,
+    )
 }
 
 /// JPEGファイルの内容から、Exif情報を取り出します。
@@ -123,13 +173,23 @@ pub(super) fn decode_raw(
 /// # Errors
 ///
 /// - JPEGファイルでないとき: [`ImageFileError::UnknownFormat`]
-/// - 画素のデータより前で終わっているとき: [`ImageFileError::Truncated`]
+/// - Exif情報か画素のデータが見つかる前に終わっているとき: [`ImageFileError::Truncated`]
 /// - マーカーの長さが不正なとき: [`ImageFileError::InvalidData`]
 pub fn exif(data: &[u8]) -> Result<Option<&[u8]>, ImageFileError> {
     let data = data
         .strip_prefix(SIGNATURE)
         .ok_or(ImageFileError::UnknownFormat)?;
     let mut reader = Reader::new(FORMAT, data);
+    while let Some((marker, segment)) = next_segment(&mut reader)? {
+        if marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
+            return Ok(Some(segment));
+        }
+    }
+    Ok(None)
+}
+
+/// 次のマーカーと、その内容。長さのないマーカーは読み飛ばし、画素のデータか終わりに達すれば`None`を返す。
+fn next_segment<'a>(reader: &mut Reader<'a>) -> Result<Option<(u8, &'a [u8])>, ImageFileError> {
     loop {
         // マーカーの前の余分なバイトと、0xffの繰り返しを読み飛ばす。
         while reader.u8()? != 0xff {}
@@ -150,10 +210,7 @@ pub fn exif(data: &[u8]) -> Result<Option<&[u8]>, ImageFileError> {
                     format: FORMAT,
                     reason: "マーカーの長さが2未満です",
                 })?;
-                let segment = reader.take(len)?;
-                if marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
-                    return Ok(Some(segment));
-                }
+                return Ok(Some((marker, reader.take(len)?)));
             }
         }
     }
@@ -177,6 +234,7 @@ pub enum JpegSampling {
 ///
 /// アルファは保存しません。`quality`は画質で、大きいほど元の画像に近く、ファイルも大きくなります。
 /// 0は1、100より大きい値は100とみなします。
+/// 幅か高さが65500を超えるファイルは、DxLibなどのlibjpegを使うソフトウェアでは読めません。
 ///
 /// # Errors
 ///
