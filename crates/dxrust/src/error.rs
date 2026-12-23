@@ -50,6 +50,9 @@ pub enum Error {
     /// GDIのビットマップを作れません。
     #[error("ビットマップを作れません")]
     Dib(#[source] OsError),
+    /// 時刻、クリップボード、リソースなど、OSの情報と機能のエラーです。
+    #[error(transparent)]
+    System(#[from] SystemError),
     /// 日時を変換できません。
     #[error("日時を変換できません")]
     DateTime(#[source] OsError),
@@ -130,6 +133,18 @@ impl From<OsError> for GraphicsError {
             Self::Os(error)
         }
     }
+}
+
+/// OSの情報と機能を扱う処理で起きるエラーです。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SystemError {
+    /// 指定した番号のモニターがありません。
+    #[error("指定した番号のモニターがありません")]
+    MonitorNotFound,
+    /// OSの機能が失敗しました。
+    #[error(transparent)]
+    Os(#[from] OsError),
 }
 
 /// ログの出力で起きるエラーです。
