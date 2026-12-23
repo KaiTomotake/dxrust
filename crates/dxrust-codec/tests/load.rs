@@ -17,7 +17,9 @@ use dxrust_codec::image::{
     LoadImageOptions,
     UserGraphLoadFunction,
     create_graph_image,
+    create_graph_image_with,
     image_size,
+    image_size_with,
 };
 use dxrust_core::{
     BaseImage,
@@ -78,7 +80,11 @@ fn 対応しない内容を判定する() {
         b"DDS1",
         b"BGR",
         b"dbim",
-        b"\x89PNG\r\n\x1a\n",
+        b"\x89PNG\r\n\x1a",
+        b"\xff",
+        b"II\x2a",
+        b"II\0\x2a",
+        b"MM\x2b\0",
         &[0xff; 64],
         &[0; 64],
     ] {
@@ -352,6 +358,12 @@ fn エラーに形式と原因を入れる() {
     for (data, format) in [
         (&b"BM"[..], "BMP"),
         (b"DDS ", "DDS"),
+        (b"\xff\xd8", "JPEG"),
+        (b"\x89PNG\r\n\x1a\n", "PNG"),
+        (b"II\x2a\0", "TIFF"),
+        (b"MM\0\x2a", "TIFF"),
+        (b"II\x2b\0", "TIFF"),
+        (b"MM\0\x2b", "TIFF"),
         (b"BGRA", "ARGB画像"),
         (b"DBIM", "基本イメージ"),
         (&tga, "TGA"),
@@ -378,4 +390,90 @@ fn エラーに形式と原因を入れる() {
         reason: "配列",
     };
     assert_eq!(error.to_string(), "対応していないDDSです: 配列");
+}
+
+/// 組み込みの形式だと分かるが、読めない内容と、その原因。
+fn broken_files() -> [(Vec<u8>, ImageFileError); 3] {
+    let mut large = argb_file(1, &[0]);
+    large[8..16].fill(0xff);
+    let (width, height) = (u32::MAX, u32::MAX);
+    // マーカーの長さが2未満のJPEG。
+    let invalid = vec![0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0];
+    let invalid_error = load(&invalid).unwrap_err();
+    assert!(matches!(invalid_error, ImageFileError::InvalidData { .. }));
+    [
+        (
+            b"DDS ".to_vec(),
+            ImageFileError::Truncated { format: "DDS" },
+        ),
+        (large, ImageError::InvalidSize { width, height }.into()),
+        (invalid, invalid_error),
+    ]
+}
+
+/// 予備の読み込み方法が返すエラー。
+#[derive(Debug, PartialEq)]
+enum FallbackError {
+    Codec(ImageFileError),
+    Fallback(ImageFileError),
+}
+
+impl From<ImageFileError> for FallbackError {
+    fn from(error: ImageFileError) -> Self {
+        Self::Codec(error)
+    }
+}
+
+#[test]
+fn 対応しない内容だけを予備の方法で読む() {
+    let options = LoadImageOptions {
+        premul_alpha: true,
+        ..Default::default()
+    };
+    let load = |data: &[u8]| {
+        let fallback = |rest: &[u8], error| {
+            assert_eq!(rest, data);
+            assert_eq!(error, ImageFileError::UnknownFormat);
+            Ok::<_, FallbackError>(one_pixel(0x80ff_0000))
+        };
+        let image = create_graph_image_with(data, &options, &[], fallback)?;
+        Ok::<_, FallbackError>(argb_pixels(&base(image)))
+    };
+    // 予備の方法の結果にも、設定を適用する。
+    assert_eq!(load(b"GIF89a"), Ok(vec![0x8080_0000]));
+    assert_eq!(load(&argb_file(1, &[0xff00_0007])), Ok(vec![0xff00_0007]));
+    // 壊れた内容には、予備の方法を使わない。
+    for (file, error) in broken_files() {
+        assert_eq!(load(&file), Err(FallbackError::Codec(error)));
+    }
+
+    // 連長圧縮でもビットの並びでもない、`biCompression`が4(JPEG)のBMP。
+    let mut bmp = dwords(&[0, 0, 0, 54, 40, 1, 1, 0x0018_0001, 4, 0, 0, 0, 0, 0, 0]);
+    bmp.splice(..4, *b"BM");
+    let error = create_graph_image(&bmp, &options, &[]).unwrap_err();
+    assert!(
+        matches!(error, ImageFileError::Unsupported { .. }),
+        "{error:?}"
+    );
+    let result = create_graph_image_with(&bmp, &options, &[], |_, error| {
+        Err(FallbackError::Fallback(error))
+    });
+    assert_eq!(result.unwrap_err(), FallbackError::Fallback(error));
+}
+
+#[test]
+fn 対応しない内容だけを予備の方法で調べる() {
+    let size = |data: &[u8]| {
+        image_size_with(data, &[], |rest, error| {
+            assert_eq!(rest, data);
+            assert_eq!(error, ImageFileError::UnknownFormat);
+            Ok::<_, FallbackError>((5, 6))
+        })
+    };
+    assert_eq!(size(b"GIF89a"), Ok((5, 6)));
+    assert_eq!(size(&argb_file(3, &[0; 6])), Ok((3, 2)));
+    // 壊れた内容には、予備の方法を使わない。
+    for (file, error) in broken_files() {
+        assert_eq!(size(&file), Err(FallbackError::Codec(error)));
+    }
 }

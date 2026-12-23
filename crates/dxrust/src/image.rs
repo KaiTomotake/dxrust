@@ -8,10 +8,16 @@ use std::{
     sync::Arc,
 };
 
-use dxrust_codec::image::{self as codec, GraphImage, ImageFileError, LoadImageOptions};
+use dxrust_codec::image::{
+    self as codec,
+    GraphImage,
+    ImageFileError,
+    LoadImageOptions,
+    jpeg::JpegSampling,
+};
 use dxrust_core::{BaseImage, Error as CoreError, FileError, ImageData, TextureImage};
 
-use crate::{Dx, Error, UserGraphLoadFunction, app::Inner};
+use crate::{Dx, Error, UserGraphLoadFunction, app::Inner, image_wic};
 
 type SharedFunction = Arc<dyn UserGraphLoadFunction>;
 
@@ -34,8 +40,10 @@ impl Inner {
 impl Dx {
     /// 画像ファイルを読み込み、画素を操作できるイメージを作ります。`CreateBaseImageToFile`に当たります。
     ///
-    /// BMP、TGA、DDS、「BGRA」で始まるARGB画像、「DBIM」で始まる基本イメージと、
+    /// BMP、JPEG、PNG、TIFF、TGA、DDS、「BGRA」で始まるARGB画像、「DBIM」で始まる基本イメージと、
     /// [`Dx::add_user_graph_load_function`]で登録した形式を読めます。
+    /// ほかの形式は、GIFのように、Windowsに入っている画像コーデック(WIC)が対応していれば読めます。
+    /// アニメーションや複数のページを持つ画像からは、最初の1枚を読みます。
     /// 圧縮形式は展開し、ミップマップとキューブマップからは、最初の面の最も大きい画像を取り出します。
     /// そのまま読むには[`Dx::create_graph_image_to_file`]を使います。
     ///
@@ -56,6 +64,7 @@ impl Dx {
     /// - 対応する形式でないとき: [`ImageFileError::UnknownFormat`]
     /// - 内容が途中で終わるか不正なとき、対応していない機能を使うとき、メモリが足りないとき: その原因を表す
     ///   [`ImageFileError`]
+    /// - OSの画像コーデックが、対応する形式の画像を読めないとき: [`Error::Wic`]
     /// - BC7のとき: [`ImageError::UnsupportedFormat`](crate::ImageError::UnsupportedFormat)
     #[doc(alias = "CreateBaseImage")]
     #[doc(alias = "CreateBaseImageToFile")]
@@ -116,7 +125,9 @@ impl Dx {
         options: &LoadImageOptions,
     ) -> Result<GraphImage, Error> {
         let functions = self.user_graph_load_functions();
-        Ok(codec::create_graph_image(file_image, options, &functions)?)
+        let com = self.enter().com();
+        let fallback = |data: &[u8], error| image_wic::load(&com, data, error);
+        codec::create_graph_image_with(file_image, options, &functions, fallback)
     }
 
     /// 画像ファイルと、対になるアルファマスクのファイルを読み込みます。`CreateGraphImage_plus_Alpha`に当たります。
@@ -183,7 +194,9 @@ impl Dx {
     #[doc(alias = "GetImageSize_Mem")]
     pub fn image_size_mem(&self, file_image: &[u8]) -> Result<(u32, u32), Error> {
         let functions = self.user_graph_load_functions();
-        Ok(codec::image_size(file_image, &functions)?)
+        let com = self.enter().com();
+        let fallback = |data: &[u8], error| image_wic::image_size(&com, data, error);
+        codec::image_size_with(file_image, &functions, fallback)
     }
 
     /// 画像の読み込み関数を登録します。`AddUserGraphLoadFunction4`に当たります。
@@ -273,6 +286,95 @@ impl Dx {
     ) -> Result<(), Error> {
         self.enter();
         save(path.as_ref(), &codec::dds::encode(image)?)
+    }
+
+    /// イメージをPNGファイルに保存します。`SaveBaseImageToPng`に当たります。
+    ///
+    /// アルファを持つ形式は32ビット、ほかの形式は24ビットで保存します。パレットは使いません。
+    /// `compression_level`は圧縮率です。0なら圧縮せず、1が最も速く、9が最も小さくなります。画質は変わりません。
+    /// 同じ名前のファイルがあれば上書きします。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// use dxrust::{JpegSampling, LoadImageOptions};
+    ///
+    /// let image = dx.create_base_image_to_file("photo.bmp", &LoadImageOptions::default())?;
+    /// dx.save_base_image_to_png("photo.png", &image, 6)?;
+    /// dx.save_base_image_to_jpeg("photo.jpg", &image, 90, JpegSampling::default())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - `compression_level`が9より大きいとき: [`CoreError::InvalidArgument`]
+    /// - ファイルを書き込めないとき: [`ImageFileError::Save`]。途中まで書いたファイルが残ることがあります。
+    /// - メモリが足りないとき: [`ImageFileError::Image`]
+    #[doc(alias = "SaveBaseImageToPng")]
+    pub fn save_base_image_to_png<D: ImageData>(
+        &self,
+        path: impl AsRef<Path>,
+        image: &BaseImage<D>,
+        compression_level: u8,
+    ) -> Result<(), Error> {
+        self.enter();
+        if compression_level > 9 {
+            let error =
+                CoreError::invalid_argument("compression_level", "0から9の範囲で指定してください");
+            return Err(error.into());
+        }
+        save(
+            path.as_ref(),
+            &codec::png::encode(image, compression_level)?,
+        )
+    }
+
+    /// イメージをJPEGファイルに保存します。`SaveBaseImageToJpeg`に当たります。
+    ///
+    /// アルファは保存しません。`quality`は画質で、大きいほど元の画像に近く、ファイルも大きくなります。
+    /// 0は1と同じです。`sampling`は、色差の成分の間引き方です。
+    /// 幅か高さが65500を超えるファイルは、DxLibなどのlibjpegを使うソフトウェアでは読めません。
+    /// 同じ名前のファイルがあれば上書きします。
+    ///
+    /// # Errors
+    ///
+    /// - `quality`が100より大きいとき: [`CoreError::InvalidArgument`]
+    /// - 幅か高さが65535を超えるとき: [`ImageFileError::Unsupported`]
+    /// - ファイルを書き込めないとき: [`ImageFileError::Save`]。途中まで書いたファイルが残ることがあります。
+    /// - メモリが足りないとき: [`ImageFileError::Image`]
+    #[doc(alias = "SaveBaseImageToJpeg")]
+    pub fn save_base_image_to_jpeg<D: ImageData>(
+        &self,
+        path: impl AsRef<Path>,
+        image: &BaseImage<D>,
+        quality: u8,
+        sampling: JpegSampling,
+    ) -> Result<(), Error> {
+        self.enter();
+        if quality > 100 {
+            let error = CoreError::invalid_argument("quality", "0から100の範囲で指定してください");
+            return Err(error.into());
+        }
+        save(
+            path.as_ref(),
+            &codec::jpeg::encode(image, quality, sampling)?,
+        )
+    }
+
+    /// JPEGファイルのExif情報を読み込みます。`ReadJpegExif`に当たります。
+    ///
+    /// 先頭の`Exif\0\0`の6バイトを含む、`APP1`マーカーの内容を返します。その後ろがTIFF形式のデータです。
+    /// Exif情報がなければ`None`を返します。
+    ///
+    /// # Errors
+    ///
+    /// - ファイルを読めないとき: [`FileError`]
+    /// - JPEGファイルでないとき: [`ImageFileError::UnknownFormat`]
+    /// - Exif情報か画素のデータが見つかる前に終わっているか、マーカーが不正なとき: その原因を表す[`ImageFileError`]
+    #[doc(alias = "ReadJpegExif")]
+    pub fn read_jpeg_exif(&self, path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, Error> {
+        let file = self.file_read_fully_load(path)?;
+        Ok(codec::jpeg::exif(&file)?.map(<[u8]>::to_vec))
     }
 
     /// 圧縮形式、ミップマップ、キューブマップを含むイメージを、そのままDDSファイルに保存します。

@@ -811,7 +811,7 @@ PMX
 |---|---|---|---|
 | libjpeg | JPEG | IJGライセンス | 使わない。`zune-jpeg`と`jpeg-encoder`を使う |
 | libpng、zlib | PNG | 各ライブラリ独自の寛容な条件 | 使わない。`png`を使う |
-| libtiff | TIFF | 寛容な独自の条件 | 使わない。`tiff`を使う |
+| libtiff | TIFF | 寛容な独自の条件 | 使わない。公開仕様から書き、圧縮の展開に`weezl`、`flate2`、`fax`、`zune-jpeg`を使う |
 | libogg、libvorbis、libtheora | 音声と動画 | 3条項BSD | 使わない。公開仕様からデコーダーを書く |
 | Mersenne Twister | 乱数 | 3条項BSDに相当 | 公開された漸化式から書いた。表示は`THIRD_PARTY_NOTICES.md`にある |
 | Bullet | 物理演算 | zlibライセンス | 使わない。`rapier3d`を使う予定。`u68-physics`で再判断する |
@@ -842,7 +842,9 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 | `png` | 0.18 | MIT OR Apache-2.0 | image-rs | 1.60億 | 2026-02 | PNG |
 | `zune-jpeg` | 0.5 | MIT OR Apache-2.0 OR Zlib | etemesi254 | 1.00億 | 2026-12 | JPEGの復号 |
 | `jpeg-encoder` | 0.7 | (MIT OR Apache-2.0) AND IJG | vstroebel | 618万 | 2026-07 | JPEGの符号化。色差の間引きを指定できる |
-| `tiff` | 0.11 | MIT | image-rs | 6928万 | 2026-02 | TIFF |
+| `weezl` | 0.2 | MIT OR Apache-2.0 | image-rs | 9805万 | 2026-05 | TIFFのLZW圧縮の展開 |
+| `flate2` | 1 | MIT OR Apache-2.0 | rust-lang | 3.17億 | 2026-11 | TIFFのDeflate圧縮の展開 |
+| `fax` | 0.3 | MIT | pdf-rs | 6116万 | 2026-07 | TIFFのファクス圧縮の展開。G3の展開と、G4の符号表を使う |
 | `rapier3d` | 0.36 | Apache-2.0 | Dimforge | 95万 | 2026-10 | モデルの物理演算。条件付きの採用で、下の個別の判断を参照 |
 | `proptest` | 1 | MIT OR Apache-2.0 | proptest-rs | 1.07億 | 2026-10 | 試験用。解析処理への不正な入力の生成 |
 | `tempfile` | 3 | MIT OR Apache-2.0 | Stebalien | 3.30億 | 2026-03 | 試験用。一時ファイル |
@@ -857,10 +859,13 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 
 - **encoding_rs**: 0.8.44を使います。間接的な依存は、同じ作者の`multiversion_no_op`(何もしない属性マクロ、43行)、`cfg-if`、`core_detect`、`rustversion`、`scopeguard`、`simdutf8`で、すべて`MIT OR Apache-2.0`です。`multiversion_no_op`は2026年7月の公開と新しいものの、作者が`encoding_rs`と同じで、内容も確認しました。`core_detect`は2021年から新しい版がありませんが、CPUの機能を調べるだけの小さなクレートで、勧告もないため許容します。`encoding_rs`はWebの規格に従うため、外字領域やBig5の拡張文字がWindowsと異なります。違いは`dxrust-core`で補い、Windowsの変換と全文字を比べて確かめます。
 - **rapier3d**: 間接的な依存の`heapless` 0.8に、健全性の勧告が9件あります(RUSTSEC-2026-0574から0582)。`cargo audit`は警告として扱い、失敗にはしません。経路は`parry3d`→`rstar`→`heapless`で、`parry3d` 0.31.1が`rstar`を使う箇所はメッシュ同士の切断処理だけです。剛体の計算では使いません。`rstar` 0.14は修正済みの`heapless`に移行していますが、`parry3d`がまだ対応していません。`deny.toml`は間接的な依存の健全性の勧告も失敗にするため、採用する場合は、影響がない根拠を付けて例外に登録します。`u68-physics`の着手時に、修正版を含む新しい版があるかを確認し、残っていれば採用をやめて自作するかを改めて判断します。
+- **PNG**: `png` 0.18.1を使います。間接的な依存は`bitflags`、`crc32fast`、`fdeflate`、`flate2`、`miniz_oxide`、`simd-adler32`、`adler2`で、どれも広く使われています。`Cargo.lock`にある`zlib-rs`は`flate2`の任意の依存で、ビルドには使いません。`simd-adler32`だけがMIT単独で、ほかは`MIT OR Apache-2.0`を選べます。
+- **JPEG**: `zune-jpeg`は0.5.17、依存する`zune-core`は0.5.5を、`Cargo.lock`で固定しています。より新しい版は、2026年12月23日に公開されたばかりのためです。0.5.17は、段階的な方式の巨大なJPEGで、大きさに比例した作業用のメモリ(上限の大きさで約4GB)を使い、確保に失敗すると異常終了します。公開から7日を過ぎたら、確保の失敗を扱うようになった版への更新を検討します。`jpeg-encoder`は0.7.1を使います。離散コサイン変換がIJGのコードを移植したもので、IJGライセンスの表示が必要です。
+- **TIFF**: 準備段階で選んだ`tiff` 0.11.3は、試したところ、パレットの画像に対応せず、右端の余白を含むタイルのLZW圧縮を展開できず、使わない成分がある画像の差分を正しく戻せませんでした。どれも、原典がlibtiffかWICで読む画像なので採らず、ファイルの構造と色の変換を自作します。圧縮の展開には、`tiff`が使っているものと同じクレートを直接使います。`weezl`と`fax`は`unsafe`を使わず、間接的な依存もありません。G4の展開は、`fax`の処理では壊れたデータに長さの2乗の時間がかかるため、符号表だけを使って自作します。
 - **Vorbis**: `lewton`は2021年から新しい版がなく、保守の条件を満たしません。`symphonia`はMPL-2.0で、条件が加わります。`vorbis_rs`はC言語のライブラリを含み、利用実績も少なめです。いずれも採らず、公開仕様から自作します。
 - **Theora**: 実用になるRustのクレートがないため、公開仕様から自作します。
 - **MP3など**: OSのMedia FoundationとACMを使い、クレートを追加しません。
-- **GIFなど**: 原典はWICで読めます。dxrustも、自前で読めない形式をWICに渡します。
+- **GIFなど**: 原典はWICで読めます。dxrustも、自前で読めない形式と機能をWICに渡します。
 - **数学**: 行ベクトル規約と原典の行列配置に合わせるため、自作します。
 - **乱数**: 原典の初期化方法が標準のMT19937と異なり、既存のクレートでは同じ乱数列にならないため、自作します。
 - **BMP、TGA、DDS、WAV、FFT**: 原典の仕様が小さく、色形式やループ情報を保つ必要があるため、自作します。
