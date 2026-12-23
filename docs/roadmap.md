@@ -92,7 +92,7 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 - **シェーダー**: HLSLは新しく書き、`crates/dxrust/shaders/`に置きます。原典のコンパイル済みシェーダーは使いません。実行時に`D3DCompile`で作成します。
 - **描画の試験**: WARPで描画し、読み戻した画素を比較します。比較の処理は`crates/dxrust/tests/common/`に、読み戻しのように内部に触れる処理は、試験だけで有効になる`testing`機能のモジュール(`crates/dxrust/src/testing.rs`)に置きます。
 - **試験の直列化**: `cargo test`は同じ実行ファイルの試験を並列に動かします。`Dx`を使う試験は、共通処理のロックで1つずつ実行します。生成から破棄までを同じスレッドで行い、試験が失敗してもロックを回復します。クリップボード、カーソル、前面ウィンドウ、カレントディレクトリを使う試験も同じロックを使います。これらの試験は`tests/`に置き、`src/`の単体試験は純粋な処理に限ります。文書の例はこのロックを使えないため、`Dx`を使う例は`no_run`にします。
-- **Windows以外での扱い**: `dxrust`は`#![cfg(windows)]`とし、Linuxでは`--target x86_64-pc-windows-msvc`を付けて`cargo clippy`を実行します。CodeQLはLinuxで動くため、`#![cfg(windows)]`の中身が解析対象に入るかを`u01-foundation`で確認し、入らなければ構成を見直します。
+- **Windows以外での扱い**: `dxrust`は`#![cfg(windows)]`とし、Linuxでは`--target x86_64-pc-windows-msvc`を付けて`cargo clippy`を実行します。CodeQLはLinuxで動くため、`CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET`でWindowsを指定し、`#![cfg(windows)]`の中身を解析対象に入れます。
 
 ## 作業単位
 
