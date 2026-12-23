@@ -958,13 +958,16 @@ fn 枠をつかんで縦横比を保つ() {
     send(&dx, WM_EXITSIZEMOVE, 0);
     assert_eq!(common::client_size(&dx), (400, 300));
     assert_eq!(dx.window_size_extend_rate(), Ok((1.25, 1.25)));
+    // 変えた比率は、次に配置するときも使う。
+    dx.set_graph_mode(200, 200).unwrap();
+    assert_eq!(common::client_size(&dx), (250, 250));
+    dx.set_graph_mode(320, 240).unwrap();
     // 操作で変えた比率は、後で設定した、同じ大きさになる比率を上書きしない。
     dx.set_window_size_extend_rate(1.2501, 1.2501).unwrap();
     assert_eq!(common::client_size(&dx), (400, 300));
     send(&dx, WM_EXITSIZEMOVE, 0);
     assert_eq!(dx.window_size_extend_rate(), Ok((1.2501, 1.2501)));
     dx.set_window_size_extend_rate(1.25, 1.25).unwrap();
-    // 変えた比率は、次に配置するときも使う。
     dx.set_graph_mode(200, 200).unwrap();
     assert_eq!(common::client_size(&dx), (250, 250));
 
@@ -1287,26 +1290,34 @@ fn 隠している間の最小化は表示したときに反映する() {
     assert!(is_minimized(&dx));
     drop(dx);
 
-    // 表示している途中のコールバックで隠した場合は、隠したままにする。
-    let dx = Rc::new(hidden().init().unwrap());
-    dx.set_window_style_mode(WindowStyleMode::StartMaximized)
-        .unwrap();
-    dx.set_window_minimize_flag(true).unwrap();
-    let weak = Rc::downgrade(&dx);
-    let called = Rc::new(Cell::new(false));
-    let flag = Rc::clone(&called);
-    set_message_hook(&dx, move |message, _| {
-        if message == WM_WINDOWPOSCHANGED && !flag.replace(true) {
-            weak.upgrade()
-                .unwrap()
-                .set_window_visible_flag(false)
-                .unwrap();
+    // 表示している途中のコールバックで隠すか閉じた場合は、隠したままにする。
+    for close in [false, true] {
+        let dx = Rc::new(hidden().init().unwrap());
+        dx.set_window_style_mode(WindowStyleMode::StartMaximized)
+            .unwrap();
+        dx.set_window_minimize_flag(true).unwrap();
+        let weak = Rc::downgrade(&dx);
+        let called = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&called);
+        set_message_hook(&dx, move |message, _| {
+            if message == WM_WINDOWPOSCHANGED && !flag.replace(true) {
+                let dx = weak.upgrade().unwrap();
+                if close {
+                    send(&dx, WM_CLOSE, 0);
+                } else {
+                    dx.set_window_visible_flag(false).unwrap();
+                }
+            }
+        });
+        dx.set_window_visible_flag(true).unwrap();
+        assert!(called.get());
+        assert!(!is_visible(&dx));
+        if !close {
+            // 反映していない最小化は、次に表示したときに反映する。
+            dx.set_window_visible_flag(true).unwrap();
+            assert!(is_visible(&dx) && is_minimized(&dx));
         }
-    });
-    dx.set_window_visible_flag(true).unwrap();
-    assert!(called.get());
-    assert!(!is_visible(&dx));
-    drop(dx);
+    }
 
     // 表示する前に取り消した場合。
     let dx = hidden().window_minimize_flag(true).init().unwrap();
@@ -2004,6 +2015,20 @@ fn 変更中のコールバックで変えた設定が残る() {
         |dx| dx.set_window_size(200, 100).unwrap(),
     );
     assert_eq!(common::client_size(&dx), (200, 100));
+    drop(dx);
+
+    // 最大と最小の大きさも、配置している途中で変えれば反映する。
+    let limits: [fn(&Dx); 2] = [
+        |dx| dx.set_window_max_size(300, 200).unwrap(),
+        |dx| dx.set_window_min_size(330, 250).unwrap(),
+    ];
+    for (limit, size) in limits.into_iter().zip([(300, 200), (330, 250)]) {
+        let dx = run(
+            |dx| dx.set_window_size_change_enable_flag(false, false).unwrap(),
+            limit,
+        );
+        assert_eq!(common::client_size(&dx), size);
+    }
 }
 
 #[test]

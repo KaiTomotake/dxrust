@@ -672,8 +672,9 @@ impl Inner {
         let minimize = self.window.pending_minimize.take();
         let minimized = self.window.is_minimized();
         // 途中で呼ばれたコールバックが隠したときは、表示し直さない。
+        let is_wanted = || self.window.visible.get() && !self.window.quit.get();
         let show = |command| {
-            if self.window.visible.get() && !self.window.quit.get() {
+            if is_wanted() {
                 show_window(hwnd, command);
             }
         };
@@ -689,7 +690,12 @@ impl Inner {
                     }
                 }
                 if minimize.unwrap_or(minimized) {
-                    show(SW_MINIMIZE);
+                    if is_wanted() {
+                        show_window(hwnd, SW_MINIMIZE);
+                    } else if self.window.pending_minimize.get().is_none() {
+                        // 次に表示するときに反映する。
+                        self.window.pending_minimize.set(Some(true));
+                    }
                 }
             }
             (None, Some(true)) => show(SW_MINIMIZE),
