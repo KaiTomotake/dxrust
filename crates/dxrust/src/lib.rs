@@ -41,7 +41,9 @@
 mod app;
 mod callback;
 mod com;
+mod date;
 mod error;
+mod file;
 mod graphics;
 mod handle;
 mod instance;
@@ -51,6 +53,7 @@ pub mod testing;
 mod window;
 
 pub use app::{Dx, DxBuilder};
+pub use date::DateData;
 /// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
 pub use dxrust_core::Error as CoreError;
 pub use dxrust_core::{
@@ -67,6 +70,12 @@ pub use dxrust_core::{
     ColorMatchBltOptions,
     ColorU8,
     CompressedFormat,
+    FileError,
+    FileInfo,
+    FileIoError,
+    FileRead,
+    FileReadTask,
+    FindIterator,
     ImageData,
     ImageDataMut,
     ImageError,
@@ -74,7 +83,10 @@ pub use dxrust_core::{
     Palette,
     PixelAlpha,
     Rect,
+    ScanfArg,
     ShavedMode,
+    Stream,
+    StreamFunction,
     TextureFormat,
     TextureImage,
     convert_string_char_code_format,
@@ -93,6 +105,7 @@ pub use dxrust_core::{
     },
 };
 pub use error::{Error, GraphicsError, OsError, WindowError};
+pub use file::FindFiles;
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
 /// [`Dx::main_window_handle`]などが返す型の定義元です。
 pub use windows;
