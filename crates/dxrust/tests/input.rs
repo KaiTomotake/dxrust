@@ -285,12 +285,29 @@ fn bring_to_front(dx: &Dx) {
 }
 
 fn foreground(window: HWND) {
-    // OSは、最後に入力を送ったプロセスに、前面のウィンドウの変更を許す。
-    send_mouse(MOUSE_EVENT_FLAGS(0), 0);
-    // SAFETY: このスレッドのウィンドウを前面に出すだけである。
-    unsafe {
-        let _ = SetForegroundWindow(window);
-        assert_eq!(GetForegroundWindow(), window);
+    // 直前の試験のウィンドウが閉じると、OSは、遅れてほかのアプリを前面に出すことがある(CIでは20〜40ミリ秒後)。
+    // 送った入力を横取りされないように、前面のまま落ち着くまで待つ。
+    let limit = Instant::now() + Duration::from_secs(5);
+    let mut since = None;
+    loop {
+        // SAFETY: 前面のウィンドウを調べ、このスレッドのウィンドウを前面に出すだけである。
+        unsafe {
+            if GetForegroundWindow() != window {
+                since = None;
+                // OSは、最後に入力を送ったプロセスに、前面のウィンドウの変更を許す。
+                send_mouse(MOUSE_EVENT_FLAGS(0), 0);
+                let _ = SetForegroundWindow(window);
+                assert_eq!(GetForegroundWindow(), window);
+            }
+        }
+        if since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(100) {
+            return;
+        }
+        assert!(
+            Instant::now() < limit,
+            "前面に出したウィンドウが落ち着かない"
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1211,22 +1228,12 @@ fn 実際のタッチ操作を取得する() {
     unsafe { InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE) }.unwrap();
     let down = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
     let hold = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-    // OSは、タッチを送る仮想の装置の準備が整うまで、送った操作を捨てる。届くまで、触れ直す。
-    let limit = Instant::now() + Duration::from_secs(10);
-    'touch: loop {
-        inject_touch(position, down).unwrap();
-        for _ in 0..50 {
-            process(&dx);
-            if dx.touch_input_num().unwrap() == 1 {
-                break 'touch;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            // 送り続けないと、OSが操作を取り消す。
-            inject_touch(position, hold).unwrap();
-        }
-        inject_touch(position, POINTER_FLAG_UP).unwrap();
-        assert!(Instant::now() < limit, "触れた");
-    }
+    inject_touch(position, down).unwrap();
+    wait_until(&dx, "触れた", |dx| {
+        // 触れたままにするには、送り続ける。送らないと、OSが操作を取り消す。
+        inject_touch(position, hold).unwrap();
+        dx.touch_input_num().unwrap() == 1
+    });
     let touched = dx.touch_input(0).unwrap().unwrap();
     assert_eq!(touched.position, (30, 40));
     inject_touch(position, POINTER_FLAG_UP).unwrap();
@@ -1394,8 +1401,8 @@ fn 調査_子() {
 fn 調査() {
     let _lock = common::lock();
     let mut report = String::new();
-    for _ in 0..4 {
-        for kind in ["L", "S", "LS", "L"] {
+    for _ in 0..10 {
+        for kind in ["L", "LS"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "調査_子", "--nocapture"])
                 .env("TOUCH_CASE", kind)
