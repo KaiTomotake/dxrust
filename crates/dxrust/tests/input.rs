@@ -1235,6 +1235,133 @@ fn 実際のタッチ操作を取得する() {
     assert_eq!(dx.touch_input_up_log(9, true).unwrap(), [touched]);
 }
 
+#[test]
+fn 調査_子() {
+    use dxrust::windows::Win32::UI::{Controls::*, Input::Pointer::*, WindowsAndMessaging::*};
+    let Ok(kind) = std::env::var("TOUCH_CASE") else {
+        return;
+    };
+    let dx = active();
+    bring_to_front(&dx);
+    process(&dx);
+    let client = client_rect(&dx);
+    let (x, y) = (client.left + 30, client.top + 40);
+    let seen = Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::<
+        u32,
+        usize,
+    >::new()));
+    let sink = Rc::clone(&seen);
+    set_message_hook(&dx, move |message, _| {
+        *sink.borrow_mut().entry(message).or_default() += 1;
+    });
+    let start = Instant::now();
+    let device = kind.contains('S').then(|| unsafe {
+        CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE).unwrap()
+    });
+    if kind.contains('L') {
+        unsafe { InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE) }.unwrap();
+    }
+    if kind.contains('W') {
+        while start.elapsed() < Duration::from_millis(1500) {
+            process(&dx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let mut first = None;
+    let mut errors = Vec::new();
+    let mut rounds = 0;
+    while first.is_none() && start.elapsed() < Duration::from_secs(4) {
+        rounds += 1;
+        for step in 0..40 {
+            let flags = match step {
+                0 => POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                39 => POINTER_FLAG_UP,
+                _ => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            };
+            let contact = POINTER_TOUCH_INFO {
+                pointerInfo: POINTER_INFO {
+                    pointerType: PT_TOUCH,
+                    pointerFlags: flags,
+                    ptPixelLocation: POINT { x, y },
+                    ..Default::default()
+                },
+                touchMask: TOUCH_MASK_CONTACTAREA,
+                rcContact: RECT {
+                    left: x - 4,
+                    top: y - 4,
+                    right: x + 4,
+                    bottom: y + 4,
+                },
+                ..Default::default()
+            };
+            let result = unsafe {
+                if kind.contains('L') {
+                    InjectTouchInput(&[contact])
+                } else {
+                    InjectSyntheticPointerInput(
+                        device.unwrap(),
+                        &[POINTER_TYPE_INFO {
+                            r#type: PT_TOUCH,
+                            Anonymous: POINTER_TYPE_INFO_0 { touchInfo: contact },
+                        }],
+                    )
+                }
+            };
+            if let Err(error) = result {
+                errors.push(error.code().0);
+            }
+            process(&dx);
+            if first.is_none() && dx.touch_input_num().unwrap() == 1 {
+                first = Some(start.elapsed().as_millis());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let mut devices = 0;
+    unsafe { GetPointerDevices(&mut devices, None) }.unwrap();
+    let (front, over) = unsafe {
+        (
+            GetForegroundWindow() == hwnd(&dx),
+            WindowFromPoint(POINT { x, y }) == hwnd(&dx),
+        )
+    };
+    let shown: Vec<_> = seen
+        .borrow()
+        .iter()
+        .filter(|m| *m.0 >= 0x200)
+        .map(|m| format!("{:x}:{}", m.0, m.1))
+        .collect();
+    println!(
+        "CASE {kind} first={first:?} rounds={rounds} errors={} devices={devices} front={front} over={over} at={x},{y} {shown:?}",
+        errors.len()
+    );
+}
+
+#[test]
+fn 調査() {
+    let _lock = common::lock();
+    let mut report = String::new();
+    for _ in 0..4 {
+        for kind in ["L", "S", "LW", "SW", "LS"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "調査_子", "--nocapture"])
+                .env("TOUCH_CASE", kind)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr);
+            for line in text
+                .lines()
+                .filter(|l| l.contains("CASE") || l.contains("panicked"))
+            {
+                report += line;
+                report += "\n";
+            }
+        }
+    }
+    panic!("{report}");
+}
+
 // ---- DirectInput ----
 
 /// 実際にキーを押し、取得したキーを調べてから離す。
