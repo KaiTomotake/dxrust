@@ -1267,6 +1267,30 @@ fn 調査_子() {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    let describe = |window: HWND| unsafe {
+        let (mut class, mut title) = ([0; 80], [0; 80]);
+        let (c, t) = (
+            GetClassNameW(window, &mut class),
+            GetWindowTextW(window, &mut title),
+        );
+        let mut process = 0;
+        GetWindowThreadProcessId(window, Some(&mut process));
+        let mut area = RECT::default();
+        let _ = GetWindowRect(window, &mut area);
+        format!(
+            "{}|{}|pid{}|{:x}|{},{},{},{}",
+            String::from_utf16_lossy(&class[..c as usize]),
+            String::from_utf16_lossy(&title[..t as usize]),
+            process,
+            GetWindowLongW(window, GWL_EXSTYLE),
+            area.left,
+            area.top,
+            area.right,
+            area.bottom
+        )
+    };
+    let mut changes = Vec::new();
+    let mut previous = (HWND::default(), HWND::default());
     let mut first = None;
     let mut errors = Vec::new();
     let mut rounds = 0;
@@ -1307,6 +1331,16 @@ fn 調査_子() {
                     )
                 }
             };
+            let now = unsafe { (GetForegroundWindow(), WindowFromPoint(POINT { x, y })) };
+            if now != previous {
+                previous = now;
+                changes.push(format!(
+                    "{}ms front={} over={}",
+                    start.elapsed().as_millis(),
+                    describe(now.0),
+                    describe(now.1)
+                ));
+            }
             if let Err(error) = result {
                 errors.push(error.code().0);
             }
@@ -1332,8 +1366,27 @@ fn 調査_子() {
         .map(|m| format!("{:x}:{}", m.0, m.1))
         .collect();
     println!(
-        "CASE {kind} first={first:?} rounds={rounds} errors={} devices={devices} front={front} over={over} at={x},{y} {shown:?}",
-        errors.len()
+        "CASE {kind} first={first:?} rounds={rounds} errors={} devices={devices} front={front} over={over} at={x},{y} {shown:?} CHANGES {changes:?} PROCESSES {}",
+        errors.len(),
+        if front {
+            String::new()
+        } else {
+            let output = std::process::Command::new("tasklist")
+                .args(["/fo", "csv", "/nh"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|line| {
+                    line.split(',')
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(":")
+                        .replace('"', "")
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
     );
 }
 
@@ -1342,7 +1395,7 @@ fn 調査() {
     let _lock = common::lock();
     let mut report = String::new();
     for _ in 0..4 {
-        for kind in ["L", "S", "LW", "SW", "LS"] {
+        for kind in ["L", "S", "LS", "L"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "調査_子", "--nocapture"])
                 .env("TOUCH_CASE", kind)
