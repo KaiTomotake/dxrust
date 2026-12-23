@@ -896,7 +896,7 @@ impl OtherWindow {
         let window = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("STATIC"),
+                w!("BUTTON"),
                 w!("ほかのウィンドウ"),
                 WS_POPUP | WS_VISIBLE,
                 0,
@@ -1208,7 +1208,7 @@ fn diagnose() {
         for touch in [false, true] {
             let window = CreateWindowExW(
                 WS_EX_TOPMOST,
-                w!("STATIC"),
+                w!("BUTTON"),
                 w!("x"),
                 WS_POPUP | WS_VISIBLE,
                 100,
@@ -1298,30 +1298,103 @@ fn diagnose() {
             report += &format!("mouse {seen:x?}\n");
             DestroyWindow(window).unwrap();
         }
-        // カーソルの設定が、すぐに反映されるか。
-        for zero_move in [false, true] {
-            let (mut wrong, mut late) = (0, 0);
-            let mut examples = Vec::new();
-            for n in 0..20000 {
+    }
+    report += &watch_cursor();
+    panic!("{report}");
+}
+
+static EVENTS: std::sync::Mutex<Vec<(Instant, usize, (i32, i32), u32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+unsafe extern "system" fn record(
+    code: i32,
+    wparam: dxrust::windows::Win32::Foundation::WPARAM,
+    lparam: dxrust::windows::Win32::Foundation::LPARAM,
+) -> dxrust::windows::Win32::Foundation::LRESULT {
+    use dxrust::windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let data = *(lparam.0 as *const MSLLHOOKSTRUCT);
+        EVENTS
+            .lock()
+            .unwrap()
+            .push((Instant::now(), wparam.0, (data.pt.x, data.pt.y), data.flags));
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+fn watch_cursor() -> String {
+    use dxrust::windows::Win32::UI::WindowsAndMessaging::*;
+    let mut report = String::new();
+    std::thread::spawn(|| unsafe {
+        SetWindowsHookExW(WH_MOUSE_LL, Some(record), None, 0).unwrap();
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {}
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    for (name, window, zero, wait) in [
+        ("window", true, false, 0),
+        ("window+zero", true, true, 0),
+        ("window+wait", true, false, 300),
+        ("none", false, false, 0),
+        ("none+zero", false, true, 0),
+    ] {
+        let (mut sets, mut reverts) = (0, 0);
+        let mut examples = Vec::new();
+        EVENTS.lock().unwrap().clear();
+        for _ in 0..12 {
+            if zero {
+                send_mouse(MOUSE_EVENT_FLAGS(0), 0);
+            }
+            let dx = window.then(|| {
+                let dx = common::builder()
+                    .window_size_extend_rate(2.0, 2.0)
+                    .init()
+                    .unwrap();
+                dx.set_window_position(50, 60).unwrap();
+                process(&dx);
+                dx
+            });
+            std::thread::sleep(Duration::from_millis(wait));
+            let start = Instant::now();
+            let mut n = 0;
+            while start.elapsed() < Duration::from_millis(150) {
+                n += 1;
                 let to = (100 + n % 500, 100 + n % 300);
-                if zero_move && n % 10 == 0 {
-                    send_mouse(MOUSE_EVENT_FLAGS(0), 0);
-                }
-                let set = SetCursorPos(to.0, to.1);
-                let got = cursor();
-                if got != to {
-                    wrong += 1;
-                    std::thread::sleep(Duration::from_millis(20));
-                    late += usize::from(cursor() == to);
-                    examples.push((n, set.is_ok(), to, got, cursor()));
+                unsafe { SetCursorPos(to.0, to.1) }.unwrap();
+                sets += 1;
+                let set = Instant::now();
+                while set.elapsed() < Duration::from_micros(500) {
+                    let got = cursor();
+                    if got != to {
+                        reverts += 1;
+                        let near: Vec<_> = EVENTS
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|event| {
+                                set.saturating_duration_since(event.0) < Duration::from_millis(3)
+                            })
+                            .map(|event| (event.1, event.2, event.3))
+                            .collect();
+                        examples.push((
+                            start.elapsed().as_micros(),
+                            set.elapsed().as_micros(),
+                            to,
+                            got,
+                            near,
+                        ));
+                        break;
+                    }
                 }
             }
-            examples.truncate(4);
-            report +=
-                &format!("cursor zero_move={zero_move} wrong={wrong} late={late} {examples:?}\n");
+            drop(dx);
         }
+        let events = EVENTS.lock().unwrap().len();
+        examples.truncate(5);
+        report +=
+            &format!("cursor {name} sets={sets} reverts={reverts} events={events} {examples:?}\n");
     }
-    panic!("{report}");
+    report
 }
 
 // ---- DirectInput ----
