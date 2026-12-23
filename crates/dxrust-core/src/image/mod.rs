@@ -211,6 +211,22 @@ fn check_size(width: u32, height: u32) -> Result<(), ImageError> {
     }
 }
 
+/// 青、緑、赤、アルファの順に並んだバイト列を、色の列とみなす。4の倍数に満たない末尾は含まない。
+fn as_colors(bytes: &[u8]) -> &[ColorU8] {
+    let (pixels, _) = bytes.as_chunks::<4>();
+    // SAFETY: `ColorU8`は`repr(C)`で、`u8`のフィールドを4つだけ持つ。そのため、大きさと境界は`[u8; 4]`と同じで、
+    // どのバイト列も正しい値になる。長さと借用の期間は`pixels`と同じである。
+    unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast(), pixels.len()) }
+}
+
+/// [`as_colors`]の、書き換えられるもの。
+fn as_colors_mut(bytes: &mut [u8]) -> &mut [ColorU8] {
+    let (pixels, _) = bytes.as_chunks_mut::<4>();
+    // SAFETY: `as_colors`と同じ理由で、`[u8; 4]`と`ColorU8`は互いに読み替えられる。
+    // `pixels`の排他的な借用を引き継ぐので、ほかの参照と重ならない。
+    unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast(), pixels.len()) }
+}
+
 fn zeroed(bytes: usize) -> Result<Vec<u8>, ImageError> {
     let mut data = Vec::new();
     data.try_reserve_exact(bytes)
@@ -230,26 +246,87 @@ impl BaseImage {
     /// - 幅か高さが0か、大きすぎるとき: [`ImageError::InvalidSize`]
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     #[doc(alias = "CreateColorDataBaseImage")]
+    #[doc(alias = "MakeSoftImage")]
+    #[doc(alias = "MakeColorDataSoftImage")]
     #[doc(alias = "CreateARGBF32ColorBaseImage")]
+    #[doc(alias = "MakeARGBF32ColorSoftImage")]
     #[doc(alias = "CreateARGBF16ColorBaseImage")]
+    #[doc(alias = "MakeARGBF16ColorSoftImage")]
     #[doc(alias = "CreateXRGB8ColorBaseImage")]
+    #[doc(alias = "MakeXRGB8ColorSoftImage")]
     #[doc(alias = "CreateARGB8ColorBaseImage")]
+    #[doc(alias = "MakeARGB8ColorSoftImage")]
     #[doc(alias = "CreateRGBA8ColorBaseImage")]
+    #[doc(alias = "MakeRGBA8ColorSoftImage")]
     #[doc(alias = "CreateABGR8ColorBaseImage")]
+    #[doc(alias = "MakeABGR8ColorSoftImage")]
     #[doc(alias = "CreateBGRA8ColorBaseImage")]
+    #[doc(alias = "MakeBGRA8ColorSoftImage")]
     #[doc(alias = "CreateARGB4ColorBaseImage")]
+    #[doc(alias = "MakeARGB4ColorSoftImage")]
     #[doc(alias = "CreateA1R5G5B5ColorBaseImage")]
+    #[doc(alias = "MakeA1R5G5B5ColorSoftImage")]
     #[doc(alias = "CreateX1R5G5B5ColorBaseImage")]
+    #[doc(alias = "MakeX1R5G5B5ColorSoftImage")]
     #[doc(alias = "CreateR5G5B5A1ColorBaseImage")]
+    #[doc(alias = "MakeR5G5B5A1ColorSoftImage")]
     #[doc(alias = "CreateR5G6B5ColorBaseImage")]
+    #[doc(alias = "MakeR5G6B5ColorSoftImage")]
     #[doc(alias = "CreateRGB8ColorBaseImage")]
+    #[doc(alias = "MakeRGB8ColorSoftImage")]
     #[doc(alias = "CreatePAL8ColorBaseImage")]
+    #[doc(alias = "MakePAL8ColorSoftImage")]
     pub fn new(width: u32, height: u32, color_data: ColorData) -> Result<Self, ImageError> {
         check_size(width, height)?;
         let (pitch, len) = aligned_pitch(width, color_data.pixel_byte())
             .and_then(|pitch| Some((pitch, pitch.checked_mul(usize::try_from(height).ok()?)?)))
             .ok_or(ImageError::InvalidSize { width, height })?;
         Self::from_raw(width, height, color_data, pitch, zeroed(len)?)
+    }
+
+    /// 画素の形式を変えます。
+    ///
+    /// 色の変換の規則は、[`blt_rect`](Self::blt_rect)と同じです。すでにその形式なら、何もしません。
+    /// パレットを持つ形式どうしでは、パレットを変えずに、アルファを使うかだけを変えます。
+    /// 使っていなかったアルファを使うようにするときは、全ての色を不透明にします。
+    /// ほかの形式からパレットを持つ形式への変換では、[`Palette::default`]のパレットを使います。
+    ///
+    /// ```
+    /// use dxrust_core::{BaseImage, ColorData, get_color};
+    ///
+    /// # fn main() -> Result<(), dxrust_core::ImageError> {
+    /// let mut image = BaseImage::new(8, 8, ColorData::R5G6B5)?;
+    /// image.fill(get_color(255, 0, 0));
+    /// image.convert_color_data(ColorData::ARGB8)?;
+    /// assert_eq!(image.color_data(), ColorData::ARGB8);
+    /// assert_eq!(image.get_pixel(0, 0)?, get_color(255, 0, 0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// どちらの場合も、イメージは変わりません。
+    ///
+    /// - 変換した画素を置くメモリが足りないとき: [`ImageError::OutOfMemory`]
+    /// - 変換した画素のバイト数が`usize`を超えるとき: [`ImageError::InvalidSize`]。32ビットの環境だけで起きます。
+    pub fn convert_color_data(&mut self, color_data: ColorData) -> Result<(), ImageError> {
+        if self.color_data() == color_data {
+            return Ok(());
+        }
+        if let (Format::Palette8 { alpha, palette }, ColorData::Palette8 { alpha: use_alpha }) =
+            (&mut self.format, color_data)
+        {
+            *alpha = use_alpha;
+            if use_alpha {
+                **palette = Palette::new(palette.colors().map(|color| ColorU8 { a: 255, ..color }));
+            }
+            return Ok(());
+        }
+        let mut converted = Self::new(self.width, self.height, color_data)?;
+        self.blt(&mut converted, 0, 0);
+        *self = converted;
+        Ok(())
     }
 }
 
@@ -310,11 +387,13 @@ impl<D: ImageData> BaseImage<D> {
     }
 
     /// 幅を返します。
+    #[doc(alias = "GetSoftImageSize")]
     pub fn width(&self) -> u32 {
         self.width
     }
 
     /// 高さを返します。
+    #[doc(alias = "GetSoftImageSize")]
     pub fn height(&self) -> u32 {
         self.height
     }
@@ -326,11 +405,13 @@ impl<D: ImageData> BaseImage<D> {
     }
 
     /// ある行の先頭から次の行の先頭までのバイト数を返します。
+    #[doc(alias = "GetPitchSoftImage")]
     pub fn pitch(&self) -> usize {
         self.pitch
     }
 
     /// 画素のデータを返します。
+    #[doc(alias = "GetImageAddressSoftImage")]
     pub fn data(&self) -> &[u8] {
         self.data.as_ref()
     }
@@ -392,6 +473,7 @@ impl<D: ImageData> BaseImage<D> {
     }
 
     /// パレットを返します。パレットを持つ形式でなければ`None`です。
+    #[doc(alias = "CheckPaletteSoftImage")]
     pub fn palette(&self) -> Option<&Palette> {
         match &self.format {
             Format::Palette8 { palette, .. } => Some(palette),
@@ -415,6 +497,7 @@ impl<D: ImageData> BaseImage<D> {
     ///
     /// パレットを持つ形式でなければ、[`ImageError::NotPalette`]を返します。
     #[doc(alias = "GetPaletteBaseImage")]
+    #[doc(alias = "GetPaletteSoftImage")]
     pub fn get_palette(&self, palette_no: u8) -> Result<ColorU8, ImageError> {
         let palette = self.palette().ok_or(ImageError::NotPalette)?;
         Ok(palette[palette_no])
@@ -426,6 +509,7 @@ impl<D: ImageData> BaseImage<D> {
     ///
     /// パレットを持つ形式でなければ、[`ImageError::NotPalette`]を返します。
     #[doc(alias = "SetPaletteBaseImage")]
+    #[doc(alias = "SetPaletteSoftImage")]
     pub fn set_palette(&mut self, palette_no: u8, color: ColorU8) -> Result<(), ImageError> {
         let palette = self.palette_mut().ok_or(ImageError::NotPalette)?;
         palette[palette_no] = color;
@@ -451,6 +535,7 @@ impl<D: ImageData> BaseImage<D> {
     /// - パレットを持つ形式でないとき: [`ImageError::NotPalette`]
     /// - 座標がイメージの外にあるとき: [`ImageError::OutOfRange`]
     #[doc(alias = "GetPixelPalCodeBaseImage")]
+    #[doc(alias = "GetPixelPalCodeSoftImage")]
     pub fn get_pixel_pal_code(&self, x: i32, y: i32) -> Result<u8, ImageError> {
         self.palette().ok_or(ImageError::NotPalette)?;
         let (x, y) = self.check_position(x, y)?;
@@ -465,6 +550,7 @@ impl<D: ImageData> BaseImage<D> {
     ///
     /// 座標がイメージの外にあれば、[`ImageError::OutOfRange`]を返します。
     #[doc(alias = "GetPixelBaseImage")]
+    #[doc(alias = "GetPixelSoftImage")]
     #[doc(alias = "GetGraphImageFullColorCode")]
     pub fn get_pixel(&self, x: i32, y: i32) -> Result<ColorU8, ImageError> {
         let (x, y) = self.check_position(x, y)?;
@@ -479,6 +565,7 @@ impl<D: ImageData> BaseImage<D> {
     ///
     /// 座標がイメージの外にあれば、[`ImageError::OutOfRange`]を返します。
     #[doc(alias = "GetPixelBaseImageF")]
+    #[doc(alias = "GetPixelSoftImageF")]
     pub fn get_pixel_f(&self, x: i32, y: i32) -> Result<ColorF, ImageError> {
         let (x, y) = self.check_position(x, y)?;
         let [r, g, b, a] = self
@@ -521,8 +608,10 @@ impl<D: ImageData> BaseImage<D> {
         )
     }
 
-    /// 余白を除いた各行。
-    fn rows(&self) -> impl Iterator<Item = &[u8]> {
+    /// 余白を除いた各行のバイト列を、上から順に返します。
+    ///
+    /// どの形式でも使えます。1画素のバイト数は[`ColorData::pixel_byte`]で得られます。
+    pub fn rows(&self) -> impl DoubleEndedIterator<Item = &[u8]> + ExactSizeIterator {
         let row = self.width as usize * self.pixel_byte();
         self.data
             .as_ref()
@@ -530,10 +619,51 @@ impl<D: ImageData> BaseImage<D> {
             .take(self.height as usize)
             .map(move |line| &line[..row])
     }
+
+    /// 各行の画素を、色のスライスで上から順に返します。
+    ///
+    /// 画素ごとの変換と座標の確認をせず、直接読むので、多くの画素を調べるときは
+    /// [`get_pixel`](Self::get_pixel)より高速です。
+    /// [`ColorData::XRGB8`]の`a`は、使わないビットの値です。意味はありません。
+    ///
+    /// ```
+    /// use dxrust_core::{BaseImage, ColorData, get_color};
+    ///
+    /// # fn main() -> Result<(), dxrust_core::ImageError> {
+    /// let mut image = BaseImage::new(4, 3, ColorData::ARGB8)?;
+    /// image.set_pixel(2, 1, get_color(255, 0, 0))?;
+    ///
+    /// // 座標で読むときは、先に行を集めておく。
+    /// let rows: Vec<_> = image.color_rows()?.collect();
+    /// assert_eq!(rows[1][2], get_color(255, 0, 0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// 形式が[`ColorData::ARGB8`]でも[`ColorData::XRGB8`]でもなければ、[`ImageError::UnsupportedFormat`]を返します。
+    #[doc(alias = "GetPixelSoftImage_Unsafe_ARGB8")]
+    #[doc(alias = "GetPixelSoftImage_Unsafe_XRGB8")]
+    pub fn color_rows(
+        &self,
+    ) -> Result<impl DoubleEndedIterator<Item = &[ColorU8]> + ExactSizeIterator, ImageError> {
+        self.check_color_rows()?;
+        Ok(self.rows().map(as_colors))
+    }
+
+    /// 画素の並びが[`ColorU8`]と同じ形式か。
+    fn check_color_rows(&self) -> Result<(), ImageError> {
+        match self.color_data() {
+            ColorData::ARGB8 | ColorData::XRGB8 => Ok(()),
+            _ => Err(ImageError::UnsupportedFormat),
+        }
+    }
 }
 
 impl<D: ImageDataMut> BaseImage<D> {
     /// 画素のデータを、書き換えられる参照で返します。
+    #[doc(alias = "GetImageAddressSoftImage")]
     pub fn data_mut(&mut self) -> &mut [u8] {
         self.data.as_mut()
     }
@@ -564,6 +694,7 @@ impl<D: ImageDataMut> BaseImage<D> {
     /// - パレットを持つ形式でないとき: [`ImageError::NotPalette`]
     /// - 座標がイメージの外にあるとき: [`ImageError::OutOfRange`]
     #[doc(alias = "SetPixelPalCodeBaseImage")]
+    #[doc(alias = "DrawPixelPalCodeSoftImage")]
     pub fn set_pixel_pal_code(&mut self, x: i32, y: i32, palette_no: u8) -> Result<(), ImageError> {
         self.palette().ok_or(ImageError::NotPalette)?;
         let (x, y) = self.check_position(x, y)?;
@@ -579,6 +710,7 @@ impl<D: ImageDataMut> BaseImage<D> {
     ///
     /// 座標がイメージの外にあれば、[`ImageError::OutOfRange`]を返します。
     #[doc(alias = "SetPixelBaseImage")]
+    #[doc(alias = "DrawPixelSoftImage")]
     pub fn set_pixel(&mut self, x: i32, y: i32, color: ColorU8) -> Result<(), ImageError> {
         let (x, y) = self.check_position(x, y)?;
         self.set_components(x, y, Component::from_color(color));
@@ -593,6 +725,7 @@ impl<D: ImageDataMut> BaseImage<D> {
     ///
     /// 座標がイメージの外にあれば、[`ImageError::OutOfRange`]を返します。
     #[doc(alias = "SetPixelBaseImageF")]
+    #[doc(alias = "DrawPixelSoftImageF")]
     pub fn set_pixel_f(&mut self, x: i32, y: i32, color: ColorF) -> Result<(), ImageError> {
         let (x, y) = self.check_position(x, y)?;
         let ColorF { r, g, b, a } = color;
@@ -602,6 +735,7 @@ impl<D: ImageDataMut> BaseImage<D> {
 
     /// 左右を反転します。
     #[doc(alias = "ReverseBaseImageH")]
+    #[doc(alias = "ReverseSoftImageH")]
     #[doc(alias = "ReverseGraphImage")]
     pub fn reverse_h(&mut self) {
         let pixel_byte = self.pixel_byte();
@@ -614,6 +748,7 @@ impl<D: ImageDataMut> BaseImage<D> {
 
     /// 上下を反転します。
     #[doc(alias = "ReverseBaseImageV")]
+    #[doc(alias = "ReverseSoftImageV")]
     pub fn reverse_v(&mut self) {
         let mut rows = self.rows_mut();
         while let (Some(top), Some(bottom)) = (rows.next(), rows.next_back()) {
@@ -623,6 +758,7 @@ impl<D: ImageDataMut> BaseImage<D> {
 
     /// 上下と左右を反転します。180度の回転と同じです。
     #[doc(alias = "ReverseBaseImage")]
+    #[doc(alias = "ReverseSoftImage")]
     pub fn reverse(&mut self) {
         self.reverse_h();
         self.reverse_v();
@@ -651,12 +787,48 @@ impl<D: ImageDataMut> BaseImage<D> {
         self.format.write(bytes, components, shave);
     }
 
-    /// 余白を除いた各行。
-    fn rows_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut [u8]> {
+    /// 余白を除いた各行のバイト列を、書き換えられるスライスで上から順に返します。
+    ///
+    /// どの形式でも使えます。1画素のバイト数は[`ColorData::pixel_byte`]で得られます。
+    pub fn rows_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut [u8]> + ExactSizeIterator {
         let row = self.width as usize * self.pixel_byte();
         let end = self.pitch * (self.height as usize - 1) + row;
         self.data.as_mut()[..end]
             .chunks_mut(self.pitch)
             .map(move |line| &mut line[..row])
+    }
+
+    /// 各行の画素を、書き換えられる色のスライスで上から順に返します。
+    ///
+    /// 画素ごとの変換と座標の確認をせず、直接書くので、多くの画素を変えるときは
+    /// [`set_pixel`](Self::set_pixel)より高速です。
+    /// [`ColorData::XRGB8`]の`a`は、使わないビットの値です。どの値を書いても、不透明として扱います。
+    ///
+    /// ```
+    /// use dxrust_core::{BaseImage, ColorData, get_color};
+    ///
+    /// # fn main() -> Result<(), dxrust_core::ImageError> {
+    /// let mut image = BaseImage::new(256, 64, ColorData::ARGB8)?;
+    /// for row in image.color_rows_mut()? {
+    ///     for (x, pixel) in row.iter_mut().enumerate() {
+    ///         *pixel = get_color(x as u8, 0, 0);
+    ///     }
+    /// }
+    /// assert_eq!(image.get_pixel(200, 10)?, get_color(200, 0, 0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// 形式が[`ColorData::ARGB8`]でも[`ColorData::XRGB8`]でもなければ、[`ImageError::UnsupportedFormat`]を返します。
+    #[doc(alias = "DrawPixelSoftImage_Unsafe_ARGB8")]
+    #[doc(alias = "DrawPixelSoftImage_Unsafe_XRGB8")]
+    pub fn color_rows_mut(
+        &mut self,
+    ) -> Result<impl DoubleEndedIterator<Item = &mut [ColorU8]> + ExactSizeIterator, ImageError>
+    {
+        self.check_color_rows()?;
+        Ok(self.rows_mut().map(as_colors_mut))
     }
 }

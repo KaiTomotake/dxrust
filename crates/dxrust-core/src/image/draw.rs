@@ -9,6 +9,7 @@ impl<D: ImageDataMut> BaseImage<D> {
     /// パレットを持つ形式では、最も近い色の番号で塗ります。番号を指定するには、
     /// [`fill_rect_pal_code`](Self::fill_rect_pal_code)を使います。
     #[doc(alias = "FillBaseImage")]
+    #[doc(alias = "FillSoftImage")]
     pub fn fill(&mut self, color: ColorU8) {
         self.fill_rect(self.rect(), color);
     }
@@ -40,6 +41,7 @@ impl<D: ImageDataMut> BaseImage<D> {
     ///
     /// イメージからはみ出した部分は無視します。
     #[doc(alias = "ClearRectBaseImage")]
+    #[doc(alias = "ClearRectSoftImage")]
     pub fn clear_rect(&mut self, rect: Rect) {
         self.fill_bytes(rect, &[0]);
     }
@@ -49,6 +51,7 @@ impl<D: ImageDataMut> BaseImage<D> {
     /// DxLibと同じく、終点の`(x2, y2)`には描きません。始点と終点が同じなら、何も描きません。
     /// イメージからはみ出した部分は無視します。
     #[doc(alias = "DrawLineBaseImage")]
+    #[doc(alias = "DrawLineSoftImage")]
     pub fn draw_line(&mut self, x1: i32, y1: i32, x2: i32, y2: i32, color: ColorU8) {
         let (bytes, len) = self.pixel_bytes(color);
         let (dx, dy) = (x1.abs_diff(x2), y1.abs_diff(y2));
@@ -87,6 +90,7 @@ impl<D: ImageDataMut> BaseImage<D> {
     /// `fill`が`true`なら内側も塗り、`false`なら輪郭だけを描きます。
     /// 半径が0なら、中心の1画素だけを描きます。イメージからはみ出した部分は無視します。
     #[doc(alias = "DrawCircleBaseImage")]
+    #[doc(alias = "DrawCircleSoftImage")]
     pub fn draw_circle(&mut self, x: i32, y: i32, radius: u32, color: ColorU8, fill: bool) {
         let (bytes, len) = self.pixel_bytes(color);
         let bytes = &bytes[..len];
