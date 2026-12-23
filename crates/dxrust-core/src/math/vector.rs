@@ -278,11 +278,11 @@ impl<T: Real> Vector3<T> {
         Vector4::new(self.x, self.y, self.z, w)
     }
 
-    pub(super) fn is_finite(self) -> bool {
+    pub(crate) fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
 
-    pub(super) fn divide(self, divisor: T) -> Self {
+    pub(crate) fn divide(self, divisor: T) -> Self {
         Self::new(self.x / divisor, self.y / divisor, self.z / divisor)
     }
 
@@ -308,7 +308,10 @@ fn is_accurate_square<T: Real>(square: T) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::{FRAC_PI_2, PI};
+    use std::{
+        f64::consts::{FRAC_PI_2, PI},
+        mem::offset_of,
+    };
 
     use super::*;
     use crate::math::test_util::{
@@ -413,6 +416,12 @@ mod tests {
             assert_near(a.angle(b).unwrap(), 0.8588543554571453);
         }
 
+        fn 鈍角の余弦は負になる<T>() {
+            let x = vector::<T>(1.0, 0.0, 0.0);
+            assert_near(x.angle_cos(vector(-1.0, 1.0, 0.0)).unwrap(), -0.5_f64.sqrt());
+            assert_eq!(x.angle_cos(-x), Some(real(-1.0)));
+        }
+
         fn 角の余弦は範囲を外れない<T>() {
             for i in 1..200 {
                 let v = vector::<T>(f64::from(i), 0.1 * f64::from(i * i), 1.7);
@@ -497,6 +506,21 @@ mod tests {
     }
 
     #[test]
+    fn 二乗が表せない成分が1つだけでも計算できる() {
+        for value in [1e-30_f32, -1e-30, 1e30, -1e30] {
+            let sign = value.signum();
+            for (v, unit) in [
+                (Vector::new(value, 0.0, 0.0), Vector::new(sign, 0.0, 0.0)),
+                (Vector::new(0.0, value, 0.0), Vector::new(0.0, sign, 0.0)),
+                (Vector::new(0.0, 0.0, value), Vector::new(0.0, 0.0, sign)),
+            ] {
+                assert_eq!(v.size(), value.abs());
+                assert_eq!(v.normalize(), Some(unit));
+            }
+        }
+    }
+
+    #[test]
     fn 精度を変換する() {
         let tenth = f64::from(0.1_f32);
         assert_ne!(tenth, 0.1);
@@ -537,6 +561,24 @@ mod tests {
 
     #[test]
     fn メモリ上の配置は原典の構造体と同じ() {
+        assert_eq!([offset_of!(Float2, u), offset_of!(Float2, v)], [0, 4]);
+        assert_eq!(
+            [
+                offset_of!(Vector, x),
+                offset_of!(Vector, y),
+                offset_of!(Vector, z)
+            ],
+            [0, 4, 8]
+        );
+        assert_eq!(
+            [
+                offset_of!(Float4, x),
+                offset_of!(Float4, y),
+                offset_of!(Float4, z),
+                offset_of!(Float4, w),
+            ],
+            [0, 4, 8, 12]
+        );
         assert_eq!(size_of::<Float2>(), 8);
         assert_eq!(size_of::<Vector>(), 12);
         assert_eq!(size_of::<VectorD>(), 24);

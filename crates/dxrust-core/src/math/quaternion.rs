@@ -29,6 +29,9 @@ impl<T> Quat<T> {
 }
 
 impl<T: Real> Quat<T> {
+    /// 回転しないことを表すクォータニオンです。
+    pub const IDENTITY: Self = Self::new(T::ZERO, T::ZERO, T::ZERO, T::ONE);
+
     /// 原点を通る軸を中心とする回転を表すクォータニオンを作ります。
     ///
     /// 軸の長さは結果に影響しません。軸を正規化できないときは`None`です。
@@ -43,6 +46,13 @@ impl<T: Real> Quat<T> {
     /// 長さが1なら、逆の回転を表します。
     pub fn conjugate(self) -> Self {
         Self::new(-self.x, -self.y, -self.z, self.w)
+    }
+}
+
+/// 回転しないことを表すクォータニオンです。
+impl<T: Real> Default for Quat<T> {
+    fn default() -> Self {
+        Self::IDENTITY
     }
 }
 
@@ -85,6 +95,8 @@ impl Quat<f64> {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::offset_of;
+
     use super::*;
     use crate::math::test_util::{assert_quat, assert_vector, quat, real, test_both, vector};
 
@@ -106,6 +118,13 @@ mod tests {
         fn 軸を正規化できなければnone<T>() {
             assert_eq!(Quat::<T>::rotation(vector(0.0, 0.0, 0.0), real(1.0)), None);
             assert_eq!(Quat::<T>::rotation(vector(f64::NAN, 0.0, 1.0), real(1.0)), None);
+        }
+
+        fn 単位元を掛けても変わらない<T>() {
+            let q = quat::<T>(1.0, 2.0, 3.0, 4.0);
+            assert_eq!(Quat::<T>::default(), quat(0.0, 0.0, 0.0, 1.0));
+            assert_eq!(q * Quat::IDENTITY, q);
+            assert_eq!(Quat::IDENTITY * q, q);
         }
 
         fn 積は虚数単位の規則に従う<T>() {
@@ -141,6 +160,21 @@ mod tests {
                 [-0.6689781327848547, 3.06991402062367, 2.0317716810296145],
             );
         }
+    }
+
+    #[test]
+    fn メモリ上の配置は原典の構造体と同じ() {
+        assert_eq!(size_of::<Quaternion>(), 16);
+        assert_eq!(size_of::<QuaternionD>(), 32);
+        assert_eq!(
+            [
+                offset_of!(Quaternion, x),
+                offset_of!(Quaternion, y),
+                offset_of!(Quaternion, z),
+                offset_of!(Quaternion, w),
+            ],
+            [0, 4, 8, 12]
+        );
     }
 
     #[test]

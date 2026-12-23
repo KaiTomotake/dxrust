@@ -9,6 +9,7 @@ impl<T: Real> Matrix4<T> {
     ///
     /// 視点と注視点が同じとき、上方向の長さが0のとき、上方向が視線と平行なとき、
     /// または値が有限でないときに[`Error::InvalidArgument`]を返します。
+    /// 行列の要素が表せる範囲を超えるときは[`Error::NotRepresentable`]を返します。
     pub fn look_at(eye: Vector3<T>, target: Vector3<T>, up: Vector3<T>) -> Result<Self, Error> {
         Self::view(eye, target - eye, up)
     }
@@ -43,9 +44,15 @@ impl<T: Real> Matrix4<T> {
                 "視線と平行にしないでください",
             ));
         }
-        let x_axis = x_direction.divide(x_direction.size());
-        let y_axis = z_axis.cross(x_axis);
-        Ok(Self::to_axes(x_axis, y_axis, z_axis, eye))
+        // 平行に近いと、外積は誤差のためにZ軸と垂直にならない。Z軸との外積を取り直して垂直にする。
+        let y_direction = z_axis.cross(x_direction);
+        let y_axis = y_direction.divide(y_direction.size());
+        let x_axis = y_axis.cross(z_axis);
+        Self::to_axes(x_axis, y_axis, z_axis, eye)
+            .finite()
+            .ok_or(Error::NotRepresentable {
+                value: "ビュー行列",
+            })
     }
 
     /// 視点と角度から、左手座標系のビュー行列を作ります。
@@ -74,7 +81,8 @@ impl<T: Real> Matrix4<T> {
     /// - `fov`の半分の正弦の絶対値が0.0001より小さい
     /// - `near`と`far`の差が0.0001より小さい
     /// - `aspect`が0以下
-    /// - 行列の要素が、表せる範囲を超える
+    ///
+    /// 行列の要素が表せる範囲を超えるときは[`Error::NotRepresentable`]を返します。
     pub fn perspective_fov(fov: T, near: T, far: T, aspect: T) -> Result<Self, Error> {
         Self::perspective(fov, near, far, aspect, T::ONE)
     }
@@ -111,7 +119,7 @@ impl<T: Real> Matrix4<T> {
             [o, o, -depth * near, o],
         ])
         .finite()
-        .ok_or(OUT_OF_RANGE)
+        .ok_or(PROJECTION_NOT_REPRESENTABLE)
     }
 
     /// 左手座標系の正射影の行列を作ります。
@@ -127,7 +135,8 @@ impl<T: Real> Matrix4<T> {
     /// - `size`が0
     /// - `near`と`far`の差が0.0001より小さい
     /// - `aspect`が0以下
-    /// - 行列の要素が、表せる範囲を超える
+    ///
+    /// 行列の要素が表せる範囲を超えるときは[`Error::NotRepresentable`]を返します。
     pub fn ortho(size: T, near: T, far: T, aspect: T) -> Result<Self, Error> {
         Self::orthographic(size, near, far, aspect, T::ONE)
     }
@@ -163,7 +172,7 @@ impl<T: Real> Matrix4<T> {
             [o, o, -near / depth, T::ONE],
         ])
         .finite()
-        .ok_or(OUT_OF_RANGE)
+        .ok_or(PROJECTION_NOT_REPRESENTABLE)
     }
 
     /// 射影後の座標を画面の座標に変換する、ビューポート行列を作ります。
@@ -180,8 +189,9 @@ impl<T: Real> Matrix4<T> {
 /// クリップ面の距離の差と、視野角の半分の正弦に求める最小の大きさ。原典と同じ値。
 const MIN_DIFFERENCE: f64 = 0.0001;
 
-const OUT_OF_RANGE: Error =
-    Error::invalid_argument("matrix", "要素が表せる範囲を超えない引数にしてください");
+const PROJECTION_NOT_REPRESENTABLE: Error = Error::NotRepresentable {
+    value: "射影行列"
+};
 
 fn check_depth_range<T: Real>(near: T, far: T) -> Result<(), Error> {
     if !near.is_finite() {
@@ -287,6 +297,18 @@ mod tests {
             assert_matrix(view.unwrap(), Matrix4::<f64>::IDENTITY.m);
         }
 
+        fn 平行に近い上方向でも軸が垂直になる<T>() {
+            let eye = vector::<T>(0.0, 0.0, 0.0);
+            for i in 1..200 {
+                let i = f64::from(i);
+                let target = vector(0.1 * i, 0.7, 0.3 / i);
+                // 上方向と視線のずれは、EPSILONの1000倍程度。
+                let offset = vector(0.0, 0.0, 1000.0 * T::EPSILON.to_f64() * (1.0 + 0.1 * i));
+                let view = Matrix4::look_at(eye, target, target + offset).unwrap();
+                assert_matrix(view * view.transpose(), Matrix4::<f64>::IDENTITY.m);
+            }
+        }
+
         fn 角度で指定するビュー行列<T>() {
             // 原典のCreateLookAtMatrix2Dの結果。m[1][0]は、式の上では0になる。
             let expected = [
@@ -343,6 +365,33 @@ mod tests {
             let mut right = left;
             right[2][2] = -0.01;
             assert_matrix(Matrix4::ortho_rh(size, near, far, aspect).unwrap(), right);
+        }
+
+        fn 負の値と逆順のクリップ面を受け付ける<T>() {
+            // 原典と同じ式で計算する。視野角が負なら、縦と横が反転する。
+            let height = -(0.5_f64.cos() / 0.5_f64.sin());
+            let m = Matrix4::<T>::perspective_fov(real(-1.0), real(10.0), real(1.0), real(0.5)).unwrap();
+            assert_matrix(
+                m,
+                [
+                    [0.5 * height, 0.0, 0.0, 0.0],
+                    [0.0, height, 0.0, 0.0],
+                    [0.0, 0.0, -1.0 / 9.0, 1.0],
+                    [0.0, 0.0, 10.0 / 9.0, 0.0],
+                ],
+            );
+            let m = Matrix4::<T>::ortho(real(-8.0), real(10.0), real(1.0), real(0.5)).unwrap();
+            assert_matrix(
+                m,
+                [
+                    [-0.125, 0.0, 0.0, 0.0],
+                    [0.0, -0.25, 0.0, 0.0],
+                    [0.0, 0.0, -1.0 / 9.0, 0.0],
+                    [0.0, 0.0, 10.0 / 9.0, 1.0],
+                ],
+            );
+            // 差がちょうど境界の値なら受け付ける。
+            assert!(Matrix4::<T>::ortho(real(1.0), real(0.0), real(0.0001), real(1.0)).is_ok());
         }
 
         fn 射影行列を作れない引数<T>() {
@@ -413,14 +462,35 @@ mod tests {
     }
 
     #[test]
-    fn 要素が表せない射影行列はエラー() {
+    fn 要素が表せない行列はエラー() {
+        let projection = Err(Error::NotRepresentable {
+            value: "射影行列"
+        });
+        assert_eq!(Matrix4::ortho(1e-39_f32, 0.0, 1.0, 1.0), projection);
         assert_eq!(
-            invalid_name(Matrix4::ortho(1e-39_f32, 0.0, 1.0, 1.0)),
-            "matrix"
+            Matrix4::perspective_fov(0.01_f32, 0.1, 1.0, 3e38),
+            projection
+        );
+        let view = Matrix4::look_at(
+            Vector3::new(3e38_f32, 3e38, 0.0),
+            Vector3::new(2e38, 2e38, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
         );
         assert_eq!(
-            invalid_name(Matrix4::perspective_fov(0.01_f32, 0.1, 1.0, 3e38)),
-            "matrix"
+            view,
+            Err(Error::NotRepresentable {
+                value: "ビュー行列"
+            })
         );
+    }
+
+    #[test]
+    fn 差があふれるクリップ面はエラー() {
+        let (near, far) = (-f32::MAX, f32::MAX);
+        assert_eq!(
+            invalid_name(Matrix4::perspective_fov(1.0, near, far, 1.0)),
+            "far"
+        );
+        assert_eq!(invalid_name(Matrix4::ortho(1.0, near, far, 1.0)), "far");
     }
 }

@@ -179,8 +179,15 @@ impl<T: Real> Matrix4<T> {
 
     /// 逆行列を返します。
     ///
-    /// 計算は`f64`で行います。逆行列がないとき、行列式が計算の誤差と区別できないとき、
-    /// 結果や計算の途中の値を表せないときは`None`です。
+    /// 次のどれかのときは`None`です。
+    ///
+    /// - 逆行列がない。要素の丸め誤差のために、行列式が0の行列と区別できない場合を含みます。
+    /// - 行列式か結果を表せない
+    ///
+    /// `f32`の行列では、クリップ面の手前までの距離に比べて視点の座標が極端に大きいビュー行列と射影行列の積も、
+    /// 特異な行列と区別できないことがあります。その場合は`f64`の行列で計算してください。
+    ///
+    /// 計算は`f64`で行います。要素の積が`f64`の正規化数の範囲を外れるほど極端な値では、精度が落ちます。
     ///
     /// ```
     /// use dxrust_core::math::{Matrix, Vector};
@@ -195,8 +202,10 @@ impl<T: Real> Matrix4<T> {
         let (s, c, determinant) = laplace_expansion(&m, -1.0);
         // 符号をすべて正にした展開は、行列式の各項の絶対値の和になる。
         let magnitude = laplace_expansion(&m.map(|row| row.map(f64::abs)), 1.0).2;
-        // 各項の丸めは10回以下(1回の誤差はEPSILONの半分)なので、行列式の誤差はこの値を超えない。
-        let error = magnitude * 8.0 * f64::EPSILON;
+        // 展開の各項の丸めは10回以下(1回の誤差はEPSILONの半分)なので、計算の誤差は8 * f64::EPSILON倍を超えない。
+        // 要素が1回ずつ丸められていると、4つの要素の積である各項に、2 * T::EPSILON倍までの誤差がある。
+        // 行列を合成したときの丸めも含めるため、その2倍を見込む。
+        let error = magnitude * (4.0 * T::EPSILON.to_f64() + 8.0 * f64::EPSILON);
         if !magnitude.is_normal() || determinant.abs() <= error {
             return None;
         }
@@ -346,7 +355,7 @@ impl Matrix4<f64> {
     /// `f32`の行列に変換します。
     ///
     /// 各要素を最も近い`f32`に丸めます。`f32`の範囲を超える値は無限大になります。
-    pub fn to_f32(&self) -> Matrix4<f32> {
+    pub fn to_f32(self) -> Matrix4<f32> {
         Matrix4::new(self.m.map(|row| row.map(|value| value as f32)))
     }
 }
@@ -356,17 +365,12 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, PI};
 
     use super::*;
-    use crate::math::test_util::{
-        assert_matrix,
-        assert_near,
-        assert_vector,
-        matrix,
-        real,
-        test_both,
-        vector,
+    use crate::math::{
+        RotationOrder,
+        test_util::{assert_matrix, assert_near, assert_vector, matrix, real, test_both, vector},
     };
 
-    /// 行列式が-22の、どの行と列も異なる行列。
+    /// 行列式が22の、どの行と列も異なる行列。
     const SOURCE: [[f64; 4]; 4] = [
         [2.0, 1.0, 0.0, 3.0],
         [-1.0, 4.0, 2.0, 0.0],
@@ -488,6 +492,7 @@ mod tests {
         fn 正反対とその近くでも向きが一致する<T>() {
             let sources = [
                 (1.0, 0.0, 0.0),
+                (-1.0, 0.0, 0.0),
                 (0.0, 1.0, 0.0),
                 (0.0, 0.0, 1.0),
                 (1.0, 2.0, 3.0),
@@ -597,17 +602,60 @@ mod tests {
         }
 
         fn 逆行列<T>() {
-            // 原典のMInverseDの結果。-22を掛けると整数になる。
+            // 原典のMInverseDの結果。22を掛けると整数になる。
             let expected = [
-                [14.0, -16.0, 10.0, -22.0],
-                [-11.0, 11.0, -11.0, 11.0],
-                [29.0, -41.0, 27.0, -33.0],
-                [-13.0, 7.0, -3.0, 11.0],
+                [-14.0, 16.0, -10.0, 22.0],
+                [11.0, -11.0, 11.0, -11.0],
+                [-29.0, 41.0, -27.0, 33.0],
+                [13.0, -7.0, 3.0, -11.0],
             ];
             assert_matrix(
                 matrix::<T>(SOURCE).inverse().unwrap(),
-                expected.map(|row| row.map(|value| value / -22.0)),
+                expected.map(|row| row.map(|value| value / 22.0)),
             );
+        }
+
+        fn 行列式が負の行列にも逆行列がある<T>() {
+            assert_eq!(
+                Matrix4::<T>::scaling(vector(-2.0, 4.0, 8.0)).inverse(),
+                Some(Matrix4::scaling(vector(-0.5, 0.25, 0.125)))
+            );
+        }
+
+        fn 特異に近い行列にも逆行列がある<T>() {
+            // 左上は[[1, 1], [1, 1 + d]]で、逆行列は[[1 + d, -1], [-1, 1]] / d。
+            // dはEPSILONの64倍なので、行列式は丸め誤差と区別できる。値は2の累乗の和なので丸めがない。
+            let d = 64.0 * T::EPSILON.to_f64();
+            let mut source = Matrix4::<f64>::IDENTITY.m;
+            source[0] = [1.0, 1.0, 0.0, 0.0];
+            source[1] = [1.0, 1.0 + d, 0.0, 0.0];
+            let mut expected = Matrix4::<f64>::IDENTITY.m;
+            expected[0] = [(1.0 + d) / d, -1.0 / d, 0.0, 0.0];
+            expected[1] = [-1.0 / d, 1.0 / d, 0.0, 0.0];
+            assert_matrix(matrix::<T>(source).inverse().unwrap(), expected);
+        }
+
+        fn 合成した特異行列の逆行列はnone<T>() {
+            // Y方向をつぶす行列は、回転と平行移動を合成しても特異。要素には丸め誤差がある。
+            for i in 0..1000 {
+                let angle = |factor: f64| real::<T>(f64::from(i) * factor);
+                let m = Matrix4::rotation_euler(RotationOrder::Xyz, angle(0.37), angle(0.73), angle(1.19))
+                    * Matrix4::scaling(vector(1.0, 0.0, 1.0))
+                    * Matrix4::rotation_euler(RotationOrder::Zxy, angle(0.91), angle(0.53), angle(0.29))
+                    * Matrix4::translation(vector(1.0, 2.0, 3.0));
+                assert_eq!(m.inverse(), None, "{i}");
+            }
+        }
+
+        fn カメラの行列にも逆行列がある<T>() {
+            // 遠くを見る、座標の大きいカメラ。
+            let eye = vector::<T>(8000.0, 300.0, -9000.0);
+            for i in 0..100 {
+                let view = Matrix4::look_at_angles(eye, real(f64::from(i) * 0.7), real(0.3));
+                let projection =
+                    Matrix4::perspective_fov(real(1.0), real(0.1), real(1e5), real(0.75)).unwrap();
+                assert!((view * projection).inverse().is_some(), "{i}");
+            }
         }
 
         fn 小さな倍率の行列にも逆行列がある<T>() {
@@ -694,6 +742,12 @@ mod tests {
 
     #[test]
     fn 表せない逆行列はnone() {
+        // 行列式の1e-315は非正規化数で、精度が足りない。
+        let scale = 1e-105;
+        assert_eq!(
+            MatrixD::scaling(Vector3::new(scale, scale, scale)).inverse(),
+            None
+        );
         // 逆数の1e39は、f32の範囲を超える。
         assert_eq!(
             Matrix::scaling(Vector3::new(1e-39, 1.0, 1.0)).inverse(),

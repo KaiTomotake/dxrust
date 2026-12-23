@@ -1,4 +1,4 @@
-use super::{Matrix4, Real};
+use super::{Matrix4, Real, Vector3};
 
 /// 3つの座標軸を中心に回転する順序です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,7 +83,7 @@ impl<T: Real> Matrix4<T> {
         let sign = if order.is_cyclic() { T::ONE } else { -T::ONE };
 
         let sin_second = -sign * m[i][k];
-        let cos_second = (m[i][i] * m[i][i] + m[i][j] * m[i][j]).sqrt();
+        let cos_second = Vector3::new(m[i][i], m[i][j], T::ZERO).size();
         // 余弦が小さいほど、最初と最後の角度の誤差は大きくなる。
         // この境界で、角度の誤差と、0とみなした余弦の大きさが釣り合う。
         let gimbal_lock = cos_second <= T::EPSILON.sqrt() * sin_second.abs();
@@ -294,6 +294,28 @@ mod tests {
             }
         }
 
+        fn 拡大の倍率によらず角度を取り出す<T>() {
+            // f32では、要素の2乗が表せない倍率を含む。
+            for scale in [1e-30, 1e-22, 1e-6, 1e6, 1e20, 1e30] {
+                let scaling = Matrix4::scaling(vector::<T>(scale, scale, scale));
+                for (order, _) in &ROTATIONS {
+                    let m = compose::<T>(*order, [0.3, -0.5, 0.7]) * scaling;
+                    let angles = m.euler_angles(*order);
+                    assert!(!angles.gimbal_lock, "{order:?} {scale}");
+                    assert_near(angles.x, 0.3);
+                    assert_near(angles.y, -0.5);
+                    assert_near(angles.z, 0.7);
+                }
+                for (order, source, expected) in GIMBAL_LOCKS {
+                    let angles = (compose::<T>(order, source) * scaling).euler_angles(order);
+                    assert!(angles.gimbal_lock, "{order:?} {scale}");
+                    assert_near(angles.x, expected[0]);
+                    assert_near(angles.y, expected[1]);
+                    assert_near(angles.z, expected[2]);
+                }
+            }
+        }
+
         fn 直角を超える角度を取り出す<T>() {
             // 最初と最後の角度は、-πからπまでのすべての象限から正しく選ぶ。
             for (order, _) in &ROTATIONS {
@@ -361,6 +383,13 @@ mod tests {
         // f64のEPSILONの平方根は約1.5e-8。
         let near = compose::<f64>(RotationOrder::Xyz, [0.3, FRAC_PI_2 - 1e-7, 0.7]);
         assert!(!near.euler_angles(RotationOrder::Xyz).gimbal_lock);
+        for scale in [1e-6, 1e6, 1e-200, 1e200] {
+            let scaled = near * Matrix4::scaling(vector(scale, scale, scale));
+            assert!(
+                !scaled.euler_angles(RotationOrder::Xyz).gimbal_lock,
+                "{scale}"
+            );
+        }
         let locked = compose::<f64>(RotationOrder::Xyz, [0.3, FRAC_PI_2 - 1e-9, 0.7]);
         assert!(locked.euler_angles(RotationOrder::Xyz).gimbal_lock);
         assert!(
