@@ -841,7 +841,7 @@ GetFullScreenResolutionMode,DxLib.h,3181,1,実装,u16-display
 GetUseFullScreenResolutionMode,DxLib.h,3182,1,実装,u16-display
 SetFullScreenScalingMode,DxLib.h,3183,1,実装,u16-display
 SetEmulation320x240,DxLib.h,3184,1,実装,u16-display
-SetZBufferSize,DxLib.h,3185,1,実装,u24-render-target
+SetZBufferSize,DxLib.h,3185,1,対象外:Direct3D 11以外の描画経路,
 SetZBufferBitDepth,DxLib.h,3186,1,実装,u24-render-target
 SetWaitVSyncFlag,DxLib.h,3187,1,実装,u01-foundation
 GetWaitVSyncFlag,DxLib.h,3188,1,実装,u01-foundation

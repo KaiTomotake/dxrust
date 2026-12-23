@@ -38,14 +38,14 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | 動画とMP3 | Media Foundation、DirectShow、ACM | Media FoundationとACM | DirectShowは旧式で、同じ形式をMedia Foundationで扱えるため |
 | 画像の読み込み | 最初にWICを試し、次に組み込みの処理で読む | 組み込みの処理で読み、対応しない形式だけWICで読む | 環境によって結果が変わるのを防ぐため |
 | シェーダーの定数 | レジスタ定数(`SetVSConstF`など、Direct3D 9だけで有効)と定数バッファ | 定数バッファ | Direct3D 11にレジスタ定数がないため |
-| 物理演算 | Bullet | rapier3d | RustのクレートでC++への依存を避けるため。計算結果は完全には一致しない |
+| 物理演算 | Bullet | rapier3d(予定。`u68-physics`で再判断する) | RustのクレートでC++への依存を避けるため。計算結果は完全には一致しない |
 
 ## 実装しないもの
 
 全関数の区分は[api-inventory.csv](api-inventory.csv)にあります。
 
 - Direct3D 9、Live2D、FBX、Opus、HTTP、AndroidとiOSの専用機能: プロジェクトの対象外。`URLConvert`など、原典がHTTPと同じ箇所で「使用不可」としている関数を含む
-- Direct3D 9とソフトウェア描画だけに効果がある設定(`SetUse3DFlag`、`SetUseNormalDrawShader`、`SetUsePlatformTextureFormat`など): 描画をDirect3D 11に限るため
+- Direct3D 9とソフトウェア描画だけに効果がある設定(`SetUse3DFlag`、`SetUseNormalDrawShader`、`SetUsePlatformTextureFormat`、`SetZBufferSize`など): 描画をDirect3D 11に限るため
 - `SetAeroDisableFlag`: Windows 8以降では効果がないため
 - `SetWindowDrawRect`、`GetCreateGraphColorData`、`SetBasicBlendFlag`、`SetUseBasicGraphDraw3DDeviceMethodFlag`、`SetUseVramFlag`、`GetUseVramFlag`、`SetUseSystemMemGraphCreateFlag`、`GetUseSystemMemGraphCreateFlag`: 原典でも効果がないため
 - 画像のパレット操作(`SetGraphPalette`など): 原典ではソフトウェア描画の画像だけで使えるため。基本イメージとソフトウェア画像のパレット操作は実装する

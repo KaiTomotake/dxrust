@@ -16,14 +16,14 @@ DxLib(Ver 3.25a)を参考に、dxrustを69の作業単位に分けて実装す�
 
 | 区分 | 数 | 意味 |
 |---|---:|---|
-| 実装 | 2331 | 割り当て先の単位で、対応する機能を提供する |
+| 実装 | 2330 | 割り当て先の単位で、対応する機能を提供する |
 | 統合 | 220 | 文字列長を渡す版や旧名の別名など。`&str`とスライスで不要になるため、対応する関数にまとめる |
 | 代替:Rust標準 | 79 | Rustの標準機能がそのまま役割を果たすため、独自の関数を作らない |
 | 保留:ライセンス | 2 | ASIO。理由は「ライセンス」を参照 |
 | 対象外:Live2D | 61 | プロジェクトの対象外 |
 | 対象外:HTTP | 14 | `HTTP_…`と、同じ箇所で「使用不可」とされているURL処理など。プロジェクトの対象外 |
 | 対象外:モバイル専用 | 2 | `MailApp_Send`。AndroidとiOSでだけ宣言される |
-| 対象外:Direct3D 11以外の描画経路 | 74 | Direct3D 9、DirectDraw、ソフトウェア描画だけに効果がある設定と取得。`SetVSConstF`などのレジスタ定数も、D3D11では何もしないため含む。D3D11では定数バッファを使う |
+| 対象外:Direct3D 11以外の描画経路 | 75 | Direct3D 9、DirectDraw、ソフトウェア描画だけに効果がある設定と取得。`SetVSConstF`などのレジスタ定数も、D3D11では何もしないため含む。D3D11では定数バッファを使う |
 | 対象外:現行のWindowsで無意味 | 1 | `SetAeroDisableFlag`。Windows 8以降はデスクトップの合成を止められない |
 | 対象外:原典でも無効 | 8 | 原典の実装が、何もせず固定値を返す |
 
@@ -37,7 +37,7 @@ FBXとOpusには専用の公開関数がありません。読み込み形式と�
 1. `u01-foundation`をマージするまで、他の単位を始めません。
 2. その後は、依存先がすべてマージ済みの単位から、変更するファイルが重ならないものを4つ程度選んで進めます。
 3. 新しいモジュールは、原則として単位ごとに独立したファイルに置きます。`lib.rs`、`error.rs`、`Cargo.toml`への追加は、宣言の数行にとどめます。
-4. `lib.rs`、`error.rs`、`Cargo.toml`、`Cargo.lock`、`deny.toml`、`docs/`、`THIRD_PARTY_NOTICES.md`は、複数の単位が追記します。マージ直前に最新のデフォルトブランチを取り込み、競合を解消して検査をやり直します。`Cargo.lock`は手で直さず、cargoで作り直します。
+4. `lib.rs`、各`mod.rs`、`error.rs`、`Cargo.toml`、`Cargo.lock`、`deny.toml`、`docs/`、`THIRD_PARTY_NOTICES.md`は、複数の単位が追記します。マージ直前に最新のデフォルトブランチを取り込み、競合を解消して検査をやり直します。`Cargo.lock`は手で直さず、cargoで作り直します。
 
 `u01-foundation`の直後は、`u02-math`、`u04-base-image`、`u05-charcode`、`u13-window`を同時に始められます。
 
@@ -84,14 +84,14 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 - **スレッド**: `Dx`と描画系のハンドルは`Send`と`Sync`を実装しません。別スレッドで使えるものは、単位ごとに根拠を示して実装します。
 - **ハンドル**: `Graph`、`Sound`など、資源ごとに別の型にします。複製できる参照カウント式とし、最後の値の破棄で解放します。`Dx`より後に破棄されても安全です。
 - **インスタンスの照合**: `Dx`ごとに識別子を持ち、ハンドルに記録します。終了した`Dx`や別の`Dx`のハンドルを使うと`Error`を返します。再初期化の前後で資源が混ざるのを防ぐためです。
-- **COMの寿命**: COMの初期化を、参照カウント式の共有の値で管理します。`Dx`と、COMオブジェクトを持つ全ハンドルがこれを保持し、最後の1つが破棄されたときに終了処理をします。
+- **COMの寿命**: COMの初期化を、参照カウント式の共有の値で管理します。`Dx`と、COMオブジェクトを持つ全ハンドルがこれを保持し、最後の1つが破棄されたときに終了処理をします。共有の値は`Send`にせず、初期化したスレッドで終了処理をします。別のスレッドでCOMを使う場合は、そのスレッドで初期化と終了を行います。COMオブジェクトは、共有の値より先に解放します。アパートメントの種類と、`S_FALSE`、`RPC_E_CHANGED_MODE`の扱いも`u01-foundation`で決めます。
 - **エラー**: `dxrust::Error`は`#[non_exhaustive]`な`enum`とし、分野ごとの具体的なエラー型を包みます。OSのエラーは`HRESULT`と、失敗した操作の名前を保持します。
 - **ログ**: 失敗は戻り値で伝え、ログだけに出して続行することをしません。
-- **コールバック**: ウィンドウプロシージャなどのFFI境界では、利用者のpanicを捕捉し、次に`Dx`の関数を呼んだときに再開します。`Drop`の中では再開せず、終了関数では`Error`として返します。別スレッドのコールバックで起きたpanicは、その処理の結果に`Error`として渡します。
+- **コールバック**: ウィンドウプロシージャなどのFFI境界では、利用者のpanicを捕捉し、次に`Dx`の関数を呼んだときに再開します。`Drop`の中と、すでに巻き戻しが進んでいるとき(`std::thread::panicking()`が真のとき)は再開しません。終了関数では`Error`として返し、再開しないまま`Dx`を破棄した場合は標準エラーに出力します。別スレッドのコールバックで起きたpanicは、その処理の結果に`Error`として渡します。
 - **再入**: ウィンドウプロシージャは`SetWindowPos`などの最中にも呼ばれます。Win32 APIと利用者のコールバックを呼ぶ前に、内部状態の借用を手放します。
 - **シェーダー**: HLSLは新しく書き、`crates/dxrust/shaders/`に置きます。原典のコンパイル済みシェーダーは使いません。実行時に`D3DCompile`で作成します。
 - **描画の試験**: WARPで描画し、読み戻した画素を比較する処理を`crates/dxrust/tests/common/`に置きます。
-- **試験の直列化**: `cargo test`は同じ実行ファイルの試験を並列に動かします。`Dx`を使う試験は、共通処理のロックで1つずつ実行します。生成から破棄までを同じスレッドで行い、試験が失敗してもロックを回復します。クリップボード、カーソル、前面ウィンドウ、カレントディレクトリを使う試験も同じロックを使います。
+- **試験の直列化**: `cargo test`は同じ実行ファイルの試験を並列に動かします。`Dx`を使う試験は、共通処理のロックで1つずつ実行します。生成から破棄までを同じスレッドで行い、試験が失敗してもロックを回復します。クリップボード、カーソル、前面ウィンドウ、カレントディレクトリを使う試験も同じロックを使います。これらの試験は`tests/`に置き、`src/`の単体試験は純粋な処理に限ります。文書の例はこのロックを使えないため、`Dx`を使う例は`no_run`にします。
 - **Windows以外での扱い**: `dxrust`は`#![cfg(windows)]`とし、Linuxでは`--target x86_64-pc-windows-msvc`を付けて`cargo clippy`を実行します。CodeQLはLinuxで動くため、`#![cfg(windows)]`の中身が解析対象に入るかを`u01-foundation`で確認し、入らなければ構成を見直します。
 
 ## 作業単位
@@ -113,8 +113,8 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u11-image-codec](#u11-image-codec) | PNG・JPEG・TIFFとOSの画像コーデック | 6 | `u10-image-basic` |
 | [u12-soft-image](#u12-soft-image) | ソフトウェア画像 | 65 | `u10-image-basic`、`u11-image-codec` |
 | [u13-window](#u13-window) | ウィンドウの基本操作 | 34 | `u01-foundation` |
-| [u14-window-ui](#u14-window-ui) | メニュー・ツールバー・アクセラレータ | 64 | `u13-window` |
-| [u15-window-special](#u15-window-special) | 特殊なウィンドウと画面取得 | 46 | `u12-soft-image`、`u13-window`、`u21-graph-create` |
+| [u14-window-ui](#u14-window-ui) | メニュー・ツールバー・アクセラレータ | 64 | `u10-image-basic`、`u13-window`、`u17-input` |
+| [u15-window-special](#u15-window-special) | 特殊なウィンドウと画面取得 | 46 | `u12-soft-image`、`u13-window`、`u21-graph-create`、`u25-screen-readback` |
 | [u16-display](#u16-display) | 画面モードとディスプレイ情報 | 23 | `u04-base-image`、`u13-window` |
 | [u17-input](#u17-input) | キーボード・マウス・タッチ | 40 | `u13-window` |
 | [u18-joypad](#u18-joypad) | ジョイパッド | 23 | `u17-input` |
@@ -123,7 +123,7 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u21-graph-create](#u21-graph-create) | 画像の作成・分割・再読み込み | 99 | `u06-system`、`u11-image-codec`、`u12-soft-image`、`u20-graph-settings` |
 | [u22-sprite](#u22-sprite) | 画像の変形描画 | 71 | `u19-draw2d`、`u23-shape2d`、`u36-render-state` |
 | [u23-shape2d](#u23-shape2d) | 2D図形 | 23 | `u19-draw2d` |
-| [u24-render-target](#u24-render-target) | 描画先と画面操作 | 38 | `u19-draw2d` |
+| [u24-render-target](#u24-render-target) | 描画先と画面操作 | 37 | `u19-draw2d` |
 | [u25-screen-readback](#u25-screen-readback) | 画面の読み戻し・保存と領域の塗りつぶし | 31 | `u11-image-codec`、`u12-soft-image`、`u24-render-target` |
 | [u26-font](#u26-font) | フォントハンドルと字形 | 69 | `u05-charcode`、`u19-draw2d` |
 | [u27-font-file](#u27-font-file) | フォントファイルと画像の追加 | 15 | `u26-font` |
@@ -151,11 +151,11 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u49-os-audio](#u49-os-audio) | MP3などOSのコーデック | 2 | `u21-graph-create`、`u44-sound` |
 | [u50-soft-sound](#u50-soft-sound) | ソフトウェア制御サウンド | 51 | `u44-sound` |
 | [u51-music](#u51-music) | MIDI再生 | 23 | `u44-sound` |
-| [u52-movie](#u52-movie) | 動画の再生 | 29 | `u21-graph-create`、`u44-sound` |
+| [u52-movie](#u52-movie) | 動画の再生 | 29 | `u17-input`、`u21-graph-create`、`u22-sprite`、`u32-filter-color`、`u44-sound` |
 | [u53-theora](#u53-theora) | Theoraデコーダー | 0 | `u48-vorbis` |
 | [u54-theora-movie](#u54-theora-movie) | Ogg Theora動画の再生 | 0 | `u52-movie`、`u53-theora` |
 | [u55-network](#u55-network) | 通信 | 42 | `u05-charcode` |
-| [u56-async-load](#u56-async-load) | 非同期読み込み | 10 | `u12-soft-image`、`u21-graph-create`、`u26-font`、`u31-mask`、`u39-shadow-map`、`u41-shader`、`u46-sound-stream`、`u50-soft-sound`、`u51-music`、`u52-movie`、`u57-model` |
+| [u56-async-load](#u56-async-load) | 非同期読み込み | 10 | `u08-file`、`u12-soft-image`、`u21-graph-create`、`u27-font-file`、`u31-mask`、`u39-shadow-map`、`u41-shader`、`u46-sound-stream`、`u50-soft-sound`、`u51-music`、`u52-movie`、`u55-network`、`u62-model-material`、`u68-physics` |
 | [u57-model](#u57-model) | モデルの基本構造とMV1 | 24 | `u02-math`、`u09-archive`、`u21-graph-create` |
 | [u58-model-draw](#u58-model-draw) | モデルの描画と基本制御 | 54 | `u39-shadow-map`、`u40-vertex-buffer`、`u57-model` |
 | [u59-model-frame](#u59-model-frame) | フレーム | 52 | `u58-model-draw` |
@@ -303,7 +303,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 - 対象機能: `GetUseWindowRgnFlag`、`GetPaintMessageFlag`、`LoadPauseGraph`、`LoadPauseGraphFromMem`、`SetUseASyncChangeWindowModeFunction`、`SetShutdownCallbackFunction`など。全体は割り当て表の`u15-window-special`を参照
 - 原典: `Windows/DxWindow.cpp`、`Windows/DxGraphicsWin.cpp`、`DxBaseImage.cpp`、`DxSoftImage.cpp`
 - 主なファイル: `crates/dxrust/src/window/{region,layered,hook,drag_drop,capture}.rs`
-- 完了条件: 領域は`GetWindowRgn`で読み戻し、レイヤードは拡張様式と`GetLayeredWindowAttributes`で確かめる。ドラッグ&ドロップは合成した`WM_DROPFILES`、二重起動は子プロセスで試験する。デスクトップ取得は、既知の色のウィンドウを表示して画素を照合する。`BltRectBackScreenToWindow`は原典のD3D11版が未実装のため、期待値はヘッダーの説明から決める。コールバック内のpanicがFFI境界を越えない。
+- 完了条件: 領域は`GetWindowRgn`で読み戻し、レイヤードは、既知の色のウィンドウに重ねて画面を取得し、通常αと乗算済みαの合成式から求めた画素と照合する。様式は`WS_EX_LAYERED`と`WS_EX_TRANSPARENT`を読み戻す。ドラッグ&ドロップは合成した`WM_DROPFILES`、二重起動は子プロセスで試験する。デスクトップ取得は、既知の色のウィンドウを表示して画素を照合する。`BltRectBackScreenToWindow`は原典のD3D11版が未実装のため、期待値はヘッダーの説明から決める。コールバック内のpanicがFFI境界を越えない。
 
 ### u16-display
 
@@ -321,7 +321,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 - 対象機能: `SetNotInputFlag`、`WaitKey`、`SetMouseDispFlag`、`SetMouseDispIgnoreMenuFlag`、`GetMousePoint`、`SetMousePoint`など。全体は割り当て表の`u17-input`を参照
 - 原典: `DxInput.cpp`、`DxSystem.cpp`、`Windows/DxInputWin.cpp`、`Windows/DxWindow.cpp`
 - 主なファイル: `crates/dxrust/src/input/{keyboard,mouse,touch}.rs`
-- 完了条件: キーは`enum`で表す。合成したメッセージで状態と履歴を試験する。履歴のあふれ、非アクティブ時の扱いを試験する。
+- 完了条件: キーは`enum`で表す。合成したメッセージで状態と履歴を試験する。ジョイパッドを含む入力の判定(`CheckHitKeyAll`のパッド指定など)は`u18-joypad`で追加する。履歴のあふれ、非アクティブ時の扱いを試験する。
 
 ### u18-joypad
 
@@ -402,7 +402,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 - 対象機能: `EnumFontName`、`EnumFontNameEx`、`EnumFontNameEx2`、`CheckFontName`、`InitFontToHandle`、`CreateFontToHandle`など。全体は割り当て表の`u26-font`を参照
 - 原典: `DxFont.cpp`、`Windows/DxFontWin.cpp`
 - 主なファイル: `crates/dxrust/src/font/{mod,raster,cache}.rs`
-- 完了条件: 列挙、作成、太さ、縁取り、アンチエイリアス、キャッシュの追い出しを試験する。字形の期待値は、試験から`GetGlyphOutlineW`を直接呼んだ値とする。フォントはCIにあるものを名前で指定し、見つからなければ試験を失敗させる。MS ゴシックなど原典の既定のフォントがない環境での代替の順序も試験する。
+- 完了条件: 列挙、作成、太さ、縁取り、アンチエイリアス、キャッシュの追い出しを試験する。字形の期待値は、試験から`GetGlyphOutlineW`を直接呼んで得た画像に、原典の縮小、階調変換、縁取りの式を適用した値とする。フォントはCIにあるものを名前で指定し、見つからなければ試験を失敗させる。MS ゴシックなど原典の既定のフォントがない環境での代替の順序も試験する。
 
 ### u27-font-file
 
@@ -672,7 +672,7 @@ Ogg Theora動画の再生
 - 対象機能: `SetUseASyncLoadFlag`、`GetUseASyncLoadFlag`、`CheckHandleASyncLoad`、`GetHandleASyncLoadResult`、`SetASyncLoadFinishDeleteFlag`、`SetASyncLoadFinishCallback`など。全体は割り当て表の`u56-async-load`を参照
 - 原典: `DxASyncLoad.cpp`、`DxHandle.cpp`、`DxSystem.cpp`
 - 主なファイル: `crates/dxrust/src/async_load.rs`
-- 完了条件: 原典が対応する全資源(画像、ソフトウェア画像、マスク、フォント、シェーダー、定数バッファ、シャドウマップ、音声、ソフトウェア制御サウンド、MIDI、動画、モデル)を別スレッドで読み込む。完了確認、待機、失敗、途中での破棄、並列数を試験する。
+- 完了条件: 原典が非同期に対応する全処理(ファイル読み込み、画像、ソフトウェア画像、マスク、フォントとフォントデータ、シェーダー、定数バッファ、シャドウマップ、音声、ソフトウェア制御サウンド、MIDI、動画、モデルとそのテクスチャの読み込み、物理演算の事前計算、通信の接続と送受信)を別スレッドで行える。完了確認、待機、失敗、途中での破棄、並列数を試験する。
 
 ### u57-model
 
@@ -814,7 +814,7 @@ PMX
 | libtiff | TIFF | 寛容な独自の条件 | 使わない。`tiff`を使う |
 | libogg、libvorbis、libtheora | 音声と動画 | 3条項BSD | 使わない。公開仕様からデコーダーを書く |
 | Mersenne Twister | 乱数 | 3条項BSDに相当 | 公開された漸化式から書く。`u06-system`で表示を追加する |
-| Bullet | 物理演算 | zlibライセンス | 使わない。`rapier3d`を使う |
+| Bullet | 物理演算 | zlibライセンス | 使わない。`rapier3d`を使う予定。`u68-physics`で再判断する |
 | DirectShow基底クラス | 動画 | Microsoftの著作権表示がある | 使わない。Media Foundationを使う |
 | ASIO | 音声出力 | 下の説明を参照 | 保留 |
 | Live2D、FBX SDK、Opus | 各形式 | ― | 対象外 |
