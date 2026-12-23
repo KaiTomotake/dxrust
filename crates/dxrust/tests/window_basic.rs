@@ -1291,68 +1291,6 @@ fn 隠している間の最小化は表示したときに反映する() {
     assert!(is_minimized(&dx));
     drop(dx);
 
-    // 表示している途中のコールバックで隠すか閉じた場合は、隠したままにする。
-    // 反映していない最小化は、コールバックで取り消さなければ、次に表示したときに反映する。
-    let hide: fn(&Dx) = |dx| dx.set_window_visible_flag(false).unwrap();
-    let cancel: fn(&Dx) = |dx| dx.set_window_minimize_flag(false).unwrap();
-    let minimize: fn(&Dx) = |dx| dx.set_window_minimize_flag(true).unwrap();
-    let close: fn(&Dx) = |dx| assert_eq!(send(dx, WM_CLOSE, 0), 0);
-    // コールバックで行う操作と、その直後に見えているか、次に表示したときに最小化されるか。
-    for (steps, visible, minimized) in [
-        (vec![hide], false, Some(true)),
-        (vec![hide, cancel], false, Some(false)),
-        (vec![cancel, hide], false, Some(false)),
-        (vec![hide, cancel, minimize], false, Some(true)),
-        (vec![cancel], true, Some(false)),
-        (vec![close], false, None),
-    ] {
-        let dx = Rc::new(hidden().init().unwrap());
-        dx.set_window_style_mode(WindowStyleMode::StartMaximized)
-            .unwrap();
-        dx.set_window_minimize_flag(true).unwrap();
-        let weak = Rc::downgrade(&dx);
-        let called = Rc::new(Cell::new(false));
-        let flag = Rc::clone(&called);
-        set_message_hook(&dx, move |message, _| {
-            if message == WM_WINDOWPOSCHANGED && !flag.replace(true) {
-                let dx = weak.upgrade().unwrap();
-                steps.iter().for_each(|step| step(&dx));
-            }
-        });
-        dx.set_window_visible_flag(true).unwrap();
-        assert!(called.get());
-        assert_eq!(is_visible(&dx), visible);
-        if let Some(minimized) = minimized {
-            dx.set_window_visible_flag(true).unwrap();
-            assert!(is_visible(&dx));
-            assert_eq!(is_minimized(&dx), minimized);
-        }
-    }
-
-    // 最小化を設定していなければ、隠した後に表示し直しても、最大化したままにする。
-    let hide_and_show: fn(&Dx) = |dx| {
-        dx.set_window_visible_flag(false).unwrap();
-        dx.set_window_visible_flag(true).unwrap();
-    };
-    for (step, visible) in [(hide, false), (hide_and_show, true)] {
-        let dx = Rc::new(hidden().init().unwrap());
-        dx.set_window_style_mode(WindowStyleMode::StartMaximized)
-            .unwrap();
-        let weak = Rc::downgrade(&dx);
-        let called = Rc::new(Cell::new(false));
-        let flag = Rc::clone(&called);
-        set_message_hook(&dx, move |message, _| {
-            if message == WM_WINDOWPOSCHANGED && !flag.replace(true) {
-                step(&weak.upgrade().unwrap());
-            }
-        });
-        dx.set_window_visible_flag(true).unwrap();
-        assert!(called.get());
-        assert_eq!(is_visible(&dx), visible);
-        dx.set_window_visible_flag(true).unwrap();
-        assert!(is_visible(&dx) && is_maximized(&dx) && !is_minimized(&dx));
-    }
-
     // 反映した最小化は、次に表示するときには残らない。
     let dx = hidden().window_minimize_flag(true).init().unwrap();
     dx.set_window_style_mode(WindowStyleMode::StartMaximized)
@@ -1370,6 +1308,147 @@ fn 隠している間の最小化は表示したときに反映する() {
     dx.set_window_minimize_flag(false).unwrap();
     dx.set_window_visible_flag(true).unwrap();
     assert!(is_visible(&dx) && !is_minimized(&dx));
+}
+
+/// 表示、最小化、最大化の状態と、最小化を解除した後の状態。
+#[derive(Debug, PartialEq)]
+struct ShowState {
+    visible: bool,
+    minimized: bool,
+    maximized_after_restore: bool,
+    rect_after_restore: Rect,
+}
+
+/// ウィンドウの状態を変える操作。
+type Step = fn(&Dx);
+
+const HIDE: Step = |dx| dx.set_window_visible_flag(false).unwrap();
+const SHOW: Step = |dx| dx.set_window_visible_flag(true).unwrap();
+const MINIMIZE: Step = |dx| dx.set_window_minimize_flag(true).unwrap();
+const RESTORE: Step = |dx| dx.set_window_minimize_flag(false).unwrap();
+const START_MAXIMIZED: Step = |dx| {
+    dx.set_window_style_mode(WindowStyleMode::StartMaximized)
+        .unwrap();
+};
+const NORMAL: Step = |dx| dx.set_window_style_mode(WindowStyleMode::Default).unwrap();
+const PLACE: Step = |dx| dx.set_window_position(5, 6).unwrap();
+
+fn apply(dx: &Dx, steps: &[Step]) {
+    steps.iter().for_each(|step| step(dx));
+}
+
+/// `preparation`で隠したウィンドウを表示する途中のコールバックで操作しても、表示が終わった後に同じ操作を
+/// した場合と、同じ状態になることを確かめる。
+fn assert_nested_steps(preparation: &[Step]) {
+    const CALLBACKS: [&[Step]; 11] = [
+        &[HIDE],
+        &[HIDE, SHOW],
+        &[HIDE, RESTORE],
+        &[RESTORE, HIDE],
+        &[HIDE, MINIMIZE],
+        &[MINIMIZE],
+        &[RESTORE],
+        &[START_MAXIMIZED],
+        &[NORMAL, PLACE],
+        &[HIDE, START_MAXIMIZED],
+        &[HIDE, NORMAL, PLACE],
+    ];
+
+    let _lock = common::lock();
+    let dx = Rc::new(common::builder().init().unwrap());
+    let run = |callback: &'static [Step], nested: bool| {
+        // どの場合も、同じ状態から始める。
+        apply(&dx, &[SHOW, RESTORE, NORMAL, PLACE]);
+        apply(&dx, preparation);
+        assert!(!is_visible(&dx));
+        let weak = Rc::downgrade(&dx);
+        let called = Rc::new(Cell::new(!nested));
+        let flag = Rc::clone(&called);
+        set_message_hook(&dx, move |message, _| {
+            if message == WM_WINDOWPOSCHANGED && !flag.replace(true) {
+                apply(&weak.upgrade().unwrap(), callback);
+            }
+        });
+        SHOW(&dx);
+        assert!(called.get());
+        if !nested {
+            apply(&dx, callback);
+        }
+        let visible = is_visible(&dx);
+        SHOW(&dx);
+        let minimized = is_minimized(&dx);
+        RESTORE(&dx);
+        ShowState {
+            visible,
+            minimized,
+            maximized_after_restore: is_maximized(&dx),
+            rect_after_restore: window_rect(&dx),
+        }
+    };
+    let failures: Vec<_> = CALLBACKS
+        .iter()
+        .enumerate()
+        .map(|(index, callback)| (index, run(callback, true), run(callback, false)))
+        .filter(|(_, actual, expected)| actual != expected)
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn 表示の途中の操作_通常の表示() {
+    assert_nested_steps(&[HIDE]);
+}
+
+#[test]
+fn 表示の途中の操作_最小化() {
+    assert_nested_steps(&[HIDE, MINIMIZE]);
+}
+
+#[test]
+fn 表示の途中の操作_最小化の解除() {
+    assert_nested_steps(&[MINIMIZE, HIDE, RESTORE]);
+}
+
+#[test]
+fn 表示の途中の操作_最大化() {
+    assert_nested_steps(&[HIDE, START_MAXIMIZED]);
+}
+
+#[test]
+fn 表示の途中の操作_最大化と最小化() {
+    assert_nested_steps(&[HIDE, START_MAXIMIZED, MINIMIZE]);
+}
+
+#[test]
+fn 表示の途中の操作_最小化からの最大化() {
+    assert_nested_steps(&[MINIMIZE, HIDE, START_MAXIMIZED, RESTORE]);
+}
+
+#[test]
+fn 表示の途中の操作_最大化の解除と最小化() {
+    assert_nested_steps(&[START_MAXIMIZED, MINIMIZE, HIDE, NORMAL, PLACE]);
+}
+
+#[test]
+fn 表示の途中の操作_最大化と最小化の解除() {
+    assert_nested_steps(&[START_MAXIMIZED, MINIMIZE, HIDE, NORMAL, PLACE, RESTORE]);
+}
+
+#[test]
+fn 表示の途中で閉じたときは隠したままにする() {
+    let _lock = common::lock();
+    let dx = Rc::new(common::builder().init().unwrap());
+    apply(&dx, &[HIDE, START_MAXIMIZED, MINIMIZE]);
+    let weak = Rc::downgrade(&dx);
+    let called = Cell::new(false);
+    set_message_hook(&dx, move |message, _| {
+        if message == WM_WINDOWPOSCHANGED && !called.replace(true) {
+            send(&weak.upgrade().unwrap(), WM_CLOSE, 0);
+        }
+    });
+    SHOW(&dx);
+    assert!(dx.window_user_close_flag(false));
+    assert!(!is_visible(&dx));
 }
 
 /// `upper`が`lower`より手前にあるかを調べる。

@@ -654,7 +654,11 @@ impl Inner {
         let hwnd = self.window.hwnd()?;
         if !self.window.is_visible() {
             self.window.pending_maximize.set(Some(true));
-        } else if self.window.is_minimized() {
+            return Ok(());
+        }
+        // 表示している途中のコールバックから呼ばれた場合は、残っている記録より優先する。
+        self.window.pending_maximize.set(None);
+        if self.window.is_minimized() {
             let mut placement = window_placement(hwnd)?;
             placement.flags |= WPF_RESTORETOMAXIMIZED;
             placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
@@ -667,38 +671,51 @@ impl Inner {
     }
 
     /// 隠れているウィンドウを、隠れている間に決まった状態で表示する。
+    ///
+    /// 最大化とその解除には、`ShowWindow`を何度か呼ぶ必要がある。途中で呼ばれたコールバックが、隠すことも、
+    /// 状態を変えることもあるため、決まった状態の記録は、反映し終えるまで消さない。コールバックが状態を変えると、
+    /// 変えた関数が記録を書き換えるか消すので、残っている記録だけを反映する。
     fn reveal(&self) -> Result<(), WindowError> {
         let hwnd = self.window.hwnd()?;
-        let minimize = self.window.pending_minimize.take();
-        // 途中で呼ばれたコールバックが隠したときは、表示し直さない。
-        let is_wanted = || self.window.visible.get() && !self.window.quit.get();
-        let show = |command| {
-            if is_wanted() {
-                show_window(hwnd, command);
-            }
+        let window = &self.window;
+        // コールバックが隠したときは、残りの記録を、次に表示するときに反映する。
+        let is_wanted = || window.visible.get() && !window.quit.get();
+
+        let Some(maximize) = window.pending_maximize.get() else {
+            let command = match window.pending_minimize.take() {
+                Some(true) => SW_MINIMIZE,
+                Some(false) => SW_RESTORE,
+                None => SW_SHOW,
+            };
+            show_window(hwnd, command);
+            return Ok(());
         };
-        match (self.window.pending_maximize.take(), minimize) {
-            (Some(maximize), _) => {
-                // コールバックが取り消すか、隠したときに次の表示まで残るように、反映するまで記録しておく。
-                // 最小化しないことを残すと、次の表示で最大化も解除するため、記録しない。
-                let minimize = minimize.unwrap_or(self.window.is_minimized());
-                self.window.pending_minimize.set(minimize.then_some(true));
-                if maximize {
-                    show(SW_SHOWMAXIMIZED);
-                } else {
-                    // 最小化を解除すると、最小化する前の最大化した状態に戻ることがある。
-                    show(SW_RESTORE);
-                    if self.window.is_zoomed() {
-                        show(SW_RESTORE);
-                    }
-                }
-                if is_wanted() && self.window.pending_minimize.take() == Some(true) {
-                    show_window(hwnd, SW_MINIMIZE);
-                }
+
+        let minimize = window.pending_minimize.get();
+        window
+            .pending_minimize
+            .set(minimize.or(Some(window.is_minimized())));
+        // 最大化を解除するときも、最初の`SW_RESTORE`では、最小化する前の最大化した状態に戻ることがある。
+        show_window(
+            hwnd,
+            if maximize {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_RESTORE
+            },
+        );
+        if is_wanted() && window.pending_maximize.take() == Some(false) {
+            if window.is_minimized() {
+                // コールバックが最小化した場合も、元に戻したときに最大化しないようにする。
+                window.pending_minimize.set(Some(true));
+                show_window(hwnd, SW_RESTORE);
             }
-            (None, Some(true)) => show(SW_MINIMIZE),
-            (None, Some(false)) => show(SW_RESTORE),
-            (None, None) => show(SW_SHOW),
+            if is_wanted() && window.is_zoomed() {
+                show_window(hwnd, SW_RESTORE);
+            }
+        }
+        if is_wanted() && window.pending_minimize.take() == Some(true) {
+            show_window(hwnd, SW_MINIMIZE);
         }
         Ok(())
     }
