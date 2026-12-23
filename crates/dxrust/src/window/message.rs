@@ -1,0 +1,201 @@
+//! メッセージループとウィンドウプロシージャ。
+
+use std::rc::Rc;
+
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM},
+    UI::WindowsAndMessaging::{
+        CREATESTRUCTW,
+        DefWindowProcW,
+        DispatchMessageW,
+        GWLP_USERDATA,
+        GetWindowLongPtrW,
+        MSG,
+        MWMO_INPUTAVAILABLE,
+        MsgWaitForMultipleObjectsEx,
+        PM_REMOVE,
+        PeekMessageW,
+        QS_ALLINPUT,
+        SC_MONITORPOWER,
+        SW_HIDE,
+        SetWindowLongPtrW,
+        ShowWindow,
+        TranslateMessage,
+        WM_ACTIVATE,
+        WM_ACTIVATEAPP,
+        WM_CLOSE,
+        WM_DESTROY,
+        WM_NCCREATE,
+        WM_NCDESTROY,
+        WM_QUIT,
+        WM_SYSCOMMAND,
+    },
+};
+
+use crate::{WindowError, app::Inner, error::OsError};
+
+/// 停止中に、次のメッセージを待つ最長の時間(ミリ秒)。
+///
+/// 停止中も一定の間隔で行う処理(音声や通信など)は、待つ前に行う。
+const PAUSE_INTERVAL: u32 = 10;
+
+/// スクリーンセーバーを始める`WM_SYSCOMMAND`。`windows`クレートに定義がない。
+const SC_SCREENSAVE: u32 = 0xF140;
+
+/// ウィンドウプロシージャが受け取ったメッセージ。
+pub(crate) struct Message {
+    pub(crate) hwnd: HWND,
+    pub(crate) id: u32,
+    pub(crate) wparam: WPARAM,
+}
+
+/// メッセージを処理する関数。`Some`を返すと、その値を結果とし、残りの関数と既定の処理を呼ばない。
+type Handler = fn(&Inner, &Message) -> Option<LRESULT>;
+
+/// 先頭から順に呼ぶ処理の一覧。メッセージを扱う作業単位は、ここに1行を追加する。
+const HANDLERS: &[Handler] = &[
+    #[cfg(feature = "testing")]
+    crate::testing::handle_message,
+    handle_lifecycle,
+    handle_activation,
+    handle_power,
+];
+
+impl Inner {
+    pub(super) fn process_message(&self) -> Result<bool, WindowError> {
+        if self.window.not_win {
+            return Ok(true);
+        }
+        loop {
+            self.pump_messages();
+            if self.window.quit.get() {
+                return Ok(false);
+            }
+            let paused = !self.window.active.get() || self.window.is_minimized();
+            if !paused || self.window.always_run.get() || self.panics.is_pending() {
+                return Ok(true);
+            }
+            // SAFETY: ハンドルを渡さず、このスレッドのメッセージだけを待つ。
+            let waited = unsafe {
+                MsgWaitForMultipleObjectsEx(None, PAUSE_INTERVAL, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
+            if waited == WAIT_FAILED {
+                return Err(OsError::last("MsgWaitForMultipleObjectsEx").into());
+            }
+        }
+    }
+
+    /// キューにあるメッセージをすべて処理する。
+    fn pump_messages(&self) {
+        let mut message = MSG::default();
+        // SAFETY: `message`は書き込み可能である。
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if message.message == WM_QUIT {
+                self.window.quit.set(true);
+                return;
+            }
+            // SAFETY: `message`は`PeekMessageW`が設定した値である。
+            // `TranslateMessage`の戻り値は、文字に変換したかどうかで、失敗ではない。
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+}
+
+/// メインウィンドウのウィンドウプロシージャ。
+///
+/// # Safety
+///
+/// `create_window`が作ったウィンドウに対して、OSだけが呼ぶ。
+pub(super) unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    id: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if id == WM_NCCREATE {
+        // SAFETY: `WM_NCCREATE`の`lparam`は、有効な`CREATESTRUCTW`を指す。
+        // `lpCreateParams`は、`create_window`が渡した`Inner`のアドレスである。
+        unsafe {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+    }
+
+    // SAFETY: このウィンドウのユーザーデータには、0か、`Inner`のアドレスだけを設定する。
+    let inner = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Inner;
+    let mut result = None;
+    if !inner.is_null() {
+        // SAFETY: アドレスは`Rc::as_ptr`で得たもので、`Inner`の解放前に`destroy_window`か
+        // `WM_NCDESTROY`が0に戻すため、参照先は生きている。処理中に`Dx`が破棄されても
+        // 解放されないように、参照数を増やしてから使う。
+        let inner = unsafe {
+            Rc::increment_strong_count(inner);
+            Rc::from_raw(inner)
+        };
+        if id == WM_NCCREATE {
+            inner.window.hwnd.set(Some(hwnd));
+        }
+        let message = Message { hwnd, id, wparam };
+        // FFI境界を越えて巻き戻さないように、panicをここで止める。
+        result = inner
+            .panics
+            .catch(|| {
+                HANDLERS
+                    .iter()
+                    .find_map(|handler| handler(&inner, &message))
+            })
+            .flatten();
+        if id == WM_NCDESTROY {
+            inner.window.hwnd.set(None);
+            // SAFETY: 破棄されるウィンドウとの対応を消すだけである。
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        }
+    }
+    // SAFETY: OSから受け取った引数をそのまま渡す。
+    result.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, id, wparam, lparam) })
+}
+
+fn handle_lifecycle(inner: &Inner, message: &Message) -> Option<LRESULT> {
+    let window = &inner.window;
+    match message.id {
+        WM_CLOSE => {
+            window.user_close_requested.set(true);
+            if window.user_close_enabled.get() {
+                window.quit.set(true);
+                // 描画が参照しているため、ウィンドウの破棄は終了処理で行い、ここでは隠す。
+                // SAFETY: 処理中のメッセージの宛先なので、有効なウィンドウである。
+                // 戻り値は以前の表示状態で、失敗ではない。
+                let _ = unsafe { ShowWindow(message.hwnd, SW_HIDE) };
+            }
+            Some(LRESULT(0))
+        }
+        WM_DESTROY => {
+            window.quit.set(true);
+            None
+        }
+        _ => None,
+    }
+}
+
+fn handle_activation(inner: &Inner, message: &Message) -> Option<LRESULT> {
+    let low = message.wparam.0 & 0xFFFF;
+    let high = (message.wparam.0 >> 16) & 0xFFFF;
+    match message.id {
+        // 上位16ビットが0でなければ、最小化されている。
+        WM_ACTIVATE => inner.window.active.set(low != 0 && high == 0),
+        WM_ACTIVATEAPP if message.wparam.0 == 0 => inner.window.active.set(false),
+        _ => {}
+    }
+    None
+}
+
+/// 実行中は、スクリーンセーバーと画面の省電力を始めない。
+fn handle_power(_: &Inner, message: &Message) -> Option<LRESULT> {
+    // 下位4ビットはOSが内部で使う。
+    let command = (message.wparam.0 & 0xFFF0) as u32;
+    (message.id == WM_SYSCOMMAND && matches!(command, SC_SCREENSAVE | SC_MONITORPOWER))
+        .then_some(LRESULT(0))
+}

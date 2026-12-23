@@ -1,0 +1,88 @@
+# 内部の構成
+
+`dxrust`に機能を追加する人のための文書です。守るべき規則は[ロードマップの「共通基盤の設計」](roadmap.md#共通基盤の設計)にあります。
+
+## 全体
+
+| 場所 | 役割 |
+|---|---|
+| `crates/dxrust-core` | OSに依存しない型と処理。`Rect`と共通の`Error` |
+| `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
+| `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
+| `crates/dxrust/src/com.rs` | COMの寿命 |
+| `crates/dxrust/src/callback.rs` | FFI境界で捕捉したpanicの保管と再開 |
+| `crates/dxrust/src/handle.rs` | 参照カウント式のハンドル |
+| `crates/dxrust/src/error.rs` | `Error`と、OSのエラーを包む`OsError` |
+| `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
+| `crates/dxrust/src/graphics/` | デバイス、描画画面、表示 |
+| `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
+
+`Dx`は`Rc<Inner>`を持ちます。`Inner`は機能ごとの状態(`WindowState`、`GraphicsState`など)を持ち、
+初期化前の設定は、対応する`WindowConfig`、`GraphicsConfig`などに分けています。
+
+## 機能の追加
+
+### 関数
+
+機能のファイルに`impl Dx { … }`を書きます。`app.rs`には書きません。初期化前の設定も、同じように`impl DxBuilder { … }`を書きます。
+
+公開する関数は、必ず`self.enter()`から始めます。コールバックで起きたpanicをここで再開します。
+Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は、処理の後にも`self.enter()`を呼びます。
+
+### 状態と設定
+
+新しい分野では、設定の型と状態の型を作り、`DxBuilder`と`Inner`に1つずつフィールドを追加します。
+終了時に順序が必要な後始末は、`Inner::shut_down`に1行を追加します。
+
+状態は`Cell`か`RefCell`に置きます。Win32の関数や利用者のコールバックを呼ぶ前に、`RefCell`の借用を手放します。
+ウィンドウプロシージャは、`SetWindowPos`や`ResizeBuffers`などの中からも呼ばれるためです。
+
+### ウィンドウメッセージ
+
+`fn(&Inner, &Message) -> Option<LRESULT>`の関数を書き、`window/message.rs`の`HANDLERS`に1行を追加します。
+`Some`を返すと、残りの処理と`DefWindowProcW`を呼びません。
+
+利用者のコールバックは、この関数の中から呼べます。panicは`window_proc`が捕捉します。
+呼ぶ前に`inner.panics.is_pending()`を調べ、再開していないpanicがあれば呼ばないようにします。
+ウィンドウプロシージャ以外のFFIコールバックでは、`inner.panics.catch`で囲みます。
+
+メインループのたびに行う処理は、`Inner::process_message`のループに追加します。非アクティブで待っている間も、
+`PAUSE_INTERVAL`の間隔で繰り返します。
+
+### ハンドル
+
+`pub struct Graph(Handle<GraphResource>);`のように、資源ごとの型で包みます。作成には`Handle::new`、
+使用には`Handle::get`を使います。`get`は、終了した`Dx`や別の`Dx`のハンドルを`Error`にします。
+解放の処理は、資源の型の`Drop`に書きます。`Dx`より後に呼ばれることがあります。
+
+`handle.rs`の`#[cfg_attr(not(feature = "testing"), expect(dead_code, …))]`は、最初にハンドルを使う単位が消します。
+消し忘れると、`testing`機能なしのビルドで警告になります。
+
+### エラー
+
+分野ごとに`#[non_exhaustive]`な`enum`を作り、`Error`に1つの列挙子を追加します。
+`windows`クレートの`Result`は、`.os("失敗した操作の名前")`で`OsError`に変換します。
+
+### 描画
+
+`Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::screen`が現在の裏画面、
+`Graphics::device`がデバイスとコンテキストです。
+`screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。描画する側は、必要な状態をすべて設定します。
+
+## 試験
+
+`Dx`を使う試験は`crates/dxrust/tests/`に置き、最初に`let _lock = common::lock();`を書きます。
+設定は`common::builder()`から始めます。WARPで描画し、ウィンドウが前面になくても止まりません。
+画素は、`dxrust::testing::read_back_screen`で読み戻し、`common::assert_pixels`で比べます。
+
+`testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。
+
+Linuxでは、次のように検査します。
+
+```sh
+cargo test -p dxrust-core
+cargo clippy --tests --workspace --locked --target x86_64-pc-windows-msvc -- --deny warnings
+cargo clippy --workspace --locked --target x86_64-pc-windows-msvc -- --deny warnings
+```
+
+2つ目のclippyは、`testing`機能なしのビルドを調べます。CIでは実行しません。

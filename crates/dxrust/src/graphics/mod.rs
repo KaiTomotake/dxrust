@@ -1,0 +1,424 @@
+//! Direct3D 11による描画。
+//!
+//! 描画の機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
+//! デバイスには`Inner::graphics`の`Graphics`から触れる。`screen_flip`の後は
+//! デバイスコンテキストの状態が既定値に戻るため、描画する側が必要な状態をすべて設定する。
+
+mod device;
+mod layout;
+mod presenter;
+mod screen;
+mod shader;
+mod swap_chain;
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext1;
+
+pub(crate) use self::screen::Screen;
+#[cfg(feature = "testing")]
+pub(crate) use self::shader::compile_present_shaders;
+use self::{device::Device, presenter::Presenter, swap_chain::SwapChain};
+pub use self::{
+    device::{AdapterLuid, FeatureLevel},
+    swap_chain::SwapEffect,
+};
+use crate::{Dx, DxBuilder, Error, GraphicsError, Rect, app::Inner, window::WindowConfig};
+
+/// 初期化前の、描画の設定。
+#[derive(Debug, Clone)]
+pub(crate) struct GraphicsConfig {
+    not_draw: bool,
+    wait_vsync: bool,
+    device: device::DeviceConfig,
+    swap_effect: SwapEffect,
+}
+
+impl Default for GraphicsConfig {
+    fn default() -> Self {
+        Self {
+            not_draw: false,
+            wait_vsync: true,
+            device: device::DeviceConfig::default(),
+            swap_effect: SwapEffect::default(),
+        }
+    }
+}
+
+impl GraphicsConfig {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        self.device.validate()
+    }
+}
+
+/// 初期化後の、描画の状態。
+pub(crate) struct GraphicsState {
+    /// 描画を使わない設定と、終了処理の後は`None`。
+    graphics: RefCell<Option<Rc<Graphics>>>,
+    background: Cell<[u8; 4]>,
+    wait_vsync: Cell<bool>,
+}
+
+impl GraphicsState {
+    pub(crate) fn new(config: &GraphicsConfig) -> Self {
+        Self {
+            graphics: RefCell::new(None),
+            background: Cell::new([0; 4]),
+            wait_vsync: Cell::new(config.wait_vsync),
+        }
+    }
+
+    /// 描画の資源を返す。借用を残さないように、共有の値を返す。
+    pub(crate) fn get(&self) -> Result<Rc<Graphics>, GraphicsError> {
+        self.graphics
+            .borrow()
+            .clone()
+            .ok_or(GraphicsError::Disabled)
+    }
+
+    /// 新しい大きさの描画画面を作る。描画を使わない設定では`None`を返す。
+    pub(crate) fn prepare_screen(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<Screen>, GraphicsError> {
+        match self.get() {
+            Ok(graphics) => Screen::new(&graphics.device, width, height).map(Some),
+            Err(GraphicsError::Disabled) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 描画画面を、`prepare_screen`が作ったものに替える。
+    pub(crate) fn replace_screen(&self, screen: Option<Screen>) {
+        if let (Ok(graphics), Some(screen)) = (self.get(), screen) {
+            graphics.screen.replace(screen);
+        }
+    }
+
+    /// 描画の資源を手放す。
+    pub(crate) fn release(&self) {
+        let graphics = self.graphics.borrow_mut().take();
+        drop(graphics);
+    }
+
+    pub(crate) fn background_color(&self) -> [f32; 4] {
+        self.background.get().map(|value| f32::from(value) / 255.0)
+    }
+}
+
+/// 描画の資源。
+pub(crate) struct Graphics {
+    pub(crate) device: Device,
+    screen: RefCell<Screen>,
+    presenter: Presenter,
+    swap_chain: SwapChain,
+}
+
+impl Graphics {
+    /// 現在の描画画面を返す。
+    pub(crate) fn screen(&self) -> Screen {
+        self.screen.borrow().clone()
+    }
+
+    /// 描画画面を`client`の大きさの`target`へ転送する。
+    pub(crate) fn compose(
+        &self,
+        target: &Screen,
+        window_mode: bool,
+        background: &[f32; 4],
+    ) -> Result<(), GraphicsError> {
+        let screen = self.screen();
+        let layout = if window_mode {
+            layout::unscaled(screen.size())
+        } else {
+            layout::fit(screen.size(), target.size())
+        };
+        self.presenter
+            .draw(&self.device, &screen, target, layout, background)
+    }
+
+    fn context(&self) -> &ID3D11DeviceContext1 {
+        &self.device.context
+    }
+}
+
+impl Inner {
+    pub(crate) fn create_graphics(
+        &self,
+        window: &WindowConfig,
+        config: &GraphicsConfig,
+    ) -> Result<(), Error> {
+        if config.not_draw || window.not_win {
+            return Ok(());
+        }
+        let hwnd = self.window.hwnd()?;
+        let device = Device::new(&config.device, self.window.window_rect()?)?;
+        let (width, height) = self.window.screen_size();
+        let screen = Screen::new(&device, width, height)?;
+        let presenter = Presenter::new(&device)?;
+        let client = self.window.client_size()?;
+        let swap_chain = SwapChain::new(&device, hwnd, client, config.swap_effect)?;
+        *self.graphics.graphics.borrow_mut() = Some(Rc::new(Graphics {
+            device,
+            screen: RefCell::new(screen),
+            presenter,
+            swap_chain,
+        }));
+        Ok(())
+    }
+
+    fn screen_flip(&self) -> Result<(), Error> {
+        let graphics = self.graphics.get()?;
+        // ウィンドウがなくなっていれば、ここで`Error`になる。
+        let client = self.window.client_size()?;
+        let wait_vsync = self.graphics.wait_vsync.get();
+
+        let target = graphics.swap_chain.buffer(&graphics.device, client)?;
+        graphics.compose(
+            &target,
+            self.window.window_mode(),
+            &self.graphics.background_color(),
+        )?;
+        drop(target);
+        graphics.swap_chain.present(&graphics.device, wait_vsync)?;
+
+        // 最小化中は表示が垂直同期を待たないため、メインループが空回りしないように待つ。
+        if wait_vsync && self.window.is_minimized() {
+            graphics.swap_chain.wait_vblank(&graphics.device)?;
+        }
+        Ok(())
+    }
+}
+
+/// 描画の設定です。
+impl DxBuilder {
+    /// 描画を使わないかを設定します。`SetNotDrawFlag`に当たります。
+    ///
+    /// `true`にすると、描画の関数は[`GraphicsError::Disabled`]を返します。
+    pub fn not_draw(mut self, not_draw: bool) -> Self {
+        self.graphics.not_draw = not_draw;
+        self
+    }
+
+    /// [`Dx::screen_flip`]で垂直同期を待つかを設定します。
+    /// [`Dx::set_wait_vsync_flag`]を参照してください。
+    pub fn wait_vsync_flag(mut self, wait: bool) -> Self {
+        self.graphics.wait_vsync = wait;
+        self
+    }
+
+    /// 使用するDirect3D 11の最低の機能レベルを設定します。
+    /// `SetUseDirect3D11MinFeatureLevel`に当たります。
+    ///
+    /// 既定値は[`FeatureLevel::Level11_0`]、WARPを使う場合は[`FeatureLevel::Level10_0`]です。
+    pub fn use_direct3d11_min_feature_level(mut self, level: FeatureLevel) -> Self {
+        self.graphics.device.min_feature_level = Some(level);
+        self
+    }
+
+    /// ソフトウェアで描画するドライバー(WARP)を使うかを設定します。
+    /// `SetUseDirect3D11WARPDriver`に当たります。
+    ///
+    /// `false`(既定値)でも、アダプターを指定しておらず、使えるアダプターがない場合はWARPを使います。
+    /// アダプターの指定と同時に`true`にすると、[`DxBuilder::init`]が`Error`を返します。
+    pub fn use_direct3d11_warp_driver(mut self, warp: bool) -> Self {
+        self.graphics.device.warp = warp;
+        self
+    }
+
+    /// 使用するグラフィックスアダプターを番号で指定します。
+    /// `SetUseDirect3D11AdapterIndex`に当たります。
+    ///
+    /// 番号は0から始まり、性能の高い順です。ディスプレイにつながっていないアダプターも指定できます。
+    /// 該当するアダプターがなければ、[`DxBuilder::init`]が`Error`を返します。
+    pub fn use_direct3d11_adapter_index(mut self, index: u32) -> Self {
+        self.graphics.device.adapter = Some(device::AdapterSelector::Index(index));
+        self
+    }
+
+    /// 使用するグラフィックスアダプターをLUIDで指定します。
+    /// `SetUseDirect3D11AdapterLUID`に当たります。
+    ///
+    /// 該当するアダプターがなければ、[`DxBuilder::init`]が`Error`を返します。
+    pub fn use_direct3d11_adapter_luid(mut self, luid: AdapterLuid) -> Self {
+        self.graphics.device.adapter = Some(device::AdapterSelector::Luid(luid));
+        self
+    }
+
+    /// Direct2Dなどとの連携に必要な`D3D11_CREATE_DEVICE_BGRA_SUPPORT`を指定するかを設定します。
+    /// `SetUseDirect3D11BGRASupport`に当たります。既定値は`false`です。
+    pub fn use_direct3d11_bgra_support(mut self, bgra: bool) -> Self {
+        self.graphics.device.bgra = bgra;
+        self
+    }
+
+    /// 裏画面を表示する方式を設定します。`SetUseDirect3D11SwapEffect`に当たります。
+    ///
+    /// 既定値は[`SwapEffect::Discard`]です。
+    pub fn use_direct3d11_swap_effect(mut self, effect: SwapEffect) -> Self {
+        self.graphics.swap_effect = effect;
+        self
+    }
+}
+
+/// 描画の関数です。
+///
+/// 描画を使わない設定では、`Result`を返す関数はどれも[`GraphicsError::Disabled`]を返します。
+impl Dx {
+    /// 裏画面の内容を表示します。`ScreenFlip`に当たります。
+    ///
+    /// 裏画面の内容は、呼び出した後も残ります。
+    ///
+    /// # Errors
+    ///
+    /// - グラフィックスデバイスが失われたときは[`GraphicsError::DeviceLost`]。
+    /// - ウィンドウが破棄されているときは[`Error::Window`]。
+    /// - そのほか、表示に失敗したときは[`Error::Graphics`]。
+    pub fn screen_flip(&self) -> Result<(), Error> {
+        let result = self.enter().screen_flip();
+        self.enter();
+        result
+    }
+
+    /// 垂直同期を`count`回待ちます。`WaitVSync`に当たります。0では何もしません。
+    ///
+    /// # Errors
+    ///
+    /// ディスプレイがないときは[`GraphicsError::OutputNotFound`]、待てないときは[`GraphicsError::Os`]を返します。
+    pub fn wait_vsync(&self, count: u32) -> Result<(), Error> {
+        let graphics = self.enter().graphics.get()?;
+        for _ in 0..count {
+            graphics.swap_chain.wait_vblank(&graphics.device)?;
+        }
+        Ok(())
+    }
+
+    /// 裏画面の全体を背景色で塗りつぶします。`ClearDrawScreen`と`ClsDrawScreen`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// 描画を使わない設定のときは[`Error::Graphics`]を返します。
+    pub fn clear_draw_screen(&self) -> Result<(), Error> {
+        let inner = self.enter();
+        let graphics = inner.graphics.get()?;
+        let screen = graphics.screen();
+        // SAFETY: ビューは、このコンテキストと同じデバイスで作った。
+        unsafe {
+            graphics
+                .context()
+                .ClearRenderTargetView(&screen.target_view, &inner.graphics.background_color());
+        }
+        Ok(())
+    }
+
+    /// 裏画面のうち`rect`の内側を背景色で塗りつぶします。
+    /// 引数を付けた`ClearDrawScreen`に当たります。
+    ///
+    /// 画面からはみ出した部分は無視します。重なる部分がなければ何もしません。
+    ///
+    /// # Errors
+    ///
+    /// 描画を使わない設定のときは[`Error::Graphics`]を返します。
+    pub fn clear_draw_screen_rect(&self, rect: Rect) -> Result<(), Error> {
+        let inner = self.enter();
+        let graphics = inner.graphics.get()?;
+        let screen = graphics.screen();
+        let (width, height) = screen.size();
+        if let Some(rect) = rect.intersect(Rect::new(0, 0, width as i32, height as i32)) {
+            let rect = windows::Win32::Foundation::RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            // SAFETY: ビューは、このコンテキストと同じデバイスで作った。矩形は画面の内側にある。
+            unsafe {
+                graphics.context().ClearView(
+                    &screen.target_view,
+                    &inner.graphics.background_color(),
+                    Some(&[rect]),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 背景色を設定します。`SetBackgroundColor`に当たります。既定値はすべて0です。
+    ///
+    /// [`Dx::clear_draw_screen`]で塗る色と、フルスクリーンで画面の外側に出る色になります。
+    pub fn set_background_color(&self, red: u8, green: u8, blue: u8, alpha: u8) {
+        self.enter()
+            .graphics
+            .background
+            .set([red, green, blue, alpha]);
+    }
+
+    /// 背景色を、赤、緑、青、アルファの順で返します。`GetBackgroundColor`に当たります。
+    pub fn background_color(&self) -> (u8, u8, u8, u8) {
+        self.enter().graphics.background.get().into()
+    }
+
+    /// [`Dx::screen_flip`]で垂直同期を待つかを設定します。`SetWaitVSyncFlag`に当たります。
+    ///
+    /// 既定値は`true`です。
+    pub fn set_wait_vsync_flag(&self, wait: bool) {
+        self.enter().graphics.wait_vsync.set(wait);
+    }
+
+    /// [`Dx::screen_flip`]で垂直同期を待つかを返します。`GetWaitVSyncFlag`に当たります。
+    pub fn wait_vsync_flag(&self) -> bool {
+        self.enter().graphics.wait_vsync.get()
+    }
+
+    /// 描画を使わない設定かを返します。`GetNotDrawFlag`に当たります。
+    ///
+    /// [`DxBuilder::not_win`]を設定した場合も`true`です。
+    pub fn not_draw_flag(&self) -> bool {
+        self.enter().graphics.get().is_err()
+    }
+
+    /// 使用しているDirect3D 11の機能レベルを返します。`GetUseDirect3D11FeatureLevel`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// 描画を使わない設定のときは[`Error::Graphics`]を返します。
+    pub fn direct3d11_feature_level(&self) -> Result<FeatureLevel, Error> {
+        Ok(self.enter().graphics.get()?.device.feature_level)
+    }
+
+    /// 使用しているグラフィックスアダプターのLUIDを返します。
+    /// `GetUseDirect3D11AdapterLUID`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// 描画を使わない設定のときは[`Error::Graphics`]を返します。
+    pub fn direct3d11_adapter_luid(&self) -> Result<AdapterLuid, Error> {
+        Ok(self.enter().graphics.get()?.device.luid)
+    }
+
+    /// WARPで描画しているかを返します。
+    ///
+    /// [`DxBuilder::use_direct3d11_warp_driver`]で指定した場合と、使えるアダプターがないために
+    /// 自動で切り替わった場合に`true`です。
+    ///
+    /// # Errors
+    ///
+    /// 描画を使わない設定のときは[`Error::Graphics`]を返します。
+    pub fn direct3d11_warp_driver(&self) -> Result<bool, Error> {
+        Ok(self.enter().graphics.get()?.device.warp)
+    }
+
+    /// `D3D11_CREATE_DEVICE_BGRA_SUPPORT`を指定してデバイスを作ったかを返します。
+    /// `GetUseDirect3D11BGRASupport`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// 描画を使わない設定のときは[`Error::Graphics`]を返します。
+    pub fn direct3d11_bgra_support(&self) -> Result<bool, Error> {
+        Ok(self.enter().graphics.get()?.device.bgra)
+    }
+}

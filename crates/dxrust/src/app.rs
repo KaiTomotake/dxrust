@@ -1,0 +1,147 @@
+use std::{io::Write as _, rc::Rc};
+
+use crate::{
+    Error,
+    callback::PanicStore,
+    com::Com,
+    graphics::{GraphicsConfig, GraphicsState},
+    instance::{self, InstanceId, InstanceSlot},
+    window::{WindowConfig, WindowState},
+};
+
+/// 初期化前の設定です。[`Dx::builder`]で作ります。
+///
+/// DxLibで`DxLib_Init`の前に呼ぶ設定関数に当たります。
+#[derive(Debug, Clone, Default)]
+#[must_use = "`init`を呼ぶまで初期化されません"]
+pub struct DxBuilder {
+    pub(crate) window: WindowConfig,
+    pub(crate) graphics: GraphicsConfig,
+}
+
+impl DxBuilder {
+    /// ライブラリを初期化します。`DxLib_Init`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// - すでに初期化されているときは[`Error::AlreadyInitialized`]。
+    /// - 設定の値が不正なときは[`Error::Core`]。
+    /// - ウィンドウや描画の準備に失敗したときは、その原因。途中まで準備したものは解放します。
+    pub fn init(self) -> Result<Dx, Error> {
+        self.window.validate()?;
+        self.graphics.validate()?;
+
+        let slot = InstanceSlot::acquire()?;
+        let com = Com::initialize().map_err(Error::Com)?;
+        let dx = Dx {
+            inner: Rc::new(Inner {
+                panics: PanicStore::default(),
+                window: WindowState::new(&self.window),
+                graphics: GraphicsState::new(&self.graphics),
+                #[cfg(feature = "testing")]
+                message_hook: Default::default(),
+                com,
+                slot,
+            }),
+        };
+        // ここから先で失敗すると、`dx`の破棄が途中までの準備を片付ける。
+        dx.inner.create_window(&self.window)?;
+        dx.inner.create_graphics(&self.window, &self.graphics)?;
+        dx.inner.finish_window_init(&self.window);
+        dx.inner.slot.mark_ready();
+        Ok(dx)
+    }
+}
+
+/// 初期化されたライブラリです。
+///
+/// 破棄すると終了処理をします。終了処理の結果を確かめるときは[`Dx::end`]を使います。
+/// 終了した後は、もう一度初期化できます。
+pub struct Dx {
+    inner: Rc<Inner>,
+}
+
+impl Dx {
+    /// 初期化前の設定を始めます。
+    pub fn builder() -> DxBuilder {
+        DxBuilder::default()
+    }
+
+    /// 初期化されているかを返します。`DxLib_IsInit`に当たります。
+    ///
+    /// 別のスレッドで初期化されている場合も`true`です。
+    pub fn is_init() -> bool {
+        instance::is_ready()
+    }
+
+    /// 終了処理をします。`DxLib_End`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// - コールバックで起きたpanicがまだ再開されていないときは[`Error::CallbackPanicked`]。
+    /// - ウィンドウを破棄できないときは[`Error::Window`]。
+    ///
+    /// `Error`を返した場合も、終了処理は済んでいます。
+    pub fn end(self) -> Result<(), Error> {
+        let result = self.inner.shut_down();
+        match self.inner.panics.take_message() {
+            Some(message) => Err(Error::CallbackPanicked { message }),
+            None => result,
+        }
+    }
+
+    /// 公開する関数の入り口。コールバックで起きたpanicがあれば、ここで再開する。
+    pub(crate) fn enter(&self) -> &Inner {
+        self.inner.panics.resume();
+        &self.inner
+    }
+}
+
+impl std::fmt::Debug for Dx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dx")
+            .field("id", &self.inner.id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Dx {
+    fn drop(&mut self) {
+        if let Err(error) = self.inner.shut_down() {
+            // `Drop`は失敗を返せない。結果が必要な場合は`end`を使う。
+            let _ = writeln!(std::io::stderr(), "dxrust: 終了処理が失敗しました: {error}");
+        }
+        self.inner.panics.report();
+    }
+}
+
+/// `Dx`の中身。ウィンドウプロシージャからも参照するため、`Rc`に置いてアドレスを固定する。
+///
+/// ウィンドウプロシージャは、Win32やDXGIの関数の中からも呼ばれる。これらの関数や利用者のコールバックを
+/// 呼ぶ間は、`RefCell`の借用を残さない。
+pub(crate) struct Inner {
+    pub(crate) panics: PanicStore,
+    pub(crate) window: WindowState,
+    pub(crate) graphics: GraphicsState,
+    #[cfg(feature = "testing")]
+    pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
+    // フィールドは宣言順に破棄される。COM、初期化の権利の順に最後まで残す。
+    com: Rc<Com>,
+    slot: InstanceSlot,
+}
+
+impl Inner {
+    pub(crate) fn id(&self) -> InstanceId {
+        self.slot.id()
+    }
+
+    pub(crate) fn com(&self) -> Rc<Com> {
+        Rc::clone(&self.com)
+    }
+
+    /// 終了処理。2回目以降は何もしない。
+    fn shut_down(&self) -> Result<(), Error> {
+        self.graphics.release();
+        self.destroy_window()
+    }
+}

@@ -1,3 +1,60 @@
 //! DxLibを参考にした、Windows向けのゲームライブラリです。
 //!
-//! まだ機能を持ちません。実装の計画は`docs/roadmap.md`にあります。
+//! [`Dx::builder`]で初期化し、[`Dx::process_message`]が`false`を返すまでループします。
+//!
+//! ```no_run
+//! use dxrust::Dx;
+//!
+//! fn main() -> Result<(), dxrust::Error> {
+//!     let dx = Dx::builder()
+//!         .window_mode(true)
+//!         .graph_mode(640, 480)
+//!         .main_window_text("サンプル")
+//!         .init()?;
+//!     dx.set_background_color(32, 64, 128, 255);
+//!
+//!     while dx.process_message()? {
+//!         dx.clear_draw_screen()?;
+//!         dx.screen_flip()?;
+//!     }
+//!     dx.end()
+//! }
+//! ```
+//!
+//! # スレッド
+//!
+//! [`Dx`]と描画などのハンドルは、初期化したスレッドだけで使えます。
+//!
+//! ```compile_fail,E0277
+//! fn assert_send<T: Send>() {}
+//! assert_send::<dxrust::Dx>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<dxrust::Dx>();
+//! ```
+//!
+//! 実装の計画は`docs/roadmap.md`、DxLibとの違いは`docs/differences.md`にあります。
+#![cfg(windows)]
+
+mod app;
+mod callback;
+mod com;
+mod error;
+mod graphics;
+mod handle;
+mod instance;
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub mod testing;
+mod window;
+
+pub use app::{Dx, DxBuilder};
+/// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
+pub use dxrust_core::Error as CoreError;
+pub use dxrust_core::Rect;
+pub use error::{Error, GraphicsError, OsError, WindowError};
+pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
+/// [`Dx::main_window_handle`]などが返す型の定義元です。
+pub use windows;
