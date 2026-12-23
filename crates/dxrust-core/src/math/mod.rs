@@ -48,7 +48,7 @@ mod projection;
 mod quaternion;
 mod real;
 #[cfg(test)]
-mod test_util;
+pub(crate) mod test_util;
 mod vector;
 
 pub use euler::{EulerAngles, RotationOrder};

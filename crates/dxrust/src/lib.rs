@@ -91,6 +91,7 @@ pub use dxrust_core::{
     TextureFormat,
     TextureImage,
     convert_string_char_code_format,
+    geometry,
     get_color,
     math::{
         self,

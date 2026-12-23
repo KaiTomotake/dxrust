@@ -6,6 +6,7 @@ mod charcode;
 mod color;
 mod error;
 mod file;
+pub mod geometry;
 mod image;
 pub mod math;
 mod rect;

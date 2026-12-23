@@ -151,6 +151,30 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 `VectorRotationX`と`VectorRotationY`は、`CreateRotationXMatrix`と`CreateRotationYMatrix`とは逆向きに回転します。
 対応する`rotate_x`と`rotate_y`も、移植したコードの動きが変わらないように、同じ向きにしています。
 
+## 図形の解析と衝突判定
+
+`f32`版と`f64`版(末尾が`D`の関数)は、1つの関数にまとめています。関数の名前は、`HitCheck_Line_Triangle`なら`hit_check_line_triangle`のように、原典の名前を小文字にしたものです。
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| 頂点や半径を1つずつ渡す | `Segment`、`Triangle`、`Capsule`などの図形を渡す | 引数の順序の取り違えを防ぐため |
+| `HITRESULT_LINE`の`HitFlag`と`Position`で結果を返す | `Option`で座標を返す | 当たっていないときの座標を使えないようにするため |
+| 結果の構造体に、線分や三角形の上の点を個別のメンバーで持つ | `SegmentPosition`と`TrianglePosition`にまとめる | 同じ意味の値を、同じ形で扱えるようにするため |
+| `f32`版は`f32`で計算する | どちらも`f64`で計算し、結果を引数の型に丸める | 精度を高め、大きな座標で計算があふれるのを防ぐため |
+| 接触や交差の判定に、0.00000001などの固定の値を使う。`HitCheck_Triangle_Triangle`は、座標の絶対値が1000を超えると、その軸だけを1万分の1に縮めて計算する | 座標と半径の大きさに比例する許容誤差を使う | 図形の大きさや位置によって、判定の厳しさが変わるのを防ぐため |
+| カプセルと、カプセルか三角形の判定では、ちょうど接していると当たらない。ほかの丸い図形の判定では当たる | 接していれば、どの組み合わせでも当たる | 組み合わせによる違いをなくすため |
+| `HitCheck_Triangle_Triangle`は、一方の頂点や辺が他方の平面に接し、残りが法線の側にあると、当たらない | 当たる | 頂点の順序で結果が変わるのを防ぐため |
+| `HitCheck_Line_Cube`は、線分の全体が箱の内側にあると当たらない。始点だけが内側にあると、箱から出る座標を返す | どちらも当たり、始点の座標を返す | 箱の内側も箱の一部とし、最初に触れる座標を返すため |
+| つぶれた三角形では、`HitCheck_Line_Triangle`などが当たらず、`Segment_Triangle_MinLength`と`Triangle_Triangle_MinLength`は離れていても0を返す。`Triangle_Point_Analyse`は、`NaN`を返すことがある | 線分か点として扱い、正しく判定する | 誤った衝突を防ぐため |
+| `TriangleBarycenter`は、つぶれた三角形では0で割る | `None`を返す | 失敗を区別するため |
+| 法線の長さが0の平面では、0で割る | `Plane::new`が`None`を返す | 同上 |
+| 半径が負でも、2乗か和の2乗で比べるため、当たることがある | 当たらない | 半径が負の図形に含まれる点はないため |
+| 頂点と底面の中心が同じ円錐を、球とみなす | どの点にも当たらない | 底面の向きが決まらず、円錐にならないため |
+| `HitCheck_Triangle_Triangle_2D`は、`HitCheck_Triangle_Triangle`と別の方法で判定する | Z成分を0にして、同じ方法で判定する | 接触の扱いをそろえるため |
+| 最も近い点の組が複数あると、どの組を返すかが状況によって異なる | 線分の始点に近い組を返す | 結果を予測できるようにするため |
+| `RectClipping`は、重ならない矩形を、範囲の端にある大きさ0の矩形に変える | `Rect::intersect`が`None`を返す | 重なりの有無を区別するため |
+| `GetRectSize`は、逆転した矩形では負の値を返し、範囲の広い矩形では桁があふれる | `Rect::width`と`Rect::height`を使う。逆転した矩形では0になる | 大きさを`u32`で正しく表すため。逆転を直すには、`RectAdjust`に当たる`Rect::adjust`を使う |
+
 ## 文字コード
 
 `ConvertStringCharCodeFormat`に当たる`convert_string_char_code_format`と、`CharCodeFormat::decode`、`CharCodeFormat::encode`の違いです。
