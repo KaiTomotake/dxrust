@@ -87,4 +87,4 @@ macro_rules! test_both {
         )+
     };
 }
-pub(super) use test_both;
+pub(crate) use test_both;

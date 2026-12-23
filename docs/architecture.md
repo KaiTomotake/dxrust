@@ -10,6 +10,7 @@
 | `crates/dxrust-core/src/color/` | 画素の形式`ColorData`、色、パレット。成分の変換は`component.rs`にまとめる |
 | `crates/dxrust-core/src/image/` | 画素を操作できる`BaseImage`と、圧縮形式などの`TextureImage` |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
+| `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
