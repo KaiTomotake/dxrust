@@ -23,6 +23,7 @@ use dxrust::{
     GraphImage,
     ImageError,
     ImageFileError,
+    JpegSampling,
     LoadImageOptions,
     Stream,
     StreamFunction,
@@ -216,6 +217,8 @@ fn 保存できない場所をエラーにする() {
     for result in [
         dx.save_base_image_to_bmp(&expected, &image),
         dx.save_base_image_to_dds(&expected, &image),
+        dx.save_base_image_to_png(&expected, &image, 6),
+        dx.save_base_image_to_jpeg(&expected, &image, 90, JpegSampling::default()),
         dx.save_texture_image_to_dds(&expected, &texture),
     ] {
         let ImageFileError::Save { path, source } = image_file_error(result) else {
@@ -448,4 +451,281 @@ fn 読み込み関数の破棄がpanicしても終了処理を終える() {
         2
     );
     assert!(!Dx::is_init());
+}
+
+/// 4色のパレットを使う、GIF89aのフレームの内容。`transparent`は、透明にする番号。
+fn gif_frame(size: (u8, u8), pixels: &[u16], transparent: u8) -> Vec<u8> {
+    // 符号は3ビットで、下位のビットから詰める。2画素ごとに4(表の初期化)を挟み、符号の長さを保つ。5は終了。
+    let codes = pixels.chunks(2).flat_map(|pair| [&[4], pair].concat());
+    let (mut data, mut used) = (Vec::new(), 0);
+    for code in codes.chain([5]) {
+        for bit in 0..3 {
+            if used % 8 == 0 {
+                data.push(0);
+            }
+            *data.last_mut().unwrap() |= ((code >> bit & 1) as u8) << (used % 8);
+            used += 1;
+        }
+    }
+    let mut frame = vec![0x21, 0xf9, 4, 1, 10, 0, transparent, 0];
+    frame.extend([0x2c, 0, 0, 0, 0, size.0, 0, size.1, 0, 0]);
+    frame.extend([2, data.len() as u8]);
+    frame.extend(data);
+    frame.push(0);
+    frame
+}
+
+/// 3×2の2つのフレームを持つGIF。
+fn gif_file() -> Vec<u8> {
+    let palette = [255, 0, 0, 0, 128, 0, 1, 2, 3, 255, 255, 255];
+    let mut file = b"GIF89a\x03\0\x02\0\x91\0\0".to_vec();
+    file.extend(palette);
+    file.extend(gif_frame((3, 2), &[0, 1, 2, 3, 2, 0], 3));
+    file.extend(gif_frame((3, 2), &[1; 6], 3));
+    file.push(0x3b);
+    file
+}
+
+#[test]
+fn osの画像コーデックでgifを読む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = dx();
+    let file = gif_file();
+    let path = dir.write("絵.gif", &file);
+    assert_eq!(dx.image_size_file(&path), Ok((3, 2)));
+    assert_eq!(dx.image_size_mem(&file), Ok((3, 2)));
+    let image = dx.create_base_image_to_file(&path, &DEFAULT).unwrap();
+    assert_eq!((image.width(), image.height()), (3, 2));
+    assert_eq!(image.color_data(), ColorData::ARGB8);
+    let pixel = |x, y| image.get_pixel(x, y).unwrap().to_argb();
+    // 最初のフレームの、上から順の行。
+    assert_eq!(
+        [pixel(0, 0), pixel(1, 0), pixel(2, 0)],
+        [0xffff_0000, 0xff00_8000, 0xff01_0203]
+    );
+    assert_eq!([pixel(1, 1), pixel(2, 1)], [0xff01_0203, 0xffff_0000]);
+    // 透明な画素の色は決まっていない。
+    assert_eq!(image.get_pixel(0, 1).unwrap().a, 0);
+
+    // 読み込みの設定を適用する。
+    let options = LoadImageOptions {
+        reverse: true,
+        premul_alpha: true,
+        ..DEFAULT
+    };
+    let image = dx.create_base_image_to_mem(&file, &options).unwrap();
+    assert_eq!(pixels(&image), [0xff01_0203, 0xff00_8000, 0xffff_0000]);
+    assert_eq!(image.get_pixel(2, 1).unwrap().to_argb(), 0);
+}
+
+#[test]
+fn osの画像コーデックで読めない画像をエラーにする() {
+    let _lock = common::lock();
+    let dx = dx();
+    // 最初のフレームの前で終わるGIF。
+    let header = &gif_file()[..13];
+    for error in [
+        dx.create_base_image_to_mem(header, &DEFAULT).map(drop),
+        dx.image_size_mem(header).map(drop),
+    ] {
+        let Err(Error::Wic(source)) = &error else {
+            panic!("WICのエラーではありません: {error:?}");
+        };
+        assert!(source.code() < 0, "{source:?}");
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "OSの画像コーデックで画像を読めません"
+        );
+    }
+}
+
+/// 圧縮しない、1つのストリップの2×1のTIFF。`tags`は、番号、型、個数、値。
+fn tiff_file(tags: &[[u16; 4]], pixels: &[u8]) -> Vec<u8> {
+    let mut file = b"II\x2a\0\x08\0\0\0".to_vec();
+    let offset = 8 + 2 + (tags.len() + 2) * 12 + 4;
+    let place = [[273, 4, 1, offset as u16], [279, 4, 1, pixels.len() as u16]];
+    let mut tags = [tags, &place].concat();
+    tags.sort();
+    file.extend((tags.len() as u16).to_le_bytes());
+    for [tag, kind, count, value] in tags {
+        file.extend(tag.to_le_bytes());
+        file.extend(kind.to_le_bytes());
+        file.extend(u32::from(count).to_le_bytes());
+        file.extend(u32::from(value).to_le_bytes());
+    }
+    file.extend([0; 4]);
+    file.extend(pixels);
+    file
+}
+
+/// 1成分が32ビットの浮動小数点の、2×1のグレースケール。
+const FLOAT_TAGS: [[u16; 4]; 6] = [
+    [256, 3, 1, 2],
+    [257, 3, 1, 1],
+    [258, 3, 1, 32],
+    [262, 3, 1, 1],
+    [277, 3, 1, 1],
+    [339, 3, 1, 3],
+];
+
+#[test]
+fn 組み込みの処理が対応しないtiffをosの画像コーデックで読む() {
+    let _lock = common::lock();
+    let dx = dx();
+    let file = tiff_file(
+        &FLOAT_TAGS,
+        &[0.0_f32.to_le_bytes(), 1.0_f32.to_le_bytes()].concat(),
+    );
+    let image = dx.create_base_image_to_mem(&file, &DEFAULT).unwrap();
+    assert_eq!(pixels(&image), [0xff00_0000, 0xffff_ffff]);
+}
+
+#[test]
+fn どちらの処理も対応しないtiffでは組み込みの処理のエラーを返す() {
+    let _lock = common::lock();
+    let dx = dx();
+    let file = tiff_file(&FLOAT_TAGS, &[0; 8]);
+    assert_eq!(dx.image_size_mem(&file), Ok((2, 1)));
+    let mut unknown = FLOAT_TAGS;
+    unknown[3][3] = 12345;
+    let file = tiff_file(&unknown, &[0; 8]);
+    for error in [
+        image_file_error(dx.create_base_image_to_mem(&file, &DEFAULT)),
+        image_file_error(dx.image_size_mem(&file)),
+    ] {
+        assert!(
+            matches!(error, ImageFileError::Unsupported { format: "TIFF", .. }),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn 壊れたファイルをosの画像コーデックで読まない() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = dx();
+    let image = BaseImage::new(40, 30, ColorData::RGB8).unwrap();
+    let path = dir.0.join("a.png");
+    dx.save_base_image_to_png(&path, &image, 6).unwrap();
+    let file = fs::read(&path).unwrap();
+    let error = image_file_error(dx.create_base_image_to_mem(&file[..file.len() - 1], &DEFAULT));
+    assert_eq!(error, ImageFileError::Truncated { format: "PNG" });
+}
+
+/// 2×2の、色とアルファが異なる画像。
+fn small_image() -> BaseImage {
+    let data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 13, 14, 15, 255];
+    BaseImage::from_raw(2, 2, ColorData::ARGB8, 8, data).unwrap()
+}
+
+#[test]
+fn pngに保存する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = dx();
+    let image = small_image();
+    let path = dir.write("絵.png", [0; 1000]);
+    for level in [0, 9] {
+        dx.save_base_image_to_png(&path, &image, level).unwrap();
+        let file = fs::read(&path).unwrap();
+        assert!(file.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(file.ends_with(b"IEND\xae\x42\x60\x82"));
+        let loaded = dx.create_base_image_to_file(&path, &DEFAULT).unwrap();
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(loaded.get_pixel(x, y), image.get_pixel(x, y));
+        }
+    }
+    let large = BaseImage::new(100, 100, ColorData::RGB8).unwrap();
+    let size = |level| {
+        dx.save_base_image_to_png(&path, &large, level).unwrap();
+        fs::metadata(&path).unwrap().len()
+    };
+    assert!(size(0) > 30000);
+    assert!(size(1) < 1000);
+
+    let before = fs::read(&path).unwrap();
+    let result = dx.save_base_image_to_png(&path, &image, 10);
+    assert_invalid_argument(result, "compression_level");
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[track_caller]
+fn assert_invalid_argument(result: Result<(), Error>, expected: &str) {
+    match result {
+        Err(Error::Core(CoreError::InvalidArgument { name, .. })) => assert_eq!(name, expected),
+        result => panic!("引数のエラーではありません: {result:?}"),
+    }
+}
+
+#[test]
+fn jpegに保存する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = dx();
+    let color = [40, 120, 200, 0].repeat(17 * 9);
+    let image = BaseImage::from_raw(17, 9, ColorData::ARGB8, 68, color).unwrap();
+    let path = dir.write("絵.jpg", [0; 5000]);
+    for (sampling, factor) in [
+        (JpegSampling::Sample1x1, 0x11),
+        (JpegSampling::Sample2x1, 0x21),
+        (JpegSampling::Sample2x2, 0x22),
+    ] {
+        dx.save_base_image_to_jpeg(&path, &image, 100, sampling)
+            .unwrap();
+        let file = fs::read(&path).unwrap();
+        assert!(file.starts_with(&[0xff, 0xd8]) && file.ends_with(&[0xff, 0xd9]));
+        let frame = file.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        assert_eq!(file[frame + 11], factor);
+        let loaded = dx.create_base_image_to_file(&path, &DEFAULT).unwrap();
+        assert_eq!((loaded.width(), loaded.height()), (17, 9));
+        for pixel in pixels(&loaded) {
+            for (actual, expected) in pixel.to_be_bytes().into_iter().zip([255, 200, 120, 40]) {
+                // Y、Cb、Crの丸めの誤差。
+                assert!(actual.abs_diff(expected) <= 2, "{pixel:08x}");
+            }
+        }
+    }
+    // 画質1の、輝度の量子化表の先頭の値は、16 * 50 = 800を255に収めたものになる。0は1と同じ。
+    let save = |quality| {
+        dx.save_base_image_to_jpeg(&path, &image, quality, JpegSampling::default())
+            .unwrap();
+        fs::read(&path).unwrap()
+    };
+    let lowest = save(1);
+    let table = lowest.windows(2).position(|w| w == [0xff, 0xdb]).unwrap();
+    assert_eq!(lowest[table + 5], 255);
+    assert_eq!(save(0), lowest);
+
+    let result = dx.save_base_image_to_jpeg(&path, &image, 101, JpegSampling::default());
+    assert_invalid_argument(result, "quality");
+    assert_eq!(fs::read(&path).unwrap(), lowest);
+}
+
+#[test]
+fn exif情報を読む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = dx();
+    let path = dir.0.join("絵.jpg");
+    dx.save_base_image_to_jpeg(&path, &small_image(), 90, JpegSampling::default())
+        .unwrap();
+    assert_eq!(dx.read_jpeg_exif(&path), Ok(None));
+    let mut file = fs::read(&path).unwrap();
+    // 長さは、自身の2バイトを含む。
+    let exif = b"Exif\0\0MM\0\x2a";
+    let segment = [&[0xff, 0xe1, 0, 12][..], exif].concat();
+    file.splice(2..2, segment);
+    let path = dir.write("exif.jpg", &file);
+    assert_eq!(dx.read_jpeg_exif(&path), Ok(Some(exif.to_vec())));
+
+    let none = dir.0.join("none");
+    assert_not_found(dx.read_jpeg_exif(&none), &none);
+    let path = dir.write("a", "text");
+    let error = image_file_error(dx.read_jpeg_exif(&path));
+    assert_eq!(error, ImageFileError::UnknownFormat);
+    let path = dir.write("b", &file[..10]);
+    let error = image_file_error(dx.read_jpeg_exif(&path));
+    assert_eq!(error, ImageFileError::Truncated { format: "JPEG" });
 }

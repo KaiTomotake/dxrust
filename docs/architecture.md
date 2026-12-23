@@ -21,6 +21,7 @@
 | `crates/dxrust/src/log.rs` | ログファイルとデバッガーへの出力 |
 | `crates/dxrust/src/file.rs` | OSのファイルを開く処理と検索、読み込み方法の変更 |
 | `crates/dxrust/src/image.rs` | 画像ファイルの読み込みと保存、読み込み関数の登録 |
+| `crates/dxrust/src/image_wic.rs` | 組み込みの処理が対応しない画像の、OSの画像コーデック(WIC)による読み込み |
 | `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
@@ -109,6 +110,9 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 データは`Reader`で読み、足りなければ`Truncated`になるようにします。大きさは`check_size`で確かめ、
 入力から決まる量のメモリは`reserve`か`BaseImage::new`で確保します。
+
+正しいデータでも対応していない機能を使う場合は、`Unsupported`を返します。`dxrust`は、このエラーと`UnknownFormat`の
+ときだけ、OSの画像コーデックで読めるかを試します。壊れたデータには`Truncated`か`InvalidData`を返します。
 
 ### 描画
 

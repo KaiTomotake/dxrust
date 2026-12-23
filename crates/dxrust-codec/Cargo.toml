@@ -9,7 +9,13 @@ publish.workspace = true
 
 [dependencies]
 dxrust-core = { workspace = true }
+fax = { workspace = true }
+flate2 = { workspace = true }
+jpeg-encoder = { workspace = true }
+png = { workspace = true }
 thiserror = { workspace = true }
+weezl = { workspace = true }
+zune-jpeg = { workspace = true }
 
 [lints]
 workspace = true

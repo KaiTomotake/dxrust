@@ -48,6 +48,7 @@ mod file;
 mod graphics;
 mod handle;
 mod image;
+mod image_wic;
 mod instance;
 mod log;
 mod system;
@@ -73,6 +74,7 @@ pub use dxrust_codec::image::{
     ImageFileError,
     LoadImageOptions,
     UserGraphLoadFunction,
+    jpeg::JpegSampling,
 };
 /// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
 pub use dxrust_core::Error as CoreError;

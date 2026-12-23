@@ -1,0 +1,204 @@
+//! JPEG形式です。
+
+use dxrust_core::{BaseImage, ColorData, ImageData, ImageError, Palette};
+use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
+use zune_jpeg::{
+    JpegDecoder,
+    errors::DecodeErrors,
+    zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+};
+
+use super::{GraphImage, ImageFileError, ImageSize, Reader, check_size, convert_tight, reserve};
+
+const FORMAT: &str = "JPEG";
+/// `SOI`マーカー。
+pub(super) const SIGNATURE: &[u8] = &[0xff, 0xd8];
+
+const fn unsupported(reason: &'static str) -> ImageFileError {
+    ImageFileError::Unsupported {
+        format: FORMAT,
+        reason,
+    }
+}
+
+fn decode_error(error: DecodeErrors) -> ImageFileError {
+    match error {
+        error if error.is_recoverable_eof() => ImageFileError::Truncated { format: FORMAT },
+        DecodeErrors::Unsupported(_) => unsupported("符号化の方式"),
+        _ => ImageFileError::InvalidData {
+            format: FORMAT,
+            reason: "マーカーか圧縮したデータが壊れています",
+        },
+    }
+}
+
+type Decoder<'a> = JpegDecoder<ZCursor<&'a [u8]>>;
+
+/// ヘッダーを読み、大きさと、色の成分の数を返す。
+fn open(data: &[u8]) -> Result<(Decoder<'_>, ImageSize, u8), ImageFileError> {
+    let options = DecoderOptions::default()
+        .set_max_width(u16::MAX.into())
+        .set_max_height(u16::MAX.into());
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    // データが途中で終わったときに、残りを灰色で埋めずに`Error`を返させる。
+    decoder.set_incremental_mode(true);
+    decoder.decode_headers().map_err(decode_error)?;
+    let info = decoder.info().ok_or(unsupported("ヘッダーの内容"))?;
+    let (width, height) = (info.width.into(), info.height.into());
+    // 高さが0で、後から`DNL`で指定する画像も、ここで`Error`になる。
+    check_size(width, height)?;
+    if info.pixel_density != 8 {
+        return Err(unsupported("成分のビット数"));
+    }
+    if ![1, 3, 4].contains(&info.components) {
+        return Err(unsupported("成分の数"));
+    }
+    Ok((decoder, (width, height), info.components))
+}
+
+/// `color_space`に変換した画素を、余白なしで返す。
+fn decode(
+    mut decoder: Decoder<'_>,
+    (width, height): ImageSize,
+    color_space: ColorSpace,
+) -> Result<Vec<u8>, ImageFileError> {
+    decoder.set_options(decoder.options().jpeg_set_out_colorspace(color_space));
+    let too_large = ImageError::InvalidSize { width, height };
+    let len = decoder.output_buffer_size().ok_or(too_large)?;
+    let mut pixels = Vec::new();
+    reserve(&mut pixels, len)?;
+    pixels.resize(len, 0);
+    decoder.decode_into(&mut pixels).map_err(decode_error)?;
+    Ok(pixels)
+}
+
+pub(super) fn size(data: &[u8]) -> Result<ImageSize, ImageFileError> {
+    Ok(open(data)?.1)
+}
+
+pub(super) fn load(data: &[u8]) -> Result<GraphImage, ImageFileError> {
+    let (decoder, (width, height), components) = open(data)?;
+    let (color_space, color_data) = if components == 1 {
+        (ColorSpace::Luma, ColorData::PAL8)
+    } else {
+        (ColorSpace::RGB, ColorData::RGB8)
+    };
+    let mut pixels = decode(decoder, (width, height), color_space)?;
+    if components != 1 {
+        // `RGB8`は、メモリ上では青、緑、赤の順に並ぶ。
+        for [r, _, b] in pixels.as_chunks_mut().0 {
+            std::mem::swap(r, b);
+        }
+    }
+    let pitch = width as usize * color_data.pixel_byte();
+    let mut image = BaseImage::from_raw(width, height, color_data, pitch, pixels)?;
+    if let Some(palette) = image.palette_mut() {
+        *palette = Palette::gray();
+    }
+    Ok(image.into())
+}
+
+/// TIFFの中のJPEGを展開し、幅、高さ、成分の数、画素を返す。
+///
+/// YCbCrはRGBに変換し、ほかの形式は成分の値をそのまま返す。
+pub(super) fn decode_raw(data: &[u8]) -> Result<(usize, usize, usize, Vec<u8>), ImageFileError> {
+    let (decoder, (width, height), components) = open(data)?;
+    let color_space = match decoder.input_colorspace() {
+        Some(ColorSpace::YCbCr) | None => ColorSpace::RGB,
+        Some(color_space) => color_space,
+    };
+    let pixels = decode(decoder, (width, height), color_space)?;
+    Ok((width as usize, height as usize, components.into(), pixels))
+}
+
+/// JPEGファイルの内容から、Exif情報を取り出します。
+///
+/// 先頭の`Exif\0\0`の6バイトを含む、`APP1`マーカーの内容をそのまま返します。その後ろがTIFF形式のデータです。
+/// 画素のデータより前にExif情報がなければ`None`を返します。
+///
+/// # Errors
+///
+/// - JPEGファイルでないとき: [`ImageFileError::UnknownFormat`]
+/// - 画素のデータより前で終わっているとき: [`ImageFileError::Truncated`]
+/// - マーカーの長さが不正なとき: [`ImageFileError::InvalidData`]
+pub fn exif(data: &[u8]) -> Result<Option<&[u8]>, ImageFileError> {
+    let data = data
+        .strip_prefix(SIGNATURE)
+        .ok_or(ImageFileError::UnknownFormat)?;
+    let mut reader = Reader::new(FORMAT, data);
+    loop {
+        // マーカーの前の余分なバイトと、0xffの繰り返しを読み飛ばす。
+        while reader.u8()? != 0xff {}
+        let marker = loop {
+            match reader.u8()? {
+                0xff => {}
+                marker => break marker,
+            }
+        };
+        match marker {
+            // 0xffの後の0はマーカーではない。TEMとRSTには長さがない。
+            0x00 | 0x01 | 0xd0..=0xd7 => {}
+            // EOIかSOS
+            0xd9 | 0xda => return Ok(None),
+            _ => {
+                let len = usize::from(reader.u16()?.swap_bytes());
+                let len = len.checked_sub(2).ok_or(ImageFileError::InvalidData {
+                    format: FORMAT,
+                    reason: "マーカーの長さが2未満です",
+                })?;
+                let segment = reader.take(len)?;
+                if marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
+                    return Ok(Some(segment));
+                }
+            }
+        }
+    }
+}
+
+/// JPEGで保存するときの、色差の成分の間引き方です。
+///
+/// 間引くとファイルが小さくなりますが、色の境目がぼやけます。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum JpegSampling {
+    /// 間引きません。4:4:4に当たります。
+    Sample1x1,
+    /// 横に並ぶ2画素で共有します。4:2:2に当たります。
+    Sample2x1,
+    /// 縦横に並ぶ4画素で共有します。4:2:0に当たります。DxLibは、常にこの方式で保存します。
+    #[default]
+    Sample2x2,
+}
+
+/// イメージをJPEGファイルの内容に変換します。
+///
+/// アルファは保存しません。`quality`は画質で、大きいほど元の画像に近く、ファイルも大きくなります。
+/// 0は1、100より大きい値は100とみなします。
+///
+/// # Errors
+///
+/// - 幅か高さが65535を超えるとき: [`ImageFileError::Unsupported`]
+/// - メモリが足りないとき: [`ImageError::OutOfMemory`]
+pub fn encode<D: ImageData>(
+    image: &BaseImage<D>,
+    quality: u8,
+    sampling: JpegSampling,
+) -> Result<Vec<u8>, ImageFileError> {
+    let too_large = unsupported("65535を超える幅か高さ");
+    let (Ok(width), Ok(height)) = (image.width().try_into(), image.height().try_into()) else {
+        return Err(too_large);
+    };
+    let pixels = convert_tight(image, ColorData::RGB8)?;
+    let mut file = Vec::new();
+    let mut encoder = Encoder::new(&mut file, quality.clamp(1, 100));
+    encoder.set_sampling_factor(match sampling {
+        JpegSampling::Sample1x1 => SamplingFactor::R_4_4_4,
+        JpegSampling::Sample2x1 => SamplingFactor::R_4_2_2,
+        JpegSampling::Sample2x2 => SamplingFactor::R_4_2_0,
+    });
+    encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
+    // メモリへの書き込みは失敗せず、大きさは確かめてある。
+    encoder
+        .encode(&pixels, width, height, ColorType::Bgr)
+        .map_err(|_| too_large)?;
+    Ok(file)
+}

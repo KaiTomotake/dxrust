@@ -13,8 +13,14 @@ publish = false
 dxrust-codec = { path = "crates/dxrust-codec" }
 dxrust-core = { path = "crates/dxrust-core" }
 encoding_rs = "0.8"
+fax = "0.3"
+flate2 = "1"
+jpeg-encoder = "0.7"
+png = "0.18"
 thiserror = "2"
+weezl = "0.2"
 windows = "0.101"
+zune-jpeg = "0.5"
 
 [workspace.lints.rust]
 missing_docs = "warn"

@@ -47,6 +47,9 @@ pub enum Error {
     /// 画像ファイルの読み込みと保存のエラーです。
     #[error(transparent)]
     ImageFile(#[from] dxrust_codec::image::ImageFileError),
+    /// OSの画像コーデック(WIC)が、対応する形式の画像を読めません。
+    #[error("OSの画像コーデックで画像を読めません")]
+    Wic(#[source] OsError),
     /// GDIのビットマップを作れません。
     #[error("ビットマップを作れません")]
     Dib(#[source] OsError),
