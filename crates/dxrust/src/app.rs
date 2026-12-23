@@ -6,6 +6,7 @@ use crate::{
     com::Com,
     graphics::{GraphicsConfig, GraphicsState},
     instance::{self, InstanceId, InstanceSlot},
+    system::SystemState,
     window::{WindowConfig, WindowState},
 };
 
@@ -38,6 +39,7 @@ impl DxBuilder {
                 panics: PanicStore::default(),
                 window: WindowState::new(&self.window),
                 graphics: GraphicsState::new(&self.graphics),
+                system: SystemState::new(),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
                 com,
@@ -123,6 +125,7 @@ pub(crate) struct Inner {
     pub(crate) panics: PanicStore,
     pub(crate) window: WindowState,
     pub(crate) graphics: GraphicsState,
+    pub(crate) system: SystemState,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
     // フィールドは宣言順に破棄される。COM、初期化の権利の順に最後まで残す。

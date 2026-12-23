@@ -6,7 +6,7 @@
 
 | 場所 | 役割 |
 |---|---|
-| `crates/dxrust-core` | OSに依存しない型と処理。`Rect`、文字コードの変換、共通の`Error` |
+| `crates/dxrust-core` | OSに依存しない型と処理。`Rect`、文字コードの変換、乱数、iniファイルの解析、共通の`Error` |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
@@ -16,6 +16,7 @@
 | `crates/dxrust/src/error.rs` | `Error`と、OSのエラーを包む`OsError` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示 |
+| `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
 `Dx`は`Rc<Inner>`を持ちます。`Inner`は機能ごとの状態(`WindowState`、`GraphicsState`など)を持ち、
@@ -28,6 +29,7 @@
 機能のファイルに`impl Dx { … }`を書きます。`app.rs`には書きません。初期化前の設定も、同じように`impl DxBuilder { … }`を書きます。
 
 公開する関数は、必ず`self.enter()`から始めます。コールバックで起きたpanicをここで再開します。
+初期化を必要とせず、`Dx`の状態も使わない機能は、`now_count`のように、`Dx`のメソッドではない関数にします。
 Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は、処理の後にも`self.enter()`を呼びます。
 
 ### 状態と設定

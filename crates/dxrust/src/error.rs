@@ -1,9 +1,12 @@
 use windows::{
-    Win32::Graphics::Dxgi::{
-        DXGI_ERROR_DEVICE_HUNG,
-        DXGI_ERROR_DEVICE_REMOVED,
-        DXGI_ERROR_DEVICE_RESET,
-        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    Win32::{
+        Foundation::{E_INVALIDARG, WIN32_ERROR},
+        Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        },
     },
     core::HRESULT,
 };
@@ -38,6 +41,9 @@ pub enum Error {
     /// 描画のエラーです。
     #[error(transparent)]
     Graphics(#[from] GraphicsError),
+    /// 時刻、クリップボード、リソースなど、OSの情報と機能のエラーです。
+    #[error(transparent)]
+    System(#[from] SystemError),
 }
 
 impl From<dxrust_core::CharCodeError> for Error {
@@ -105,6 +111,18 @@ impl From<OsError> for GraphicsError {
     }
 }
 
+/// OSの情報と機能を扱う処理で起きるエラーです。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SystemError {
+    /// 指定した番号のモニターがありません。
+    #[error("指定した番号のモニターがありません")]
+    MonitorNotFound,
+    /// OSの機能が失敗しました。
+    #[error(transparent)]
+    Os(#[from] OsError),
+}
+
 /// OSの機能が返したエラーです。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{operation}が失敗しました(0x{code:08X}): {}", self.message())]
@@ -124,6 +142,15 @@ impl OsError {
     /// 呼び出しスレッドの`GetLastError`の値から作ります。
     pub(crate) fn last(operation: &'static str) -> Self {
         Self::new(operation, windows::core::Error::from_thread().code())
+    }
+
+    /// 標準ライブラリの入出力のエラーから作ります。
+    pub(crate) fn from_io(operation: &'static str, error: &std::io::Error) -> Self {
+        // OSを呼ぶ前に標準ライブラリが拒否した場合は、コードがない。ヌル文字を含むパスなどが当たる。
+        let code = error
+            .raw_os_error()
+            .map_or(E_INVALIDARG, |code| WIN32_ERROR(code as u32).to_hresult());
+        Self::new(operation, code)
     }
 
     /// 失敗した操作の名前を返します。
@@ -162,7 +189,7 @@ pub(crate) fn required<T>(value: Option<T>, operation: &'static str) -> Result<T
 mod tests {
     use std::error::Error as _;
 
-    use windows::Win32::Foundation::{E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, SetLastError};
+    use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, SetLastError};
 
     use super::*;
 
@@ -185,6 +212,16 @@ mod tests {
         unsafe { SetLastError(ERROR_CLASS_ALREADY_EXISTS) };
         // HRESULT_FROM_WIN32(1410)
         assert_eq!(OsError::last("RegisterClassExW").code() as u32, 0x8007_0582);
+    }
+
+    #[test]
+    fn 入出力のエラーを変換する() {
+        // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+        let error = OsError::from_io("read", &std::io::Error::from_raw_os_error(2));
+        assert_eq!(error.code() as u32, 0x8007_0002);
+        assert_eq!(error.operation(), "read");
+        let error = OsError::from_io("read", &std::io::ErrorKind::InvalidInput.into());
+        assert_eq!(error.code(), E_INVALIDARG.0);
     }
 
     #[test]
