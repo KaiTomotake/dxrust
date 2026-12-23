@@ -743,3 +743,39 @@ fn 破棄した後に登録しても別の音を保つ() {
     mixer.play(second, false, true);
     assert_mono(&mut mixer, &[2.0]);
 }
+
+#[test]
+fn 多くのチャンネルの標本を足し合わせる() {
+    // 前の左右に、後ろの左右を1/√2倍して足す。
+    let (mut mixer, id) = mixer(sound(4, RATE, &[1000, 2000, 100, 200]), 1);
+    mixer.play(id, false, true);
+    let [left, right] = render(&mut mixer, 1)[0];
+    assert!((left - 1070.7107).abs() < 1e-2, "{left}");
+    assert!((right - 2141.4214).abs() < 1e-2, "{right}");
+}
+
+#[test]
+fn 止めた音のほかは鳴り続ける() {
+    let (mut mixer, first) = mixer(sound(1, RATE, &[1; 4]), 1);
+    let second = mixer.add(sound(1, RATE, &[2; 4]), []);
+    mixer.play(first, true, true);
+    mixer.play(second, true, true);
+    assert_mono(&mut mixer, &[3.0]);
+    mixer.stop(first, false);
+    assert_mono(&mut mixer, &[2.0]);
+}
+
+#[test]
+fn 範囲を設定しなければ重ねた再生を止めない() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1; 4]), 2);
+    mixer.play(id, true, true);
+    mixer.play(id, true, true);
+    mixer.set_loop_area(id, LoopArea::default()).unwrap();
+    assert_mono(&mut mixer, &[2.0]);
+    let area = LoopArea {
+        start: Some(0),
+        end: None,
+    };
+    mixer.set_loop_area(id, area).unwrap();
+    assert_mono(&mut mixer, &[1.0]);
+}

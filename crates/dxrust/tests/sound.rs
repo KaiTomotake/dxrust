@@ -1166,7 +1166,11 @@ fn ループ範囲を設定する() {
     dx.set_loop_start_time_pos_sound_mem(Some(20), &sound)
         .unwrap();
     assert_eq!(get(), area(10, 40));
+    // 片側を変えても、もう片側は変わらない。
+    dx.set_loop_time_pos_sound_mem(Some(6), &sound).unwrap();
+    assert_eq!(get(), area(12, 40));
     dx.set_loop_time_pos_sound_mem(None, &sound).unwrap();
+    assert_eq!(get(), part(None, Some(40)));
     dx.set_loop_start_time_pos_sound_mem(None, &sound).unwrap();
     assert_eq!(get(), LoopArea::default());
 
