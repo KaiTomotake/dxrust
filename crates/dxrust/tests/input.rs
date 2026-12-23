@@ -76,6 +76,7 @@ use dxrust::{
                         POINTER_FLAG_INCONTACT,
                         POINTER_FLAG_INRANGE,
                         POINTER_FLAG_UP,
+                        POINTER_FLAG_UPDATE,
                         POINTER_FLAGS,
                         POINTER_INFO,
                         POINTER_TOUCH_INFO,
@@ -1186,7 +1187,12 @@ fn 実際のタッチ操作を取得する() {
     unsafe { InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE) }.unwrap();
     let down = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
     inject_touch(position, down).unwrap();
-    wait_until(&dx, "触れた", |dx| dx.touch_input_num().unwrap() == 1);
+    // 触れたままにするには、同じ位置の情報を送り続ける。送らないと、OSが操作を取り消す。
+    let hold = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+    wait_until(&dx, "触れた", |dx| {
+        inject_touch(position, hold).unwrap();
+        dx.touch_input_num().unwrap() == 1
+    });
     let touched = dx.touch_input(0).unwrap().unwrap();
     assert_eq!(touched.position, (30, 40));
     inject_touch(position, POINTER_FLAG_UP).unwrap();
@@ -1630,6 +1636,4 @@ fn ウィンドウがなくなった後はウィンドウの操作がエラー�
         );
     }
     assert!(dx.mouse_disp_flag());
-    // `WM_QUIT`が残ると、次の試験が終了する。
-    common::take_quit_message();
 }
