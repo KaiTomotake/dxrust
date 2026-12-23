@@ -108,8 +108,8 @@ const MAX_SCREEN_SIZE: u32 = 16384;
 /// 終端を除いたウィンドウクラス名の最大の長さ。UTF-16の要素数で数える。
 const MAX_CLASS_NAME: usize = 255;
 
-/// 配置のたびに設定を変えるコールバックがあっても、終わるようにするための回数の上限。
-const MAX_PLACEMENTS: u32 = 8;
+/// 配置や表示のたびに設定を変えるコールバックがあっても、終わるようにするための回数の上限。
+const MAX_ATTEMPTS: u32 = 8;
 
 /// アクティブになったかを渡す、利用者のコールバック。
 type ActiveCallback = Rc<dyn Fn(bool)>;
@@ -408,7 +408,7 @@ impl WindowState {
     /// ウィンドウを隠すこともあるため、1回ごとに今の状態と目標を比べる。隠した場合は、目標を次の表示まで残す。
     fn show_until_settled(&self) -> Result<(), WindowError> {
         self.pending_show.set(Some(self.target_show_state()?));
-        for _ in 0..MAX_PLACEMENTS {
+        for _ in 0..MAX_ATTEMPTS {
             let hwnd = self.hwnd()?;
             if !self.visible.get() || self.quit.get() {
                 // `ShowWindow`の途中で隠すと、続きの処理で表示されることがある。
@@ -648,7 +648,7 @@ impl Inner {
     fn apply_placement(&self) -> Result<(), WindowError> {
         self.window.placing.update(|depth| depth + 1);
         let mut result = Ok(());
-        for _ in 0..MAX_PLACEMENTS {
+        for _ in 0..MAX_ATTEMPTS {
             let revision = self.window.revision.get();
             result = self.place_window();
             if result.is_err() || revision == self.window.revision.get() {
