@@ -73,6 +73,9 @@ impl<T: Real> Matrix4<T> {
     /// `fov`は縦方向の視野角、`near`と`far`は手前と奥のクリップ面までの距離です。
     /// `aspect`は画面の`高さ / 幅`です。奥行きは、`near`が0、`far`が1になります。
     ///
+    /// DxLibと同じく、負の`fov`、0以下の`near`、`near`より小さい`far`も受け付けます。
+    /// `near`が0の行列は、逆行列を持ちません。
+    ///
     /// # Errors
     ///
     /// 次のどれかのときに[`Error::InvalidArgument`]を返します。
