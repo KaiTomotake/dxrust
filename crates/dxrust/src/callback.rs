@@ -51,6 +51,11 @@ impl PanicStore {
         }
     }
 
+    /// 保管したpanicがあれば、取り出さずにメッセージを返す。
+    pub(crate) fn message(&self) -> Option<String> {
+        self.payload.borrow().as_deref().map(message)
+    }
+
     /// 保管したpanicがあれば取り出し、メッセージを返す。
     pub(crate) fn take_message(&self) -> Option<String> {
         let payload = self.payload.borrow_mut().take()?;
@@ -100,6 +105,7 @@ mod tests {
         assert_eq!(store.catch(|| 5), Some(5));
         assert!(!store.is_pending());
         store.resume();
+        assert_eq!(store.message(), None);
         assert_eq!(store.take_message(), None);
     }
 

@@ -7,6 +7,7 @@ use crate::{
     file::{FileConfig, FileState},
     graphics::{GraphicsConfig, GraphicsState},
     instance::{self, InstanceId, InstanceSlot},
+    log::{LogConfig, LogState},
     window::{WindowConfig, WindowState},
 };
 
@@ -18,6 +19,7 @@ use crate::{
 pub struct DxBuilder {
     pub(crate) window: WindowConfig,
     pub(crate) graphics: GraphicsConfig,
+    pub(crate) log: LogConfig,
     pub(crate) file: FileConfig,
 }
 
@@ -28,18 +30,27 @@ impl DxBuilder {
     ///
     /// - すでに初期化されているときは[`Error::AlreadyInitialized`]。
     /// - 設定の値が不正なときは[`Error::Core`]。
+    /// - ログファイルを作れないときは[`Error::Log`]。
     /// - ウィンドウや描画の準備に失敗したときは、その原因。途中まで準備したものは解放します。
     pub fn init(self) -> Result<Dx, Error> {
         self.window.validate()?;
         self.graphics.validate()?;
+        self.log.validate()?;
 
         let slot = InstanceSlot::acquire()?;
-        let com = Com::initialize().map_err(Error::Com)?;
+        // 動いている`Dx`のログを消さないように、初期化の権利を得た後に作る。
+        let log = LogState::open(&self.log)?;
+        log.add_system(format_args!(
+            "dxrust {}の初期化を始めます",
+            env!("CARGO_PKG_VERSION")
+        ))?;
+        let com = Com::initialize().map_err(|error| log.init_failed(Error::Com(error)))?;
         let dx = Dx {
             inner: Rc::new(Inner {
                 panics: PanicStore::default(),
                 window: WindowState::new(&self.window),
                 graphics: GraphicsState::new(&self.graphics),
+                log,
                 file: FileState::new(&self.file),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
@@ -48,11 +59,17 @@ impl DxBuilder {
             }),
         };
         // ここから先で失敗すると、`dx`の破棄が途中までの準備を片付ける。
-        dx.inner.create_window(&self.window)?;
-        dx.inner.create_graphics(&self.window, &self.graphics)?;
-        dx.inner.finish_window_init(&self.window);
+        self.prepare(&dx.inner)
+            .map_err(|error| dx.inner.log.init_failed(error))?;
         dx.inner.slot.mark_ready();
         Ok(dx)
+    }
+
+    fn prepare(&self, inner: &Rc<Inner>) -> Result<(), Error> {
+        inner.create_window(&self.window)?;
+        inner.create_graphics(&self.window, &self.graphics)?;
+        inner.finish_window_init(&self.window);
+        inner.log_initialized()
     }
 }
 
@@ -83,6 +100,7 @@ impl Dx {
     ///
     /// - コールバックで起きたpanicがまだ再開されていないときは[`Error::CallbackPanicked`]。
     /// - ウィンドウを破棄できないときは[`Error::Window`]。
+    /// - ログファイルに書き込めないときは[`Error::Log`]。
     ///
     /// `Error`を返した場合も、終了処理は済んでいます。
     pub fn end(self) -> Result<(), Error> {
@@ -126,6 +144,7 @@ pub(crate) struct Inner {
     pub(crate) panics: PanicStore,
     pub(crate) window: WindowState,
     pub(crate) graphics: GraphicsState,
+    pub(crate) log: LogState,
     pub(crate) file: FileState,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
@@ -154,6 +173,6 @@ impl Inner {
             let hook = self.message_hook.borrow_mut().take();
             self.panics.catch(|| drop(hook));
         }
-        result
+        self.close_log(result)
     }
 }
