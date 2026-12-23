@@ -131,7 +131,7 @@ fn parse_format(body: &[u8]) -> Result<SoundFormat, SoundDataError> {
 
 /// `smpl`チャンクの最初のループを読む。ループがなければ`None`を返す。
 ///
-/// 始まりと終わりが同じループは、原典と同じく、値を設定していないものとみなす。
+/// 始まりが終わりより前にないループは、原典と同じく、ないものとする。
 fn parse_loop(body: &[u8]) -> Option<LoopArea> {
     // 36バイトのヘッダーに、24バイトのループが続く。
     if u32_at(body, 28)? == 0 || body.len() < 36 + 24 {
@@ -226,6 +226,23 @@ mod tests {
                 loop_area: None,
             })
         );
+    }
+
+    #[test]
+    fn 同じチャンクが2つあれば先のものを使う() {
+        let bytes = riff(
+            b"RIFF",
+            &[
+                chunk(b"fmt ", &simple()),
+                chunk(b"fmt ", &fmt(1, 2, 8000, 2, 8)),
+                chunk(b"smpl", &smpl(1, 1, 2)),
+                chunk(b"smpl", &smpl(1, 0, 3)),
+                chunk(b"data", &[0; 8]),
+            ],
+        );
+        let wav = parse(&bytes).unwrap();
+        assert_eq!(wav.format, SoundFormat::new(44100, 1, SampleFormat::I16));
+        assert_eq!(wav.loop_area, Some((1..3).into()));
     }
 
     #[test]

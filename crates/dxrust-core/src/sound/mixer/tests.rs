@@ -707,14 +707,27 @@ fn 最後に始めた再生の位置だけを変える() {
 }
 
 #[test]
-fn 戻る位置だけを設定した音も重ねない() {
-    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3]), 3);
-    let area = LoopArea {
-        start: Some(1),
-        end: None,
-    };
-    mixer.set_loop_area(id, area).unwrap();
-    mixer.play(id, false, true);
-    mixer.play(id, false, true);
-    assert_mono(&mut mixer, &[1.0, 2.0, 3.0, 2.0]);
+fn 範囲の片側だけを設定した音も重ねない() {
+    for (start, end, expected) in [
+        (Some(1), None, [1.0, 2.0, 3.0, 2.0]),
+        (None, Some(2), [1.0, 2.0, 0.0, 0.0]),
+    ] {
+        let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3]), 3);
+        mixer.set_loop_area(id, LoopArea { start, end }).unwrap();
+        mixer.play(id, false, true);
+        mixer.play(id, false, true);
+        assert_mono(&mut mixer, &expected);
+    }
+}
+
+#[test]
+fn 破棄した後に登録しても別の音を保つ() {
+    let (mut mixer, first) = mixer(sound(1, RATE, &[1; 4]), 1);
+    let second = mixer.add(sound(1, RATE, &[2; 4]), []);
+    mixer.release(first);
+    mixer.add(sound(1, RATE, &[4; 4]), []);
+    mixer.add(sound(1, RATE, &[8; 4]), []);
+    assert_eq!(mixer.sound_count(), 3);
+    mixer.play(second, false, true);
+    assert_mono(&mut mixer, &[2.0]);
 }
