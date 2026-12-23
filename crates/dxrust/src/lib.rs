@@ -48,9 +48,11 @@ mod file;
 mod graphics;
 mod handle;
 mod image;
+mod image_wic;
 mod input;
 mod instance;
 mod log;
+mod sound;
 mod system;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -74,6 +76,7 @@ pub use dxrust_codec::image::{
     ImageFileError,
     LoadImageOptions,
     UserGraphLoadFunction,
+    jpeg::JpegSampling,
 };
 /// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
 pub use dxrust_core::Error as CoreError;
@@ -100,14 +103,20 @@ pub use dxrust_core::{
     ImageData,
     ImageDataMut,
     ImageError,
+    LoopArea,
     PackedFormat,
     Palette,
     PixelAlpha,
+    PlayType,
     PrivateProfile,
     RandHandle,
     Rect,
+    SampleFormat,
     ScanfArg,
     ShavedMode,
+    SoundCurrentTimeType,
+    SoundDataError,
+    SoundFormat,
     Stream,
     StreamFunction,
     TextureFormat,
@@ -128,7 +137,16 @@ pub use dxrust_core::{
         VectorD,
     },
 };
-pub use error::{Error, GraphicsError, InputError, LogError, OsError, SystemError, WindowError};
+pub use error::{
+    Error,
+    GraphicsError,
+    InputError,
+    LogError,
+    OsError,
+    SoundError,
+    SystemError,
+    WindowError,
+};
 pub use file::FindFiles;
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
 pub use input::{
@@ -146,6 +164,7 @@ pub use input::{
     TouchInputData,
     TouchInputPoint,
 };
+pub use sound::{ReadSoundFunction, Sound};
 pub use system::{
     PcInfo,
     ResourceId,

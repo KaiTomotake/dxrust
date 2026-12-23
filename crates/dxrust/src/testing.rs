@@ -2,6 +2,8 @@
 //!
 //! 公開APIから見えない状態を、`tests/`の試験で確かめるために使います。
 
+mod sound;
+
 use std::{cell::Cell, rc::Rc};
 
 use windows::{
@@ -27,6 +29,7 @@ use windows::{
     core::Interface as _,
 };
 
+pub use self::sound::{ManualSoundOutput, sound_count, use_missing_sound_device};
 use crate::{
     Dx,
     Error,

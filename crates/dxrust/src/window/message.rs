@@ -72,6 +72,14 @@ impl Inner {
         if self.window.not_win {
             return Ok(true);
         }
+        let result = self.wait_until_active();
+        self.sound.set_paused(false);
+        result
+    }
+
+    /// メッセージを処理し、ウィンドウが非アクティブなら、アクティブになるまで音を止めて待つ。
+    /// 終了が決まれば`false`を返す。
+    fn wait_until_active(&self) -> Result<bool, WindowError> {
         loop {
             self.pump_messages();
             self.update_clip();
@@ -82,6 +90,7 @@ impl Inner {
             if !paused || self.window.always_run.get() || self.panics.is_pending() {
                 return Ok(true);
             }
+            self.sound.set_paused(true);
             self.window.paused.set(true);
             // SAFETY: ハンドルを渡さず、このスレッドのメッセージだけを待つ。
             let waited = unsafe {

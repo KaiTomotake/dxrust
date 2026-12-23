@@ -5,9 +5,12 @@
 pub mod bmp;
 pub mod dds;
 mod error;
+pub mod jpeg;
+pub mod png;
 mod raw;
 mod reader;
 mod tga;
+mod tiff;
 
 use std::sync::Arc;
 
@@ -15,6 +18,7 @@ use dxrust_core::{
     BaseImage,
     ColorData,
     ColorU8,
+    ImageData,
     ImageError,
     Palette,
     TextureFormat,
@@ -220,7 +224,7 @@ struct Format {
 }
 
 /// 判定する順に並べる。TGAは識別用の文字列がないため、最後にする。
-const FORMATS: [Format; 5] = [
+const FORMATS: [Format; 8] = [
     Format {
         matches: |data| data.starts_with(b"BM"),
         size: bmp::size,
@@ -230,6 +234,21 @@ const FORMATS: [Format; 5] = [
         matches: |data| data.starts_with(b"DDS "),
         size: dds::size,
         load: dds::load,
+    },
+    Format {
+        matches: |data| data.starts_with(jpeg::SIGNATURE),
+        size: jpeg::size,
+        load: jpeg::load,
+    },
+    Format {
+        matches: |data| data.starts_with(png::SIGNATURE),
+        size: png::size,
+        load: png::load,
+    },
+    Format {
+        matches: tiff::matches,
+        size: tiff::size,
+        load: tiff::load,
     },
     Format {
         matches: |data| data.starts_with(b"BGRA"),
@@ -279,11 +298,31 @@ pub fn create_graph_image(
     options: &LoadImageOptions,
     functions: &[Arc<dyn UserGraphLoadFunction>],
 ) -> Result<GraphImage, ImageFileError> {
+    create_graph_image_with(data, options, functions, |_, error| Err(error))
+}
+
+/// [`create_graph_image`]と同じ処理をし、組み込みの形式で読めなければ`fallback`で読みます。
+///
+/// `fallback`は、対応する形式でないときと、組み込みの処理が対応していない機能を使うときに、
+/// ファイル全体の内容と、その`Error`を渡して呼びます。壊れたファイルでは呼びません。
+///
+/// # Errors
+///
+/// [`create_graph_image`]と同じです。`fallback`を呼んだときは、その`Error`を返します。
+pub fn create_graph_image_with<E: From<ImageFileError>>(
+    data: &[u8],
+    options: &LoadImageOptions,
+    functions: &[Arc<dyn UserGraphLoadFunction>],
+    fallback: impl FnOnce(&[u8], ImageFileError) -> Result<GraphImage, E>,
+) -> Result<GraphImage, E> {
     let image = match load_user(data, functions)? {
         Some(image) => image,
-        None => (find_format(data)?.load)(data)?,
+        None => match find_format(data).and_then(|format| (format.load)(data)) {
+            Err(error) if uses_fallback(&error) => fallback(data, error)?,
+            result => result?,
+        },
     };
-    Ok(options.apply(image)?)
+    Ok(options.apply(image).map_err(ImageFileError::from)?)
 }
 
 /// ファイル全体の内容から、画像の幅と高さを調べます。
@@ -297,10 +336,36 @@ pub fn image_size(
     data: &[u8],
     functions: &[Arc<dyn UserGraphLoadFunction>],
 ) -> Result<(u32, u32), ImageFileError> {
+    image_size_with(data, functions, |_, error| Err(error))
+}
+
+/// [`image_size`]と同じ処理をし、組み込みの形式で調べられなければ`fallback`で調べます。
+///
+/// `fallback`を呼ぶ条件は、[`create_graph_image_with`]と同じです。
+///
+/// # Errors
+///
+/// [`image_size`]と同じです。`fallback`を呼んだときは、その`Error`を返します。
+pub fn image_size_with<E: From<ImageFileError>>(
+    data: &[u8],
+    functions: &[Arc<dyn UserGraphLoadFunction>],
+    fallback: impl FnOnce(&[u8], ImageFileError) -> Result<(u32, u32), E>,
+) -> Result<(u32, u32), E> {
     match load_user(data, functions)? {
         Some(image) => Ok((image.width(), image.height())),
-        None => (find_format(data)?.size)(data),
+        None => match find_format(data).and_then(|format| (format.size)(data)) {
+            Err(error) if uses_fallback(&error) => fallback(data, error),
+            result => Ok(result?),
+        },
     }
+}
+
+/// 組み込みの処理が対応していないだけで、ほかの方法なら読めるかもしれないか。
+fn uses_fallback(error: &ImageFileError) -> bool {
+    matches!(
+        error,
+        ImageFileError::UnknownFormat | ImageFileError::Unsupported { .. }
+    )
 }
 
 /// 読み込む画像の画素数の上限。Direct3D 11のテクスチャの最大の大きさ(16384×16384)に当たる。
@@ -308,8 +373,12 @@ pub fn image_size(
 /// 短いデータで巨大なメモリを確保させる、壊れたファイルを防ぐ。
 const MAX_PIXELS: u64 = 1 << 28;
 
-/// 大きさが0か、大きすぎれば`Error`にする。
-fn check_size(width: u32, height: u32) -> Result<(), ImageFileError> {
+/// 読み込む画像の大きさが0でなく、画素数が2の28乗(16384×16384)を超えないことを確かめます。
+///
+/// # Errors
+///
+/// 範囲外なら[`ImageError::InvalidSize`]を返します。
+pub fn check_size(width: u32, height: u32) -> Result<(), ImageFileError> {
     if (1..=MAX_PIXELS).contains(&(u64::from(width) * u64::from(height))) {
         Ok(())
     } else {
@@ -322,6 +391,48 @@ fn reserve(buffer: &mut Vec<u8>, bytes: usize) -> Result<(), ImageError> {
     buffer
         .try_reserve_exact(bytes)
         .map_err(|_| ImageError::OutOfMemory { bytes })
+}
+
+/// 余白のない行を並べた、`color_data`の形式の画素に変換する。
+fn convert_tight<D: ImageData>(
+    image: &BaseImage<D>,
+    color_data: ColorData,
+) -> Result<Vec<u8>, ImageError> {
+    let (width, height) = (image.width(), image.height());
+    let size = |width: u32| (width as usize).checked_mul(color_data.pixel_byte());
+    let (pitch, len) = size(width)
+        .and_then(|pitch| Some((pitch, pitch.checked_mul(height as usize)?)))
+        .ok_or(ImageError::InvalidSize { width, height })?;
+    let mut data = Vec::new();
+    reserve(&mut data, len)?;
+    data.resize(len, 0);
+    let mut converted = BaseImage::from_raw(width, height, color_data, pitch, data)?;
+    image.blt(&mut converted, 0, 0);
+    Ok(converted.into_data())
+}
+
+/// 行の先頭から`index`番目の成分。`depth`は1、2、4、8、16のどれか。
+///
+/// 8ビット未満の成分は、上位のビットから順に並ぶ。
+fn sample(row: &[u8], depth: u8, index: usize, from_bytes: fn([u8; 2]) -> u16) -> u16 {
+    match depth {
+        16 => from_bytes([row[index * 2], row[index * 2 + 1]]),
+        8 => row[index].into(),
+        _ => {
+            let per_byte = usize::from(8 / depth);
+            let shift = 8 - depth * (index % per_byte + 1) as u8;
+            (row[index / per_byte] >> shift & ((1 << depth) - 1)).into()
+        }
+    }
+}
+
+/// `depth`ビットの成分を8ビットにする。狭めるときは上位の8ビットを使い、広げるときは最大の値を255にする。
+fn sample_to_u8(value: u16, depth: u8) -> u8 {
+    match depth {
+        16 => (value >> 8) as u8,
+        8 => value as u8,
+        _ => (value * 255 / ((1 << depth) - 1)) as u8,
+    }
 }
 
 /// 先頭から、画素のデータに必要な分を取り出す。
