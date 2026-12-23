@@ -243,6 +243,16 @@ fn ミップマップを読む() {
         assert!(expected, "{error:?}");
     }
 
+    // 4の倍数でない大きさでは、元の幅と高さを半分にする。9×1、4×1、2×1、1×1で、ブロックは3、1、1、1個。
+    let data_9: Vec<u8> = (0..48).collect();
+    let dds_9 = Dds {
+        size: (9, 1),
+        data: &data_9,
+        ..dds
+    };
+    assert_eq!(texture_image(&dds_9.build()).data(), data_9);
+    assert_truncated(&dds_9.build(), 4, 128 + 48);
+
     // 圧縮していない形式。1行のバイト数の指定は使わない。
     let data: Vec<u8> = (0..20).collect();
     let dds = Dds {
@@ -377,6 +387,10 @@ fn マスクで表す形式を読む() {
         load(16, [0xff, 0xff00, 0, 0], 0x2211),
         (channels(2), 0xff11_22ff)
     );
+
+    // 青がない形式も読める。
+    let gr8 = [0xff00, 0xff, 0, 0];
+    assert_eq!(load(16, gr8, 0x1122), (packed(16, gr8), 0xff11_22ff));
 
     for (bits, masks) in [
         (0, [0; 4]),

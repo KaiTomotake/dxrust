@@ -90,6 +90,7 @@ impl From<TextureImage> for GraphImage {
 ///     ..Default::default()
 /// };
 /// ```
+#[doc(alias = "SetUsePremulAlphaConvertLoad")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LoadImageOptions {
     /// `true`なら、左右を反転します。
