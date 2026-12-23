@@ -60,6 +60,8 @@ pub use dxrust_core::{
     BaseImageRef,
     ChannelFormat,
     ChannelType,
+    CharCodeError,
+    CharCodeFormat,
     ColorData,
     ColorF,
     ColorMatchBltOptions,
@@ -75,7 +77,20 @@ pub use dxrust_core::{
     ShavedMode,
     TextureFormat,
     TextureImage,
+    convert_string_char_code_format,
     get_color,
+    math::{
+        self,
+        Double4,
+        Float2,
+        Float4,
+        Matrix,
+        MatrixD,
+        Quaternion,
+        QuaternionD,
+        Vector,
+        VectorD,
+    },
 };
 pub use error::{Error, GraphicsError, OsError, WindowError};
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
