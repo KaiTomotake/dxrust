@@ -409,6 +409,7 @@ fn 混ぜない設定では画像の種類によって上書きするか重ね�
     let _lock = common::lock();
     let dx = common::builder().graph_mode(8, 1).init().unwrap();
     let dest = [200, 60, 120, 180];
+    assert_eq!(dx.draw_blend_mode(), (BlendMode::NoBlend, 0));
     // `param`は使わない。
     set_bright(&dx, BlendMode::NoBlend, [255, 255, 255, 40]);
 
@@ -795,7 +796,7 @@ fn わずかな差のアルファも基準の値と区別する() {
 #[test]
 fn 続けて描いても設定ごとに分けて描く() {
     let _lock = common::lock();
-    let dx = common::builder().graph_mode(12, 1).init().unwrap();
+    let dx = common::builder().graph_mode(13, 1).init().unwrap();
     let graph = alpha_graph(&dx, 1, &[[200, 100, 50, 102]]);
     clear(&dx, [100, 100, 100, 255]);
     // 画面を読まずに、設定を1つずつ変えて描く。不透明度は0.4か1。
@@ -816,6 +817,7 @@ fn 続けて描いても設定ごとに分けて描く() {
     dx.set_draw_alpha_test(Some((CmpType::Less, 102)));
     draw(8, true);
     dx.set_draw_alpha_test(Some((CmpType::Always, 102)));
+    draw(12, true);
     dx.set_write_alpha_channel_flag(false);
     draw(9, true);
     dx.set_ignore_draw_graph_color(false);
@@ -840,6 +842,8 @@ fn 続けて描いても設定ごとに分けて描く() {
         [60, 60, 60, 255],
         [180, 140, 120, 255],
         [140, 100, 80, 255],
+        // 9と同じ色で、アルファを書き換える。
+        [60, 60, 60, 194],
     ];
     common::assert_pixels(&screen(&dx), |x, _| expected[x as usize]);
 }

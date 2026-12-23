@@ -180,7 +180,9 @@ impl Surfaces {
                         let mut converted =
                             BaseImage::new(level.width(), level.height(), color_data)?;
                         level.color_match_blt(level.rect(), &mut converted, 0, 0, &options)?;
-                        clear_missing_colors(&mut converted, source);
+                        if color_data != source {
+                            clear_missing_colors(&mut converted, source);
+                        }
                         converted
                     };
                 let pitch = level.pitch();
@@ -218,7 +220,7 @@ impl Surfaces {
     }
 }
 
-/// 元の形式にない色の成分を0にする。変換では最大値になるが、1成分か2成分のテクスチャでは0になるため、それに合わせる。
+/// `source`から4成分に変換した画像で、`source`にない色の成分を0にする。変換では最大値になるが、1成分か2成分のテクスチャでは0になるため、それに合わせる。
 fn clear_missing_colors(image: &mut BaseImage, source: ColorData) {
     let ColorData::Channels(format) = source else {
         return;
@@ -491,7 +493,7 @@ impl Dx {
     /// 画像ファイルを読み込みます。`LoadGraph`に当たります。
     ///
     /// 名前の拡張子の前に`_a`を付けたファイルがあれば、アルファマスクとして読み込み、赤の成分をアルファにします。
-    /// `player.bmp`なら`player_a.bmp`です。
+    /// `player.bmp`なら`player_a.bmp`です。アルファマスクがあれば、ミップマップは使いません。
     ///
     /// アルファもアルファマスクもない画像では、黒(0, 0, 0)の画素を透過色として扱います。
     /// 成分ごとの大きさが同じ形式([`ColorData::Channels`])の画像では、透過色を使いません。
@@ -678,5 +680,37 @@ mod tests {
         let surfaces = Surfaces::new(image.into(), None).unwrap();
         let expected = (0..8).chain(12..20).collect();
         assert_eq!(surfaces.levels, [(expected, 8)]);
+    }
+
+    #[test]
+    fn 行に余白があっても画素は変わらない() {
+        for channel_type in [
+            ChannelType::U8,
+            ChannelType::U16,
+            ChannelType::F16,
+            ChannelType::F32,
+        ] {
+            for channel_num in 1..=4 {
+                let format = ChannelFormat::new(channel_num, channel_type).unwrap();
+                let byte = ColorData::from(format).pixel_byte();
+                // 1×2画素。画素の後に、同じ大きさの余白がある。F16とF32で非数にならない値を使う。
+                let data = (0..byte as u8 * 4).map(|value| value + 1).collect();
+                let image = BaseImage::from_raw(1, 2, format.into(), byte * 2, data).unwrap();
+                let surfaces = Surfaces::new(image.into(), None).unwrap();
+                let [(data, pitch)] = &surfaces.levels[..] else {
+                    panic!("段の数が違う");
+                };
+                if channel_num == 3 {
+                    // 4成分に変換するため、描画の試験で確かめる。
+                    continue;
+                }
+                let row = |y: usize| {
+                    let start = y * byte * 2;
+                    (start..start + byte).map(|value| value as u8 + 1)
+                };
+                assert!(data[..byte].iter().copied().eq(row(0)));
+                assert!(data[*pitch..][..byte].iter().copied().eq(row(1)));
+            }
+        }
     }
 }

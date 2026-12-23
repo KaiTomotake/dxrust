@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::{
     TempDir,
     assert_pixels,
@@ -27,6 +29,7 @@ use dxrust::{
     SwapEffect,
     TextureFormat,
     TextureImage,
+    UserGraphLoadFunction,
     testing::{
         bound_sampler,
         presentation,
@@ -150,6 +153,28 @@ fn 線形補間では隣の画素と混ぜる() {
         1..=3 => texels[x as usize - 1],
         _ => BACK,
     });
+}
+
+#[test]
+fn 線形補間では上下の画素とも混ぜる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 4).init().unwrap();
+    let texels = [[40, 80, 200, 255], [120, 240, 40, 255]];
+    let graph = opaque_graph(&dx, 1, &texels);
+    dx.set_draw_mode(DrawMode::Bilinear);
+    for (top, first) in [(1.25, true), (0.75, false)] {
+        clear(&dx, BACK);
+        dx.draw_graph_f(0.0, top, &graph, false).unwrap();
+        // 上に1/4だけずれると上の端、下に1/4だけずれると下の端で、反対側の画素が混ざらない。
+        assert_pixels(&screen(&dx), |_, y| match (y, first) {
+            (1, true) => texels[0],
+            // 1/4と3/4の重みで混ぜる。
+            (2, true) => [100, 200, 80, 255],
+            (1, false) => [60, 120, 160, 255],
+            (2, false) => texels[1],
+            _ => BACK,
+        });
+    }
 }
 
 #[test]
@@ -465,6 +490,68 @@ fn 成分ごとの形式の画像を読み込む() {
     }
 }
 
+const CHANNEL_TYPES: [ChannelType; 4] = [
+    ChannelType::U8,
+    ChannelType::U16,
+    ChannelType::F16,
+    ChannelType::F32,
+];
+
+#[test]
+fn 成分ごとの形式のミップマップとキューブマップを読み込む() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    for channel_type in CHANNEL_TYPES {
+        for channel_num in [1, 2, 4] {
+            let format = ChannelFormat::new(channel_num, channel_type).unwrap();
+            // 1つの画素のデータ。どの成分も同じ値になる。
+            let one = |value: u8| {
+                let image = base_image(format.into(), 1, &[[value; 4]]);
+                image.data()[..image.color_data().pixel_byte()].to_vec()
+            };
+            let mut expected = [255; 4];
+            if channel_num < 4 {
+                expected[usize::from(channel_num)..3].fill(0);
+            }
+            let format = TextureFormat::Normal(format.into());
+            // 3×3、1×1のミップマップと、3×3の6つの面。小さい画像の行には、余白ができる。
+            let mip_maps = [one(255).repeat(9), one(51)].concat();
+            let faces = [one(255).repeat(9), one(51).repeat(45)].concat();
+            for (mip_map_count, cube_map, data) in [(2, false, mip_maps), (1, true, faces)] {
+                let image = TextureImage::new(format, 3, 3, mip_map_count, cube_map, data).unwrap();
+                let graph = load_texture(&dx, &image);
+                clear(&dx, BACK);
+                dx.draw_graph(0, 0, &graph, true).unwrap();
+                assert_pixels(&screen(&dx), |_, _| expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn 三成分の画像は四成分にして読み込む() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 1).init().unwrap();
+    let pixels = [[255, 102, 51, 9], [51, 255, 204, 0], [0, 0, 0, 9]];
+    for channel_type in CHANNEL_TYPES {
+        let format = ChannelFormat::new(3, channel_type).unwrap();
+        // 3成分の画像を保存できる形式がないため、読み込み関数で作る。
+        let function: Arc<dyn UserGraphLoadFunction> =
+            Arc::new(move |_: &[u8]| Ok(Some(base_image(format.into(), 3, &pixels).into())));
+        dx.add_user_graph_load_function(function.clone()).unwrap();
+        let dir = TempDir::new();
+        let graph = dx.load_graph(dir.write("image", b"x")).unwrap();
+        dx.sub_user_graph_load_function(&function).unwrap();
+        clear(&dx, BACK);
+        dx.draw_graph(0, 0, &graph, true).unwrap();
+        // アルファはないため、黒も描く。
+        assert_pixels(&screen(&dx), |x, _| {
+            let [r, g, b, _] = pixels[x as usize];
+            [r, g, b, 255]
+        });
+    }
+}
+
 #[test]
 fn アルファマスクのファイルがあればアルファにする() {
     let _lock = common::lock();
@@ -510,25 +597,81 @@ fn アルファマスクのファイルがあればアルファにする() {
         assert_eq!(image.pixel(2, 0), [0, 0, 0, 255]);
     }
 
-    // 小数の画像にも使える。
-    let float = ColorData::from(ChannelFormat::new(2, ChannelType::F16).unwrap());
-    let path = dir.0.join("float.dds");
-    dx.save_base_image_to_dds(&path, &base_image(float, 4, &pixels))
-        .unwrap();
+    // 成分ごとの形式の画像にも使える。
+    let path = dir.0.join("channels.dds");
     dx.save_base_image_to_dds(
-        dir.0.join("float_a.dds"),
+        dir.0.join("channels_a.dds"),
+        &base_image(ColorData::RGB8, 4, &mask),
+    )
+    .unwrap();
+    dx.set_draw_blend_mode(BlendMode::SrcColor, 255);
+    for channel_type in CHANNEL_TYPES {
+        for channel_num in [1, 2, 4] {
+            let format = ChannelFormat::new(channel_num, channel_type).unwrap();
+            dx.save_base_image_to_dds(&path, &base_image(format.into(), 4, &pixels))
+                .unwrap();
+            let graph = dx.load_graph(&path).unwrap();
+            clear(&dx, BACK);
+            dx.draw_graph(0, 0, &graph, true).unwrap();
+            assert_pixels(&screen(&dx), |x, _| {
+                // ない成分は、マスクがないときと同じく0になる。
+                let mut pixel = pixels[x as usize];
+                pixel[usize::from(channel_num).min(3)..].fill(0);
+                pixel[3] = mask[x as usize][0];
+                pixel
+            });
+        }
+    }
+}
+
+#[test]
+fn アルファマスクがあればミップマップを使わない() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(2, 1).init().unwrap();
+    // 2×1と1×1のミップマップ。
+    let data = [[10, 20, 30, 255], [40, 50, 60, 255], [70, 80, 90, 255]].concat();
+    let format = ChannelFormat::new(4, ChannelType::U8).unwrap();
+    let format = TextureFormat::Normal(format.into());
+    let image = TextureImage::new(format, 2, 1, 2, false, data).unwrap();
+    let dir = TempDir::new();
+    let path = dir.0.join("image.dds");
+    dx.save_texture_image_to_dds(&path, &image).unwrap();
+    let mask = base_image(ColorData::RGB8, 2, &[[255, 0, 0, 255], [0, 0, 0, 255]]);
+    dx.save_base_image_to_dds(dir.0.join("image_a.dds"), &mask)
+        .unwrap();
+    let graph = dx.load_graph(&path).unwrap();
+    clear(&dx, BACK);
+    dx.draw_graph(0, 0, &graph, true).unwrap();
+    let expected = [[10, 20, 30, 255], BACK];
+    assert_pixels(&screen(&dx), |x, _| expected[x as usize]);
+}
+
+#[test]
+fn 圧縮形式の画像にもアルファマスクを使う() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(4, 4).init().unwrap();
+    let data = dxt_color_block(RED565, BLUE565, 0).to_vec();
+    let format = TextureFormat::Compressed(CompressedFormat::Dxt1);
+    let image = TextureImage::new(format, 4, 4, 1, false, data).unwrap();
+    let dir = TempDir::new();
+    let path = dir.0.join("image.dds");
+    dx.save_texture_image_to_dds(&path, &image).unwrap();
+    let mask: [Rgba; 16] = std::array::from_fn(|i| [if i == 0 { 255 } else { 0 }, 9, 9, 255]);
+    dx.save_base_image_to_dds(
+        dir.0.join("image_a.dds"),
         &base_image(ColorData::RGB8, 4, &mask),
     )
     .unwrap();
     let graph = dx.load_graph(&path).unwrap();
-    dx.set_draw_blend_mode(BlendMode::SrcColor, 255);
+    clear(&dx, BACK);
     dx.draw_graph(0, 0, &graph, true).unwrap();
-    let image = screen(&dx);
-    for x in 0..4 {
-        // ない成分は、マスクがないときと同じく0になる。
-        let [r, g, ..] = pixels[x as usize];
-        assert_eq!(image.pixel(x, 0), [r, g, 0, mask[x as usize][0]]);
-    }
+    assert_pixels(&screen(&dx), |x, y| {
+        if (x, y) == (0, 0) {
+            [255, 0, 0, 255]
+        } else {
+            BACK
+        }
+    });
 }
 
 #[test]
@@ -1096,6 +1239,24 @@ fn 描画の回数とフレーム数を数える() {
     assert_eq!(dx.draw_call_count(), 0);
     dx.screen_flip().unwrap();
     assert_eq!((dx.draw_call_count(), dx.fps()), (2, None));
+
+    // `render_vertex`を呼ぶと、同じ画像でもまとまらない。
+    dx.draw_graph(0, 0, &first, false).unwrap();
+    dx.render_vertex().unwrap();
+    dx.draw_graph(0, 0, &first, false).unwrap();
+    dx.screen_flip().unwrap();
+    assert_eq!(dx.draw_call_count(), 2);
+
+    // 異方性フィルターで描くときだけ、最大の異方性の違うものを分ける。
+    for (draw_mode, count) in [(DrawMode::Nearest, 1), (DrawMode::Anisotropic, 2)] {
+        dx.set_draw_mode(draw_mode);
+        for max_anisotropy in [2, 16] {
+            dx.set_max_anisotropy(max_anisotropy);
+            dx.draw_graph(0, 0, &first, false).unwrap();
+        }
+        dx.screen_flip().unwrap();
+        assert_eq!(dx.draw_call_count(), count, "{draw_mode:?}");
+    }
 
     let start = std::time::Instant::now();
     std::thread::sleep(std::time::Duration::from_millis(50));
