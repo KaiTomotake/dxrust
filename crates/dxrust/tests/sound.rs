@@ -545,6 +545,12 @@ fn 使わない読み込み処理を設定する() {
         data_error(dx.load_sound_mem2_by_mem_image(&image, &image)),
         SoundDataError::UnknownFileFormat
     );
+    let dir = TempDir::new("disabled");
+    let path = dir.write("a.wav", &image);
+    assert_eq!(
+        data_error(dx.load_sound_mem2(&path, &path)),
+        SoundDataError::UnknownFileFormat
+    );
     dx.set_disable_read_sound_function_mask(&[]);
     dx.load_sound_mem_by_mem_image(&image).unwrap();
 }

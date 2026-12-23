@@ -925,3 +925,21 @@ fn 長い音を音の長さの範囲だけ読んで混ぜる() {
         assert_eq!(render(&mut mixer, expected.len()), expected, "{total}");
     }
 }
+
+#[test]
+fn 続きからの再生を空いた分に重ねる() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 10, 100, 1000]), 2);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0]);
+    mixer.play(id, false, false);
+    assert_mono(&mut mixer, &[20.0, 200.0]);
+}
+
+#[test]
+fn 範囲が手前に変わって戻るときに端数を捨てる() {
+    let (mut mixer, id) = mixer(sound(1, RATE / 2, &[0, 10, 20, 30]), 1);
+    mixer.play(id, true, true);
+    render(&mut mixer, 5);
+    mixer.set_loop_area(id, (0..2).into()).unwrap();
+    assert_mono(&mut mixer, &[0.0, 5.0, 10.0]);
+}
