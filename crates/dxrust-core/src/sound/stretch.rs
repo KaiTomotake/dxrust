@@ -116,9 +116,10 @@ fn step(
         } else {
             dest_len as i128 * (from + period) as i128 - source_len as i128 * to as i128
         };
-        let ideal = (ideal + difference / 2) / difference;
         // 終わりより後まで写しても結果は変わらないため、長さを限る。
-        let run = ideal.clamp(period as i128, (period + source_len) as i128) as usize;
+        // 割り切れない分は、次に決めるときに補われる。
+        let run =
+            (ideal / difference).clamp(period as i128, (period + source_len) as i128) as usize;
 
         for (source, dest) in channels.iter().zip(&mut dest) {
             let at = |position: usize| source.get(position).copied().unwrap_or(0.0);
@@ -156,4 +157,21 @@ fn step(
         }
     }
     Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 短いほうの長さまでの内積を求める() {
+        let a: Vec<f32> = (1..=20_u8).map(f32::from).collect();
+        let b: Vec<f32> = (0..20_u8).map(|v| f32::from(v) - 7.0).collect();
+        for len in 0..20 {
+            // 整数なので、足す順番によらず誤差がない。
+            let expected: f32 = (0..len).map(|i| (i as f32 + 1.0) * (i as f32 - 7.0)).sum();
+            assert_eq!(dot(&a[..len], &b), expected, "{len}");
+            assert_eq!(dot(&a, &b[..len]), expected, "{len}");
+        }
+    }
 }
