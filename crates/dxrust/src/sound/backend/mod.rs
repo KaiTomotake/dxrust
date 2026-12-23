@@ -161,7 +161,9 @@ impl Shared {
         let mut block = [[0.0; 2]; BLOCK_FRAMES];
         while !self.is_stopping() && start.elapsed() < duration {
             thread::park_timeout(Duration::from_millis(10));
-            let frames = start.elapsed().as_millis() * u128::from(SAMPLES_PER_SEC) / 1000;
+            // PCの休止などで長く止まっていても、その分をまとめて混ぜない。
+            let frames =
+                start.elapsed().min(duration).as_millis() * u128::from(SAMPLES_PER_SEC) / 1000;
             while rendered + BLOCK_FRAMES as u128 <= frames {
                 let mixed = {
                     let mut mixer = self.mixer();
@@ -228,5 +230,33 @@ impl Drop for OutputThread {
             // panicした場合は、標準エラーに出力済みで、状態にも反映している。
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Panicking;
+
+    impl Backend for Panicking {
+        fn run(
+            &self,
+            _: Thread,
+            _: &mut dyn FnMut(&mut dyn OutputStream) -> Result<(), OsError>,
+        ) -> Result<(), OsError> {
+            panic!("試験のためのpanic");
+        }
+    }
+
+    #[test]
+    fn スレッドがpanicしても待ち続けない() {
+        let shared = Arc::new(Shared::new());
+        let thread = OutputThread::start(Arc::clone(&shared), Arc::new(Panicking)).unwrap();
+        assert!(matches!(
+            shared.check_output(),
+            Err(SoundError::OutputUnavailable(error)) if error.code() == E_UNEXPECTED.0
+        ));
+        drop(thread);
     }
 }

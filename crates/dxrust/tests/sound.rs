@@ -245,6 +245,10 @@ fn 標本だけのデータから作る() {
         next(&output),
         [[0.0, 256.0], [-32768.0, 127.0 * 256.0], [0.0, 0.0]]
     );
+    // 重ねて再生できない。
+    dx.play_sound_mem(&sound, PlayType::Loop, true).unwrap();
+    dx.play_sound_mem(&sound, PlayType::Loop, true).unwrap();
+    assert_eq!(next(&output), [[0.0, 256.0]]);
     let format = SoundFormat::new(0, 1, SampleFormat::U8);
     assert_eq!(
         data_error(dx.load_sound_mem_by_mem_image2(&[], format)),
@@ -310,6 +314,11 @@ fn 埋め込んだリソースから読み込む() {
         let sound = dx.load_sound_mem_by_resource("SHOT", "WAVE", 1).unwrap();
         dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
         assert_next(&output, [5.0, 6.0, 0.0]);
+        let twice = dx.load_sound_mem_by_resource("SHOT", "WAVE", 2).unwrap();
+        for _ in 0..3 {
+            dx.play_sound_mem(&twice, PlayType::Back, true).unwrap();
+        }
+        assert_next(&output, [10.0, 12.0, 0.0]);
         assert_invalid_argument(
             dx.load_sound_mem_by_resource("SHOT", "WAVE", 0),
             "buffer_num",
@@ -390,6 +399,11 @@ fn 決まった順にループ範囲を選ぶ() {
     assert_eq!(load("chunk.wav"), area(10, 20));
     assert_eq!(load("text.wav"), area(30, 40));
     assert_eq!(load_image(), area(10, 20));
+    // 終わりが音の長さを超えていれば、音の終わりまでとする。
+    let sound = dx
+        .load_sound_mem_by_mem_image(&wav(1000, 1, &[0; 100], Some((10, 100))))
+        .unwrap();
+    assert_eq!(dx.loop_area_sample_pos_sound_mem(&sound), Ok(area(10, 100)));
 
     dx.set_create_sound_loop_area_sample_pos(Some(5..6))
         .unwrap();
@@ -621,7 +635,7 @@ fn ウィンドウが非アクティブの間は再生を止める() {
         .apply(common::builder().not_draw(true))
         .init()
         .unwrap();
-    let samples: Vec<i16> = (0..4 * BLOCK as i16).collect();
+    let samples: Vec<i16> = (0..70 * BLOCK as i16).collect();
     let sound = dx.load_sound_mem_by_mem_image(&mono(&samples)).unwrap();
     dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
     assert_next(&output, [0.0]);
@@ -632,19 +646,57 @@ fn ウィンドウが非アクティブの間は再生を止める() {
     assert_next(&output, [441.0]);
 
     dx.set_always_run_flag(false);
-    let activate = common::post_later(&dx, Duration::from_millis(300), WM_ACTIVATE, 1);
-    let other = std::thread::spawn({
-        let output = output.clone();
-        move || {
-            std::thread::sleep(Duration::from_millis(150));
-            output.render(1)
-        }
-    });
+    let last = send_after_pause(&dx, &output, WM_ACTIVATE, 1, 881.0);
     assert_eq!(dx.process_message(), Ok(true));
-    activate.join().unwrap();
-    assert!(other.join().unwrap().iter().all(|frame| *frame == [0.0; 2]));
+    let last = last.join().unwrap();
     assert_eq!(dx.check_sound_mem(&sound), Ok(true));
-    assert_next(&output, [882.0]);
+    // 止めた位置の続きから鳴る。
+    assert_next(&output, [last + 1.0]);
+}
+
+/// 音が止まるまで1ブロックずつ受け取り、止まったら`dx`のウィンドウにメッセージを送る。
+///
+/// 止まる前の最後の標本を返す。`last`は、これまでに受け取った最後の標本。
+fn send_after_pause(
+    dx: &Dx,
+    output: &ManualSoundOutput,
+    message: u32,
+    wparam: usize,
+    mut last: f32,
+) -> JoinHandle<f32> {
+    let post = common::poster(dx, message, wparam);
+    let output = output.clone();
+    std::thread::spawn(move || {
+        loop {
+            let block = output.render(1);
+            if block.iter().all(|frame| *frame == [0.0; 2]) {
+                break;
+            }
+            last = block[BLOCK - 1][0] * 32768.0;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        post();
+        last
+    })
+}
+
+#[test]
+fn 非アクティブのまま終了しても音は止まらない() {
+    let _lock = common::lock();
+    let output = ManualSoundOutput::default();
+    let dx = output
+        .apply(common::builder().not_draw(true))
+        .init()
+        .unwrap();
+    let samples: Vec<i16> = (0..70 * BLOCK as i16).collect();
+    let sound = dx.load_sound_mem_by_mem_image(&mono(&samples)).unwrap();
+    dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+    dx.set_always_run_flag(false);
+    common::post(&dx, WM_ACTIVATE, 0);
+    let last = send_after_pause(&dx, &output, WM_CLOSE, 0, -1.0);
+    assert_eq!(dx.process_message(), Ok(false));
+    let last = last.join().unwrap();
+    assert_next(&output, [last + 1.0]);
 }
 
 #[test]
@@ -716,6 +768,9 @@ fn ハンドルなしで再生する() {
     dx.set_volume_sound_file(0).unwrap();
 
     let first = dir.write("a.wav", &mono(&[1000; 10]));
+    dx.play_sound_file(dir.write("b.wav", &mono(&[1; 2])), PlayType::Back)
+        .unwrap();
+    assert_next(&output, [1.0, 1.0, 0.0]);
     dx.play_sound_file(&first, PlayType::Loop).unwrap();
     assert_eq!(dx.check_sound_file(), Ok(true));
     dx.set_volume_sound_file(8000).unwrap();
@@ -768,11 +823,16 @@ fn 音量を設定する() {
         assert_eq!(dx.volume_sound_mem(&sound), Ok(get), "{volume}");
         assert_eq!(dx.volume_sound_mem2(&sound), Ok(volume));
     }
+    dx.change_channel_volume_sound_mem(0, 128, &sound).unwrap();
+    assert_eq!(dx.volume_sound_mem(&sound), Ok(8504));
     // 1000 * log10(v / 255)
     dx.set_use_old_volume_calc_flag(true);
     dx.change_volume_sound_mem(128, &sound).unwrap();
     assert_eq!(dx.volume_sound_mem(&sound), Ok(9701));
     assert_eq!(dx.volume_sound_mem2(&sound), Ok(128));
+    dx.set_volume_sound_mem(10000, &sound).unwrap();
+    dx.change_channel_volume_sound_mem(0, 128, &sound).unwrap();
+    assert_eq!(dx.volume_sound_mem(&sound), Ok(9701));
     dx.set_use_old_volume_calc_flag(false);
     dx.change_volume_sound_mem(128, &sound).unwrap();
     assert_eq!(dx.volume_sound_mem(&sound), Ok(8504));
@@ -915,6 +975,22 @@ fn 次の再生だけ設定を変える() {
     dx.change_next_play_pan_sound_mem(127, &sound).unwrap();
     play();
     assert_eq!(state(), (8504, 1496, 44100));
+    dx.set_use_old_volume_calc_flag(true);
+    dx.change_next_play_volume_sound_mem(128, &sound).unwrap();
+    dx.change_next_play_pan_sound_mem(127, &sound).unwrap();
+    play();
+    assert_eq!(state(), (9701, 299, 44100));
+    dx.change_next_play_channel_volume_sound_mem(0, 128, &sound)
+        .unwrap();
+    play();
+    assert_eq!(state(), (9701, 0, 44100));
+    // `next_play`の付かない設定は、その後の再生にも残る。
+    dx.set_volume_sound_mem(5000, &sound).unwrap();
+    dx.set_pan_sound_mem(-300, &sound).unwrap();
+    dx.set_frequency_sound_mem(2000, &sound).unwrap();
+    play();
+    play();
+    assert_eq!(state(), (5000, -300, 2000));
 }
 
 // 位置とループ範囲
@@ -1006,6 +1082,40 @@ fn 再生位置の数え方を選ぶ() {
         dx.current_position_sound_mem(&sound),
         Ok(mixed + BLOCK as u64)
     );
+}
+
+#[test]
+fn 機器が再生し終えた位置と混ぜ終えた位置を区別する() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let short = dx.load_sound_mem_by_mem_image(&mono(&[0; 10])).unwrap();
+    let long = dx
+        .load_sound_mem_by_mem_image(&mono(&[0; 6000 * BLOCK]))
+        .unwrap();
+    // 機器は、受け取った60秒分の音を、まだ再生していない。
+    output.set_delay(6000);
+    output.render(3000);
+    dx.play_sound_mem(&short, PlayType::Back, true).unwrap();
+    dx.play_sound_mem(&long, PlayType::Back, true).unwrap();
+    output.render(3000);
+    let mixed = 3000 * BLOCK as u64;
+    assert_eq!(dx.check_sound_mem(&short), Ok(true));
+    // 60秒の遅れは位置の記録が残る長さを超えるため、残っている最も古い位置を返す。
+    assert!(dx.current_position_sound_mem(&long).unwrap() < mixed);
+    dx.set_sound_current_time_type(SoundCurrentTimeType::Soft);
+    assert_eq!(dx.current_position_sound_mem(&long), Ok(mixed));
+
+    // 機器がすべて再生し終えたことを知らせると、時間の経過を待たずに追い付く。
+    dx.set_sound_current_time_type(SoundCurrentTimeType::LowLevel);
+    output.set_delay(0);
+    output.render(1);
+    let start = Instant::now();
+    while dx.check_sound_mem(&short).unwrap()
+        || dx.current_position_sound_mem(&long).unwrap() < mixed
+    {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]
@@ -1151,9 +1261,9 @@ fn 機器が外れてから戻るまで() {
     dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
     output.render(1);
     assert_eq!(output.opened(), 1);
-    output.disconnect();
     // 機器がない間も、時間に合わせて再生が進み、終わる。
     let start = Instant::now();
+    output.disconnect();
     while dx.check_sound_mem(&sound).unwrap() {
         assert!(start.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(1));
@@ -1169,6 +1279,28 @@ fn 機器が外れてから戻るまで() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_next(&output, [1.0]);
+}
+
+#[test]
+fn つなぎ直した後も再生位置が進む() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let sound = dx
+        .load_sound_mem_by_mem_image(&mono(&[0; 100 * BLOCK]))
+        .unwrap();
+    // 60秒分を混ぜておく。機器を開き直した後の再生済みの数は、0から数え直す。
+    output.render(6000);
+    output.disconnect();
+    output.reconnect();
+    while dx.play_sound_mem(&sound, PlayType::Back, true).is_err() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    output.render(10);
+    let start = Instant::now();
+    while dx.current_position_sound_mem(&sound).unwrap() < 10 * BLOCK as u64 {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]

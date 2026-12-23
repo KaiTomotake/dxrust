@@ -66,6 +66,14 @@ impl Inner {
         if self.window.not_win {
             return Ok(true);
         }
+        let result = self.wait_until_active();
+        self.sound.set_paused(false);
+        result
+    }
+
+    /// メッセージを処理し、ウィンドウが非アクティブなら、アクティブになるまで音を止めて待つ。
+    /// 終了が決まれば`false`を返す。
+    fn wait_until_active(&self) -> Result<bool, WindowError> {
         loop {
             self.pump_messages();
             if self.window.quit.get() {
@@ -73,7 +81,6 @@ impl Inner {
             }
             let paused = !self.window.active.get() || self.window.is_minimized();
             if !paused || self.window.always_run.get() || self.panics.is_pending() {
-                self.sound.set_paused(false);
                 return Ok(true);
             }
             self.sound.set_paused(true);

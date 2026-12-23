@@ -41,6 +41,10 @@ struct State {
     thread: Option<Thread>,
     /// 機器を開いた回数。
     opened: usize,
+    /// 最後に機器を開くまでに受け取ったブロックの数。
+    received_before_open: usize,
+    /// 受け取ってから、再生し終えるまでのブロックの数。
+    delay: usize,
 }
 
 impl Manual {
@@ -100,6 +104,13 @@ impl ManualSoundOutput {
         drop(self.0.wait("機器を開く", |state| state.thread.is_some()));
     }
 
+    /// 受け取った音を、さらに`blocks`ブロックを受け取った時点で再生し終えたものとします。
+    ///
+    /// 既定値は0で、受け取った音をすぐに再生し終えたものとします。
+    pub fn set_delay(&self, blocks: usize) {
+        self.0.lock().delay = blocks;
+    }
+
     /// 機器を開いた回数。
     pub fn opened(&self) -> usize {
         self.0.lock().opened
@@ -124,6 +135,7 @@ impl Backend for Manual {
             }
             state.thread = Some(thread);
             state.opened += 1;
+            state.received_before_open = state.received;
         }
         self.changed.notify_all();
         let result = body(&mut ManualStream(self));
@@ -158,8 +170,9 @@ impl OutputStream for ManualStream<'_> {
     }
 
     fn played(&self) -> u64 {
-        // 受け取った音は、すぐに再生し終えたものとする。
-        (self.0.lock().received * BLOCK_FRAMES) as u64
+        let state = self.0.lock();
+        let received = state.received - state.received_before_open;
+        (received.saturating_sub(state.delay) * BLOCK_FRAMES) as u64
     }
 }
 

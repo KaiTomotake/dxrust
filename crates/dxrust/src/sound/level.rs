@@ -45,7 +45,7 @@ impl Dx {
 
     /// 音量を、255を元の音の大きさとして返します。`GetVolumeSoundMem2`に当たります。
     ///
-    /// 最後に始めた再生の、最初のチャンネルの値です。1と2は、100デシベル以上小さい音なので、無音の0になります。
+    /// 最後に始めた再生の、最初のチャンネルの値です。既定の計算では、1と2は100デシベル以上小さい音なので、無音の0になります。
     pub fn volume_sound_mem2(&self, sound: &Sound) -> Result<u32, Error> {
         self.channel_volume_sound_mem2(0, sound)
     }

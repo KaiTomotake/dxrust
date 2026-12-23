@@ -472,11 +472,11 @@ fn 長く再生しても位置の記録が増え続けない() {
     for _ in 0..1000 {
         render(&mut mixer, 1);
     }
+    let position = |played| mixer.position(id, SoundCurrentTimeType::LowLevel, played);
     // 995番目の出力の位置
-    assert_eq!(
-        mixer.position(id, SoundCurrentTimeType::LowLevel, 995),
-        995 % 7
-    );
+    assert_eq!(position(995), 995 % 7);
+    // 古い記録は残っていないため、残っている最も古い位置を返す。1000 - 64 = 936
+    assert_eq!(position(1), 936 % 7);
 }
 
 #[test]
@@ -560,4 +560,110 @@ fn 時間とサンプル数を音の周波数で変換する() {
     assert_eq!(sound.total_samples(), 44100);
     assert_eq!(sound.time_to_samples(500), 22050);
     assert_eq!(sound.samples_to_time(44100), 1000);
+}
+
+#[test]
+fn 重ねた再生のすべてに設定を適用する() {
+    let start = || {
+        let (mut mixer, id) = mixer(sound(1, RATE, &[1000; 20]), 2);
+        mixer.play(id, true, true);
+        mixer.play(id, true, true);
+        (mixer, id)
+    };
+    let (mut mixer, id) = start();
+    let sound_mut = mixer.sound_mut(id).unwrap();
+    sound_mut.set_volume(None, -2000).unwrap();
+    assert_mono(&mut mixer, &[200.0]);
+
+    let (mut mixer, id) = start();
+    mixer.sound_mut(id).unwrap().set_pan(-10000);
+    assert_eq!(render(&mut mixer, 1), [[2000.0, 0.0]]);
+
+    let (mut mixer, id) = self::mixer(sound(1, RATE, &[0, 1, 2, 3, 4, 5]), 2);
+    mixer.play(id, false, true);
+    mixer.play(id, false, true);
+    mixer.sound_mut(id).unwrap().set_frequency(2 * RATE);
+    assert_mono(&mut mixer, &[0.0, 4.0, 8.0, 0.0]);
+}
+
+#[test]
+fn 重ねた再生をどれも周回の終わりで止める() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3]), 2);
+    mixer.play(id, true, true);
+    assert_mono(&mut mixer, &[1.0]);
+    mixer.play(id, true, true);
+    mixer.stop(id, true);
+    assert_mono(&mut mixer, &[3.0, 5.0, 3.0, 0.0]);
+}
+
+#[test]
+fn 前の再生だけが続いていても鳴っている() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2]), 2);
+    mixer.play(id, true, true);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[2.0, 4.0, 1.0]);
+    assert!(mixer.is_audible(id, 3));
+}
+
+#[test]
+fn 設定したパンを次の再生に引き継ぐ() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1000; 4]), 3);
+    mixer.sound_mut(id).unwrap().set_pan(-10000);
+    mixer.play(id, false, true);
+    assert_eq!(mixer.sound(id).unwrap().pan(), -10000);
+    assert_eq!(render(&mut mixer, 1), [[1000.0, 0.0]]);
+}
+
+#[test]
+fn 音の配置に従って混ぜる() {
+    // 3つ目のチャンネルは、既定の配置では低音用、このマスクでは中央になる。
+    let format = SoundFormat {
+        channel_mask: 0x7,
+        ..SoundFormat::new(RATE, 3, SampleFormat::I16)
+    };
+    let bytes = [0_i16, 0, 1000].iter().flat_map(|v| v.to_le_bytes());
+    let sound = PcmSound::new(format, bytes.collect()).unwrap();
+    let (mut mixer, id) = mixer(sound, 1);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[707.1068]);
+}
+
+#[test]
+fn 範囲の終わりより後ろを再生し終えた続きは先頭とする() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1, 2, 3, 4]), 1);
+    let area = LoopArea {
+        start: None,
+        end: Some(2),
+    };
+    mixer.set_loop_area(id, area).unwrap();
+    mixer.set_position(id, 3).unwrap();
+    mixer.play(id, false, false);
+    assert_mono(&mut mixer, &[4.0, 0.0]);
+    mixer.play(id, false, false);
+    assert_mono(&mut mixer, &[1.0, 2.0, 0.0]);
+}
+
+#[test]
+fn 位置を変えると端数を捨てる() {
+    let (mut mixer, id) = mixer(sound(1, RATE / 2, &[0, 10, 20, 30]), 1);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[0.0]);
+    mixer.set_position(id, 2).unwrap();
+    assert_mono(&mut mixer, &[20.0, 25.0, 30.0]);
+}
+
+#[test]
+fn 大きすぎる標本でも有限の値を出す() {
+    let format = SoundFormat::new(RATE, 1, SampleFormat::F32);
+    let bytes = [f32::MAX, f32::MIN, 0.5]
+        .iter()
+        .flat_map(|v| v.to_le_bytes());
+    let sound = PcmSound::new(format, bytes.collect()).unwrap();
+    let (mut mixer, id) = mixer(sound, 1);
+    let sound_mut = mixer.sound_mut(id).unwrap();
+    sound_mut.set_volume(None, 2000).unwrap();
+    mixer.play(id, false, true);
+    let output = render(&mut mixer, 3);
+    assert_eq!(output[..2], [[0.0; 2]; 2]);
+    assert!((output[2][0] - 5.0 * 32768.0).abs() < 1.0);
 }

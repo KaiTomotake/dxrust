@@ -130,6 +130,8 @@ impl Mixer {
     }
 
     /// 続きの音を作り、`output`に書き込みます。値は-1から1までを超えることがあります。
+    ///
+    /// 計算できる範囲を超えた値は、0にします。
     pub fn render(&mut self, output: &mut [[f32; 2]]) {
         output.fill([0.0; 2]);
         for sound in self.sounds.values_mut() {
@@ -141,6 +143,11 @@ impl Mixer {
                     self.samples_per_sec,
                     self.paused,
                 );
+            }
+        }
+        for value in output.as_flattened_mut() {
+            if !value.is_finite() {
+                *value = 0.0;
             }
         }
         self.sounds

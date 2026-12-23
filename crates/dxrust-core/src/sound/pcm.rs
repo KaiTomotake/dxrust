@@ -96,9 +96,14 @@ impl PcmSound {
 
     /// データに書かれたループ範囲か、つなげた音の繰り返す範囲を返します。
     ///
-    /// 範囲が音の長さに合わないときは、`None`を返します。
+    /// 範囲の終わりが音の長さを超えるときは、音の終わりまでとします。始まりが範囲の終わりより前に
+    /// なければ、`None`を返します。
     pub fn loop_area(&self) -> Option<LoopArea> {
         self.loop_area
+            .map(|area| LoopArea {
+                end: area.end.map(|end| end.min(self.total_samples)),
+                ..area
+            })
             .filter(|area| area.validate(self.total_samples).is_ok())
     }
 }
@@ -225,6 +230,28 @@ mod tests {
     fn 繰り返す部分が空ならループしない() {
         let sound = PcmSound::with_intro(mono(&[1]), mono(&[])).unwrap();
         assert_eq!(sound.loop_area(), None);
+    }
+
+    #[test]
+    fn 書かれたループ範囲を音の長さに合わせる() {
+        for (start, end, expected) in [
+            (1, 3, Some(1..3)),
+            (1, 4, Some(1..3)),
+            (2, u64::MAX, Some(2..3)),
+            (3, 4, None),
+            (2, 2, None),
+        ] {
+            let mut sound = mono(&[1, 2, 3]);
+            sound.loop_area = Some(LoopArea {
+                start: Some(start),
+                end: Some(end),
+            });
+            assert_eq!(
+                sound.loop_area(),
+                expected.map(LoopArea::from),
+                "{start}..{end}"
+            );
+        }
     }
 
     #[test]
