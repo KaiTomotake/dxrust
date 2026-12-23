@@ -1,3 +1,5 @@
+use crate::CharCodeError;
+
 /// OSに依存しない処理で起きるエラーです。
 ///
 /// 分野ごとのエラーは、対応する機能とともに追加します。
@@ -12,6 +14,18 @@ pub enum Error {
         /// 受け付けない理由。
         reason: &'static str,
     },
+    /// 色の形式か、基本イメージのエラーです。
+    #[error(transparent)]
+    Image(#[from] crate::ImageError),
+    /// 計算の結果に、表せる範囲を超える値が含まれます。
+    #[error("{value}の要素が、表せる範囲を超えます")]
+    NotRepresentable {
+        /// 計算しようとした値の名前。
+        value: &'static str,
+    },
+    /// 文字コードの変換のエラーです。
+    #[error(transparent)]
+    CharCode(#[from] CharCodeError),
 }
 
 impl Error {
@@ -32,5 +46,13 @@ mod tests {
             error.to_string(),
             "引数`width`が不正です: 1以上にしてください"
         );
+    }
+
+    #[test]
+    fn 表せない値の名前を表示する() {
+        let error = Error::NotRepresentable {
+            value: "射影行列"
+        };
+        assert_eq!(error.to_string(), "射影行列の要素が、表せる範囲を超えます");
     }
 }

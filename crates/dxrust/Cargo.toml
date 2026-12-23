@@ -34,6 +34,7 @@ windows = { workspace = true, features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 dxrust = { path = ".", features = ["testing"] }
+windows = { workspace = true, features = ["Win32_Globalization"] }
 
 [lints]
 workspace = true

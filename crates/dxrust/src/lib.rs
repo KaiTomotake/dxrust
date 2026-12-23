@@ -53,7 +53,45 @@ mod window;
 pub use app::{Dx, DxBuilder};
 /// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
 pub use dxrust_core::Error as CoreError;
-pub use dxrust_core::Rect;
+pub use dxrust_core::{
+    AlphaSource,
+    BaseImage,
+    BaseImageMut,
+    BaseImageRef,
+    ChannelFormat,
+    ChannelType,
+    CharCodeError,
+    CharCodeFormat,
+    ColorData,
+    ColorF,
+    ColorMatchBltOptions,
+    ColorU8,
+    CompressedFormat,
+    ImageData,
+    ImageDataMut,
+    ImageError,
+    PackedFormat,
+    Palette,
+    PixelAlpha,
+    Rect,
+    ShavedMode,
+    TextureFormat,
+    TextureImage,
+    convert_string_char_code_format,
+    get_color,
+    math::{
+        self,
+        Double4,
+        Float2,
+        Float4,
+        Matrix,
+        MatrixD,
+        Quaternion,
+        QuaternionD,
+        Vector,
+        VectorD,
+    },
+};
 pub use error::{Error, GraphicsError, OsError, WindowError};
 pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
 pub use window::{DefaultState, WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder};
