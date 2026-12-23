@@ -213,13 +213,15 @@ fn 読めないバイト列の位置を返す() {
         (Utf16Be, &[0xde, 0x00, 0xd8, 0x3d], 0),
         (Utf32Le, &[0x00, 0xd8, 0, 0], 0),
         (Utf32Le, &[0x41, 0, 0, 0, 0, 0, 0x11, 0], 4),
+        (Utf32Le, &[0x41, 0, 0x20, 0], 0),
+        (Utf32Le, &[0x41, 0, 0, 1], 0),
         (Utf32Be, &[0, 0, 0xdf, 0xff], 0),
         (Utf32Be, &[0xff, 0xff, 0xff, 0xff], 0),
     ];
     for &(format, bytes, offset) in cases {
         let error = CharCodeError::InvalidSequence { format, offset };
         assert_eq!(format.decode(bytes), Err(error.clone()), "{bytes:x?}");
-        for dest in [format, Utf8, Utf16Be, Utf32Le] {
+        for dest in [format, ShiftJis, Utf8, Utf16Be, Utf32Le] {
             assert_eq!(
                 convert_string_char_code_format(format, bytes, dest),
                 Err(error.clone()),
@@ -318,6 +320,48 @@ fn 先頭のbomを1つの文字として変換する() {
         Ok(&[0xff, 0xfe, 0x41, 0x00][..])
     );
     assert_eq!(Utf8.decode(&[0xef, 0xbb, 0xbf]).as_deref(), Ok("\u{feff}"));
+}
+
+#[test]
+fn bomと外字とサロゲートを含む文字列を相互に変換する() {
+    // U+FEFF、U+1F600、U+E000、U+FEFF。
+    let samples: [(CharCodeFormat, &[u8]); 3] = [
+        (
+            Utf8,
+            &[
+                0xef, 0xbb, 0xbf, 0xf0, 0x9f, 0x98, 0x80, 0xee, 0x80, 0x80, 0xef, 0xbb, 0xbf,
+            ],
+        ),
+        (
+            Utf16Le,
+            &[0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde, 0x00, 0xe0, 0xff, 0xfe],
+        ),
+        (
+            Utf16Be,
+            &[0xfe, 0xff, 0xd8, 0x3d, 0xde, 0x00, 0xe0, 0x00, 0xfe, 0xff],
+        ),
+    ];
+    for (src_format, src) in samples {
+        for (dest_format, dest) in samples {
+            assert_eq!(
+                convert_string_char_code_format(src_format, src, dest_format).as_deref(),
+                Ok(dest),
+                "{src_format:?} -> {dest_format:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn 欧文どうしで符号の異なる文字を変換する() {
+    assert_eq!(
+        convert_string_char_code_format(Windows1252, &[0x80, 0x8a], Iso8859_15).as_deref(),
+        Ok(&[0xa4, 0xa6][..])
+    );
+    assert_eq!(
+        convert_string_char_code_format(Iso8859_15, &[0xa4, 0xa6], Windows1252).as_deref(),
+        Ok(&[0x80, 0x8a][..])
+    );
 }
 
 #[test]
