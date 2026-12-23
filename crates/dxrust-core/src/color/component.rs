@@ -228,7 +228,10 @@ mod tests {
         ] {
             assert_eq!(f32_to_f16(value), bits, "{value}");
         }
-        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+        // 下位のビットだけが1の非数も、無限大にしない。
+        for nan in [f32::NAN, f32::from_bits(0x7f80_0001)] {
+            assert!(f16_to_f32(f32_to_f16(nan)).is_nan());
+        }
     }
 
     #[test]

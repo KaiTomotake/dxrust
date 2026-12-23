@@ -342,6 +342,11 @@ fn 使っているパレット番号の最大値() {
     assert_eq!(image.use_max_palette_no(), Ok(0));
     let image = pixel_image(ColorData::PAL8, &[255]);
     assert_eq!(image.use_max_palette_no(), Ok(255));
+    for (width, height, pitch) in [(1, 3, 1), (3, 1, 3)] {
+        let image =
+            BaseImage::from_raw(width, height, ColorData::PAL8, pitch, vec![1, 2, 9]).unwrap();
+        assert_eq!(image.use_max_palette_no(), Ok(9));
+    }
 }
 
 #[test]
@@ -553,10 +558,13 @@ fn 線の画素が原典の手順と一致する() {
         for y1 in [-3, 0, 5, 7, 11] {
             for x2 in -5..15 {
                 for y2 in -5..13 {
-                    let mut image = BaseImage::new(10, 8, ColorData::ARGB8).unwrap();
-                    image.draw_line(x1, y1, x2, y2, white);
-                    let expected = visible(reference_line(x1, y1, x2, y2), 10, 8);
-                    assert_eq!(drawn(&image), expected, "({x1}, {y1}) - ({x2}, {y2})");
+                    let points = reference_line(x1, y1, x2, y2);
+                    for (width, height) in [(10, 8), (6, 9)] {
+                        let mut image = BaseImage::new(width, height, ColorData::ARGB8).unwrap();
+                        image.draw_line(x1, y1, x2, y2, white);
+                        let expected = visible(points.clone(), width as i32, height as i32);
+                        assert_eq!(drawn(&image), expected, "({x1}, {y1}) - ({x2}, {y2})");
+                    }
                 }
             }
         }
@@ -639,11 +647,13 @@ fn 円の画素が原典の手順と一致する() {
     for radius in 0..40 {
         for (x, y) in [(20, 16), (0, 0), (-7, 35), (45, 10)] {
             for fill in [false, true] {
-                let mut image = BaseImage::new(41, 33, ColorData::ARGB8).unwrap();
-                image.draw_circle(x, y, radius, white, fill);
-                let expected = reference_circle(x, y, radius as i32, fill);
-                let expected = visible(expected, 41, 33);
-                assert_eq!(drawn(&image), expected, "({x}, {y}) {radius} {fill}");
+                let points = reference_circle(x, y, radius as i32, fill);
+                for (width, height) in [(41, 33), (13, 37)] {
+                    let mut image = BaseImage::new(width, height, ColorData::ARGB8).unwrap();
+                    image.draw_circle(x, y, radius, white, fill);
+                    let expected = visible(points.clone(), width as i32, height as i32);
+                    assert_eq!(drawn(&image), expected, "({x}, {y}) {radius} {fill}");
+                }
             }
         }
     }
@@ -706,6 +716,17 @@ fn 遠くにある円と大きな円でもあふれない() {
         image.draw_circle(-100_000, 2, 100_000, white, fill);
         assert_eq!(drawn(&image).first(), Some(&(0, 0)));
         assert!(drawn(&image).iter().all(|&(x, _)| x == 0));
+    }
+}
+
+#[test]
+fn 塗りつぶした円は全ての成分を書き換える() {
+    for color_data in [ColorData::RGB8, ColorData::BGR8] {
+        let mut image = BaseImage::new(3, 3, color_data).unwrap();
+        image.fill(rgba(80, 81, 82, 255));
+        image.draw_circle(1, 1, 1, rgba(1, 2, 3, 255), true);
+        assert_eq!(image.get_pixel(1, 1), Ok(rgba(1, 2, 3, 255)));
+        assert_eq!(image.get_pixel(0, 1), Ok(rgba(1, 2, 3, 255)));
     }
 }
 
@@ -901,6 +922,19 @@ fn アルファの変換でargb8になる() {
     image.convert_interp_alpha().unwrap();
     assert_eq!(image.color_data(), ColorData::ARGB8);
     assert_eq!(argb_pixels(&image), [0x647f_ffff]);
+
+    // 縦長と横長のイメージ。アルファ51で、50 * 51 / 255 = 10、10 * 255 / 51 = 50。
+    let data = [0x33, 50, 0, 0, 0xff, 1, 2, 3, 0, 9, 9, 9];
+    for (width, height) in [(1, 3), (3, 1)] {
+        let pitch = width as usize * 4;
+        let mut image =
+            BaseImage::from_raw(width, height, ColorData::RGBA8, pitch, data.to_vec()).unwrap();
+        image.convert_premul_alpha().unwrap();
+        assert_eq!((image.width(), image.height()), (width, height));
+        assert_eq!(argb_pixels(&image), [0x3300_000a, 0xff03_0201, 0]);
+        image.convert_interp_alpha().unwrap();
+        assert_eq!(argb_pixels(&image), [0x3300_0032, 0xff03_0201, 0]);
+    }
 
     // アルファがなければ、形式も変えない。
     for color_data in [ColorData::XRGB8, ColorData::R5G6B5, ColorData::PAL8] {
