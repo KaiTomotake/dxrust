@@ -508,7 +508,8 @@ impl Dx {
     /// 枠を含めたウィンドウの矩形を、画面座標で返します。`GetWindowFrameRect`に当たります。
     ///
     /// 見えている枠の矩形です。Windows 10以降のウィンドウには、大きさを変えるための透明な縁があるため、
-    /// [`Dx::window_position`]の位置とは異なることがあります。
+    /// [`Dx::window_position`]の位置とは異なることがあります。DPIに対応していないプロセスでは、
+    /// この関数だけが、OSが拡大する前の座標ではなく、実際の画素の座標を返すことがあります。
     ///
     /// # Errors
     ///
@@ -639,7 +640,8 @@ impl Dx {
     /// 既定では変えられません。`fit_screen`が`true`(既定値)なら、クライアント領域に合わせて画面を拡大し、
     /// 縦横比を保ちます。`false`なら、画面を拡大せず、クライアント領域に入る部分だけを左上から表示します。
     ///
-    /// 設定が変わると、ウィンドウは画面の中央に移ります。
+    /// 設定が変わると、ウィンドウは画面の中央に移ります。最大化は、様式が
+    /// [`WindowStyleMode::StartMaximized`]でなければ解除されます。
     ///
     /// # Errors
     ///
@@ -674,7 +676,7 @@ impl Dx {
     /// クライアント領域は、描画画面の大きさに比率を掛け、端数を切り捨てた大きさになります。
     /// 1より小さくも、16384より大きくもなりません。ウィンドウは画面の中央に移り、最大化は、
     /// 様式が[`WindowStyleMode::StartMaximized`]でなければ解除されます。
-    /// 今と同じ比率なら何もしません。フルスクリーンでは、ウィンドウモードに戻したときに反映します。
+    /// 今の表示が、設定した比率のとおりで、同じ比率なら何もしません。フルスクリーンでは、ウィンドウモードに戻したときに反映します。
     ///
     /// # Errors
     ///
@@ -751,6 +753,7 @@ impl Dx {
         inner
             .window
             .update_layout(|layout| layout.max_size = Some((width, height)));
+        inner.window.revision.update(|value| value.wrapping_add(1));
         Ok(())
     }
 
@@ -769,6 +772,7 @@ impl Dx {
         inner
             .window
             .update_layout(|layout| layout.min_size = Some((width, height)));
+        inner.window.revision.update(|value| value.wrapping_add(1));
         Ok(())
     }
 
@@ -830,13 +834,15 @@ impl Dx {
     /// ウィンドウがないときと、設定に失敗したときは[`Error::Window`]を返します。
     pub fn set_sys_command_off_flag(&self, off: bool) -> Result<(), Error> {
         let window = &self.enter().window;
+        if !off {
+            // ウィンドウが破棄された後も、フックは外す。
+            window.task_switch.replace(None);
+        }
         let hwnd = window.hwnd()?;
         let enabled = window.task_switch.borrow().is_some();
         if off && !enabled {
             let block = TaskSwitchBlock::new(hwnd)?;
             window.task_switch.replace(Some(block));
-        } else if !off {
-            window.task_switch.replace(None);
         }
         Ok(())
     }

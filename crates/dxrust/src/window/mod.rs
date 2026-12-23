@@ -262,7 +262,7 @@ pub(crate) struct WindowState {
     layout: Cell<Layout>,
     /// 次にウィンドウモードで配置するときの位置。
     position: Cell<Position>,
-    /// `layout`か`position`を変えるたびに増える番号。
+    /// 利用者が`layout`か`position`を変えるたびに増える番号。
     revision: Cell<u32>,
     /// ライブラリがウィンドウを配置している深さ。
     placing: Cell<u32>,
@@ -671,24 +671,30 @@ impl Inner {
         let hwnd = self.window.hwnd()?;
         let minimize = self.window.pending_minimize.take();
         let minimized = self.window.is_minimized();
+        // 途中で呼ばれたコールバックが隠したときは、表示し直さない。
+        let show = |command| {
+            if self.window.visible.get() && !self.window.quit.get() {
+                show_window(hwnd, command);
+            }
+        };
         match (self.window.pending_maximize.take(), minimize) {
             (Some(maximize), _) => {
                 if maximize {
-                    show_window(hwnd, SW_SHOWMAXIMIZED);
+                    show(SW_SHOWMAXIMIZED);
                 } else {
                     // 最小化を解除すると、最小化する前の最大化した状態に戻ることがある。
-                    show_window(hwnd, SW_RESTORE);
+                    show(SW_RESTORE);
                     if self.window.is_zoomed() {
-                        show_window(hwnd, SW_RESTORE);
+                        show(SW_RESTORE);
                     }
                 }
                 if minimize.unwrap_or(minimized) {
-                    show_window(hwnd, SW_MINIMIZE);
+                    show(SW_MINIMIZE);
                 }
             }
-            (None, Some(true)) => show_window(hwnd, SW_MINIMIZE),
-            (None, Some(false)) => show_window(hwnd, SW_RESTORE),
-            (None, None) => show_window(hwnd, SW_SHOW),
+            (None, Some(true)) => show(SW_MINIMIZE),
+            (None, Some(false)) => show(SW_RESTORE),
+            (None, None) => show(SW_SHOW),
         }
         Ok(())
     }

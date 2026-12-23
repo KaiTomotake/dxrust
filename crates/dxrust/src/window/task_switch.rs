@@ -21,6 +21,7 @@ use windows::Win32::{
             HHOOK,
             KBDLLHOOKSTRUCT,
             LLKHF_ALTDOWN,
+            LLKHF_UP,
             SetWindowsHookExW,
             UnhookWindowsHookEx,
             WH_KEYBOARD_LL,
@@ -78,9 +79,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 && is_target_foreground() {
         // SAFETY: `HC_ACTION`のとき、`lparam`は有効な`KBDLLHOOKSTRUCT`を指す。
         let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        // 離した通知は止めない。押した後に前面のウィンドウが変わると、キーが押されたままになるため。
+        let up = key.flags.contains(LLKHF_UP);
         // 送り元によっては`LLKHF_ALTDOWN`が付かないため、キーの状態も調べる。
         let alt = key.flags.contains(LLKHF_ALTDOWN) || is_pressed(VK_MENU);
-        if switches_task(key.vkCode, alt, is_pressed(VK_CONTROL)) {
+        if !up && switches_task(key.vkCode, alt, is_pressed(VK_CONTROL)) {
             return LRESULT(1);
         }
     }

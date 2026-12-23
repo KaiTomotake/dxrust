@@ -109,6 +109,7 @@ use dxrust::{
                     WM_EXITSIZEMOVE,
                     WM_SIZING,
                     WM_SYSCOMMAND,
+                    WM_WINDOWPOSCHANGED,
                     WM_WINDOWPOSCHANGING,
                     WMSZ_BOTTOMRIGHT,
                     WMSZ_RIGHT,
@@ -957,15 +958,15 @@ fn 枠をつかんで縦横比を保つ() {
     send(&dx, WM_EXITSIZEMOVE, 0);
     assert_eq!(common::client_size(&dx), (400, 300));
     assert_eq!(dx.window_size_extend_rate(), Ok((1.25, 1.25)));
-    // 変えた比率は、次に配置するときも使う。
-    dx.set_graph_mode(200, 200).unwrap();
-    assert_eq!(common::client_size(&dx), (250, 250));
-
-    // 操作で変えた比率は、後で設定した比率を上書きしない。
+    // 操作で変えた比率は、後で設定した、同じ大きさになる比率を上書きしない。
     dx.set_window_size_extend_rate(1.2501, 1.2501).unwrap();
+    assert_eq!(common::client_size(&dx), (400, 300));
     send(&dx, WM_EXITSIZEMOVE, 0);
     assert_eq!(dx.window_size_extend_rate(), Ok((1.2501, 1.2501)));
     dx.set_window_size_extend_rate(1.25, 1.25).unwrap();
+    // 変えた比率は、次に配置するときも使う。
+    dx.set_graph_mode(200, 200).unwrap();
+    assert_eq!(common::client_size(&dx), (250, 250));
 
     // 途中で取り消すと、大きさも比率も変わらない。
     let before = window_rect(&dx);
@@ -1286,6 +1287,27 @@ fn 隠している間の最小化は表示したときに反映する() {
     assert!(is_minimized(&dx));
     drop(dx);
 
+    // 表示している途中のコールバックで隠した場合は、隠したままにする。
+    let dx = Rc::new(hidden().init().unwrap());
+    dx.set_window_style_mode(WindowStyleMode::StartMaximized)
+        .unwrap();
+    dx.set_window_minimize_flag(true).unwrap();
+    let weak = Rc::downgrade(&dx);
+    let called = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&called);
+    set_message_hook(&dx, move |message, _| {
+        if message == WM_WINDOWPOSCHANGED && !flag.replace(true) {
+            weak.upgrade()
+                .unwrap()
+                .set_window_visible_flag(false)
+                .unwrap();
+        }
+    });
+    dx.set_window_visible_flag(true).unwrap();
+    assert!(called.get());
+    assert!(!is_visible(&dx));
+    drop(dx);
+
     // 表示する前に取り消した場合。
     let dx = hidden().window_minimize_flag(true).init().unwrap();
     dx.set_window_minimize_flag(false).unwrap();
@@ -1551,7 +1573,7 @@ fn 処理が止まったことを記録する() {
 
     dx.set_always_run_flag(false);
     send(&dx, WM_ACTIVATE, 0);
-    let sender = common::post_later(&dx, Duration::from_millis(50), WM_ACTIVATE, 1);
+    let sender = common::post_later(&dx, Duration::from_millis(500), WM_ACTIVATE, 1);
     assert_eq!(dx.process_message(), Ok(true));
     sender.join().unwrap();
     assert!(dx.no_active_state(false));
@@ -1680,8 +1702,9 @@ fn アイコンをリソースの番号で設定する() {
     // 作った直後の写しをウイルス対策ソフトが開いていると書き込めないため、写しからやり直す。
     let mut result = Ok(());
     for _ in 0..10 {
-        std::fs::copy(std::env::current_exe().unwrap(), &file.0).unwrap();
-        result = add_icon_resource(&file.0);
+        result = std::fs::copy(std::env::current_exe().unwrap(), &file.0)
+            .map_err(|error| error.to_string())
+            .and_then(|_| add_icon_resource(&file.0).map_err(|error| error.to_string()));
         if result.is_ok() {
             break;
         }
@@ -1705,6 +1728,8 @@ fn アイコンをリソースの番号で設定する() {
 thread_local! {
     /// 試験用のフックに届いた、押したキー。
     static KEYS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    /// 試験用のフックに届いた、離したキー。
+    static RELEASED: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 届いたキーを記録し、OSには渡さない。
@@ -1724,6 +1749,8 @@ unsafe extern "system" fn record_key(code: i32, wparam: WPARAM, lparam: LPARAM) 
     const LLKHF_UP: u32 = 0x80;
     if key.flags.0 & LLKHF_UP == 0 {
         KEYS.with_borrow_mut(|keys| keys.push(key.vkCode as u16));
+    } else {
+        RELEASED.with_borrow_mut(|keys| keys.push(key.vkCode as u16));
     }
     LRESULT(1)
 }
@@ -1837,6 +1864,10 @@ fn ほかのアプリへの切り替えを止める() {
     // ほかのキーは止めない。
     assert_eq!(press(&dx, VK_MENU, VK_F13), [VK_F13.0]);
     assert_eq!(press(&dx, VK_CONTROL, VK_F4), [VK_F4.0]);
+    // 離した通知は止めない。押した後に前面のウィンドウが変わっても、押したままにならないようにする。
+    RELEASED.take();
+    press(&dx, VK_MENU, VK_TAB);
+    assert_eq!(RELEASED.take(), [VK_TAB.0]);
     // 前面にない間は止めない。
     bring_to_front(other.0);
     assert_switches(&dx, false);
