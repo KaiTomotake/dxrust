@@ -107,6 +107,7 @@ use dxrust::{
                     SendMessageW,
                     SetCursorPos,
                     SetForegroundWindow,
+                    TOUCH_MASK_CONTACTAREA,
                     WINDOW_EX_STYLE,
                     WM_ACTIVATE,
                     WM_APP,
@@ -896,7 +897,7 @@ impl OtherWindow {
         let window = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("BUTTON"),
+                w!("STATIC"),
                 w!("ほかのウィンドウ"),
                 WS_POPUP | WS_VISIBLE,
                 0,
@@ -1155,16 +1156,20 @@ fn 最小化するとタッチはすべて離されたものとする() {
 
 /// OSに、タッチの操作を送る。
 fn inject_touch(position: (i32, i32), flags: POINTER_FLAGS) -> dxrust::windows::core::Result<()> {
+    let (x, y) = position;
     let contact = POINTER_TOUCH_INFO {
         pointerInfo: POINTER_INFO {
             pointerType: PT_TOUCH,
-            pointerId: 0,
             pointerFlags: flags,
-            ptPixelLocation: POINT {
-                x: position.0,
-                y: position.1,
-            },
+            ptPixelLocation: POINT { x, y },
             ..Default::default()
+        },
+        touchMask: TOUCH_MASK_CONTACTAREA,
+        rcContact: RECT {
+            left: x - 4,
+            top: y - 4,
+            right: x + 4,
+            bottom: y + 4,
         },
         ..Default::default()
     };
@@ -1187,214 +1192,108 @@ fn 実際のタッチ操作を取得する() {
     unsafe { InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE) }.unwrap();
     let down = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
     let hold = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-    let _ = (down, hold, position);
-    drop(dx);
-    diagnose();
+    // OSは、タッチを送る仮想の装置の準備が整うまで、送った操作を捨てる。届くまで、触れ直す。
+    let limit = Instant::now() + Duration::from_secs(10);
+    'touch: loop {
+        inject_touch(position, down).unwrap();
+        for _ in 0..50 {
+            process(&dx);
+            if dx.touch_input_num().unwrap() == 1 {
+                break 'touch;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            // 送り続けないと、OSが操作を取り消す。
+            inject_touch(position, hold).unwrap();
+        }
+        inject_touch(position, POINTER_FLAG_UP).unwrap();
+        assert!(Instant::now() < limit, "触れた");
+    }
+    let touched = dx.touch_input(0).unwrap().unwrap();
+    assert_eq!(touched.position, (30, 40));
+    inject_touch(position, POINTER_FLAG_UP).unwrap();
+    wait_until(&dx, "離した", |dx| dx.touch_input_num().unwrap() == 0);
+    assert_eq!(dx.touch_input_down_log(9, true).unwrap(), [touched]);
+    assert_eq!(dx.touch_input_up_log(9, true).unwrap(), [touched]);
 }
 
-fn diagnose() {
-    use dxrust::windows::{
-        Win32::UI::{
-            Controls::*,
-            Input::{Pointer::*, Touch::*},
-            WindowsAndMessaging::*,
-        },
-        core::w,
-    };
+#[test]
+fn 調査() {
+    let _lock = common::lock();
+    use dxrust::windows::{Win32::UI::WindowsAndMessaging::*, core::w};
     let mut report = String::new();
-    // SAFETY: 調査用。
-    unsafe {
-        // dxrustを使わない、OS標準のウィンドウ。
-        for touch in [false, true] {
+    for (name, dx, plain, watch) in [
+        ("dxrust", true, false, 500),
+        ("plain", false, true, 500),
+        ("none", false, false, 500),
+        ("dxrust long", true, false, 40_000),
+        ("plain long", false, true, 40_000),
+    ] {
+        let (mut sets, mut reverts) = (0, 0);
+        let mut examples = Vec::new();
+        let dx = dx.then(|| {
+            let dx = common::builder()
+                .window_size_extend_rate(2.0, 2.0)
+                .init()
+                .unwrap();
+            dx.set_window_position(50, 60).unwrap();
+            process(&dx);
+            dx
+        });
+        let window = plain.then(|| unsafe {
             let window = CreateWindowExW(
                 WS_EX_TOPMOST,
                 w!("BUTTON"),
                 w!("x"),
                 WS_POPUP | WS_VISIBLE,
-                100,
-                100,
-                400,
-                300,
+                50,
+                60,
+                700,
+                600,
                 None,
                 None,
                 None,
                 None,
             )
             .unwrap();
-            foreground(window);
-            if touch {
-                RegisterTouchWindow(window, TWF_WANTPALM).unwrap();
-            }
-            let mut devices = 0;
-            let listed = GetPointerDevices(&mut devices, None);
-            report += &format!(
-                "touch={touch} devices={devices} {listed:?} over={}\n",
-                WindowFromPoint(POINT { x: 200, y: 200 }) == window
-            );
-            let device = CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE);
-            report += &format!("device={:?}\n", device.as_ref().map(|_| ()));
-            for synthetic in [false, true] {
-                let mut seen = std::collections::BTreeMap::<u32, usize>::new();
-                let mut results = std::collections::BTreeMap::<String, usize>::new();
-                for step in 0..60 {
-                    let flags = match step {
-                        0 => POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                        59 => POINTER_FLAG_UP,
-                        _ => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                    };
-                    let (x, y) = (200 + step.min(58), 200);
-                    let contact = POINTER_TOUCH_INFO {
-                        pointerInfo: POINTER_INFO {
-                            pointerType: PT_TOUCH,
-                            pointerFlags: flags,
-                            ptPixelLocation: POINT { x, y },
-                            ..Default::default()
-                        },
-                        touchMask: TOUCH_MASK_CONTACTAREA
-                            | TOUCH_MASK_ORIENTATION
-                            | TOUCH_MASK_PRESSURE,
-                        rcContact: RECT {
-                            left: x - 4,
-                            top: y - 4,
-                            right: x + 4,
-                            bottom: y + 4,
-                        },
-                        orientation: 90,
-                        pressure: 512,
-                        ..Default::default()
-                    };
-                    let result = if synthetic {
-                        let Ok(device) = &device else { continue };
-                        InjectSyntheticPointerInput(
-                            *device,
-                            &[POINTER_TYPE_INFO {
-                                r#type: PT_TOUCH,
-                                Anonymous: POINTER_TYPE_INFO_0 { touchInfo: contact },
-                            }],
-                        )
-                    } else {
-                        InjectTouchInput(&[contact])
-                    };
-                    *results.entry(format!("{result:?}")).or_default() += 1;
-                    std::thread::sleep(Duration::from_millis(10));
-                    let mut message = MSG::default();
-                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                        *seen.entry(message.message).or_default() += 1;
-                        DispatchMessageW(&message);
-                    }
-                }
-                report += &format!("synthetic={synthetic} {results:?} {seen:x?}\n");
-            }
-            // 比較のため、同じウィンドウにマウスの操作を送る。
-            SetCursorPos(210, 210).unwrap();
-            send_mouse(MOUSEEVENTF_LEFTDOWN, 0);
-            send_mouse(MOUSEEVENTF_LEFTUP, 0);
-            std::thread::sleep(Duration::from_millis(100));
-            let mut seen = Vec::new();
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                seen.push(message.message);
+                DispatchMessageW(&message);
             }
-            report += &format!("mouse {seen:x?}\n");
-            DestroyWindow(window).unwrap();
-        }
-    }
-    report += &watch_cursor();
-    panic!("{report}");
-}
-
-static EVENTS: std::sync::Mutex<Vec<(Instant, usize, (i32, i32), u32)>> =
-    std::sync::Mutex::new(Vec::new());
-
-unsafe extern "system" fn record(
-    code: i32,
-    wparam: dxrust::windows::Win32::Foundation::WPARAM,
-    lparam: dxrust::windows::Win32::Foundation::LPARAM,
-) -> dxrust::windows::Win32::Foundation::LRESULT {
-    use dxrust::windows::Win32::UI::WindowsAndMessaging::*;
-    unsafe {
-        let data = *(lparam.0 as *const MSLLHOOKSTRUCT);
-        EVENTS
-            .lock()
-            .unwrap()
-            .push((Instant::now(), wparam.0, (data.pt.x, data.pt.y), data.flags));
-        CallNextHookEx(None, code, wparam, lparam)
-    }
-}
-
-fn watch_cursor() -> String {
-    use dxrust::windows::Win32::UI::WindowsAndMessaging::*;
-    let mut report = String::new();
-    std::thread::spawn(|| unsafe {
-        SetWindowsHookExW(WH_MOUSE_LL, Some(record), None, 0).unwrap();
-        let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {}
-    });
-    std::thread::sleep(Duration::from_millis(100));
-    for (name, window, zero, wait) in [
-        ("window", true, false, 0),
-        ("window+zero", true, true, 0),
-        ("window+wait", true, false, 300),
-        ("none", false, false, 0),
-        ("none+zero", false, true, 0),
-    ] {
-        let (mut sets, mut reverts) = (0, 0);
-        let mut examples = Vec::new();
-        EVENTS.lock().unwrap().clear();
-        for _ in 0..12 {
-            if zero {
-                send_mouse(MOUSE_EVENT_FLAGS(0), 0);
-            }
-            let dx = window.then(|| {
-                let dx = common::builder()
-                    .window_size_extend_rate(2.0, 2.0)
-                    .init()
-                    .unwrap();
-                dx.set_window_position(50, 60).unwrap();
-                process(&dx);
-                dx
-            });
-            std::thread::sleep(Duration::from_millis(wait));
-            let start = Instant::now();
-            let mut n = 0;
-            while start.elapsed() < Duration::from_millis(150) {
-                n += 1;
-                let to = (100 + n % 500, 100 + n % 300);
-                unsafe { SetCursorPos(to.0, to.1) }.unwrap();
-                sets += 1;
-                let set = Instant::now();
-                while set.elapsed() < Duration::from_micros(500) {
-                    let got = cursor();
-                    if got != to {
-                        reverts += 1;
-                        let near: Vec<_> = EVENTS
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .filter(|event| {
-                                set.saturating_duration_since(event.0) < Duration::from_millis(3)
-                            })
-                            .map(|event| (event.1, event.2, event.3))
-                            .collect();
-                        examples.push((
-                            start.elapsed().as_micros(),
-                            set.elapsed().as_micros(),
-                            to,
-                            got,
-                            near,
-                        ));
-                        break;
-                    }
+            window
+        });
+        let start = Instant::now();
+        let mut n = 0;
+        while start.elapsed() < Duration::from_millis(2500) {
+            n += 1;
+            let to = (100 + n % 500, 100 + n % 300);
+            unsafe { SetCursorPos(to.0, to.1) }.unwrap();
+            sets += 1;
+            let set = Instant::now();
+            while set.elapsed() < Duration::from_micros(watch) {
+                let got = cursor();
+                if got != to {
+                    reverts += 1;
+                    examples.push((
+                        start.elapsed().as_micros(),
+                        set.elapsed().as_micros(),
+                        to,
+                        got,
+                    ));
+                    break;
                 }
             }
-            drop(dx);
         }
-        let events = EVENTS.lock().unwrap().len();
-        examples.truncate(5);
-        report +=
-            &format!("cursor {name} sets={sets} reverts={reverts} events={events} {examples:?}\n");
+        let latest = examples.iter().map(|e| e.1).max();
+        examples.truncate(4);
+        report += &format!(
+            "cursor {name} sets={sets} reverts={reverts} latest={latest:?} {examples:?}\n"
+        );
+        if let Some(window) = window {
+            unsafe { DestroyWindow(window) }.unwrap();
+        }
+        drop(dx);
     }
-    report
+    panic!("{report}");
 }
 
 // ---- DirectInput ----
