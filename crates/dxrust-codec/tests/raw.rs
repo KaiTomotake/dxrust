@@ -14,7 +14,7 @@ use common::{
     load,
     texture_image,
 };
-use dxrust_codec::image::ImageFileError;
+use dxrust_codec::image::{ImageFileError, image_size};
 use dxrust_core::{BaseImage, ChannelFormat, ChannelType, ColorData, CompressedFormat, ImageError};
 
 fn argb(format: u32, size: (u32, u32), pixels: &[u8]) -> Vec<u8> {
@@ -55,7 +55,13 @@ fn argb画像の不正な内容を拒否する() {
     for format in [0, 0x0808_0800, 0x2020_2020] {
         assert_unsupported(&argb(format, (1, 1), &[0; 32]));
     }
-    for size in [(0, 1), (1, 0), (u32::MAX, u32::MAX), (1 << 28, 2)] {
+    for size in [
+        (0, 1),
+        (1, 0),
+        (u32::MAX, u32::MAX),
+        (1 << 28, 2),
+        ((1 << 28) + 1, 1),
+    ] {
         assert_invalid_size(&argb(0x0808_0808, size, &[0; 32]));
     }
     let error = load(&argb(0x1010_1010, (1 << 14, 1 << 14), &[])).unwrap_err();
@@ -376,6 +382,19 @@ fn 基本イメージの不正な内容を拒否する() {
     }
     for size in [(0, 1), (1, 0), (u32::MAX, u32::MAX)] {
         assert_invalid_size(&Dbim { size, ..valid }.build());
+    }
+    // 1行だけで4GiBになり、1行のバイト数では表せない。32ビットの環境でも、計算があふれない。
+    for (mip_map_count, graph_data_count) in [(1, 1), (2, 1), (1, 6)] {
+        let dbim = Dbim {
+            size: (1 << 28, 1),
+            pitch: 0,
+            mip_map_count,
+            graph_data_count,
+            format: [0, 4, 32, 1, 16],
+            ..Default::default()
+        };
+        assert_invalid_data(&dbim.build());
+        assert!(image_size(&dbim.build(), &[]).is_err());
     }
     // 画素のデータのバイト数が、大きさに足りない。
     for data in [&[][..], &[0; 3]] {

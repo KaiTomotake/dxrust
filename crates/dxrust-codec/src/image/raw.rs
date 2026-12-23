@@ -155,12 +155,12 @@ fn read_base_image_header(data: &[u8]) -> Result<(Surfaces, u32, u64), ImageFile
             if color_data.pixel_byte() != pixel_byte.into() {
                 return Err(invalid("1画素のバイト数が形式に合いません"));
             }
-            let row = width as usize * color_data.pixel_byte();
-            let pitch = pitch as usize;
-            if pitch < row || (mip_map_count > 1 && pitch != row) {
+            let row = u64::from(width) * color_data.pixel_byte() as u64;
+            let wide_pitch = u64::from(pitch);
+            if wide_pitch < row || (mip_map_count > 1 && wide_pitch != row) {
                 return Err(invalid("1行のバイト数が幅に合いません"));
             }
-            (pitch != row).then_some(pitch)
+            (wide_pitch != row).then_some(pitch as usize)
         }
         TextureFormat::Compressed(_) => None,
     };

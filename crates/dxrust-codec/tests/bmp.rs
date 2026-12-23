@@ -451,6 +451,9 @@ fn rleの右端からはみ出す画素を捨てる() {
         let expected = [[0; 3], row].concat();
         assert_eq!(rle_codes(8, (3, 2), pixels), expected, "{pixels:?}");
     }
+    // 横の移動の量は符号なしなので、255は左への移動ではない。
+    let pixels = [2, 7, 0, 2, 255, 0, 1, 9, 0, 1];
+    assert_eq!(rle_codes(8, (3, 1), &pixels), [7, 7, 0]);
 }
 
 #[test]

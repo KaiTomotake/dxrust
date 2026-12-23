@@ -183,12 +183,12 @@ fn convert<D: ImageData>(
     Ok(converted)
 }
 
-/// 画素のデータのバイト数が、GDIで扱える32ビットに収まるか。
+/// 1行のビット数と全体のバイト数が、GDIで扱える32ビットに収まるか。
 fn fits_dib(width: u32, height: u32, bit_count: u16) -> bool {
-    let pitch = (u64::from(width) * u64::from(bit_count)).div_ceil(32) * 4;
-    pitch
-        .checked_mul(height.into())
-        .is_some_and(|bytes| u32::try_from(bytes).is_ok())
+    let fits = |value| u32::try_from(value).is_ok();
+    let row_bits = (u64::from(width) * u64::from(bit_count)).next_multiple_of(32);
+    let bytes = (row_bits / 8).checked_mul(height.into());
+    fits(row_bits) && bytes.is_some_and(fits)
 }
 
 /// [`DibGraph`]を作るときの設定です。
@@ -229,7 +229,7 @@ impl DibGraph {
     /// - `color_data`が、[`ColorData::RGB8`]以外の24ビットの形式か、[`ColorData::Channels`]のとき:
     ///   [`ImageError::UnsupportedFormat`]
     /// - パレットを持たないイメージで、`color_data`がパレットを使う形式のとき: [`ImageError::UnsupportedFormat`]
-    /// - 画素のデータが4GiB以上になるとき: [`ImageError::InvalidSize`]
+    /// - 画素のデータが4GiB以上か、1行が512MiB以上になるとき: [`ImageError::InvalidSize`]
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     /// - ビットマップを作れないとき: [`Error::Dib`]
     #[doc(alias = "CreateDIBGraphToMem")]
@@ -282,7 +282,7 @@ impl DibGraph {
         }
         let data = converted.data();
         // SAFETY: DIBセクションの画素の領域は、`info`の高さと、4の倍数に切り上げた1行のバイト数の積の大きさを持つ。
-        // この大きさがGDIの32ビットの計算であふれないことは、`fits_dib`で確かめた。
+        // 1行のビット数と全体のバイト数が、GDIの32ビットの計算であふれないことは、`fits_dib`で確かめた。
         // `converted`は同じ大きさと形式で、`BaseImage::new`が1行のバイト数を4の倍数にするため、長さが等しい。
         // 作ったばかりの領域なので、`data`と重ならず、GDIの描画も残っていない。
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), bits.cast(), data.len()) };
@@ -390,7 +390,11 @@ mod tests {
             (65532, 65536, 8, true),
             (32768, 32767, 32, true),
             (32768, 32768, 32, false),
-            (1 << 30, 1, 32, false),
+            // 1行のビット数の上限。
+            ((1 << 29) - 4, 1, 8, true),
+            ((1 << 29) - 3, 1, 8, false),
+            ((1 << 27) - 1, 1, 32, true),
+            (1 << 27, 1, 32, false),
             (u32::MAX, u32::MAX, 32, false),
         ] {
             assert_eq!(

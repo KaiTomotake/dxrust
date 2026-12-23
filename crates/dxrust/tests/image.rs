@@ -361,11 +361,12 @@ fn 途中の読み込み関数を取り消しても残りの順番を保つ() {
         dx.add_user_graph_load_function(function.clone()).unwrap();
     }
     let load = || pixels(&dx.create_base_image_to_mem(b"x", &DEFAULT).unwrap())[0];
-    dx.sub_user_graph_load_function(&functions[1]).unwrap();
     assert_eq!(load(), 1);
     dx.sub_user_graph_load_function(&functions[0]).unwrap();
-    assert_eq!(load(), 3);
+    assert_eq!(load(), 2);
     dx.sub_user_graph_load_function(&functions[2]).unwrap();
+    assert_eq!(load(), 2);
+    dx.sub_user_graph_load_function(&functions[1]).unwrap();
     assert_eq!(load(), 4);
 }
 
