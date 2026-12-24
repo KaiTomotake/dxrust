@@ -326,6 +326,7 @@ impl MovieSound {
                     samples_per_sec,
                     channels,
                     channel_mask,
+                    ..
                 } = decoder.format;
                 let format = SoundFormat {
                     channel_mask,

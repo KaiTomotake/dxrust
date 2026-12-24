@@ -926,7 +926,8 @@ impl Read for SwitchableStream {
             PANIC => panic!("読み込みでのpanic"),
             FAIL => Err(io::Error::from_raw_os_error(ERROR_DISK_FULL.0 as i32)),
             _ => {
-                if self.file.position() == 0 {
+                // 最初の64キビバイトは、`FileRead`の先読みに残っていることがある。
+                if self.file.position() < 1 << 18 {
                     self.starts.fetch_add(1, Ordering::SeqCst);
                 }
                 self.file.read(buffer)
@@ -945,7 +946,7 @@ impl Seek for SwitchableStream {
 struct Reading {
     mode: Arc<AtomicU32>,
     streams: Arc<AtomicU32>,
-    /// 先頭から読んだ回数。
+    /// ファイルの先頭の近くを読んだ回数。
     starts: Arc<AtomicU32>,
 }
 
@@ -1167,8 +1168,15 @@ fn 音声のpanicも呼び出し側に伝える() {
     // 1回だけ伝わり、映像は続けて使える。
     reading.set(NORMAL);
     assert_eq!(dx.process_message(), Ok(true));
-    dx.seek_movie_to_graph_to_frame(&movie, 59).unwrap();
-    assert_eq!(position(&dx, &movie), (59, true));
+    // OSが映像を先読みしていれば、そのpanicも1回だけ伝わる。
+    let seek = || dx.seek_movie_to_graph_to_frame(&movie, 59).unwrap();
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(seek)) {
+        assert_eq!(payload.downcast_ref(), Some(&"読み込みでのpanic"));
+        seek();
+    }
+    assert_eq!(position(&dx, &movie).0, 59);
+    let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
+    assert_eq!(image.pixel(100, 7), opaque(pixel(59, 100, 7)));
 }
 
 #[test]

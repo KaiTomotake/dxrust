@@ -2,7 +2,7 @@
 
 use std::{ffi::c_void, sync::OnceLock};
 
-use dxrust_core::{BaseImage, ColorData, FileRead, MAX_CHANNELS};
+use dxrust_core::{BaseImage, ColorData, FileRead, MAX_CHANNELS, SampleFormat};
 use windows::{
     Win32::{
         Foundation::{E_FAIL, E_OUTOFMEMORY},
@@ -18,6 +18,7 @@ use windows::{
             MF_E_END_OF_STREAM,
             MF_E_INVALIDMEDIATYPE,
             MF_E_INVALIDSTREAMNUMBER,
+            MF_MT_AUDIO_BITS_PER_SAMPLE,
             MF_MT_AUDIO_CHANNEL_MASK,
             MF_MT_AUDIO_NUM_CHANNELS,
             MF_MT_AUDIO_SAMPLES_PER_SECOND,
@@ -40,11 +41,13 @@ use windows::{
             MF_VERSION,
             MF2DBuffer_LockFlags_Read,
             MFAudioFormat_Float,
+            MFAudioFormat_PCM,
             MFMediaType_Audio,
             MFMediaType_Video,
             MFSTARTUP_LITE,
             MFVideoArea,
             MFVideoFormat_ARGB32,
+            MFVideoFormat_RGB24,
             MFVideoFormat_RGB32,
         },
         System::{
@@ -380,10 +383,12 @@ impl Reader {
 
     /// `time`(100ナノ秒)か、それより前の、復号を始められる位置に移る。
     ///
-    /// 失敗した後なら開き直す。
+    /// 失敗した後なら開き直す。OSの先読みだけが失敗したときも、その後の呼び出しは失敗するので、同じく開き直す。
     fn seek(&mut self, time: u64) -> Result<(), OsError> {
+        let is_broken = self.is_broken || self.failure.error().is_some();
+        self.is_broken = true;
         self.failure.clear_error();
-        if std::mem::replace(&mut self.is_broken, true) {
+        if is_broken {
             self.reopen()?;
         }
         let position = PROPVARIANT::from(i64::try_from(time).unwrap_or(i64::MAX));
@@ -407,6 +412,12 @@ fn number(attributes: &IMFMediaType, key: &GUID) -> windows::core::Result<u32> {
     unsafe { attributes.GetUINT32(key) }
 }
 
+/// 形式の種類。
+fn subtype(media_type: &IMFMediaType) -> Result<GUID, OsError> {
+    // SAFETY: 渡す参照は有効である。
+    unsafe { media_type.GetGUID(&MF_MT_SUBTYPE) }.os("GetGUID")
+}
+
 /// 画像の画素の数の上限。画像ファイルの読み込みと同じ。
 const MAX_PIXELS: u64 = 1 << 28;
 
@@ -418,7 +429,9 @@ struct Layout {
     /// 表示する範囲の、左上の位置と大きさ。
     offset: (u32, u32),
     size: (u32, u32),
-    /// 隙間なく並べたときに、下の行から並ぶか。
+    /// 1画素のバイト数。3なら青、緑、赤の順で、4なら最後にアルファか使わない値が続く。
+    pixel_byte: usize,
+    /// `Buffer::Linear`のときに、下の行から並ぶか。
     bottom_up: bool,
 }
 
@@ -436,7 +449,13 @@ impl Layout {
         });
         // 記録されていなければ、ビットマップと同じく、下の行から並ぶものとする。
         let stride = number(media_type, &MF_MT_DEFAULT_STRIDE).map_or(-1, |stride| stride as i32);
+        let pixel_byte = if subtype(media_type)? == MFVideoFormat_RGB24 {
+            3
+        } else {
+            4
+        };
         Ok(Self {
+            pixel_byte,
             bottom_up: stride < 0,
             ..Self::with_area(coded, area)
         })
@@ -452,7 +471,10 @@ impl Layout {
 
     /// 1行のバイト数と、行の数。積は2の30乗以下になる。
     fn rows(&self) -> (usize, usize) {
-        (self.coded.0 as usize * 4, self.coded.1 as usize)
+        (
+            self.coded.0 as usize * self.pixel_byte,
+            self.coded.1 as usize,
+        )
     }
 
     /// 表示する範囲がないか、画像の外にはみ出していれば、全体を表示する。
@@ -471,6 +493,7 @@ impl Layout {
             coded,
             offset,
             size,
+            pixel_byte: 4,
             bottom_up: false,
         }
     }
@@ -479,7 +502,7 @@ impl Layout {
 /// 復号した画像のバッファ。
 enum Buffer {
     TwoDimensional(IMF2DBuffer2),
-    /// 隙間なく並ぶ。
+    /// ビットマップと同じく、4の倍数のバイト数にそろえた行が並ぶ。
     Linear(IMFMediaBuffer),
 }
 
@@ -553,7 +576,7 @@ impl Buffer {
             Self::Linear(buffer) => {
                 // SAFETY: 渡すポインターは、どれも書き込み可能である。
                 unsafe { buffer.Lock(&mut start, None, Some(&mut len)) }.os("Lock")?;
-                let pitch = row as i64;
+                let pitch = row.next_multiple_of(4) as i64;
                 if layout.bottom_up {
                     (pitch * (height as i64 - 1), -pitch, Lock(self))
                 } else {
@@ -583,17 +606,25 @@ impl Buffer {
     ) -> Result<BaseImage, OsError> {
         let pixels = self.lock(layout)?;
         let pitch = width as usize * 4;
-        let row_len = layout.size.0.min(width) as usize * 4;
+        let row_len = layout.size.0.min(width) as usize * layout.pixel_byte;
         let mut data = Vec::new();
         data.try_reserve_exact(pitch * height as usize)
             .map_err(|_| OsError::new("画像のメモリの確保", E_OUTOFMEMORY))?;
         for y in 0..layout.size.1.min(height) {
             let line = (layout.offset.1 + y) as isize * pixels.pitch;
-            let offset = line + layout.offset.0 as isize * 4;
+            let offset = line + layout.offset.0 as isize * layout.pixel_byte as isize;
             // SAFETY: 表示する範囲は`layout.coded`の内側にあり、その行はすべて読み取れる。
             // ロックは`pixels`が破棄されるまで続く。
             let row = unsafe { std::slice::from_raw_parts(pixels.top.offset(offset), row_len) };
-            data.extend_from_slice(row);
+            if layout.pixel_byte == 3 {
+                let (row, _) = row.as_chunks::<3>();
+                data.extend(
+                    row.iter()
+                        .flat_map(|&[blue, green, red]| [blue, green, red, 0]),
+                );
+            } else {
+                data.extend_from_slice(row);
+            }
             data.resize((y as usize + 1) * pitch, 0);
         }
         data.resize(pitch * height as usize, 0);
@@ -683,12 +714,14 @@ impl VideoDecoder {
 
     fn with_reader(mut reader: Reader, keep_alpha: bool) -> Result<Self, OsError> {
         let native = reader.native_type()?;
-        // SAFETY: 渡す参照は有効である。
-        let subtype = unsafe { native.GetGUID(&MF_MT_SUBTYPE) }.os("GetGUID")?;
-        let has_fourth_byte = [MFVideoFormat_RGB32, MFVideoFormat_ARGB32].contains(&subtype);
-        let alpha = keep_alpha && has_fourth_byte;
-        // 記録されたままの形式を求めれば、4バイト目が変わらない。
-        let output = if alpha { subtype } else { MFVideoFormat_RGB32 };
+        let subtype = subtype(&native)?;
+        let alpha = keep_alpha && [MFVideoFormat_RGB32, MFVideoFormat_ARGB32].contains(&subtype);
+        // 記録されたままの形式を求めれば、4バイト目が変わらず、奇数の大きさも、OSの変換で引き伸ばされない。
+        let output = if alpha || subtype == MFVideoFormat_RGB24 {
+            subtype
+        } else {
+            MFVideoFormat_RGB32
+        };
         reader.set_type(&MFMediaType_Video, &output)?;
         let layout = Layout::new(&reader.current_type()?)?;
         let (numerator, denominator) = pair(&native, &MF_MT_FRAME_RATE).unwrap_or_default();
@@ -770,10 +803,44 @@ pub(super) struct AudioFormat {
     /// 1以上`MAX_CHANNELS`以下。
     pub(super) channels: u16,
     pub(super) channel_mask: u32,
+    /// OSから受け取る標本の形式。
+    sample: SampleFormat,
+}
+
+/// 標本の形式。直接読めない形式なら`None`を返す。
+fn sample_format(subtype: &GUID, bits: u32) -> Option<SampleFormat> {
+    if *subtype == MFAudioFormat_Float {
+        match bits {
+            32 => Some(SampleFormat::F32),
+            64 => Some(SampleFormat::F64),
+            _ => None,
+        }
+    } else if *subtype == MFAudioFormat_PCM {
+        match bits {
+            8 => Some(SampleFormat::U8),
+            16 => Some(SampleFormat::I16),
+            24 => Some(SampleFormat::I24),
+            32 => Some(SampleFormat::I32),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// `media_type`の標本の形式。直接読めない形式なら`None`を返す。
+fn sample_format_of(media_type: &IMFMediaType) -> Result<Option<SampleFormat>, OsError> {
+    let bits = number(media_type, &MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0);
+    Ok(sample_format(&subtype(media_type)?, bits))
 }
 
 impl AudioFormat {
-    fn new(samples_per_sec: u32, channels: u32, channel_mask: u32) -> Result<Self, OsError> {
+    fn new(
+        samples_per_sec: u32,
+        channels: u32,
+        channel_mask: u32,
+        sample: SampleFormat,
+    ) -> Result<Self, OsError> {
         if (1..=MAX_SAMPLES_PER_SEC).contains(&samples_per_sec)
             && (1..=MAX_CHANNELS as u32).contains(&channels)
         {
@@ -781,6 +848,7 @@ impl AudioFormat {
                 samples_per_sec,
                 channels: channels as u16,
                 channel_mask,
+                sample,
             })
         } else {
             Err(OsError::new("音声の形式の取得", MF_E_INVALIDMEDIATYPE))
@@ -788,10 +856,13 @@ impl AudioFormat {
     }
 
     fn of_media_type(media_type: &IMFMediaType) -> Result<Self, OsError> {
+        let sample = sample_format_of(media_type)?
+            .ok_or_else(|| OsError::new("音声の形式の取得", MF_E_INVALIDMEDIATYPE))?;
         Self::new(
             number(media_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND).os("GetUINT32")?,
             number(media_type, &MF_MT_AUDIO_NUM_CHANNELS).os("GetUINT32")?,
             number(media_type, &MF_MT_AUDIO_CHANNEL_MASK).unwrap_or(0),
+            sample,
         )
     }
 }
@@ -823,7 +894,13 @@ impl AudioDecoder {
     }
 
     fn with_reader(mut reader: Reader) -> Result<Self, OsError> {
-        reader.set_type(&MFMediaType_Audio, &MFAudioFormat_Float)?;
+        // OSの変換は、読み始めの2ミリ秒ほどの音を捨てる。変換しなくても読める形式なら、記録されたまま受け取る。
+        let native = reader.native_type()?;
+        let output = match sample_format_of(&native)? {
+            Some(_) => subtype(&native)?,
+            None => MFAudioFormat_Float,
+        };
+        reader.set_type(&MFMediaType_Audio, &output)?;
         // AACの拡張(SBRとPS)のように、復号して初めて、周波数とチャンネルの数が分かる形式がある。
         let first = reader.read()?;
         let format = AudioFormat::of_media_type(&reader.current_type()?)?;
@@ -874,9 +951,10 @@ impl AudioDecoder {
         } else {
             // SAFETY: ロックしている間、`data`は`len`バイトの読み取り可能な領域である。
             let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
-            let (samples, _) = bytes.as_chunks::<4>();
-            let mut samples: Vec<_> = samples.iter().copied().map(f32::from_le_bytes).collect();
-            samples.truncate(samples.len() - samples.len() % usize::from(self.format.channels));
+            let format = self.format.sample;
+            let count = bytes.len() / format.bytes();
+            let mut samples = vec![0.0; count - count % usize::from(self.format.channels)];
+            format.decode(bytes, &mut samples);
             samples
         };
         // SAFETY: 上で成功したロックと対応する。`bytes`は、もう使わない。
@@ -995,7 +1073,7 @@ mod tests {
     #[test]
     fn 音声の形式を制限する() {
         for (samples_per_sec, channels) in [(1, 1), (768_000, 8)] {
-            let format = AudioFormat::new(samples_per_sec, channels, 3).unwrap();
+            let format = AudioFormat::new(samples_per_sec, channels, 3, SampleFormat::I16).unwrap();
             assert_eq!(format.samples_per_sec, samples_per_sec);
             assert_eq!(
                 (u32::from(format.channels), format.channel_mask),
@@ -1010,7 +1088,30 @@ mod tests {
             (44100, MAX_CHANNELS as u32 + 1),
             (44100, 65537),
         ] {
-            assert!(AudioFormat::new(samples_per_sec, channels, 0).is_err());
+            assert!(AudioFormat::new(samples_per_sec, channels, 0, SampleFormat::F32).is_err());
+        }
+    }
+
+    #[test]
+    fn 直接読める標本の形式を選ぶ() {
+        for (subtype, bits, expected) in [
+            (MFAudioFormat_PCM, 8, Some(SampleFormat::U8)),
+            (MFAudioFormat_PCM, 16, Some(SampleFormat::I16)),
+            (MFAudioFormat_PCM, 24, Some(SampleFormat::I24)),
+            (MFAudioFormat_PCM, 32, Some(SampleFormat::I32)),
+            (MFAudioFormat_PCM, 0, None),
+            (MFAudioFormat_PCM, 12, None),
+            (MFAudioFormat_PCM, 64, None),
+            (MFAudioFormat_Float, 32, Some(SampleFormat::F32)),
+            (MFAudioFormat_Float, 64, Some(SampleFormat::F64)),
+            (MFAudioFormat_Float, 16, None),
+            (MFVideoFormat_RGB24, 16, None),
+        ] {
+            assert_eq!(
+                sample_format(&subtype, bits),
+                expected,
+                "{subtype:?} {bits}"
+            );
         }
     }
 
@@ -1070,6 +1171,37 @@ mod tests {
             assert_eq!(image.color_data(), ColorData::XRGB8);
             let opaque = expected.map(|[b, g, r, _]| [b, g, r, 255]);
             assert_eq!(image.data(), opaque.as_flattened(), "{bottom_up}");
+        }
+    }
+
+    #[test]
+    fn 一画素が3バイトの画像を取り出す() {
+        // 5画素の行は15バイトで、1バイトの余白が付く。
+        for bottom_up in [false, true] {
+            let layout = Layout {
+                bottom_up,
+                pixel_byte: 3,
+                ..Layout::with_area((5, 3), area((1, 1), (3, 2)))
+            };
+            let mut rows: Vec<Vec<_>> = (0..3)
+                .map(|y| {
+                    let row = (0..5).flat_map(|x| pixel(x, y)[..3].to_vec());
+                    row.chain([0xEE]).collect()
+                })
+                .collect();
+            if bottom_up {
+                rows.reverse();
+            }
+            let data = rows.concat();
+            let expected = [(1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (3, 2)];
+            let expected = expected.map(|(x, y)| {
+                let [blue, green, red, _] = pixel(x, y);
+                [blue, green, red, 255]
+            });
+            let image = buffer(&data).image(&layout, (3, 2), false).unwrap();
+            assert_eq!(image.data(), expected.as_flattened(), "{bottom_up}");
+            let short = buffer(&data[..data.len() - 2]);
+            assert!(short.image(&layout, (3, 2), false).is_err());
         }
     }
 
