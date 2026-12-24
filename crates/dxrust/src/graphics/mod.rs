@@ -7,6 +7,7 @@
 mod batch;
 mod blend;
 mod camera;
+mod depth_fog;
 mod device;
 mod display;
 mod frame;
@@ -36,10 +37,8 @@ use std::{
 use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
-#[cfg(feature = "testing")]
-pub(crate) use self::shader::compile_all_shaders;
 use self::{
-    batch::{Batch, Vertex},
+    batch::{Batch, Destination, Vertex},
     device::Device,
     frame::FrameInfo,
     presenter::Presenter,
@@ -53,6 +52,7 @@ use self::{
 pub use self::{
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
     camera::CameraClip,
+    depth_fog::{Culling, FogMode, TextureAddressMode},
     device::{AdapterLuid, FeatureLevel},
     display::{
         DisplayInfo,
@@ -73,6 +73,8 @@ pub use self::{
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
+#[cfg(feature = "testing")]
+pub(crate) use self::{depth_fog::Vertex3d, shader::compile_all_shaders};
 pub(crate) use self::{
     display::{
         DeviceName,
@@ -202,6 +204,8 @@ impl GraphicsState {
     ) -> Result<Option<Screen>, GraphicsError> {
         match self.get() {
             Ok(graphics) => {
+                // 画像に描くものが、替える前の画面のZバッファを使うことがある。
+                graphics.render_vertex()?;
                 Screen::new(&graphics.device, width, height, &graphics.main_desc).map(Some)
             }
             Err(GraphicsError::Disabled) => Ok(None),
@@ -299,21 +303,22 @@ impl Graphics {
         texture: &ID3D11ShaderResourceView,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
-        self.batch.push(
-            &self.device,
-            &self.target.borrow().screen,
-            state,
-            texture,
-            vertices,
-        )
+        self.with_destination(|destination| self.batch.push(destination, state, texture, vertices))
     }
 
     /// まだ描いていないものを描く。
     ///
     /// 描画画面や画像を、`draw_vertices`によらずに読み書きする前に呼ぶ。
     pub(crate) fn render_vertex(&self) -> Result<(), GraphicsError> {
-        self.batch
-            .render(&self.device, &self.target.borrow().screen)
+        self.with_destination(|destination| self.batch.render(destination))
+    }
+
+    fn with_destination<R>(&self, draw: impl FnOnce(&Destination<'_>) -> R) -> R {
+        draw(&Destination {
+            device: &self.device,
+            screen: &self.target.borrow().screen,
+            z_buffer: &|| self.z_buffer(),
+        })
     }
 
     /// 描画画面と同じ大きさの`source`のうち、`view`の範囲を`target`へ転送する。
