@@ -17,6 +17,7 @@ use windows::{
             ChangeDisplaySettingsExW,
             DEVMODEW,
             DISP_CHANGE_BADPARAM,
+            DISP_CHANGE_FAILED,
             DISP_CHANGE_SUCCESSFUL,
             DM_BITSPERPEL,
             DM_DISPLAYFREQUENCY,
@@ -116,6 +117,12 @@ impl Drop for ModeChange {
 }
 
 fn reset_mode(device: &DeviceName) -> Result<(), WindowError> {
+    #[cfg(feature = "testing")]
+    if crate::testing::take_display_mode_failure(true) {
+        return Err(WindowError::ChangeDisplayMode {
+            code: DISP_CHANGE_FAILED.0,
+        });
+    }
     // SAFETY: `device`は終端付きの名前である。設定を渡さないと、レジストリにある元の設定に戻る。
     let result =
         unsafe { ChangeDisplaySettingsExW(PCWSTR(device.as_ptr()), None, None, CDS_TYPE(0), None) };
@@ -147,7 +154,7 @@ fn mode_settings(mode: &DisplayMode) -> DEVMODEW {
 
 fn set_mode(device: &DeviceName, mode: &DisplayMode) -> Result<(), WindowError> {
     #[cfg(feature = "testing")]
-    if crate::testing::take_display_mode_failure() {
+    if crate::testing::take_display_mode_failure(false) {
         return Err(WindowError::ChangeDisplayMode {
             code: DISP_CHANGE_BADPARAM.0,
         });

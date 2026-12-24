@@ -31,6 +31,7 @@ use dxrust::{
         Image,
         compose,
         fail_display_mode_changes,
+        fail_display_mode_restores,
         presentation,
         read_back_screen,
         set_message_hook,
@@ -742,6 +743,78 @@ fn 画面モードを変えている途中で変わった設定に合わせら�
 }
 
 #[test]
+fn 画面モードを変えている途中で変わった位置は失敗しても残す() {
+    let _lock = common::lock();
+    let device = primary();
+    let [mode, other] = smaller_modes(&device);
+    let dx = Rc::new(native(mode).init().unwrap());
+    dx.set_window_position(12, 34).unwrap();
+    let called = during_display_change(&dx, move |dx| {
+        fail_display_mode_changes(1);
+        dx.set_window_position(56, 78).unwrap();
+        dx.set_graph_mode(other.width, other.height).unwrap();
+    });
+    // DISP_CHANGE_BADPARAM
+    assert_eq!(
+        dx.change_window_mode(false),
+        Err(Error::Window(WindowError::ChangeDisplayMode { code: -5 }))
+    );
+    assert!(called.get());
+    let rect = window_rect(&dx);
+    assert_eq!((rect.left, rect.top), (56, 78));
+}
+
+#[test]
+fn 画面モードを変えている途中で変わった使い方は失敗しても残す() {
+    let _lock = common::lock();
+    let device = primary();
+    let [mode, other] = smaller_modes(&device);
+    let dx = native(mode)
+        .window_mode(false)
+        .full_screen_resolution_mode(FullScreenResolutionMode::BorderlessWindow)
+        .init()
+        .unwrap();
+    let dx = Rc::new(dx);
+    let called = during_display_change(&dx, move |dx| {
+        fail_display_mode_changes(1);
+        dx.set_full_screen_refresh_rate(Some(1000)).unwrap();
+        dx.set_graph_mode(other.width, other.height).unwrap();
+    });
+    // DISP_CHANGE_BADPARAM
+    assert_eq!(
+        dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Native),
+        Err(Error::Window(WindowError::ChangeDisplayMode { code: -5 }))
+    );
+    assert!(called.get());
+    assert_eq!(
+        dx.full_screen_resolution_mode(),
+        FullScreenResolutionMode::Native
+    );
+    assert_eq!(dx.full_screen_refresh_rate(), Some(1000));
+}
+
+#[test]
+fn 元の画面モードに戻せなくても最小化して失敗を伝える() {
+    let _lock = common::lock();
+    let device = primary();
+    let mode = other_mode(&device);
+    let dx = exclusive(mode).init().unwrap();
+    assert_covers(&dx, mode);
+    // WA_INACTIVE
+    send(&dx, WM_ACTIVATE, 0);
+    fail_display_mode_restores(1);
+    // DISP_CHANGE_FAILED
+    assert_eq!(
+        dx.process_message(),
+        Err(Error::Window(WindowError::ChangeDisplayMode { code: -1 }))
+    );
+    assert!(is_minimized(&dx));
+    // 破棄するときに、もう一度戻している。
+    assert_eq!(primary().current, device.current);
+    assert_eq!(dx.process_message(), Ok(true));
+}
+
+#[test]
 fn 画面の大きさに合わせて画面モードを選び直す() {
     let _lock = common::lock();
     let device = primary();
@@ -1312,8 +1385,10 @@ fn 画面の大きさを変えている途中でも表示できる() {
     let images = Rc::new(RefCell::new(Vec::new()));
     let (target, output) = (Rc::downgrade(&dx), Rc::clone(&images));
     set_message_hook(&dx, move |message, _| {
-        if message == WM_WINDOWPOSCHANGED {
-            let dx = target.upgrade().unwrap();
+        // 終了処理の途中では、`Dx`はもうない。
+        if message == WM_WINDOWPOSCHANGED
+            && let Some(dx) = target.upgrade()
+        {
             output
                 .borrow_mut()
                 .push(shown(&dx, || dx.screen_flip().unwrap()));

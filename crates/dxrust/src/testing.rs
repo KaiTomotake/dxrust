@@ -174,6 +174,7 @@ pub fn compose(dx: &Dx, width: u32, height: u32, window_mode: bool) -> Result<Im
 
 thread_local! {
     static DISPLAY_MODE_FAILURES: Cell<u32> = const { Cell::new(0) };
+    static DISPLAY_RESTORE_FAILURES: Cell<u32> = const { Cell::new(0) };
 }
 
 /// このスレッドで次に画面モードを変えるときから、`count`回だけ失敗させます。元に戻す処理は失敗させません。
@@ -181,11 +182,19 @@ pub fn fail_display_mode_changes(count: u32) {
     DISPLAY_MODE_FAILURES.set(count);
 }
 
-/// 画面モードの変更を失敗させるなら`true`を返す。
-pub(crate) fn take_display_mode_failure() -> bool {
-    let count = DISPLAY_MODE_FAILURES.get();
-    DISPLAY_MODE_FAILURES.set(count.saturating_sub(1));
-    count > 0
+/// このスレッドで次に元の画面モードに戻すときから、`count`回だけ失敗させます。
+pub fn fail_display_mode_restores(count: u32) {
+    DISPLAY_RESTORE_FAILURES.set(count);
+}
+
+/// 画面モードの変更を失敗させるなら`true`を返す。`restore`は、元に戻す処理か。
+pub(crate) fn take_display_mode_failure(restore: bool) -> bool {
+    let failures = if restore {
+        &DISPLAY_RESTORE_FAILURES
+    } else {
+        &DISPLAY_MODE_FAILURES
+    };
+    failures.replace(failures.get().saturating_sub(1)) > 0
 }
 
 /// すべてのシェーダーを、指定した機能レベル向けにコンパイルします。
