@@ -41,7 +41,7 @@ impl AnimOffsets {
                         AnimTimes::Keys(_) => 4,
                     };
                     let key_size = match key_set.keys {
-                        AnimKeys::Linear(_) => 4,
+                        AnimKeys::Linear(_) | AnimKeys::Flat(_) => 4,
                         AnimKeys::Vector(_) => 12,
                         AnimKeys::QuaternionX(_) | AnimKeys::QuaternionVmd(_) => 16,
                         AnimKeys::Matrix4x4(_) => 48,
@@ -147,11 +147,11 @@ fn write_keys(w: &mut Writer, key_set: &AnimKeySet, is_16bit: bool) -> u16 {
         keys.iter().flat_map(|q| [q.x, q.y, q.z, q.w]).collect()
     };
     let (is_angle, values): (_, Vec<f32>) = match &key_set.keys {
-        AnimKeys::Linear(keys) => (true, keys.clone()),
+        AnimKeys::Linear(keys) | AnimKeys::Flat(keys) => (true, keys.clone()),
         AnimKeys::Vector(keys) => (true, keys.iter().flat_map(|v| [v.x, v.y, v.z]).collect()),
         AnimKeys::QuaternionX(keys) | AnimKeys::QuaternionVmd(keys) => (false, quaternions(keys)),
         AnimKeys::Matrix4x4(keys) => {
-            keys.iter().for_each(|matrix| w.matrix(matrix));
+            keys.iter().for_each(|matrix| w.key_matrix(matrix));
             return 0;
         }
     };
@@ -185,7 +185,8 @@ fn write_keys(w: &mut Writer, key_set: &AnimKeySet, is_16bit: bool) -> u16 {
 
 const fn key_type_code(keys: &AnimKeys) -> u8 {
     match keys {
-        AnimKeys::Linear(_) => key_type::LINEAR,
+        // DxLibは、値の変わらないキーの値を、保存も読み込みもしない。
+        AnimKeys::Linear(_) | AnimKeys::Flat(_) => key_type::LINEAR,
         AnimKeys::Vector(_) => key_type::VECTOR,
         AnimKeys::QuaternionX(_) => key_type::QUATERNION_X,
         AnimKeys::QuaternionVmd(_) => key_type::QUATERNION_VMD,

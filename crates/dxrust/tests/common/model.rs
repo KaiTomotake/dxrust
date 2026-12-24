@@ -5,9 +5,15 @@
 use std::{collections::HashMap, path::Path};
 
 use dxrust::{ColorData, Dx, LoadModelOptions, Model, SaveMv1Options, Vector, VectorD};
-use dxrust_core::{dxa_decode, dxa_encode};
+use dxrust_core::{dxa_decode, dxa_encode, math::RotationOrder};
 use dxrust_model::{
     AddressMode,
+    Anim,
+    AnimKeySet,
+    AnimKeys,
+    AnimSet,
+    AnimTarget,
+    AnimTimes,
     BoneWeight,
     FilterMode,
     LayerBlendType,
@@ -39,6 +45,7 @@ fn lossless() -> SaveMv1Options {
     SaveMv1Options {
         normal_8bit: false,
         position_16bit: false,
+        anim_16bit: false,
         ..Default::default()
     }
 }
@@ -157,6 +164,34 @@ pub fn set_weights(mesh: &mut SourceMesh, weights: &[&[(usize, f32)]]) {
             .iter()
             .map(|&(bone, weight)| BoneWeight { bone, weight })
             .collect();
+    }
+}
+
+/// 時刻が0から1ずつ増えるキー。
+pub fn key_set(target: AnimTarget, keys: AnimKeys) -> AnimKeySet {
+    AnimKeySet {
+        target,
+        times: AnimTimes::Unit {
+            start: 0.0,
+            unit: 1.0,
+        },
+        keys,
+    }
+}
+
+/// `(フレームの番号, キー)`を持つ、全体の時間が`max_time`のアニメーション。
+pub fn anim_set(name: &str, max_time: f32, anims: Vec<(usize, Vec<AnimKeySet>)>) -> AnimSet {
+    let anims = anims.into_iter().map(|(frame, key_sets)| Anim {
+        frame,
+        max_time,
+        rotate_order: RotationOrder::Xyz,
+        key_sets,
+    });
+    AnimSet {
+        name: name.to_owned(),
+        max_time,
+        anims: anims.collect(),
+        ..Default::default()
     }
 }
 

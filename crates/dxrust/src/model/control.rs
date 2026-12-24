@@ -474,7 +474,7 @@ impl Dx {
     #[doc(alias = "MV1GetSemiTransState")]
     pub fn model_semi_trans_state(&self, model: &Model) -> Result<bool, Error> {
         let resource = model.0.get(self.enter())?;
-        let frame_num = resource.locals.len();
+        let frame_num = resource.base.data.borrow().frames().len();
         Ok(resource.has_semi_trans(0..frame_num))
     }
 

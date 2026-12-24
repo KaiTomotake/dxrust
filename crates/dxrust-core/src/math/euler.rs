@@ -18,8 +18,8 @@ pub enum RotationOrder {
 }
 
 impl RotationOrder {
-    /// 回転する軸の番号を、順に返す。
-    const fn axes(self) -> [usize; 3] {
+    /// 回転する軸の番号を、順に返します。X軸が0、Y軸が1、Z軸が2です。
+    pub const fn axes(self) -> [usize; 3] {
         match self {
             Self::Xyz => [0, 1, 2],
             Self::Xzy => [0, 2, 1],

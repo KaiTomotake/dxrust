@@ -711,13 +711,17 @@ pub enum AnimTimes {
 /// キーの値です。
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnimKeys {
-    /// 1つの値。間は線形に補間します。
+    /// 1つの値。
     Linear(Vec<f32>),
+    /// 次のキーの時刻まで変わらない、1つの値。
+    ///
+    /// DxLibが値を記録しない形式なので、MV1ファイルには[`Self::Linear`]として保存します。
+    Flat(Vec<f32>),
     /// ベクトル。
     Vector(Vec<Vector>),
-    /// クォータニオン。間は線形に補間します。
+    /// Xファイルの向きのクォータニオン。[`Quaternion`]とは逆の向きに回転します。
     QuaternionX(Vec<Quaternion>),
-    /// VMDから作ったクォータニオン。
+    /// VMDファイルの向きのクォータニオン。[`Quaternion`]と同じ向きに回転します。
     QuaternionVmd(Vec<Quaternion>),
     /// 行列。
     Matrix4x4(Vec<Matrix>),
@@ -727,7 +731,7 @@ impl AnimKeys {
     /// キーの数。
     pub fn len(&self) -> usize {
         match self {
-            Self::Linear(keys) => keys.len(),
+            Self::Linear(keys) | Self::Flat(keys) => keys.len(),
             Self::Vector(keys) => keys.len(),
             Self::QuaternionX(keys) | Self::QuaternionVmd(keys) => keys.len(),
             Self::Matrix4x4(keys) => keys.len(),
@@ -741,7 +745,7 @@ impl AnimKeys {
 
     pub(crate) fn clear(&mut self) {
         match self {
-            Self::Linear(keys) => keys.clear(),
+            Self::Linear(keys) | Self::Flat(keys) => keys.clear(),
             Self::Vector(keys) => keys.clear(),
             Self::QuaternionX(keys) | Self::QuaternionVmd(keys) => keys.clear(),
             Self::Matrix4x4(keys) => keys.clear(),

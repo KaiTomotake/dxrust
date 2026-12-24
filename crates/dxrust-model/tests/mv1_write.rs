@@ -1625,3 +1625,47 @@ fn 回転の順序を全て区別して記録する() {
         assert_eq!(i.u32(lists(&i).frames[0], "RotateOrder"), order);
     }
 }
+
+#[test]
+fn 値の変わらないキーを線形補間するキーとして保存する() {
+    let model = |target, keys| {
+        let set = AnimSet {
+            max_time: 2.0,
+            anims: vec![Anim {
+                frame: 0,
+                max_time: 2.0,
+                rotate_order: RotationOrder::Xyz,
+                key_sets: vec![AnimKeySet {
+                    target,
+                    times: AnimTimes::Keys(vec![0.0, 0.5, 2.0]),
+                    keys,
+                }],
+            }],
+            ..Default::default()
+        };
+        let source = SourceModel {
+            frames: vec![SourceFrame::default()],
+            anim_sets: vec![set],
+            ..Default::default()
+        };
+        source.build(&LoadModelOptions::default()).unwrap()
+    };
+    let values = vec![1.0, 0.0, 1.5];
+    // 16ビットの回転は、角度として記録する。
+    for target in [AnimTarget::Other, AnimTarget::RotateX] {
+        for options in [precise(), SaveMv1Options::default()] {
+            let [flat, linear] = [AnimKeys::Flat, AnimKeys::Linear]
+                .map(|keys| save_mv1(&model(target, keys(values.clone())), None, &options));
+            assert_eq!(flat.unwrap(), linear.unwrap());
+        }
+    }
+    let file = save_mv1(
+        &model(AnimTarget::Other, AnimKeys::Flat(values.clone())),
+        None,
+        &precise(),
+    )
+    .unwrap();
+    let loaded = load(&file);
+    let keys = &loaded.anim_sets()[0].anims[0].key_sets[0].keys;
+    assert_eq!(*keys, AnimKeys::Linear(values));
+}

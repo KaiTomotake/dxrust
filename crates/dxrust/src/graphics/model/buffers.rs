@@ -1,12 +1,11 @@
 //! モデルの三角形のリストごとの、頂点バッファと索引バッファ。
 
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     rc::Rc,
 };
 
-use dxrust_model::ModelData;
 use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_VERTEX_BUFFER, ID3D11Buffer};
 
 use super::{
@@ -24,30 +23,37 @@ use crate::GraphicsError;
 #[derive(Default)]
 pub(crate) struct ModelBuffers {
     lists: RefCell<HashMap<usize, Rc<ListBuffers>>>,
+    /// 頂点のデータを変えた回数。
+    generation: Cell<u64>,
 }
 
 impl ModelBuffers {
     /// 頂点のデータを変えた後に、作り直させる。
     pub(crate) fn clear(&self) {
         self.lists.borrow_mut().clear();
+        self.generation.set(self.generation.get() + 1);
     }
 
-    /// `list`番目の三角形のリストのバッファを返す。三角形がなければ`None`。
+    /// 頂点のデータを変えるたびに変わる値。同じ頂点から作ったほかのバッファも古くなったかを調べるのに使う。
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    /// `index`番目の三角形のリスト`list`のバッファを返す。三角形がなければ`None`。
     pub(super) fn get(
         &self,
         device: &Device,
-        data: &ModelData,
-        list: usize,
+        index: usize,
+        list: ListData<'_>,
     ) -> Result<Option<Rc<ListBuffers>>, GraphicsError> {
-        if let Some(buffers) = self.lists.borrow().get(&list) {
+        if let Some(buffers) = self.lists.borrow().get(&index) {
             return Ok(Some(Rc::clone(buffers)));
         }
-        let list_data = ListData::new(data, list);
-        if list_data.triangles.indices.is_empty() {
+        if list.triangles.indices.is_empty() {
             return Ok(None);
         }
-        let buffers = Rc::new(ListBuffers::new(device, list_data)?);
-        self.lists.borrow_mut().insert(list, Rc::clone(&buffers));
+        let buffers = Rc::new(ListBuffers::new(device, list)?);
+        self.lists.borrow_mut().insert(index, Rc::clone(&buffers));
         Ok(Some(buffers))
     }
 }

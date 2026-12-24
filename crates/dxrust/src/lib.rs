@@ -158,6 +158,10 @@ pub use dxrust_core::{
     },
 };
 pub use dxrust_model::{
+    AnimKey,
+    AnimKeyTimeType,
+    AnimKeyType,
+    AnimTarget,
     GradTexture,
     LoadModelOptions,
     MaterialBlendType,
@@ -166,6 +170,7 @@ pub use dxrust_model::{
     SaveMv1Options,
     SaveMv1Type,
     SemiTransDrawMode,
+    ShapeRateType,
 };
 pub use error::{
     Error,
@@ -300,7 +305,14 @@ pub use input::{
     TouchInputData,
     TouchInputPoint,
 };
-pub use model::{MeshCategory, Model, ModelMaterialType, ModelTextureOptions, ModelVertex};
+pub use model::{
+    AttachedAnim,
+    MeshCategory,
+    Model,
+    ModelMaterialType,
+    ModelTextureOptions,
+    ModelVertex,
+};
 pub use movie::{Movie, MovieDecodeError, MovieError, MoviePlayType, OpenMovieOptions};
 pub use network::{
     IpData,

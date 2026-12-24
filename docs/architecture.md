@@ -18,6 +18,7 @@
 | `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
 | `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す。RGBへの変換は`rgb.rs`、映像の時刻に合わせた音声の読み取りは`sound.rs` |
 | `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、フレームの検索や範囲は`frame.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
+| `crates/dxrust-model/src/animation/` | アニメーションとシェイプの計算。取り付けたアニメーションの状態は`attach.rs`、キーの補間は`key.rs`、フレームの姿勢と合成は`pose.rs`、シェイプの強さと頂点の変化は`shape.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
@@ -84,7 +85,7 @@
 | `crates/dxrust/src/font/mask.rs` | マスク画面への文字列の描画 |
 | `crates/dxrust/src/font/measure.rs` | 文字列の大きさと、文字ごとの位置を調べる関数 |
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
-| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、描画する関数は`draw.rs` |
+| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、アニメーションは`animation.rs`、シェイプは`shape.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、描画する関数は`draw.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。ストリーム再生のスレッドと、音をつなぐ関数は`stream.rs`、機器への出力は`backend/` |
 | `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`と`theora.rs`、音声は`sound.rs` |
@@ -230,7 +231,16 @@ MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel:
 3. `ModelPainter::draw`で、溜めたものを順に描きます。途中で失敗して、モデルの一部だけが描かれるのを防ぐための順序です。
 
 フレームの行列は、`ModelResource::frame_matrix`が決めます。利用者が設定した、親の座標への行列、ワールド座標への行列、
-初期状態の行列(`locals`)の順に、あるものを使います。`ModelData::frame_matrices`が、それを親から順に掛けます。
+アニメーションの結果(`locals`)の順に、あるものを使います。`ModelData::frame_matrices`が、それを親から順に掛けます。
+
+`locals`は、`ModelData::anim_local_matrices`が、初期状態と、取り付けたアニメーション(`AnimPlayback`)から計算します。
+計算した結果は、時間や合成率を変えるまで持ち続けます。`AnimPlayback`はキーを持たないので、`ModelAnimation`が、
+キーを持つモデルの`ModelBase`を`Rc`で共有し、元のモデルを解放した後も使えるようにします。
+1つのアニメーションだけの姿勢を調べる関数は、`locals`ではなく、取り付けたものごとの`AnimPoseCache`を使います。
+キーセットの番号は、`ModelBase`に1回だけ作る`AnimKeySetTable`で引きます。
+
+シェイプで変形するメッシュは、`ModelData::shape_offsets`の変化を加えた頂点バッファ(`DeformedMeshes`)を、モデルごとに持ちます。
+強さか共有する頂点を変えると、次に描くときに作り直します。変形しないメッシュは、`ModelBuffers`の共有の頂点バッファで描きます。CPUで動かす頂点には、ボーンで動かす前に変化を加えます。
 
 行列は`f64`で計算し、頂点をビュー座標に変える行列まで掛けてから`f32`にします。1つの頂点に影響するボーンが8個以下で、
 リスト全体で使うボーンが54個以下の三角形のリストは、GPUで頂点を動かします。それより多いものと、機能レベルが10.0より

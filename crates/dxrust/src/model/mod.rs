@@ -3,14 +3,16 @@
 //! モデルのデータと形式ごとの読み書きは、OSに依存しない`dxrust-model`にある。ここでは、ファイルの読み込み、
 //! テクスチャの作成、ハンドルを扱う。モデルの機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
 
+mod animation;
 mod control;
 mod draw;
 mod frame;
 mod material;
+mod shape;
 mod texture;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     fmt,
     ops::Range,
     path::{Path, PathBuf},
@@ -19,8 +21,8 @@ use std::{
 
 use dxrust_core::{Error as CoreError, FileError, math::MatrixD};
 use dxrust_model::{
+    AnimKeySetTable,
     DrawMaterial,
-    Frame,
     FrameMatrix,
     LayerBlendType,
     LoadModelOptions,
@@ -39,11 +41,18 @@ use dxrust_model::{
     save_mv1,
 };
 
-pub use self::{control::MeshCategory, material::ModelMaterialType, texture::ModelTextureOptions};
+pub use self::{
+    animation::AttachedAnim,
+    control::MeshCategory,
+    material::ModelMaterialType,
+    texture::ModelTextureOptions,
+};
 use self::{
+    animation::ModelAnimation,
     control::ModelState,
     frame::FrameState,
     material::MaterialStates,
+    shape::ModelShapes,
     texture::{ImageFiles, ModelTexture, ReadFile, TextureLoader, TextureState, new_texture},
 };
 use crate::{
@@ -79,11 +88,12 @@ impl fmt::Debug for Model {
 /// モデルの資源。モデルごとに変わる状態を持つ。原典の`MV1_MODEL`に当たる。
 struct ModelResource {
     base: Rc<ModelBase>,
-    /// フレームごとの、フレームの座標を親の座標に変える行列。
-    locals: Vec<MatrixD>,
     state: Cell<ModelState>,
     /// フレームごとに設定した値。
     frames: RefCell<Vec<FrameState>>,
+    /// 取り付けたアニメーション。
+    animation: RefCell<ModelAnimation>,
+    shapes: RefCell<ModelShapes>,
     /// `base`の材質と同じ順に並ぶ、材質の現在の値。
     materials: RefCell<MaterialStates>,
     /// テクスチャの現在の値。`base`のテクスチャの後に、このモデルに加えたテクスチャが並ぶ。
@@ -91,8 +101,10 @@ struct ModelResource {
 }
 
 impl ModelResource {
-    /// `index`番目のフレームの、描画に使う行列の決め方。`frames`は`self.frames`の内容。
-    fn frame_matrix(&self, frames: &[FrameState], index: usize) -> FrameMatrix {
+    /// `index`番目のフレームの、描画に使う行列の決め方。
+    ///
+    /// `frames`は`self.frames`の内容、`locals`は`self.locals`の結果。
+    fn frame_matrix(frames: &[FrameState], locals: &[MatrixD], index: usize) -> FrameMatrix {
         let FrameState {
             user_local_matrix,
             user_local_world_matrix,
@@ -101,15 +113,16 @@ impl ModelResource {
         match (user_local_matrix, user_local_world_matrix) {
             (Some(local), _) => FrameMatrix::Local(local),
             (None, Some(matrix)) => FrameMatrix::LocalWorld(matrix),
-            (None, None) => FrameMatrix::Local(self.locals[index]),
+            (None, None) => FrameMatrix::Local(locals[index]),
         }
     }
 
     /// すべてのフレームの、フレームの座標をワールド座標に変える行列。`data`は`self.base.data`の内容。
     fn frame_matrices(&self, data: &ModelData) -> Vec<MatrixD> {
         let frames = &*self.frames.borrow();
+        let locals = &*self.locals(data);
         let model = self.state.get().transform.local_world_matrix();
-        data.frame_matrices(|index| self.frame_matrix(frames, index), &model)
+        data.frame_matrices(|index| Self::frame_matrix(frames, locals, index), &model)
     }
 
     /// すべてのメッシュの、モデルとフレームに設定した値を掛けた色の倍率など。`data`は`self.base.data`の内容。
@@ -148,6 +161,8 @@ struct ModelBase {
     use_pack_draw: bool,
     /// `data`の頂点から作ったバッファ。頂点を変えたら、作り直させる。
     buffers: ModelBuffers,
+    /// アニメーションのキーの番号の表。最初に使うときに作る。キーは、読み込んだ後に変わらない。
+    key_set_table: OnceCell<AnimKeySetTable>,
 }
 
 impl ModelBase {
@@ -167,6 +182,7 @@ impl ModelBase {
             directory,
             use_pack_draw,
             buffers: ModelBuffers::default(),
+            key_set_table: OnceCell::new(),
         })
     }
 
@@ -203,8 +219,8 @@ impl Resource for ModelResource {
 impl Model {
     fn new(inner: &Inner, base: Rc<ModelBase>) -> Self {
         let data = base.data.borrow();
-        let locals = data.frames().iter().map(Frame::local_matrix).collect();
         let frames = data.frames().iter().map(FrameState::new).collect();
+        let shapes = ModelShapes::new(data.shapes().len());
         let materials = MaterialStates::new(data.materials());
         let textures = (data.textures().iter().cloned().zip(&base.textures))
             .map(|(info, image)| TextureState::new(info, image.clone()))
@@ -214,9 +230,10 @@ impl Model {
             inner,
             ModelResource {
                 base,
-                locals,
                 state: Cell::default(),
                 frames: RefCell::new(frames),
+                animation: RefCell::default(),
+                shapes: RefCell::new(shapes),
                 materials: RefCell::new(materials),
                 textures: RefCell::new(textures),
             },
