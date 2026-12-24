@@ -320,7 +320,7 @@ impl Graphics {
     }
 
     /// `source`の`rect`を、`dest`の`(x, y)`に写す。範囲は、どちらのテクスチャにも収まっていなければならない。
-    fn blt(
+    pub(super) fn blt(
         &self,
         source: &GraphTexture,
         rect: Rect,

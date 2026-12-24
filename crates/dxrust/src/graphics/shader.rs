@@ -97,6 +97,38 @@ fn bytes(blob: &ID3DBlob) -> Vec<u8> {
     }
 }
 
+/// 画面全体や画像を加工する、ピクセルシェーダーの種類。頂点シェーダーには、`base.hlsl`のものを使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct EffectShader {
+    pub(super) file: EffectFile,
+    /// HLSLで定義し、処理を選ぶ名前。
+    pub(super) define: &'static str,
+    /// `PREMUL_ALPHA`も定義し、アルファが掛かった色を扱うか。
+    pub(super) premul_alpha: bool,
+}
+
+/// `EffectShader`のHLSLのファイル。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum EffectFile {
+    FilterColor,
+}
+
+impl EffectShader {
+    pub(super) fn compile(self, level: FeatureLevel) -> Result<Vec<u8>, GraphicsError> {
+        let source = match self.file {
+            EffectFile::FilterColor => include_str!("../../shaders/filter_color.hlsl"),
+        };
+        let premul_alpha = if self.premul_alpha {
+            "#define PREMUL_ALPHA\n"
+        } else {
+            ""
+        };
+        // エラーの行番号を、ファイルの行番号に合わせる。
+        let source = format!("#define {}\n{premul_alpha}#line 1\n{source}", self.define);
+        compile(&source, Stage::Pixel, level)
+    }
+}
+
 /// すべてのシェーダーを`level`向けにコンパイルできるかを調べる。
 #[cfg(feature = "testing")]
 pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
@@ -104,6 +136,9 @@ pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsErr
         for stage in [Stage::Vertex, Stage::Pixel] {
             compile(source, stage, level)?;
         }
+    }
+    for shader in super::filter::shaders() {
+        shader.compile(level)?;
     }
     Ok(())
 }
