@@ -19,7 +19,10 @@ pub fn v(x: f64, y: f64, z: f64) -> VectorD {
 }
 
 /// ワールド座標の1が1画素で、画面の中心が原点、奥行きの0から100までが映るカメラにする。
+///
+/// 描いた色がそのまま出るように、ライトの計算を止める。
 pub fn set_ortho_camera(dx: &Dx) {
+    dx.set_use_lighting(false);
     dx.set_camera_position_and_target_up_vec_y(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0))
         .unwrap();
     dx.setup_camera_ortho(f64::from(HEIGHT)).unwrap();
@@ -28,13 +31,17 @@ pub fn set_ortho_camera(dx: &Dx) {
 
 /// 原点からZ軸の正の向きを向く、縦の視野角が90度のカメラにする。
 ///
-/// 画面の座標は`(32 + 24 * x / z, 24 - 24 * y / z)`になる。
+/// 画面の座標は`(32 + 24 * x / z, 24 - 24 * y / z)`になる。描いた色がそのまま出るように、ライトの計算を止める。
 pub fn set_perspective_camera(dx: &Dx, near: f64, far: f64) {
+    dx.set_use_lighting(false);
     dx.set_camera_position_and_target_up_vec_y(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0))
         .unwrap();
     dx.set_camera_near_far(near, far).unwrap();
     dx.setup_camera_perspective(FRAC_PI_2).unwrap();
 }
+
+/// カメラの方を向く法線。
+pub const FACING: VectorD = VectorD::new(0.0, 0.0, -1.0);
 
 /// `set_ortho_camera`のときの、画面の座標に映るワールド座標。
 pub fn ortho(x: f64, y: f64, z: f64) -> VectorD {

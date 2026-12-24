@@ -113,14 +113,9 @@ impl Painter<'_> {
         let uvs = [[left, top], [right, top], [left, bottom], [right, bottom]];
         let (right, up) = self.billboard_axes();
         let diffuse = self.setting.diffuse_color();
-        let vertices = corners
-            .into_iter()
-            .zip(uvs)
-            .map(|((x, y), uv)| LocalVertex {
-                position: position + right * x + up * y,
-                uv,
-                diffuse,
-            });
+        let vertices = corners.into_iter().zip(uvs).map(|((x, y), uv)| {
+            LocalVertex::without_light(position + right * x + up * y, uv, diffuse)
+        });
         let state = self.graph_state(Topology::Triangles, trans);
         self.draw_3d(name, state, vertices, &[0, 1, 2, 3, 2, 1])
     }

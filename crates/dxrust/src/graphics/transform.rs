@@ -78,6 +78,12 @@ impl Transform {
         Ok(transform)
     }
 
+    /// 遠くのものも同じ大きさで映る射影か。
+    pub(super) fn is_parallel_projection(&self) -> bool {
+        let m = &self.projection_matrix.m;
+        [m[0][3], m[1][3], m[2][3]] == [0.0; 3]
+    }
+
     /// 3D描画の拡大率を残して、既定の設定に戻す。
     pub(super) fn reset(&mut self, screen_size: (u32, u32)) -> Result<(), CoreError> {
         let mut transform = Self::new(screen_size)?;

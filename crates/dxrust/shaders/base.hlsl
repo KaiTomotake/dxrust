@@ -1,5 +1,6 @@
 // 描画の基本のシェーダー。`DRAW_3D`を定義すると、3D描画用になる。
-// `BLEND_GRAPH`を定義すると、2D描画で、画像にブレンド画像を合成する。同時には定義しない。
+// さらに`VERTEX_LIGHTING`か`PIXEL_LIGHTING`を定義し、`lighting.hlsl`を前に置くと、頂点か画素ごとにライトを計算する。
+// `BLEND_GRAPH`を定義すると、2D描画で、画像にブレンド画像を合成する。`DRAW_3D`と同時には定義しない。
 // 原典の`Base_PS.hlsl`の`ps_normal`と`ps_blend_…`の種類を、定数で切り替える。計算の順序は、`ps_normal`と同じ。
 // ただし3D描画でも、アルファが掛かった色の計算は、2D描画と同じにする。
 
@@ -33,8 +34,14 @@ cbuffer Constants : register(b0)
 #ifdef DRAW_3D
     // 画像の座標のUとVを求める係数。U、V、1を順に掛けて足す。
     float3 TextureU;
-    float Reserved1;
+    // 頂点の色を使うなら1、使わないなら0。
+    float UseVertexDiffuse;
     float3 TextureV;
+    // 頂点の鏡面反射光の色を使うなら1、使わないなら0。
+    float UseVertexSpecular;
+    // 頂点の色の代わりに使う、マテリアルの色。頂点の色を使うなら0。
+    float4 MaterialDiffuse;
+    float3 MaterialSpecular;
     float Reserved2;
     // フォグの色。先に`DepthFog`、次に`HeightFog`を掛ける。
     float3 DepthFogColor;
@@ -82,6 +89,10 @@ struct Vertex
     float4 position : POSITION;
     float2 uv : TEXCOORD0;
     float4 diffuse : COLOR0;
+#ifdef LIGHTING
+    float3 normal : NORMAL;
+    float3 specular : SPECULAR;
+#endif
 };
 
 struct Pixel
@@ -91,12 +102,22 @@ struct Pixel
 #ifdef DRAW_3D
     // ビュー座標のZ座標と、ワールド座標のY座標。
     float2 distances : TEXCOORD1;
-#endif
+    // 機能レベル10.0未満で1より大きい値を渡せるように、`COLOR`を使わない。
+    float4 diffuse : TEXCOORD2;
+#else
 #ifdef BLEND_GRAPH
     // ブレンド画像の座標。
     float2 blend_uv : TEXCOORD1;
 #endif
     float4 diffuse : COLOR0;
+#endif
+#ifdef LIGHTING
+    float3 specular : TEXCOORD3;
+#endif
+#ifdef PIXEL_LIGHTING
+    float3 view_position : TEXCOORD4;
+    float3 normal : TEXCOORD5;
+#endif
 };
 
 Pixel vs_main(Vertex input)
@@ -108,17 +129,30 @@ Pixel vs_main(Vertex input)
     float3 uv = float3(input.uv, 1.0f);
     output.uv = float2(dot(uv, TextureU), dot(uv, TextureV));
     output.distances = input.position.zw;
+    output.diffuse = input.diffuse * UseVertexDiffuse + MaterialDiffuse;
 #else
     // 画面の位置を変えずに、画像の座標と色を、奥行きに合わせて補間させる。
     output.position *= input.position.w;
     // Wで割った後のZ値を、変換行列によらず、頂点の値にする。
     output.position.z = input.position.z * output.position.w;
     output.uv = input.uv;
-#endif
 #ifdef BLEND_GRAPH
     output.blend_uv = (BlendScreen > 0.0f ? input.position.xy : input.uv) * BlendScale + BlendOffset;
 #endif
     output.diffuse = input.diffuse;
+#endif
+#ifdef LIGHTING
+    output.specular = input.specular * UseVertexSpecular + MaterialSpecular;
+#endif
+#ifdef PIXEL_LIGHTING
+    output.view_position = input.position.xyz;
+    output.normal = input.normal;
+#endif
+#ifdef VERTEX_LIGHTING
+    Shaded shaded = light_surface(input.position.xyz, input.normal, output.diffuse.rgb, output.specular);
+    output.diffuse.rgb = shaded.diffuse;
+    output.specular = shaded.specular;
+#endif
     return output;
 }
 
@@ -137,8 +171,21 @@ float4 ps_main(Pixel input) : SV_Target
     graph.rgb = IgnoreGraphColor > 0.0f ? float3(1.0f, 1.0f, 1.0f) : graph.rgb;
     graph.rgb = Inverse > 0.0f ? 1.0f - graph.rgb : graph.rgb;
 
+#ifdef DRAW_3D
+    // アルファが掛かった色には、同じようにアルファを掛けた鏡面反射光とフォグの色を混ぜる。
+    float coverage = PremulAlpha > 0.0f && IgnoreGraphAlpha <= 0.0f ? graph.a : 1.0f;
+#endif
+#ifdef PIXEL_LIGHTING
+    Shaded shaded = light_surface(input.view_position, input.normal, input.diffuse.rgb, input.specular);
+    input.diffuse.rgb = shaded.diffuse;
+    input.specular = shaded.specular;
+#endif
+
     float4 color = graph * input.diffuse;
     color.a = (IgnoreGraphAlpha > 0.0f ? input.diffuse.a : color.a) * rate;
+#ifdef LIGHTING
+    color.rgb += input.specular * coverage;
+#endif
     color.rgb *= Multiplier;
     color = MulBlend > 0.0f ? lerp(1.0f, color, color.a) : color;
 
@@ -153,8 +200,6 @@ float4 ps_main(Pixel input) : SV_Target
     float2 exponent = max(rest, 0.0f);
     exponent = FogSquare > 0.0f ? exponent * exponent : exponent;
     float2 fog = 1.0f - (FogLinear > 0.0f ? saturate(rest) : exp(-exponent));
-    // アルファが掛かった色には、同じようにアルファを掛けたフォグの色を混ぜる。
-    float coverage = PremulAlpha > 0.0f && IgnoreGraphAlpha <= 0.0f ? graph.a : 1.0f;
     color.rgb = lerp(color.rgb, DepthFogColor * coverage, fog.x);
     color.rgb = lerp(color.rgb, HeightFogColor * coverage, fog.y);
 #endif

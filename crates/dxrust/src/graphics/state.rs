@@ -1,6 +1,6 @@
 //! 描画の設定。
 
-use dxrust_core::ColorU8;
+use dxrust_core::{ColorF, ColorU8};
 
 use super::{
     batch::Topology,
@@ -356,6 +356,26 @@ impl DrawSetting {
         } else {
             color
         }
+    }
+
+    /// 描画する色に掛ける輝度。1.0で元の明るさになる。
+    pub(super) fn bright(&self) -> [f32; 3] {
+        self.bright.map(|value| f32::from(value) / 255.0)
+    }
+
+    /// [`DrawSetting::vertex_color`]と同じ処理をした、マテリアルの色。1を超える値も残す。
+    ///
+    /// `shape`なら、[`DrawSetting::shape_color`]と同じ処理をする。
+    pub(super) fn material_color(&self, color: ColorF, shape: bool) -> [f32; 4] {
+        let [red, green, blue] = self.bright();
+        let alpha = f32::from(self.diffuse_color().a) / 255.0;
+        let rgb = [color.r * red, color.g * green, color.b * blue];
+        let [r, g, b] = if shape && self.blend_mode.preset().shader.inverse {
+            rgb.map(|value| (1.0 - value).max(0.0))
+        } else {
+            rgb
+        };
+        [r, g, b, color.a * alpha]
     }
 
     /// 縁を滑らかにしない、単色の図形を描くときの状態。画像の白い部分を使う。

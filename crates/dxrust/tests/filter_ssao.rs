@@ -650,8 +650,10 @@ fn draw_plane(dx: &Dx, camera: Camera, rect: Rect, through: VectorD, normal: Vec
         let distance = dot(add(through, scale(near, -1.0)), normal) / dot(direction, normal);
         Vertex3d {
             position: add(near, scale(direction, distance)),
+            normal,
             uv: (0.0, 0.0),
             diffuse: ColorU8::new(255, 255, 255, 255),
+            specular: ColorU8::new(0, 0, 0, 255),
         }
     };
     let (a, b) = (corner(rect.left, rect.top), corner(rect.right, rect.top));
@@ -659,6 +661,8 @@ fn draw_plane(dx: &Dx, camera: Camera, rect: Rect, through: VectorD, normal: Vec
         corner(rect.left, rect.bottom),
         corner(rect.right, rect.bottom),
     );
+    // 遮蔽の割合だけを確かめるため、面を白いまま描く。
+    dx.set_use_lighting(false);
     dx.draw_polygon_3d(&[a, b, c, d, c, b], None, false)
         .unwrap();
 }

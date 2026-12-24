@@ -221,7 +221,11 @@ pub use graphics::{
     GraphOptions,
     GraphSource,
     HueType,
+    Light,
+    LightRangeAtten,
+    LightType,
     LineData,
+    MaterialParam,
     MultiSample,
     PointData,
     PolygonVertex,
@@ -233,6 +237,7 @@ pub use graphics::{
     ScreenOptions,
     ScreenState,
     ShapeStyle,
+    SurfaceColor,
     SwapEffect,
     TextureAddressMode,
     TransColor,
@@ -259,7 +264,7 @@ pub use input::{
     TouchInputData,
     TouchInputPoint,
 };
-pub use model::{MaterialParam, Model, ModelVertex};
+pub use model::{Model, ModelVertex};
 pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
 pub use system::{

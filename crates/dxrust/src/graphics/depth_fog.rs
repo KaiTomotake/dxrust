@@ -6,6 +6,7 @@ use dxrust_core::{
 };
 
 use super::{
+    lighting::Surface,
     state::{CmpType, DrawSetting, DrawState},
     transform::{Transform, check_matrix},
 };
@@ -271,6 +272,7 @@ pub(super) struct State3d {
     pub(super) texture_transform: TextureTransform,
     /// 視点からの奥行きによるフォグと、高さによるフォグ。
     pub(super) fogs: [FogParam; 2],
+    pub(super) surface: Surface,
 }
 
 impl DrawState {
@@ -287,7 +289,12 @@ impl DrawState {
     }
 
     /// 2D描画の状態を、3D描画の状態にする。原典の`DRAWPREP_3D`と`DRAWPREP_FOG`に当たる。
-    pub(super) fn into_3d(mut self, setting: &DrawSetting, transform: &Transform) -> Self {
+    pub(super) fn into_3d(
+        mut self,
+        setting: &DrawSetting,
+        transform: &Transform,
+        surface: Surface,
+    ) -> Self {
         let DepthFogSetting {
             z_3d,
             texture_transform,
@@ -304,6 +311,7 @@ impl DrawState {
                 fog.param((0.0, -fog.density)),
                 vertical_fog.param((vertical_fog.density_start, vertical_fog.density)),
             ],
+            surface,
         });
         self
     }

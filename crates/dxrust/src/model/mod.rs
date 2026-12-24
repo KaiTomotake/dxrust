@@ -35,6 +35,7 @@ use crate::{
     Dx,
     Error,
     Graph,
+    MaterialParam,
     Vector,
     app::Inner,
     handle::{Handle, HandleType, Resource},
@@ -121,22 +122,6 @@ pub struct ModelVertex {
     pub diffuse: ColorU8,
     /// 画像の座標。左上が(0.0, 0.0)、右下が(1.0, 1.0)です。
     pub uv: (f32, f32),
-}
-
-/// 材質の色です。DxLibの`MATERIALPARAM`に当たります。
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[doc(alias = "MATERIALPARAM")]
-pub struct MaterialParam {
-    /// ディフューズカラー。
-    pub diffuse: ColorF,
-    /// アンビエントカラー。
-    pub ambient: ColorF,
-    /// スペキュラカラー。
-    pub specular: ColorF,
-    /// エミッシブカラー。
-    pub emissive: ColorF,
-    /// スペキュラハイライトの鋭さ。
-    pub power: f32,
 }
 
 /// 3Dモデルの読み込み、作成、複製、保存の関数です。
