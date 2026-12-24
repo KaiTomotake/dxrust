@@ -263,6 +263,10 @@ impl GraphicsState {
         self.draw_setting.get()
     }
 
+    pub(crate) fn set_draw_setting(&self, setting: DrawSetting) {
+        self.draw_setting.set(setting);
+    }
+
     /// すべてのモデルに共通の設定を変える。
     pub(crate) fn update_model_setting(&self, update: impl FnOnce(&mut ModelGlobalSetting)) {
         let mut setting = self.model.get();

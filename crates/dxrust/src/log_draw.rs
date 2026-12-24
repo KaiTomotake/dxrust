@@ -18,8 +18,9 @@ use crate::{
     FontOptions,
     StringColor,
     app::Inner,
-    font::{is_variation, to_text},
+    font::to_text,
     graphics::Graphics,
+    text_input::letter::letters,
 };
 
 /// 文字の大きさの既定値。原典の`LOG_FONTSIZE`。
@@ -91,7 +92,7 @@ impl Lines {
         max_line_num: usize,
         measure: impl Fn(&str) -> Result<i64, Error>,
     ) -> Result<(), Error> {
-        for ch in chars(text) {
+        for ch in letters(text) {
             match ch {
                 "\n" => self.new_line(max_line_num),
                 "\u{7}" | "\u{8}" | "\u{b}" | "\u{c}" | "\r" => {}
@@ -135,25 +136,6 @@ impl Lines {
             .iter()
             .skip(self.0.len().saturating_sub(max_line_num))
     }
-}
-
-/// `text`を1文字ずつに分ける。異体字の番号を表す文字は、前の文字と一緒にする。
-fn chars(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
-    std::iter::from_fn(move || {
-        let mut indices = rest.char_indices();
-        let (_, first) = indices.next()?;
-        let end = match indices.next() {
-            None => rest.len(),
-            Some((_, second)) if is_variation(second) && first != '\n' => {
-                indices.next().map_or(rest.len(), |(index, _)| index)
-            }
-            Some((index, _)) => index,
-        };
-        let (ch, next) = rest.split_at(end);
-        rest = next;
-        Some(ch)
-    })
 }
 
 /// 画面へのログ出力の状態。
@@ -472,7 +454,7 @@ mod tests {
 
             // 1文字ずつ書いても、結果は同じになる。
             let mut lines = Lines::default();
-            for ch in chars(text) {
+            for ch in letters(text) {
                 add(&mut lines, ch, max_width, 80);
             }
             assert_eq!(texts(&lines.0), expected, "{text:?} {max_width}");
@@ -534,7 +516,7 @@ mod tests {
 
     #[test]
     fn 異体字の番号を前の文字と一緒にする() {
-        let split = |text| chars(text).collect::<Vec<_>>();
+        let split = |text| letters(text).collect::<Vec<_>>();
         assert_eq!(split(""), [""; 0]);
         assert_eq!(split("aあ𠮷"), ["a", "あ", "𠮷"]);
         assert_eq!(split("葛\u{e0100}b"), ["葛\u{e0100}", "b"]);

@@ -26,7 +26,7 @@ use super::{
     shader_target::GraphSurface,
     surfaces,
 };
-use crate::{Dx, Error, FeatureLevel, GraphicsError, Rect, app::Inner};
+use crate::{Dx, Error, FeatureLevel, GraphicsError, Rect, app::Inner, error::required};
 
 /// 表画面に描いているときに、表示を更新する間隔。原典と同じ。
 const FRONT_COPY_INTERVAL: Duration = Duration::from_millis(32);
@@ -329,6 +329,36 @@ impl Graphics {
         self.batch.discard();
         self.target.replace(target);
         result
+    }
+
+    /// 裏画面の内容を写した画面を作る。
+    pub(crate) fn copy_main(&self) -> Result<Screen, GraphicsError> {
+        self.check_not_shadow_map()?;
+        let main = self.main_screen()?;
+        let (width, height) = main.size();
+        let copy = Screen::plain(&self.device, width, height)?;
+        self.copy_screen(&main, &copy)?;
+        Ok(copy)
+    }
+
+    /// 裏画面の内容を、`copy_main`で写したものに戻す。裏画面の大きさが変わっていれば、重なる範囲だけを戻す。
+    pub(crate) fn restore_main(&self, copy: &Screen) -> Result<(), GraphicsError> {
+        self.render_vertex()?;
+        let main = self.main.borrow().clone();
+        self.copy_screen(copy, &main)
+    }
+
+    fn copy_screen(&self, source: &Screen, dest: &Screen) -> Result<(), GraphicsError> {
+        let (source_size, dest_size) = (source.size(), dest.size());
+        let rect = Rect::new(
+            0,
+            0,
+            source_size.0.min(dest_size.0) as i32,
+            source_size.1.min(dest_size.1) as i32,
+        );
+        let view = required(source.shader_view.clone(), "CreateShaderResourceView")?;
+        self.batch
+            .copy(&self.device, dest, (0, 0), &view, source_size, rect)
     }
 
     /// まだ描いていないものを描き、現在の描画先と、シェーダーの描画先の内容を、読み取るテクスチャに反映する。
