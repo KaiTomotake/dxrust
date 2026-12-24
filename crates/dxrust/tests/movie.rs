@@ -990,19 +990,6 @@ fn assert_decode_error<T: std::fmt::Debug>(result: Result<T, Error>, expected: &
     assert_eq!(source.code(), ERROR_DISK_FULL.to_hresult().0);
 }
 
-/// 0.5秒ずつ時計を進め、`process_message`が返した最初のエラーを返す。
-#[track_caller]
-fn process_until_error(dx: &Dx, clock: &mut u64) -> Error {
-    for _ in 0..12 {
-        *clock += 500;
-        set_movie_clock(dx, Some(*clock * 1000));
-        if let Err(error) = dx.process_message() {
-            return error;
-        }
-    }
-    panic!("読み込みの失敗が伝わらない");
-}
-
 #[test]
 fn 途中で読めなくなると再生を止める() {
     let _lock = common::lock();
@@ -1017,18 +1004,18 @@ fn 途中で読めなくなると再生を止める() {
     }
     assert_ne!(next_block(&output)[BLOCK - 1], [0.0; 2]);
     reading.set(FAIL);
-    let mut clock = 0;
-    // OSが先に読んだ分は、復号できる。先に開いた動画のエラーを返す。
-    let error = process_until_error(&dx, &mut clock);
-    assert_decode_error(Err::<(), _>(error), "a.avi");
+    // OSが先に読んだ分は復号でき、その量は動画ごとに違いうる。どちらも読み終える時刻まで、一度に進める。
+    // 先に開いた動画のエラーを返す。
+    let mut clock = 5500;
+    set_movie_clock(&dx, Some(clock * 1000));
+    assert_decode_error(dx.process_message(), "a.avi");
     for movie in [&broken, &broken2] {
         assert_eq!(dx.movie_state_to_graph(movie), Ok(false));
     }
     assert_silent(&output);
     // ほかの動画は、同じ呼び出しで進む。エラーは1回だけ返る。
-    let frame = (clock / 100).min(9);
-    assert_eq!(position(&dx, &first).0, frame);
-    assert_eq!(position(&dx, &last).0, frame);
+    assert_eq!(position(&dx, &first).0, 9);
+    assert_eq!(position(&dx, &last).0, 9);
     assert_eq!(dx.process_message(), Ok(true));
 
     // 位置を変えたときの失敗も返す。
