@@ -72,7 +72,7 @@ use super::{
         TextureTransform,
     },
     device::FeatureLevel,
-    lighting::{Lighting, LightingMode, NormalTransform, Surface},
+    lighting::{Lighting, NormalTransform, Surface},
     state::{BlendKey, CmpType, DrawMode, DrawSetting, DrawState, SamplerKey},
     transform::{Transform, rows_fit, view_rows},
     user_shader::ShaderDefaults,
@@ -412,10 +412,6 @@ impl<'a> ModelPainter<'a> {
             maps.material_maps(material, map_use, texture.as_ref(), uses_specular)?
         } else {
             None
-        };
-        let lighting_mode = match lighting_mode {
-            Some(LightingMode::Vertex) if material_maps.is_some() => Some(LightingMode::Pixel),
-            mode => mode,
         };
         let lighting = lighting_mode.map(|_| {
             Box::new(Lighting {

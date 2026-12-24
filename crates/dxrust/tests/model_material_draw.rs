@@ -634,7 +634,12 @@ fn 法線マップで面の向きを変える() {
                 load_without_tangents(&dx, source, &images)
             };
             if sets_later {
+                // 接線を作る前に、接線を使わない材質の画像を描いておく。
+                dx.set_model_material_specular_map_texture(&model, 0, Some(0))
+                    .unwrap();
                 render(&dx, &model);
+                dx.set_model_material_specular_map_texture(&model, 0, None)
+                    .unwrap();
                 dx.set_model_material_normal_map_texture(&model, 0, Some(0))
                     .unwrap();
             }
@@ -796,6 +801,24 @@ fn トゥーンレンダリングで描く() {
             }
         }
     }
+    // 鏡面反射光の色がなければ、グラデーションの画像も重ねない。
+    let mut material = with_type(overwrite(), MaterialType::Toon);
+    material.specular = color_f([0; 4]);
+    material.toon.specular_grad_blend_type = MaterialBlendType::Translucent;
+    material.toon.specular_grad_texture = GradTexture::Texture(0);
+    let toon = model(&dx, material.clone(), &[("a", ColorData::ARGB8, &GRAPH)]);
+    material.toon.specular_grad_blend_type = MaterialBlendType::None;
+    Lights::DEFAULT.set(&dx);
+    let expected = |_| {
+        let reference = Reference {
+            material: &material,
+            lights: Lights::DEFAULT,
+            graph: [1.0; 4],
+            specular_map: None,
+        };
+        reference.toon(steps, white)
+    };
+    assert_bands(&render(&dx, &toon), expected, "鏡面反射光の色がない");
     dx.end().unwrap();
 }
 
@@ -1529,8 +1552,16 @@ fn アルファを持たない画面のアルファを使わない() {
     let _lock = common::lock();
     let dx = init();
     dx.set_use_lighting(false);
-    // アルファを持たない画面に残る、不透明でないアルファ。
-    let target = dx.make_screen(8, 1, false).unwrap();
+    // 小数の画面は、アルファを使わない設定でも、描いたときのアルファが残る。
+    let options = GraphOptions {
+        draw_valid: Some(ScreenOptions {
+            alpha_channel: false,
+            channel_format: ChannelFormat::new(4, ChannelType::F16).unwrap(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let target = dx.make_graph_with_options(8, 1, &options).unwrap();
     dx.set_draw_screen(&target).unwrap();
     clear(&dx, [200, 100, 50, 0]);
     dx.set_draw_screen(DrawScreen::Back).unwrap();
