@@ -851,3 +851,96 @@ fn wavファイルを読めない原因を返す() {
     assert_eq!(reader.decode(0, &mut [0.0; 50]), Ok(()));
     assert!(is_read_error(reader.decode(1, &mut [0.0; 50]).unwrap_err()));
 }
+
+#[test]
+fn 同じ塊の残りでは原因をもう一度返さない() {
+    let sound = Ramp::new(1, 10 * BLOCK_SAMPLES);
+    let log = Arc::clone(&sound.log);
+    *log.fails.lock().unwrap() = 2 * BLOCK_SAMPLES..4 * BLOCK_SAMPLES;
+    with_stream(parts([(sound, ONCE)]), |mixer, id, buffer| {
+        play(mixer, id, false, true);
+        let half = BLOCK_SAMPLES as usize / 2;
+        render(mixer, buffer, 5 * half);
+        assert_eq!(buffer.take_error(), Some(SoundDataError::OutOfMemory));
+        // 同じ塊の残りでは、もう一度伝えない。
+        render(mixer, buffer, half - 300);
+        assert_eq!(buffer.take_error(), None);
+    });
+}
+
+#[test]
+fn 取り出す前に鳴らした塊を後で伝えない() {
+    let sound = Ramp::new(1, 10 * BLOCK_SAMPLES);
+    let log = Arc::clone(&sound.log);
+    *log.fails.lock().unwrap() = 2 * BLOCK_SAMPLES..4 * BLOCK_SAMPLES;
+    with_stream(parts([(sound, ONCE)]), |mixer, id, buffer| {
+        play(mixer, id, false, true);
+        let half = BLOCK_SAMPLES as usize / 2;
+        render(mixer, buffer, 7 * half);
+        assert_eq!(buffer.take_error(), Some(SoundDataError::OutOfMemory));
+        render(mixer, buffer, half);
+        assert_eq!(buffer.take_error(), None);
+    });
+}
+
+#[test]
+fn 塊の一部だけが無いときも読み直す() {
+    let parts = parts([(Ramp::new(1, 3 * BLOCK_SAMPLES), ONCE)]);
+    let buffer = Arc::new(StreamBuffer::new(&parts).unwrap());
+    buffer
+        .lock()
+        .blocks
+        .insert(1, Ok(vec![1.0; BLOCK_SAMPLES as usize]));
+    let mut source = StreamSource::new(Arc::clone(&buffer));
+    let mut samples = [9.0; 256];
+    source.read(BLOCK_SAMPLES - 100, &mut samples);
+    assert!(source.is_incomplete());
+    source.read(BLOCK_SAMPLES, &mut samples);
+    assert!(!source.is_incomplete());
+}
+
+#[test]
+fn 読めなかった短い繰り返しも読めるようになれば鳴る() {
+    let sound = Ramp::new(1, 100);
+    let log = Arc::clone(&sound.log);
+    *log.fails.lock().unwrap() = 0..1;
+    with_stream(parts([(sound, ONCE)]), |mixer, id, buffer| {
+        play(mixer, id, true, true);
+        assert_samples(&render(mixer, buffer, 441), &[0.0; 441]);
+        *log.fails.lock().unwrap() = 0..0;
+        let plan = mixer.plan(id, PlanChange::LoopArea(LoopArea::default()));
+        let prepared = buffer.prepare(plan.unwrap().unwrap(), TIMEOUT).unwrap();
+        mixer.set_loop_area(id, LoopArea::default()).unwrap();
+        drop(prepared);
+        let expected = (0..1000).map(|index| (441 + index) % 100 + 1);
+        assert_samples(&render(mixer, buffer, 1000), &ramp(expected));
+    });
+}
+
+#[test]
+fn 再生を始め直すと前の再生で無音にした塊の原因も返す() {
+    let sound = Ramp::new(1, 10 * BLOCK_SAMPLES);
+    let log = Arc::clone(&sound.log);
+    // 再生の開始に必要な0.2秒分の外にある塊。
+    *log.fails.lock().unwrap() = 3 * BLOCK_SAMPLES..4 * BLOCK_SAMPLES;
+    with_stream(parts([(sound, ONCE)]), |mixer, id, buffer| {
+        play(mixer, id, false, true);
+        render(mixer, buffer, 3 * BLOCK_SAMPLES as usize - 500);
+        assert_eq!(buffer.take_error(), None);
+        let change = PlanChange::Play {
+            looping: false,
+            top_position: true,
+        };
+        let plan = mixer.plan(id, change).unwrap().unwrap();
+        let prepared = buffer.prepare(plan, TIMEOUT).unwrap();
+        // 始め直す直前に、前の再生が読めない塊を無音にして鳴らす。
+        render(mixer, buffer, 1000);
+        mixer.play(id, false, true);
+        prepared.discard_error();
+        drop(prepared);
+        render(mixer, buffer, 3 * BLOCK_SAMPLES as usize - 500);
+        assert_eq!(buffer.take_error(), None);
+        render(mixer, buffer, 1000);
+        assert_eq!(buffer.take_error(), Some(SoundDataError::OutOfMemory));
+    });
+}

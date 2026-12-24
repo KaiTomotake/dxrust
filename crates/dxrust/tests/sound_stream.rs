@@ -766,6 +766,8 @@ fn 鳴り終わった後や終了したときにファイルを閉じる() {
 fn 再生中に読めなくなった原因を返す() {
     let _lock = common::lock();
     let (dx, output, files) = long();
+    // 既定の数え方は時計による推定なので、1ブロックほど遅れることがある。
+    dx.set_sound_current_time_type(SoundCurrentTimeType::Soft);
     dx.set_create_sound_data_type(SoundDataType::File);
     let sound = dx.load_sound_mem("long.wav").unwrap();
     dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
@@ -803,6 +805,17 @@ fn 再生中に読めなくなった原因を返す() {
     dx.play_sound_mem(&sound, PlayType::Back, false).unwrap();
     let far = far as usize;
     assert_left(&output.render(1), values(far..far + BLOCK));
+
+    // 無音になった後に位置を変えても、原因を捨てない。
+    dx.set_current_position_sound_mem(0, &sound).unwrap();
+    render(&dx, &output, &sound, BLOCK);
+    files.set_mode(FAIL);
+    let actual = render(&dx, &output, &sound, 2 * ready);
+    assert_eq!(actual.last(), Some(&[0.0; 2]));
+    files.set_mode(0);
+    dx.set_current_position_sound_mem(0, &sound).unwrap();
+    assert!(is_denied(dx.check_sound_mem(&sound)));
+    assert_eq!(dx.check_sound_mem(&sound), Ok(true));
 }
 
 #[test]

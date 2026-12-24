@@ -459,7 +459,16 @@ pub struct PreparedStream(Arc<StreamBuffer>);
 impl PreparedStream {
     /// 前の再生で標本を読めなかった原因を捨てます。新しい再生を始めた後に呼びます。
     pub fn discard_error(&self) {
-        self.0.take_error();
+        let mut state = self.0.lock();
+        state.error = None;
+        // 前の再生で無音にした塊も、新しい再生で無音にしたら、もう一度伝える。
+        for failure in state
+            .blocks
+            .values_mut()
+            .filter_map(|block| block.as_mut().err())
+        {
+            failure.reported = false;
+        }
     }
 }
 

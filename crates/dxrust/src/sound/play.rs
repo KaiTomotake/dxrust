@@ -95,7 +95,8 @@ impl Dx {
     /// - 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
     /// - 再生しながら読む音([`SoundDataType`](crate::SoundDataType)を参照)で、標本を読めなかったときは、その原因の
     ///   [`SoundDataError`](crate::SoundDataError)。読めなかった部分は無音になり、再生は続きます。原因は、その部分が
-    ///   無音になった後に1回だけ返します。返す前に[`Dx::play_sound_mem`]で再生を始め直すと、捨てます。
+    ///   無音になった後に1回だけ返します。読めない部分が長く続くときは、繰り返し返すことがあります。返す前に
+    ///   [`Dx::play_sound_mem`]で再生を始め直すと、捨てます。
     pub fn check_sound_mem(&self, sound: &Sound) -> Result<bool, Error> {
         let inner = self.enter();
         sound.check_stream(inner)?;
