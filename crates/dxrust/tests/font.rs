@@ -232,33 +232,42 @@ impl Gdi {
         // SAFETY: 配列は、渡した長さを持つ。
         unsafe {
             ScriptItemize(&text, None, None, &mut items, &mut num).unwrap();
-            ScriptShape(
-                self.dc,
-                &mut cache,
-                PCWSTR(text.as_ptr()),
-                text.len() as i32,
-                16,
-                &mut items[0].a,
-                glyphs.as_mut_ptr(),
-                clusters.as_mut_ptr(),
-                attributes.as_mut_ptr(),
-                &mut num,
-            )
-            .unwrap();
+            let mut shape = |item: &mut SCRIPT_ITEM| {
+                ScriptShape(
+                    self.dc,
+                    &mut cache,
+                    PCWSTR(text.as_ptr()),
+                    text.len() as i32,
+                    16,
+                    &mut item.a,
+                    glyphs.as_mut_ptr(),
+                    clusters.as_mut_ptr(),
+                    attributes.as_mut_ptr(),
+                    &mut num,
+                )
+            };
+            if shape(&mut items[0]).is_err() {
+                // 文字の種類をフォントが持たない。`SCRIPT_UNDEFINED`にして、区別せずに探す。
+                items[0].a._bitfield &= !0x3ff;
+                shape(&mut items[0]).unwrap();
+            }
             ScriptFreeCache(&mut cache).unwrap();
         }
         glyphs[0].into()
     }
 
-    fn kerning(&self, first: char, second: char) -> i32 {
+    fn kerning_pairs(&self) -> Vec<KERNINGPAIR> {
         // SAFETY: `pairs`は、1回目の呼び出しが返した長さを持つ。
-        let pairs = unsafe {
+        unsafe {
             let num = GetKerningPairsW(self.dc, None);
             let mut pairs = vec![KERNINGPAIR::default(); num as usize];
             GetKerningPairsW(self.dc, Some(&mut pairs));
             pairs
-        };
-        pairs
+        }
+    }
+
+    fn kerning(&self, first: char, second: char) -> i32 {
+        self.kerning_pairs()
             .iter()
             .find(|pair| (pair.wFirst, pair.wSecond) == (first as u16, second as u16))
             .map_or(0, |pair| pair.iKernAmount)
@@ -518,7 +527,8 @@ fn 太さと斜体が字形に反映される() {
     let dx = init();
     let set = CharSet::WesternEuropean;
     let mut bodies = BTreeSet::new();
-    for (thickness, italic) in [(1, false), (10, false), (1, true)] {
+    // 太さ0は標準の太さで、このフォントでは1と同じ字形になる。
+    for (thickness, italic) in [(0, false), (1, false), (10, false), (1, true)] {
         let options = FontOptions {
             char_set: Some(set),
             thickness,
@@ -532,20 +542,90 @@ fn 太さと斜体が字形に反映される() {
         assert_glyph(&dx, &font, "H", &expected);
         assert_eq!(dx.font_state_to_handle(&font).unwrap().italic, italic);
         bodies.insert(expected.body);
-
-        // 原典の最大幅の式。斜体では1.35倍にし、8の倍数に切り上げる。高さが上回れば、高さにする。
-        let max = gdi.metrics.tmMaxCharWidth;
-        let width = if italic {
-            (max * 135 / 4 + 540) / 100
-        } else {
-            max / 4 + 4
-        };
-        let height = (gdi.metrics.tmHeight / 4 + 1 + 1) / 2 * 2;
-        let expected = ((width + 7) / 8 * 8).max(height);
-        assert_eq!(dx.font_max_width_to_handle(&font).unwrap(), expected);
     }
-    // 3つとも、異なる字形になる。
     assert_eq!(bodies.len(), 3);
+}
+
+#[test]
+fn 最大幅() {
+    let _lock = common::lock();
+    let dx = init();
+    let set = CharSet::WesternEuropean;
+    let mut taller = 0;
+    // 8の倍数に切り上げるので、式の違いが現れるように、多くの大きさで調べる。
+    for (name, font_type, scale, sizes) in [
+        (ARIAL, FontType::Normal, 1, 16..40),
+        (ARIAL, FontType::AntiAliasing4x4, 4, 16..40),
+        ("Fixedsys", FontType::Normal, 1, 16..17),
+    ] {
+        for size in sizes {
+            for (italic, edge_size) in [(false, 0), (false, 1), (false, 7), (true, 0), (true, 3)] {
+                let options = FontOptions {
+                    char_set: Some(set),
+                    italic,
+                    edge_size,
+                    font_type,
+                    ..options(name, size)
+                };
+                let font = dx.create_font_to_handle(&options).unwrap();
+                let (gdi, _) = Gdi::adjusted(name, size as i32 * scale, 6, italic, set);
+                // 原典の式。斜体では1.35倍にし、8の倍数に切り上げる。高さが上回れば、高さにする。
+                let max = gdi.metrics.tmMaxCharWidth;
+                let edge = i32::from(edge_size) * 2;
+                let width = if italic {
+                    (max * 135 / scale + 540) / 100
+                } else {
+                    max / scale + 4
+                };
+                let width = (width + edge + 7) / 8 * 8;
+                let height = (gdi.metrics.tmHeight / scale + 1 + edge + 1) / 2 * 2;
+                taller += i32::from(height > width);
+                assert_eq!(
+                    dx.font_max_width_to_handle(&font).unwrap(),
+                    width.max(height),
+                    "{options:?}"
+                );
+            }
+        }
+    }
+    assert!(taller > 0, "高さが上回る場合も試験する");
+}
+
+#[test]
+fn 大きい文字の幅があふれない() {
+    let _lock = common::lock();
+    let dx = init();
+    // どちらの文字の幅も、文字の大きさと同じか、大きさの補正のために、それより大きい。
+    for (name, char_set, ch) in [
+        (GOTHIC, CharSet::ShiftJis, '\u{3000}'),
+        (ARIAL, CharSet::WesternEuropean, '—'),
+    ] {
+        for (font_type, scale, size) in [
+            (FontType::Normal, 1, 4096),
+            (FontType::AntiAliasing4x4, 4, 4096),
+            (FontType::AntiAliasing8x8, 8, 4096),
+            (FontType::AntiAliasing16x16, 16, 2048),
+        ] {
+            let options = FontOptions {
+                font_type,
+                char_set: Some(char_set),
+                // 太字を合成すると幅が変わるので、標準の太さにする。
+                thickness: 4,
+                ..options(name, size)
+            };
+            let (gdi, _) = Gdi::adjusted(name, size as i32 * scale, 4, false, char_set);
+            let mut width = 0;
+            // SAFETY: デバイスコンテキストは有効で、1文字分の幅を書き込む。
+            let ok = unsafe { GetCharWidth32W(gdi.dc, ch.into(), ch.into(), &mut width) };
+            assert!(ok.as_bool());
+            assert!(width >= size as i32 * scale);
+            // 8倍と16倍では、16ビットの整数に収まらない。
+            assert_eq!(width > i16::MAX.into(), scale >= 8, "{options:?}");
+            let font = dx.create_font_to_handle(&options).unwrap();
+            let info = dx.font_char_info(&font, &ch.to_string()).unwrap();
+            assert_eq!(info.next_char_x, (width + scale / 4) / scale, "{options:?}");
+        }
+    }
 }
 
 #[test]
@@ -592,7 +672,11 @@ fn 大きさの補正を選べる() {
 fn 空白は幅だけを持つ() {
     let _lock = common::lock();
     let dx = init();
-    for (font_type, scale) in [(FontType::Normal, 1), (FontType::AntiAliasing4x4, 4)] {
+    for (font_type, scale) in [
+        (FontType::Normal, 1),
+        (FontType::AntiAliasing, 1),
+        (FontType::AntiAliasing4x4, 4),
+    ] {
         for edge_size in [0, 2] {
             let options = FontOptions {
                 font_type,
@@ -641,10 +725,22 @@ fn 基本多言語面の外の文字と異体字を使える() {
         let index = gdi.glyph_index(text) | 0x8000_0000;
         assert_glyph(&dx, &font, text, &expected(&gdi, add, index, &options));
     }
-    // 異体字の番号でない文字は、次の文字とみなす。
+    // 異体字の番号の範囲は、U+E0100からU+E01EFまで。ほかの文字は、次の文字とみなす。
     let plain = dx.font_char_info(&font, "葛").unwrap();
     assert_eq!(dx.font_char_info(&font, "葛A").unwrap(), plain);
-    assert_eq!(dx.font_char_info(&font, "葛\u{e01f0}").unwrap(), plain);
+    let pixels = |text| blt(&dx, &font, text, 0, 0).0.into_data();
+    let expected = pixels("葛A");
+    assert_eq!(pixels("葛\u{e01ef}A"), expected);
+    assert_ne!(pixels("葛\u{e01f0}A"), expected);
+    assert_ne!(pixels("葛\u{e00ff}A"), expected);
+
+    // フォントにない文字も、代わりの字形になる。
+    let courier = dx.create_font_to_handle(&FontOptions {
+        name: Some(COURIER.into()),
+        ..options.clone()
+    });
+    let info = dx.font_char_info(&courier.unwrap(), "\u{1f600}").unwrap();
+    assert!(info.next_char_x > 0);
 
     // 文字列の中の異体字は、直前の1文字だけに効き、幅を持たない。
     let (body, _) = blt(&dx, &font, "A葛\u{e0100}葛", 0, 0);
@@ -710,6 +806,14 @@ fn 画像でできたフォントを使える() {
                 }
             }
             assert_glyph(&dx, &font, "R", &expected);
+            // 空白は幅だけを持つ。
+            let space = FontCharInfo {
+                next_char_x: text_out(&gdi, " ").0 + edge * 2,
+                size_x: 0,
+                size_y: 0,
+                ..expected.info
+            };
+            assert_eq!(dx.font_char_info(&font, " ").unwrap(), space);
         }
     }
 }
@@ -889,6 +993,46 @@ fn 文字の組ごとに間隔を調整する() {
             }
             assert_eq!(body.data(), expected.data(), "{font_type:?} {vertical}");
         }
+
+        // 端数の処理で結果が変わる組でも確かめる。
+        if scale == 1 {
+            continue;
+        }
+        let rounded = |size: i32| {
+            let (gdi, _) = Gdi::adjusted(ARIAL, size * scale, 6, false, set);
+            let char = |unit| char::from_u32(u32::from(unit)).filter(char::is_ascii_alphabetic);
+            gdi.kerning_pairs()
+                .into_iter()
+                .filter_map(|pair| {
+                    Some((char(pair.wFirst)?, char(pair.wSecond)?, pair.iKernAmount))
+                })
+                .find(|(_, _, amount)| (amount + scale / 4) / scale != amount / scale)
+                .map(|pair| (size, pair))
+        };
+        let pair = (20..50).find_map(rounded);
+        let (size, (first, second, amount)) = pair.expect("端数で結果が変わる組がない");
+        let font = dx
+            .create_font_to_handle(&FontOptions {
+                char_set: Some(set),
+                font_type,
+                ..options(ARIAL, size as u32)
+            })
+            .unwrap();
+        let width = |text| dx.font_char_info(&font, text).unwrap().next_char_x;
+        let amount = (amount + scale / 4) / scale;
+        let mut body = BaseImage::new(120, 120, ColorData::ARGB8).unwrap();
+        body.fill(MARK);
+        let mut expected = body.clone();
+        let text = format!("{first}{second}");
+        dx.font_base_image_blt_to_handle(5, 5, &text, &mut body, None, &font, false)
+            .unwrap();
+        let first = first.to_string();
+        let x = 5 + width(&first) + amount;
+        for (text, x) in [(first, 5), (second.to_string(), x)] {
+            dx.font_base_image_blt_to_handle(x, 5, &text, &mut expected, None, &font, false)
+                .unwrap();
+        }
+        assert_eq!(body.data(), expected.data(), "{font_type:?} {text}");
     }
 }
 
@@ -943,6 +1087,11 @@ fn 基本イメージの形式と範囲() {
         }
     }
     dx.set_font_space_to_handle(&font, 0).unwrap();
+    // 下に大きくはみ出した行が、画面の中に回り込まない。
+    let mut image = BaseImage::new(40, 40, ColorData::ARGB8).unwrap();
+    dx.font_base_image_blt_to_handle(0, i32::MAX, "\nW", &mut image, None, &font, false)
+        .unwrap();
+    assert!(image.data().iter().all(|byte| *byte == 0));
 
     // ほかの形式には、色を変換して書き込む。アルファのない形式では、字形の四角全体が白になる。
     let mut image = BaseImage::new(120, 120, ColorData::RGB8).unwrap();
@@ -1184,7 +1333,10 @@ fn 使うフォントと文字セットを選ぶ() {
         assert_eq!(state.name, Some(dx.font_name_to_handle(&font).unwrap()));
         state
     };
-    let face_name = |name, char_set| Gdi::new(name, 24, 6, false, char_set).face_name();
+    let face_name = |name: Option<&str>, char_set| {
+        let (gdi, _) = Gdi::adjusted(name.unwrap_or_default(), 16, 6, false, char_set);
+        gdi.face_name()
+    };
 
     // 文字セットを指定しなければ、日本語に対応するかで選ぶ。
     let arial = state(&options(ARIAL, 16));
@@ -1334,7 +1486,7 @@ fn 既定のフォントの設定を変える() {
     dx.change_font(Some(ARIAL), None).unwrap();
     dx.set_font_size(30).unwrap();
     dx.set_font_thickness(3).unwrap();
-    dx.change_font_type(FontType::AntiAliasing4x4, 2);
+    dx.change_font_type(FontType::AntiAliasing4x4, 2).unwrap();
     let expected = FontOptions {
         name: Some(ARIAL.into()),
         char_set: Some(CharSet::Default),
@@ -1365,6 +1517,10 @@ fn 既定のフォントの設定を変える() {
 
     // 誤った値では変わらない。
     assert!(is_invalid_argument(dx.set_font_size(0), "size"));
+    dx.set_font_size(2049).unwrap();
+    let result = dx.change_font_type(FontType::AntiAliasing16x16, 0);
+    assert!(is_invalid_argument(result, "size"));
+    dx.set_font_size(30).unwrap();
     assert!(is_invalid_argument(dx.set_font_thickness(11), "thickness"));
     assert!(is_invalid_argument(dx.change_font(Some(""), None), "name"));
     let invalid = FontOptions {
@@ -1544,4 +1700,28 @@ fn ハンドルの寿命と所有者() {
     // `Dx`より後に破棄してもよい。
     dx.end().unwrap();
     drop(copy);
+}
+
+#[test]
+fn gdiの資源を解放する() {
+    let _lock = common::lock();
+    let dx = init();
+    // 1つのプロセスが同時に持てるGDIのオブジェクトは、既定で1万個である。フォントは、大きさの補正でも作り直す。
+    let options = FontOptions {
+        char_set: Some(CharSet::WesternEuropean),
+        ..options(ARIAL, 16)
+    };
+    for _ in 0..10_001 {
+        dx.create_font_to_handle(&options).unwrap();
+    }
+    // 画像でできたフォントは、字形を得るときにもビットマップを作る。
+    let options = FontOptions {
+        name: Some("Fixedsys".into()),
+        ..options
+    };
+    let font = dx.create_font_to_handle(&options).unwrap();
+    for _ in 0..10_001 {
+        dx.font_char_info(&font, "A").unwrap();
+        dx.clear_font_cache_to_handle(&font).unwrap();
+    }
 }

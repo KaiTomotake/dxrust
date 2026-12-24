@@ -37,6 +37,7 @@ use windows::{
             GetGlyphOutlineW,
             GetKerningPairsW,
             GetTextExtentPoint32W,
+            GetTextExtentPointI,
             GetTextFaceW,
             GetTextMetricsW,
             HBITMAP,
@@ -131,7 +132,6 @@ struct SelectedFont {
 impl SelectedFont {
     fn new(font: &LOGFONTW) -> Result<Self, Error> {
         let dc = MemoryDc::new()?;
-        let mut metrics = TEXTMETRICW::default();
         // SAFETY: `font`は有効な構造体で、名前はヌル文字で終わる。
         let handle: HFONT = unsafe { CreateFontIndirectW(font) };
         if handle.is_invalid() {
@@ -142,15 +142,17 @@ impl SelectedFont {
         if unsafe { SelectObject(dc.handle(), font.0) }.is_invalid() {
             return Err(FontError::from(last_error("SelectObject")).into());
         }
-        // SAFETY: `metrics`は書き込み可能である。
-        if !unsafe { GetTextMetricsW(dc.handle(), &mut metrics) }.as_bool() {
-            return Err(FontError::from(last_error("GetTextMetricsW")).into());
-        }
-        Ok(Self {
+        // この後で失敗しても、選択したフォントより先にデバイスコンテキストを解放する。
+        let mut selected = Self {
             dc,
             _font: font,
-            metrics,
-        })
+            metrics: TEXTMETRICW::default(),
+        };
+        // SAFETY: デバイスコンテキストは有効で、`metrics`は書き込み可能である。
+        if !unsafe { GetTextMetricsW(selected.dc.handle(), &mut selected.metrics) }.as_bool() {
+            return Err(FontError::from(last_error("GetTextMetricsW")).into());
+        }
+        Ok(selected)
     }
 
     /// 字形の輪郭を持つか。画像でできたフォントでは`false`。
@@ -336,7 +338,9 @@ impl GdiFont {
         let metrics = &selected.metrics;
         // 斜体の文字は、右にはみ出すため、1.35倍の幅とする。
         let max_width = if options.italic {
-            (metrics.tmMaxCharWidth * 135 / size + 4 * 135) / 100
+            let width = i64::from(metrics.tmMaxCharWidth) * 135 / i64::from(size) + 4 * 135;
+            // 桁があふれる幅のフォントはない。
+            i32::try_from(width / 100).unwrap_or(i32::MAX / 2)
         } else {
             metrics.tmMaxCharWidth / size + 4
         };
@@ -406,7 +410,7 @@ impl GdiFont {
         };
         let mut metrics = GLYPHMETRICS::default();
         let size = glyph_outline(dc, code, flags, &mut metrics, None).map_err(FontError::from)?;
-        let advance = metrics.gmCellIncX.into();
+        let advance = self.advance(code, flags, &metrics)?;
         // GDIは、空白でも大きさのある画像を返すことがある。
         if size == 0 || matches!(ch, ' ' | '\u{3000}') {
             return Ok(Outline {
@@ -435,6 +439,40 @@ impl GdiFont {
             y: self.font.metrics.tmAscent - metrics.gmptGlyphOrigin.y,
             advance,
         })
+    }
+
+    /// 次の文字までの幅を得る。
+    ///
+    /// `GLYPHMETRICS`の幅は16ビットで、大きいフォントでは、上の桁が失われる。その分を、32ビットの幅で補う。
+    fn advance(
+        &self,
+        code: u32,
+        flags: GET_GLYPH_OUTLINE_FORMAT,
+        metrics: &GLYPHMETRICS,
+    ) -> Result<i32, Error> {
+        let low = i32::from(metrics.gmCellIncX);
+        // 高さの16倍より広い文字はないとみなす。
+        if self.font.metrics.tmHeight < 0x8000 / 16 {
+            return Ok(low);
+        }
+        let dc = self.font.dc.handle();
+        let mut size = SIZE::default();
+        // `code`は、基本多言語面の文字か、字形の番号なので、16ビットに収まる。
+        let code = [code as u16];
+        // SAFETY: デバイスコンテキストは有効で、`code`は1要素の配列、`size`は書き込み可能である。
+        let ok = unsafe {
+            if flags.0 & GGO_GLYPH_INDEX.0 != 0 {
+                GetTextExtentPointI(dc, &code, &mut size)
+            } else {
+                GetTextExtentPoint32W(dc, &code, &mut size)
+            }
+        };
+        if !ok.as_bool() {
+            return Err(FontError::from(last_error("GetTextExtentPoint32W")).into());
+        }
+        // 2つの幅は丸め方が異なることがあるので、`low`に65536の倍数を足して、最も近い値にする。
+        let high = (i64::from(size.cx) - i64::from(low) + 0x8000) >> 16;
+        Ok(low.saturating_add(((high << 16) as i32).max(0)))
     }
 
     /// 文字列として描いて、字形を得る。画像でできたフォントに使う。画素は、1バイトが0か1になる。
@@ -485,6 +523,9 @@ impl GdiFont {
         // SAFETY: デバイスコンテキストとビットマップは有効である。ビットマップの選択は、解放する前に戻す。
         let drawn = unsafe {
             let old = SelectObject(dc, bitmap.0);
+            if old.is_invalid() {
+                return Err(FontError::from(last_error("SelectObject")).into());
+            }
             SetTextColor(dc, COLORREF(0xff_ffff));
             SetBkColor(dc, COLORREF(0));
             SetBkMode(dc, OPAQUE);
@@ -520,7 +561,7 @@ fn select_font(
     adjust: bool,
 ) -> Result<(SelectedFont, i32), Error> {
     let scale = scale.size() as i32;
-    // 大きさは`MAX_FONT_SIZE`以下なので、あふれない。
+    // 倍率を掛けた大きさは`MAX_SCALED_SIZE`以下なので、あふれない。
     let size = size as i32 * scale;
     font.lfHeight = size;
     let selected = SelectedFont::new(font)?;

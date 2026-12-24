@@ -501,6 +501,16 @@ mod tests {
             expected[4] = 0;
             assert_eq!(edge.levels, expected);
             assert_eq!(body.levels, expected.map(|level| max - level));
+
+            // 2画素の縁では、中央にも自身の縁が重なるが、0にする。
+            let (_, edge) = coverage(1, max, &[max])
+                .with_edge(&EdgePattern::new(2).unwrap())
+                .unwrap();
+            let mut expected = [max; 25];
+            for corner_or_center in [0, 4, 12, 20, 24] {
+                expected[corner_or_center] = 0;
+            }
+            assert_eq!(edge.levels, expected);
         }
     }
 

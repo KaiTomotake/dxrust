@@ -202,6 +202,8 @@ mod tests {
         assert_eq!(capacity(8, None, VGA, 16384, false), 2024);
         // 256: 512×512では4文字なので、1024×1024の16文字まで広げる。1024×512は8文字。
         assert_eq!(capacity(256, None, VGA, 16384, false), 16);
+        // 200: 512×1024や1024×512では10文字で、ちょうど足りる。
+        assert_eq!(capacity(200, None, VGA, 16384, false), 10);
         // ちょうど85%で終える。512×256の131072画素。
         assert_eq!(capacity(32, None, 154_202, 16384, false), 16 * 8);
         assert_eq!(capacity(32, None, 154_205, 16384, false), 16 * 16);

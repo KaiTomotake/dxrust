@@ -134,6 +134,7 @@ pub fn enum_font_name(japanese_only: bool) -> Result<Vec<String>, Error> {
 /// 名前か文字セットを指定して、使えるフォントの名前を返します。`EnumFontNameEx`と`EnumFontNameEx2`に当たります。
 ///
 /// `name`を指定すると、その名前のフォントの、太字や斜体などの名前を返します。なければ、空の値を返します。
+/// 太さや斜体を含む名前は、[`FontOptions::name`](crate::FontOptions::name)に渡せる長さを超えることがあります。
 /// `char_set`を指定すると、その文字セットを持つフォントだけを返します。
 /// 縦書き用の、名前が`@`で始まるものは返しません。
 ///
@@ -152,6 +153,7 @@ pub fn enum_font_name_ex(
 ///
 /// `char_set`を指定すると、その文字セットを持つフォントだけを調べます。
 /// 日本語のフォントは、`MS Gothic`と`ＭＳ ゴシック`のように、どちらの言語の名前でも調べられます。
+/// 縦書き用の、`@`で始まる名前には`false`を返します。
 ///
 /// # Errors
 ///

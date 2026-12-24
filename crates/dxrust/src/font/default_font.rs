@@ -88,7 +88,9 @@ impl FontState {
         if let Some(font) = &*self.default_font.borrow() {
             return Ok(font.clone());
         }
-        let font = Font::new(inner, &self.options.borrow())?;
+        // OSの関数を呼ぶ前に、借用を終える。
+        let options = self.options.borrow().clone();
+        let font = Font::new(inner, &options)?;
         let resource = font.get(inner)?;
         resource.space.set(self.space.get());
         resource.line_space.set(self.line_space.get());
@@ -156,14 +158,16 @@ impl Dx {
     /// 既定のフォントの、字形の描き方と縁の太さを変えます。`ChangeFontType`に当たります。
     ///
     /// `edge_size`が0なら、縁を付けません。`DX_FONTTYPE_EDGE`には、[`FontType::Normal`]と1が当たります。
-    pub fn change_font_type(&self, font_type: FontType, edge_size: u8) {
-        let font = &self.enter().font;
-        let options = FontOptions {
-            font_type,
-            edge_size,
-            ..font.options.borrow().clone()
-        };
-        font.set(options);
+    ///
+    /// # Errors
+    ///
+    /// 今の文字の大きさでは使えない描き方のとき([`FontOptions::size`])、[`CoreError::InvalidArgument`]を返します。
+    /// 設定は変わりません。
+    pub fn change_font_type(&self, font_type: FontType, edge_size: u8) -> Result<(), Error> {
+        Ok(self.enter().font.change(|options| {
+            options.font_type = font_type;
+            options.edge_size = edge_size;
+        })?)
     }
 
     /// 既定のフォントの、文字の大きさを変えます。`SetFontSize`に当たります。

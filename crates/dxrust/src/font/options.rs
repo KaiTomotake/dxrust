@@ -18,6 +18,11 @@ use crate::{CoreError, GraphColorBitDepth};
 /// 原典のキャッシュに使うテクスチャの大きさの上限が8192で、幅の広い文字はその2倍ほどになることによる。
 const MAX_FONT_SIZE: u32 = 4096;
 
+/// アンチエイリアスの倍率を掛けた大きさの上限。
+///
+/// これより大きいフォントは、GDIが正しく作れないことがある。
+const MAX_SCALED_SIZE: u32 = 32768;
+
 /// 太さの上限。
 const MAX_THICKNESS: u32 = 10;
 
@@ -146,6 +151,8 @@ pub struct FontOptions {
     /// フォントがあるかは、[`check_font_name`](crate::check_font_name)で調べられます。
     pub name: Option<String>,
     /// 文字の大きさ(画素)。1から4096までです。既定値は16です。
+    ///
+    /// [`FontType::AntiAliasing16x16`]では、2048までです。
     pub size: u32,
     /// 文字の太さ。0から10までで、大きいほど太くなります。既定値は6です。
     ///
@@ -154,6 +161,8 @@ pub struct FontOptions {
     /// 字形の描き方。既定値は[`FontType::Normal`]です。
     pub font_type: FontType,
     /// 縁の太さ(画素)。0(既定値)なら、縁を付けません。
+    ///
+    /// 字形を作る時間は、文字の面積と縁の面積の積に比例します。
     pub edge_size: u8,
     /// `true`なら、斜体にします。既定値は`false`です。
     pub italic: bool,
@@ -220,6 +229,12 @@ impl FontOptions {
                 "文字の大きさは、1から4096の範囲にしてください",
             ));
         }
+        if self.size * self.font_type.scale().size() as u32 > MAX_SCALED_SIZE {
+            return Err(CoreError::invalid_argument(
+                "size",
+                "16×16倍のアンチエイリアスを使う文字の大きさは、2048以下にしてください",
+            ));
+        }
         if self.thickness > MAX_THICKNESS {
             return Err(CoreError::invalid_argument(
                 "thickness",
@@ -233,5 +248,48 @@ impl FontOptions {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 文字セットをgdiの値にする() {
+        // Windows SDKの`wingdi.h`の値。
+        for (char_set, expected) in [
+            (CharSet::Default, 1),
+            (CharSet::ShiftJis, 128),
+            (CharSet::Hangeul, 129),
+            (CharSet::Big5, 136),
+            (CharSet::Gb2312, 134),
+            (CharSet::WesternEuropean, 0),
+        ] {
+            assert_eq!(char_set.to_gdi().0, expected, "{char_set:?}");
+        }
+    }
+
+    #[test]
+    fn 倍率を掛けた大きさの上限を調べる() {
+        for (font_type, max) in [
+            (FontType::Normal, 4096),
+            (FontType::AntiAliasing, 4096),
+            (FontType::AntiAliasing4x4, 4096),
+            (FontType::AntiAliasing8x8, 4096),
+            (FontType::AntiAliasing16x16, 2048),
+        ] {
+            let validate = |size| {
+                FontOptions {
+                    size,
+                    font_type,
+                    ..Default::default()
+                }
+                .validate()
+            };
+            assert!(validate(max).is_ok(), "{font_type:?}");
+            assert!(validate(max + 1).is_err(), "{font_type:?}");
+            assert!(validate(u32::MAX).is_err(), "{font_type:?}");
+        }
     }
 }
