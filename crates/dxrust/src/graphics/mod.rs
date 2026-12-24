@@ -53,7 +53,11 @@ use std::{
 };
 
 use dxrust_core::ColorU8;
-use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11DeviceContext1,
+    ID3D11RenderTargetView,
+    ID3D11ShaderResourceView,
+};
 
 use self::{
     batch::{Batch, BlendTexture, BufferDraw, Destination, Vertex},
@@ -424,16 +428,28 @@ impl Graphics {
     }
 
     /// 頂点バッファの図形を、3D描画の`state`で描画先に描く。
+    ///
+    /// `masked_view`は、`with_mask`の中で呼ぶときの、渡されたビュー。先に`render_vertex`を呼んでおく。
     fn draw_buffer(
         &self,
         state: &DrawState,
         texture: &ID3D11ShaderResourceView,
         draw: &BufferDraw<'_>,
+        masked_view: Option<&ID3D11RenderTargetView>,
     ) -> Result<(), GraphicsError> {
         let state = self.target_state(state)?;
-        self.check_mask_graph()?;
+        let Some(view) = masked_view else {
+            self.check_mask_graph()?;
+            return self.with_destination(|destination| {
+                (self.batch).draw_buffer(destination, &state, texture, draw)
+            });
+        };
         self.with_destination(|destination| {
-            (self.batch).draw_buffer(destination, &state, texture, draw)
+            let destination = Destination {
+                with_mask: &|_, draw| draw(view),
+                ..*destination
+            };
+            (self.batch).draw_buffer(&destination, &state, texture, draw)
         })
     }
 

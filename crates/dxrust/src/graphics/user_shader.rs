@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11GeometryShader,
     ID3D11InputLayout,
     ID3D11PixelShader,
+    ID3D11RenderTargetView,
     ID3D11ShaderResourceView,
     ID3D11VertexShader,
 };
@@ -256,6 +257,7 @@ impl Graphics {
     /// 利用者のシェーダーで、`geometry`の頂点を描く。`layout`は、頂点バッファの並び。頂点バッファがなければ`None`。
     ///
     /// `state`の`sampler`は使わない。利用者が設定した画像は、`setting`のテクスチャアドレスモードと、拡大の方法で読む。
+    /// `masked_view`は、`with_mask`の中で呼ぶときの、渡されたビュー。先に`render_vertex`を呼んでおく。
     pub(super) fn draw_with_user_shader(
         &self,
         setting: &DrawSetting,
@@ -263,6 +265,7 @@ impl Graphics {
         geometry: &Geometry,
         layout: Option<VertexLayout>,
         defaults: &ShaderDefaults,
+        masked_view: Option<&ID3D11RenderTargetView>,
     ) -> Result<(), Error> {
         let user = self.user_shader.borrow();
         let (vertex, pixel, input_layout) = user.shaders(&self.device, layout)?;
@@ -292,7 +295,9 @@ impl Graphics {
         };
 
         let screen = self.screen()?;
-        self.check_mask_graph()?;
+        if masked_view.is_none() {
+            self.check_mask_graph()?;
+        }
         let target_views = self.shader_target_views(&screen)?;
         let z_buffer = state.depth.and_then(|_| self.z_buffer());
         let size = screen.size();
@@ -306,7 +311,7 @@ impl Graphics {
             samplers,
         };
         // 2つ目以降の描画先には、マスクを使わない。
-        self.with_mask(&|| state.area_in(size), &|target_view| {
+        let draw = |target_view: &ID3D11RenderTargetView| {
             let mut target_views = target_views.clone();
             target_views[0] = Some(target_view.clone());
             let output = ShaderOutput {
@@ -316,8 +321,11 @@ impl Graphics {
             };
             self.batch
                 .draw_with_shaders(&self.device, &output, state, &shaders, geometry)
-        })?;
-        Ok(())
+        };
+        Ok(match masked_view {
+            Some(view) => draw(view),
+            None => self.with_mask(&|| state.area_in(size), &draw),
+        }?)
     }
 }
 
@@ -344,7 +352,7 @@ impl Inner {
         }
         state.topology = geometry.topology;
         let defaults = ShaderDefaults::default();
-        graphics.draw_with_user_shader(&setting, &state, geometry, layout, &defaults)
+        graphics.draw_with_user_shader(&setting, &state, geometry, layout, &defaults, None)
     }
 }
 

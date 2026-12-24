@@ -512,6 +512,7 @@ impl Painter<'_> {
                 bones: None,
                 second_target: None,
             },
+            None,
         )?)
     }
 

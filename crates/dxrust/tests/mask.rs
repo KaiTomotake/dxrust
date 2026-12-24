@@ -23,6 +23,7 @@ use dxrust::{
     ChannelFormat,
     ChannelType,
     ColorData,
+    ColorF,
     ColorU8,
     CoreError,
     DrawScreen,
@@ -1766,6 +1767,80 @@ fn モデルの描画にマスクが働く() {
         dx.set_mask_screen_graph(None).unwrap();
         dx.set_draw_screen(DrawScreen::Back).unwrap();
         set_ortho_camera(&dx);
+    }
+}
+
+#[test]
+fn 画像のマスクはモデルの全体に一回だけ混ぜる() {
+    let _lock = common::lock();
+    let dx = init();
+    set_ortho_camera(&dx);
+    let quad = |z: f64| {
+        [(-9.0, -9.0), (400.0, -9.0), (400.0, 300.0), (-9.0, 300.0)].map(|(x, y)| ortho(x, y, z))
+    };
+    let material = |r: f32, g: f32| Material {
+        diffuse: ColorF::new(r, g, 0.0, 1.0),
+        ..Default::default()
+    };
+    // 奥の赤い面を、手前の緑の面が隠す。
+    let meshes = vec![polygon(0, &quad(60.0)), polygon(1, &quad(40.0))];
+    let materials = vec![material(1.0, 0.0), material(0.0, 1.0)];
+    let model = load(&dx, source(meshes, materials));
+    let mask = opaque_graph(&dx, 1, &[[128, 0, 0, 255]]);
+    dx.create_mask_screen().unwrap();
+    dx.set_mask_screen_graph(Some(&mask)).unwrap();
+    dx.set_mask_screen_graph_use_channel(MaskChannel::Red)
+        .unwrap();
+    let vertex = vertex_shader(
+        &dx,
+        "
+cbuffer Base : register(b1)
+{
+    float4 AntiViewportMatrix[4]; float4 Projection[4]; float4 View[3]; float4 World[3];
+};
+float4 main(float3 position : POSITION) : SV_Position
+{
+    float4 p = float4(position, 1.0);
+    p = float4(dot(p, World[0]), dot(p, World[1]), dot(p, World[2]), 1.0);
+    return float4(
+        dot(p, Projection[0]), dot(p, Projection[1]), dot(p, Projection[2]), dot(p, Projection[3]));
+}",
+    );
+    let pixel = pixel_shader(
+        &dx,
+        "
+cbuffer Common : register(b0) { float4 Lights[42]; float4 Diffuse; };
+float4 main() : SV_Target { return Diffuse; }",
+    );
+    dx.set_use_vertex_shader(Some(&vertex)).unwrap();
+    dx.set_use_pixel_shader(Some(&pixel)).unwrap();
+    for use_orig_shader in [false, true] {
+        dx.set_use_model_orig_shader(use_orig_shader);
+        clear(&dx, [0, 0, 200, 255]);
+        // まだ描いていない図形は、モデルより先に、マスクを使って描かれる。
+        dx.draw_box(
+            Rect::new(0, 0, 100, 240),
+            color([200, 0, 200, 255]),
+            ShapeStyle::Fill,
+        )
+        .unwrap();
+        dx.draw_model(&model).unwrap();
+        let image = screen(&dx);
+        // 描いた色と元の色を、マスクの値127/255と128/255の割合で混ぜる。
+        let rate = 127.0 / 255.0;
+        let mix = |drawn: [f64; 3], back: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| drawn[i] * rate + back[i] * (1.0 - rate))
+        };
+        let back = [0.0, 0.0, 200.0];
+        let boxed = mix([200.0, 0.0, 200.0], back);
+        for (x, back) in [(50, boxed), (200, back)] {
+            let actual = image.pixel(x, 120);
+            for (actual, expected) in actual.into_iter().zip(mix([0.0, 255.0, 0.0], back)) {
+                // 8ビットへの丸めを、2回まで重ねる。
+                let error = (f64::from(actual) - expected).abs();
+                assert!(error <= 1.0, "{use_orig_shader} {x} {actual} {expected}");
+            }
+        }
     }
 }
 

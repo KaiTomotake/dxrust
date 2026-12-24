@@ -762,8 +762,23 @@ impl<'a> ModelPainter<'a> {
         normal_lines
     }
 
-    /// 準備した順に描く。
+    /// 準備した順に描く。マスクは、すべてを描いた結果に1回だけ使う。
+    ///
+    /// 描くものごとに使うと、画像のマスクの途中の値で混ぜるときに、手前の面に隠れる面も透けて見える。
     pub(crate) fn draw(self) -> Result<(), Error> {
+        // 描く範囲は、どの描画でも同じである。
+        let Some(first) = self.commands.first() else {
+            return Ok(());
+        };
+        let graphics = &self.graphics;
+        graphics.render_vertex()?;
+        graphics.check_mask_graph()?;
+        let size = graphics.target.borrow().screen.size();
+        graphics.with_mask(&|| first.state.area_in(size), &|view| self.draw_to(view))
+    }
+
+    /// `with_mask`に渡されたビューに描く。
+    fn draw_to(&self, view: &ID3D11RenderTargetView) -> Result<(), Error> {
         let graphics = &self.graphics;
         let second_target: Option<ID3D11RenderTargetView> = if self.draws_normal_depth() {
             let views = graphics.shader_target_views(&graphics.screen()?)?;
@@ -794,6 +809,7 @@ impl<'a> ModelPainter<'a> {
                             bones: bones.as_deref(),
                             second_target: second_target.as_ref(),
                         },
+                        Some(view),
                     )?;
                 }
                 Shader::User {
@@ -825,6 +841,7 @@ impl<'a> ModelPainter<'a> {
                         geometry,
                         Some(VertexLayout::Model(*layout)),
                         &defaults,
+                        Some(view),
                     )?;
                 }
             }

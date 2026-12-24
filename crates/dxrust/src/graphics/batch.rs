@@ -403,7 +403,7 @@ pub(super) struct Destination<'a> {
 type WithMask<'a> = dyn Fn(&dyn Fn() -> Rect, &DrawTo<'_>) -> Result<(), GraphicsError> + 'a;
 
 /// 渡されたビューに描く関数。
-pub(super) type DrawTo<'a> = dyn Fn(&ID3D11RenderTargetView) -> Result<(), GraphicsError> + 'a;
+type DrawTo<'a> = dyn Fn(&ID3D11RenderTargetView) -> Result<(), GraphicsError> + 'a;
 
 /// 描く図形の頂点。
 enum Source<'a> {
