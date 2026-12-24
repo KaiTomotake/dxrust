@@ -19,9 +19,9 @@ cbuffer Constants : register(b0)
 {
     // `Graph`の座標を、`BlendGraph`の座標に直す倍率と、足す値。
     float4 BlendTransform;
-    // `BlendGraph`のうち使う範囲の、左上と右下の画素の中心の座標。
+    // 読む位置を収める、左上と右下の座標。
     float4 BlendRange;
-    // 最も近い画素を選ぶときは、`BlendGraph`の大きさと、1画素の大きさ。補間するときは0。
+    // 最も近い画素を選んで拡大する軸では、`BlendGraph`の大きさと、1画素の大きさ。ほかの軸では0。
     float4 BlendTexel;
 #ifdef RGBA_SELECT_MIX
     // 出力の成分ごとの、`Graph`と`BlendGraph`の成分に掛ける値と、最後に足す値。
@@ -130,6 +130,7 @@ float4 ps_main(Pixel input) : SV_Target
     float4 color = Graph.Sample(GraphSampler, input.uv);
     float2 position = input.uv * BlendTransform.xy + BlendTransform.zw;
     // 画素の中心に揃える。サンプラーの位置の精度では、大きく拡大したときに隣の画素を選ぶことがある。
+    // 縮小する軸で揃えると、隣の画素との差が場所によって変わり、大きさの違うミップマップが混ざる。
     position += (0.5f - frac(position * BlendTexel.xy)) * BlendTexel.zw;
     float4 blend = BlendGraph.Sample(BlendSampler, clamp(position, BlendRange.xy, BlendRange.zw));
 #ifdef PREMUL_ALPHA

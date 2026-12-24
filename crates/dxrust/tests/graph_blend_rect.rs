@@ -838,6 +838,66 @@ fn mip_mapped(dx: &Dx, first: fn(u32, u32) -> Rgba) -> Graph {
     dx.create_graph(&image, &GraphOptions::default()).unwrap()
 }
 
+/// 場所によって、大きさの違うミップマップが混ざらない。
+#[test]
+fn 割り切れない縮小でも画像の全体で同じミップマップを使う() {
+    let _lock = common::lock();
+    let dx = init(4, 4);
+    let mip_map = mip_mapped(&dx, |_, _| [10; 4]);
+    // 最も近いミップマップの値。縮小の割合の2を底とする対数を、四捨五入した番号のもの。
+    for (width, height, nearest) in [
+        (7, 7, 10),
+        (7, 9, 10),
+        (5, 5, 100),
+        (5, 8, 100),
+        (8, 5, 100),
+        (5, 16, 100),
+        (16, 5, 100),
+        (3, 3, 100),
+        (3, 8, 100),
+        (8, 3, 100),
+        (1, 1, 200),
+    ] {
+        let source = graph_of(&dx, width, height, |_, _| BACK);
+        let dest = screen_of(&dx, width, height, |_, _| BACK);
+        dx.set_graph_blend_scaling_filter_mode(GraphBlendScalingFilterMode::Nearest);
+        dx.graph_blend_blt(&source, &mip_map, &dest, 255, COPY)
+            .unwrap();
+        assert_texture(&dx, &dest, |_, _| [nearest; 4]);
+
+        // 2つのミップマップの間も補間する。割合の精度は1/256なので、差は1段階まで。
+        dx.set_graph_blend_scaling_filter_mode(GraphBlendScalingFilterMode::Bilinear);
+        dx.graph_blend_blt(&source, &mip_map, &dest, 255, COPY)
+            .unwrap();
+        let values: Vec<_> = pixels(&dx, &dest).into_iter().map(|[r, ..]| r).collect();
+        let (min, max) = (values.iter().min().unwrap(), values.iter().max().unwrap());
+        assert!(max - min <= 1, "{width}×{height}: {values:?}");
+        assert!(*min > 10, "{width}×{height}: {values:?}");
+    }
+}
+
+/// 画素の境界に当たらない縮小では、書き込む画素の中心に当たる画素を選ぶ。
+#[test]
+fn 最も近い画素で縮小すると中心の画素を使う() {
+    let _lock = common::lock();
+    let dx = init(4, 4);
+    dx.set_graph_blend_scaling_filter_mode(GraphBlendScalingFilterMode::Nearest);
+    let position = |x: u32, y: u32| [x as u8, y as u8, 7, 255];
+    // `from`画素を`to`画素に縮める。
+    for (from, to) in [(5, 1), (7, 5), (3, 1), (11, 7)] {
+        let read = |i: u32| (2 * i + 1) * from / (2 * to);
+        for (columns, rows) in [(10, 1), (1, 10), (10, 10)] {
+            let (w, h) = (columns * to, rows * to);
+            let source = graph_of(&dx, w, h, |_, _| BACK);
+            let blend = graph_of(&dx, columns * from, rows * from, position);
+            let dest = screen_of(&dx, w, h, |_, _| BACK);
+            dx.graph_blend_blt(&source, &blend, &dest, 255, COPY)
+                .unwrap();
+            assert_texture(&dx, &dest, |x, y| position(read(x), read(y)));
+        }
+    }
+}
+
 #[test]
 fn 縮小ではミップマップを使う() {
     let _lock = common::lock();

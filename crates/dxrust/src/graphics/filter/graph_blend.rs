@@ -30,6 +30,11 @@ use crate::{Dx, Error, Rect};
 /// 境界の手前の、これより近い位置でも、右か下の画素を選ぶ。
 const NEAREST_BIAS: f64 = 1.0 / 128.0;
 
+/// ブレンド画像がテクスチャの全体のときに、読む位置を収める範囲。画像の大きさの何倍まで外側を許すか。
+///
+/// 極端な座標を、有限の値に収めるためだけに使う。
+const MAX_REPEAT: f32 = 100.0;
+
 /// 2つの画像を合成する方法です。[`Dx::graph_blend`]などに渡します。DxLibの`DX_GRAPH_BLEND_…`に当たります。
 ///
 /// 元の画像の色を`S`、ブレンド画像の色を`B`とし、赤、緑、青を別々に計算します。どちらも、0が最も暗く、1が最も明るい値です。
@@ -248,7 +253,7 @@ pub enum RgbaSelect {
 /// [`Dx::graph_blend`]などで、ブレンド画像を拡大か縮小するときの、画素の選び方です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GraphBlendScalingFilterMode {
-    /// 最も近い画素を使います。2つの画素の境界に当たるときは、右か下の画素を使います。
+    /// 最も近い画素を使います。2つの画素の境界か、そのすぐ手前に当たるときは、右か下の画素を使います。
     Nearest,
     /// 周りの画素から線形に補間します。
     #[default]
@@ -417,6 +422,7 @@ fn pass(
         (area.top, texture.height),
         (blend_area.top, blend_texture.height),
     );
+    let whole_texture = blend_area == blend_texture.rect();
     // 等倍なら、いつも画素の中心を読む。補間の誤差で色が変わらないように、補間しない。
     let same_size = [horizontal, vertical]
         .iter()
@@ -429,23 +435,35 @@ fn pass(
     constants[0] = [scale_x, scale_y, offset_x, offset_y];
     if draw_mode == DrawMode::Nearest {
         // 2つの画素の境界に当たったとき、計算の誤差によらず右下の画素を選ぶように、わずかにずらす。
-        // 拡大するときは、境界に当たらない画素が隣の画素を選ばないように、書き込む画素の間隔より十分小さくする。
+        // 拡大するときは、隣の画素を選ぶ範囲が広がらないように、書き込む画素の間隔より十分小さくする。
         let bias = |axis: Axis, size: u32| {
             (NEAREST_BIAS.min(axis.scale().abs() / 8.0) / f64::from(size)) as f32
         };
         let (width, height) = (blend_texture.width, blend_texture.height);
         constants[0][2] += bias(horizontal, width);
         constants[0][3] += bias(vertical, height);
-        let (width, height) = (width as f32, height as f32);
-        constants[2] = [width, height, 1.0 / width, 1.0 / height];
+        // 拡大する軸だけ、画素の中心に揃える。
+        let texel = |axis: Axis, size: u32| match size as f32 {
+            size if axis.scale().abs() < 1.0 => (size, 1.0 / size),
+            _ => (0.0, 0.0),
+        };
+        let (x, y) = (texel(horizontal, width), texel(vertical, height));
+        constants[2] = [x.0, y.0, x.1, y.1];
     }
-    constants[1] = [
-        (blend_area.left, 0.5, blend_texture.width),
-        (blend_area.top, 0.5, blend_texture.height),
-        (blend_area.right, -0.5, blend_texture.width),
-        (blend_area.bottom, -0.5, blend_texture.height),
-    ]
-    .map(|(edge, center, size)| ((f64::from(edge) + center) / f64::from(size)) as f32);
+    constants[1] = if whole_texture {
+        // 端の外側は、サンプラーが端の画素とみなす。ここで端に収めると、端で隣の画素との差が縮み、
+        // そこだけ大きいミップマップを使ってしまう。
+        [-MAX_REPEAT, -MAX_REPEAT, MAX_REPEAT, MAX_REPEAT]
+    } else {
+        // 使う範囲の端の画素の中心。
+        [
+            (blend_area.left, 0.5, blend_texture.width),
+            (blend_area.top, 0.5, blend_texture.height),
+            (blend_area.right, -0.5, blend_texture.width),
+            (blend_area.bottom, -0.5, blend_texture.height),
+        ]
+        .map(|(edge, center, size)| ((f64::from(edge) + center) / f64::from(size)) as f32)
+    };
     blend.write_constants(blend_ratio, &mut constants);
 
     Pass {
@@ -455,7 +473,7 @@ fn pass(
         sub_sampler: Some(SamplerKey {
             draw_mode,
             // 小さいミップマップでは、画像の一部を使う画像に、隣の画像の色が混ざる。
-            largest_mip_map: blend_area != blend_texture.rect(),
+            largest_mip_map: !whole_texture,
             ..DrawState::copy().sampler
         }),
         draw_mode: DrawMode::Nearest,
