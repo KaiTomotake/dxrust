@@ -359,21 +359,29 @@ fn マルチサンプルの描画先から最新の内容を読む() {
         // 斜めの縁の画素は、中の点の平均になる。
         dx.draw_triangle([(0, 0), (16, 0), (0, 12)], color(RED), true)
             .unwrap();
-        let image = dx.get_draw_screen_base_image(rect).unwrap();
-        assert_eq!(dx.get_pixel(0, 0), Ok(color(RED)));
+        // ほかの関数が内容を反映する前に、写す。
         let copy = dx.make_screen(16, 12, true).unwrap();
         dx.get_draw_screen_graph(rect, &copy).unwrap();
+        dx.draw_pixel((15, 11), color(BLUE)).unwrap();
+        let image = dx.get_draw_screen_base_image(rect).unwrap();
+        dx.draw_pixel((15, 11), color(BACK)).unwrap();
+        assert_eq!(dx.get_pixel(15, 11), Ok(color(opaque(BACK))));
         dx.set_draw_screen(DrawScreen::Back).unwrap();
-        let pixels = image_pixels(&image);
         let middle = |&pixel: &Rgba| pixel != RED && pixel != BACK;
-        assert!(pixels.iter().any(middle), "縁の画素がない");
-        let expected = if is_back {
+        let mut expected = if is_back {
             screen(&dx).pixels
         } else {
             graph_pixels(&dx, &graph, 0, 0)
         };
-        assert_eq!(pixels, expected);
-        assert_eq!(graph_pixels(&dx, &copy, 0, 0), expected);
+        let last = 16 * 12 - 1;
+        assert!(expected[..last].iter().any(middle), "縁の画素がない");
+        assert_eq!(expected[0], RED);
+        // 最後に描いた点は、アルファが違うことがある。
+        let copied = graph_pixels(&dx, &copy, 0, 0);
+        assert_eq!(copied[..last], expected[..last]);
+        assert_eq!(copied[last], BACK);
+        expected[last] = BLUE;
+        assert_eq!(image_pixels(&image), expected);
     }
 }
 
@@ -1192,4 +1200,90 @@ fn 使えない状態ではエラーになる() {
         }
     }
     assert!(!path.exists());
+}
+
+/// 小数の形式の画像を描画先にし、値を変えずに取り出せるかを確かめる。
+#[test]
+fn 小数の値を変えずに取り出す() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(8, 8).init().unwrap();
+    let dir = TempDir::new();
+    let path = dir.0.join("image.dds");
+    let format = channels(4, ChannelType::F32);
+    let options = draw_valid(ScreenOptions {
+        alpha_channel: true,
+        channel_format: format,
+        ..Default::default()
+    });
+    let value = |x: i32, y: i32| {
+        let step = (y * 3 + x) as f32;
+        ColorF::new(1.5 + step, -0.25 - step, 0.3 + step * 1e-5, 3.0 * step)
+    };
+    let mut source = BaseImage::new(3, 2, format.into()).unwrap();
+    for (x, y) in (0..2).flat_map(|y| (0..3).map(move |x| (x, y))) {
+        source.set_pixel_f(x, y, value(x, y)).unwrap();
+    }
+    let graph = dx.create_graph(&source, &options).unwrap();
+    dx.set_draw_screen(&graph).unwrap();
+    let rect = Rect::new(1, 0, 3, 2);
+    let check = |image: &BaseImage, name: &str| {
+        assert_eq!(image.color_data(), format.into(), "{name}");
+        assert_eq!((image.width(), image.height()), (2, 2), "{name}");
+        for (x, y) in (0..2).flat_map(|y| (0..2).map(move |x| (x, y))) {
+            assert_eq!(image.get_pixel_f(x, y), Ok(value(x + 1, y)), "{name}");
+        }
+    };
+    let load = || {
+        dx.create_base_image_to_file(&path, &LoadImageOptions::default())
+            .unwrap()
+    };
+    check(&dx.get_draw_screen_base_image(rect).unwrap(), "取り出し");
+    let mut dest = BaseImage::new(2, 2, format.into()).unwrap();
+    dx.get_draw_screen_base_image_dest_pos(rect, &mut dest, 0, 0)
+        .unwrap();
+    check(&dest, "用意したイメージ");
+    dx.save_draw_screen(rect, &path, ImageSaveType::Dds)
+        .unwrap();
+    check(&load(), "画面の保存");
+    dx.save_draw_valid_graph(&graph, rect, &path, ImageSaveType::Dds)
+        .unwrap();
+    check(&load(), "画像の保存");
+    // 描画先にできる画像と、できない画像。
+    for options in [options, GraphOptions::default()] {
+        let image = BaseImage::new(2, 2, format.into()).unwrap();
+        let copy = dx.create_graph(&image, &options).unwrap();
+        assert_eq!(
+            dx.graph_texture_format(&copy),
+            Ok(ColorData::from(format).into())
+        );
+        dx.get_draw_screen_graph(rect, &copy).unwrap();
+        let image = read_back_graph_surface(&dx, &copy, 0, 0).unwrap();
+        check(&image, "写した画像");
+    }
+}
+
+#[test]
+fn 描画先の画像を保存すると小さいミップマップも最新になる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(8, 8).init().unwrap();
+    let dir = TempDir::new();
+    let path = dir.0.join("image.dds");
+    let options = draw_valid(ScreenOptions {
+        alpha_channel: true,
+        mip_levels: 3,
+        ..Default::default()
+    });
+    let graph = dx.make_graph_with_options(4, 4, &options).unwrap();
+    dx.set_draw_screen(&graph).unwrap();
+    clear(&dx, BACK);
+    dx.save_draw_valid_graph(&graph, size_rect(4, 4), &path, ImageSaveType::Dds)
+        .unwrap();
+    let image = dx
+        .create_graph_image_to_file(&path, &LoadImageOptions::default())
+        .unwrap();
+    let GraphImage::TextureImage(image) = image else {
+        panic!("ミップマップがない");
+    };
+    assert_eq!(image.mip_map_count(), 3);
+    assert_eq!(image.data(), [BACK; 16 + 4 + 1].concat());
 }

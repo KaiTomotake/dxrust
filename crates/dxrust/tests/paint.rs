@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::graph::{Rgba, clear, color, draw_raw, rgba, screen};
+use common::graph::{Rgba, clear, color, draw_raw, screen};
 use dxrust::{
     BaseImage,
     BlendMode,
@@ -137,8 +137,13 @@ fn screen_picture(dx: &Dx) -> Picture {
 fn graph_picture(dx: &Dx, graph: &Graph, surface: u32, mip_map: u32) -> Picture {
     let image = read_back_graph_surface(dx, graph, surface, mip_map).unwrap();
     let (width, height) = (image.width() as i32, image.height() as i32);
+    // 小数の形式では、同じ色でも、描き方によって下位のビットが違うことがある。最も近い8ビットの値にする。
+    let to_u8 = |value: f32| (value * 255.0).round() as u8;
     let pixels = (0..width * height)
-        .map(|i| rgba(image.get_pixel(i % width, i / width).unwrap()))
+        .map(|i| {
+            let pixel = image.get_pixel_f(i % width, i / width).unwrap();
+            [pixel.r, pixel.g, pixel.b, pixel.a].map(to_u8)
+        })
         .collect();
     picture(image.width(), pixels)
 }
@@ -453,6 +458,48 @@ fn 十六ビットの描画先でもどの値の境界も見分ける() {
         let after = graph_picture(&dx, &graph, 0, 0);
         assert_eq!(after.pixels[0], WALL, "{value}");
         assert_eq!(after.pixels[1..], before.pixels[1..], "{value}");
+    }
+}
+
+/// R5G6B5の描画先で、1つの成分が1段階だけ違う画素を、境界とみなさない。
+#[test]
+fn 十六ビットの描画先でも隣の段階と区別する() {
+    let _lock = common::lock();
+    let dx = init();
+    let options = GraphOptions {
+        color_bit_depth: GraphColorBitDepth::Bit16,
+        draw_valid: Some(ScreenOptions::default()),
+        ..Default::default()
+    };
+    let graph = dx.make_graph_with_options(3, 1, &options).unwrap();
+    dx.set_draw_screen(&graph).unwrap();
+    for (channel, max) in [(0, 31), (1, 63), (2, 31)] {
+        for level in 0..max {
+            // 段階を8ビットに広げた値。描くと、元の段階になる。
+            let wide = |level: u32| ((level * 255 + max / 2) / max) as u8;
+            let mut near: Rgba = [255, 0, 255, 255];
+            let mut wall = near;
+            near[channel] = wide(level);
+            wall[channel] = wide(level + 1);
+            for (paper, wall) in [(near, wall), (wall, near)] {
+                clear(&dx, paper);
+                dx.draw_pixel((1, 0), color(wall)).unwrap();
+                let boundary = dx.get_pixel(1, 0).unwrap();
+                assert_ne!(dx.get_pixel(0, 0), Ok(boundary));
+                let before = graph_picture(&dx, &graph, 0, 0);
+                // 背景とも、隣の段階とも違う色。
+                let paint = [0, 255, 0, 255];
+                for boundary in [Some(boundary), None] {
+                    clear(&dx, paper);
+                    dx.draw_pixel((1, 0), color(wall)).unwrap();
+                    dx.paint((0, 0), color(paint), boundary).unwrap();
+                    let after = graph_picture(&dx, &graph, 0, 0);
+                    let name = format!("{channel} {level} {boundary:?}");
+                    assert_eq!(after.pixels[0], paint, "{name}");
+                    assert_eq!(after.pixels[1..], before.pixels[1..], "{name}");
+                }
+            }
+        }
     }
 }
 

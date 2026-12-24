@@ -16,6 +16,7 @@ use dxrust_core::{
     ImageError,
     TextureFormat,
 };
+use windows::Win32::Graphics::Direct3D11::D3D11_FLOAT32_TO_INTEGER_TOLERANCE_IN_ULP;
 
 use super::{
     Graphics,
@@ -77,7 +78,7 @@ impl DrawScreen {
 impl Graphics {
     /// 先に呼ばれた描画を済ませ、`texture`に最新の内容がある、現在の描画先を返す。
     ///
-    /// ミップマップは作り直さない。
+    /// マルチサンプルでなければ、ミップマップは作り直さない。
     fn read_screen(&self) -> Result<Screen, Error> {
         let screen = self.screen()?;
         if screen.is_multi_sample() {
@@ -87,7 +88,7 @@ impl Graphics {
     }
 
     /// 現在の描画先の`rect`の画素を、描画先の形式のまま読み込む。
-    fn read_draw_screen(&self, rect: Rect) -> Result<BaseImage, Error> {
+    pub(super) fn read_draw_screen(&self, rect: Rect) -> Result<BaseImage, Error> {
         let screen = self.read_screen()?;
         check_rect(screen.size(), rect)?;
         let color_data = self.draw_screen().color_data().map_err(image_error)?;
@@ -112,42 +113,72 @@ impl Graphics {
     }
 }
 
-/// 色を比べる方法。描画先の形式にある色の成分だけを比べる。
+/// 描画先の画素が、指定した色と同じかを調べる方法。描画先の形式にある色の成分だけを比べる。
 struct ColorMatcher {
-    channel_num: usize,
-    /// 描画先の値の1.0を、比べる値の何段階に分けるか。
-    scale: [f32; 3],
-    /// 同じ色とみなす差。
+    /// 赤、緑、青の順。描画先の形式にある成分だけ。
+    channels: Vec<ChannelMatcher>,
+}
+
+struct ChannelMatcher {
+    /// 1.0を何段階に分けて比べるか。
+    scale: f32,
+    /// 指定した色の段階。
+    key: f32,
+    /// 同じ色とみなす、`key`との差。
     tolerance: f32,
+    /// `R5G6B5`では、指定した色の下位のビットを切り捨てた段階。この段階も、同じ色とみなす。
+    truncated: Option<f32>,
 }
 
 impl ColorMatcher {
-    fn new(color_data: ColorData) -> Self {
-        let (scale, tolerance) = if color_data == ColorData::R5G6B5 {
-            // 描く色を描画先の段階に丸める方法は、GPUによって違う。上と下のどちらの段階に丸めた色も同じ色とみなすように、
-            // 1段階よりわずかに小さい差まで認める。8ビットの値を段階に直したときの端数は、最大で254/255段階になる。
-            ([31.0, 63.0, 31.0], 0.998)
-        } else {
-            // 指定する色は、8ビットの段階を持つ。
-            ([255.0; 3], 0.5)
+    fn new(color_data: ColorData, key: ColorF) -> Self {
+        let channel_num = match color_data {
+            ColorData::Channels(format) => usize::from(format.channel_num()).min(3),
+            _ => 3,
         };
-        Self {
-            channel_num: match color_data {
-                ColorData::Channels(format) => usize::from(format.channel_num()).min(3),
-                _ => 3,
-            },
-            scale,
-            tolerance,
-        }
+        let channels = [(key.r, 5), (key.g, 6), (key.b, 5)]
+            .into_iter()
+            .take(channel_num)
+            .map(|(key, bits)| {
+                let key = clamp(key);
+                if color_data == ColorData::R5G6B5 {
+                    let scale = ((1 << bits) - 1) as f32;
+                    ChannelMatcher {
+                        scale,
+                        key: key * scale,
+                        // Direct3D 11が、描く色を整数の形式に直すときに認めている誤差。
+                        tolerance: D3D11_FLOAT32_TO_INTEGER_TOLERANCE_IN_ULP,
+                        // CPUで変換した画素と、同じように変換するGPUで描いた画素。
+                        truncated: Some(f32::from((key * 255.0).round() as u8 >> (8 - bits))),
+                    }
+                } else {
+                    // 指定する色は、8ビットの段階を持つ。
+                    ChannelMatcher {
+                        scale: 255.0,
+                        key: key * 255.0,
+                        tolerance: 0.5,
+                        truncated: None,
+                    }
+                }
+            })
+            .collect();
+        Self { channels }
     }
 
-    fn is_same(&self, left: ColorF, right: ColorF) -> bool {
-        // 表示するときと同じく、0から1の外の値は端の値、数でない値は0とみなす。
-        let clamp = |value: f32| if value > 0.0 { value.min(1.0) } else { 0.0 };
-        let (left, right) = ([left.r, left.g, left.b], [right.r, right.g, right.b]);
-        (0..self.channel_num)
-            .all(|i| ((clamp(left[i]) - clamp(right[i])) * self.scale[i]).abs() <= self.tolerance)
+    fn is_same(&self, pixel: ColorF) -> bool {
+        (self.channels.iter())
+            .zip([pixel.r, pixel.g, pixel.b])
+            .all(|(channel, value)| {
+                let value = clamp(value) * channel.scale;
+                (value - channel.key).abs() <= channel.tolerance
+                    || channel.truncated == Some(value.round())
+            })
     }
+}
+
+/// 表示するときと同じく、0から1の外の値を端の値に、数でない値を0にする。
+fn clamp(value: f32) -> f32 {
+    if value > 0.0 { value.min(1.0) } else { 0.0 }
 }
 
 /// 描いた内容の読み取りと保存、領域の塗りつぶしの関数です。
@@ -386,8 +417,8 @@ impl Dx {
     /// 描画先にできない画像でもかまいません。アルファを保存できる形式では、アルファも保存します。
     /// 同じ名前のファイルがあれば上書きします。
     ///
-    /// キューブマップでは、最初の面を保存します。ただし、`rect`が画像の全体で、形式が[`ImageSaveType::Dds`]なら、
-    /// すべての面とミップマップを保存します。
+    /// 最も大きいミップマップの、キューブマップでは最初の面の、`rect`の部分だけを保存します。ただし、`rect`が画像の全体で、
+    /// 形式が[`ImageSaveType::Dds`]なら、すべての面とミップマップを保存します。
     ///
     /// # Errors
     ///
@@ -471,7 +502,7 @@ impl Dx {
     /// 境界の色の画素なら、何もしません。
     ///
     /// 色を比べるときは、アルファと、描画先の形式にない成分を無視します。[`ColorData::R5G6B5`]の描画先では、
-    /// 指定した色に近い値の画素を、同じ色とみなします。小数の描画先では、0から1の外の値を端の値とみなし、
+    /// 指定した色を描いたときになりうる段階の画素を、同じ色とみなします。小数の描画先では、0から1の外の値を端の値とみなし、
     /// 8ビットの色の0.5段階までの違いを、同じ色とみなします。
     ///
     /// 色とアルファを、混ぜずにそのまま書き込みます。描画の設定のうち、描く範囲とマスク画面だけを使います。
@@ -532,7 +563,6 @@ fn paint_spans(
     start: (i32, i32),
     boundary_color: Option<ColorU8>,
 ) -> Result<Vec<Span>, ImageError> {
-    let matcher = ColorMatcher::new(image.color_data());
     let (key, open_if_same) = match boundary_color {
         Some(ColorU8 { b, g, r, a }) => {
             let [r, g, b, a] = [r, g, b, a].map(|value| f32::from(value) / 255.0);
@@ -540,6 +570,7 @@ fn paint_spans(
         }
         None => (image.get_pixel_f(start.0, start.1)?, true),
     };
+    let matcher = ColorMatcher::new(image.color_data(), key);
     let (width, height) = (image.width() as usize, image.height() as usize);
     let bytes = width * height;
     let mut open = Vec::new();
@@ -547,7 +578,7 @@ fn paint_spans(
         .map_err(|_| ImageError::OutOfMemory { bytes })?;
     for y in 0..image.height() as i32 {
         for x in 0..image.width() as i32 {
-            open.push(matcher.is_same(image.get_pixel_f(x, y)?, key) == open_if_same);
+            open.push(matcher.is_same(image.get_pixel_f(x, y)?) == open_if_same);
         }
     }
     connected_spans(open, width, (start.0 as usize, start.1 as usize))
