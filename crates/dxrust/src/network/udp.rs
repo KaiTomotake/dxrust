@@ -18,7 +18,7 @@ use crate::{
     handle::{Handle, HandleType, Resource},
 };
 
-/// 1回の受信で、前に送ったデータの不達の通知を読み飛ばす回数。
+/// 1回の送信や受信で、前に送ったデータの不達の通知を読み飛ばす回数。
 const MAX_SKIPS: u32 = 1000;
 
 /// UDPで通信するソケットです。
@@ -114,11 +114,23 @@ impl UdpResource {
         }
         let port = port.or(self.recv_port).ok_or(NetworkError::NoSendPort)?;
         let address = ip.with_port(port);
-        match self.with_socket(|socket| socket.send_to(data, address)) {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(NetworkError::NotReady),
-            Err(error) if is(&error, WSAEMSGSIZE.0) => Err(NetworkError::DataTooLarge),
-            Err(error) => Err(OsError::from_io("sendto", &error).into()),
+        let mut skips = 0;
+        loop {
+            let error = match self.with_socket(|socket| socket.send_to(data, address)) {
+                Ok(_) => return Ok(()),
+                Err(error) => error,
+            };
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Err(NetworkError::NotReady);
+            }
+            if is(&error, WSAEMSGSIZE.0) {
+                return Err(NetworkError::DataTooLarge);
+            }
+            // 前に送ったデータの不達の通知なら、送り直す。
+            if !is_unreachable(&error) || skips == MAX_SKIPS {
+                return Err(OsError::from_io("sendto", &error).into());
+            }
+            skips += 1;
         }
     }
 
@@ -154,7 +166,7 @@ impl UdpResource {
             }
             // 前に送ったデータが届かなかったという通知である。どのデータかは分からず、受信とは
             // 関係がないため、読み飛ばす。通知は、一度読むと取り除かれる。
-            if !is(&error, WSAECONNRESET.0) && !is(&error, WSAENETRESET.0) {
+            if !is_unreachable(&error) {
                 return Err(OsError::from_io("recvfrom", &error).into());
             }
         }
@@ -164,6 +176,11 @@ impl UdpResource {
 
 fn is(error: &io::Error, code: i32) -> bool {
     error.raw_os_error() == Some(code)
+}
+
+/// 前に送ったデータが届かなかったという通知か。
+fn is_unreachable(error: &io::Error) -> bool {
+    is(error, WSAECONNRESET.0) || is(error, WSAENETRESET.0)
 }
 
 /// UDPの通信の関数です。

@@ -98,7 +98,8 @@ pub enum NetWorkState {
 /// 複製(`clone`)した値は、同じ接続を指し、`==`で等しくなります。
 ///
 /// 最後の値を破棄すると、接続を閉じます。`CloseNetWork`に当たる関数はありません。
-/// 未送信のデータがあれば、最大1秒の間、送り終えるのを待ちます。必ず送り終えたいときは、
+/// 未送信のデータがあれば、最大1秒の間、送り終えるのを待ちます。複数の接続を破棄すると、接続ごとに待ちます。
+/// 必ず送り終えたいときは、
 /// [`Dx::net_work_send_data_length`]が0になってから破棄してください。
 #[derive(Clone)]
 #[doc(alias = "CloseNetWork")]
@@ -598,7 +599,8 @@ impl Dx {
 
     /// 切断された接続を、1つ返します。`GetLostNetWork`に当たります。
     ///
-    /// なければ`None`を返します。それぞれの接続を1回だけ、作った順に返します。次の接続は返しません。
+    /// なければ`None`を返します。それぞれの接続を1回だけ返します。同時に見つかった切断は、
+    /// 接続を作った順に返します。次の接続は返しません。
     ///
     /// - 破棄した接続
     /// - [`Dx::new_accept_net_work`]でまだ受け取っていない接続
@@ -609,8 +611,12 @@ impl Dx {
     #[doc(alias = "GetLostNetWork")]
     pub fn lost_net_work(&self) -> Option<NetWork> {
         let inner = self.enter();
-        inner.process_net_message();
-        inner.next_lost_net_work().map(NetWork)
+        // `new_accept_net_work`と同じく、すでに分かっている切断を先に返す。
+        let lost = inner.next_lost_net_work().or_else(|| {
+            inner.process_net_message();
+            inner.next_lost_net_work()
+        });
+        lost.map(NetWork)
     }
 
     /// 接続の状態を返します。`GetNetWorkAcceptState`に当たります。

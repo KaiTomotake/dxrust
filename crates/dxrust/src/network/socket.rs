@@ -171,8 +171,10 @@ pub(super) fn is_connected(stream: &TcpStream) -> Result<bool, OsError> {
     if failed.fd_count == 0 {
         return Ok(connected.fd_count > 0);
     }
-    Err(match stream.take_error() {
-        Ok(Some(error)) | Err(error) => OsError::from_io("connect", &error),
-        Ok(None) => OsError::new("connect", E_FAIL),
-    })
+    match stream.take_error() {
+        Ok(Some(error)) | Err(error) => Err(OsError::from_io("connect", &error)),
+        // `failed`は、接続した後に帯域外データが届いたときにも残る。
+        Ok(None) if connected.fd_count > 0 => Ok(true),
+        Ok(None) => Err(OsError::new("connect", E_FAIL)),
+    }
 }

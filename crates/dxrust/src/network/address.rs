@@ -117,13 +117,18 @@ impl fmt::Display for IpData {
 
 fn look_up(name: &str) -> Result<Vec<IpData>, Error> {
     let addresses = socket::look_up(name).map_err(NetworkError::HostNotFound)?;
+    Ok(unique(addresses.into_iter().map(IpData::from)))
+}
+
+/// 2回目以降に出たアドレスを除く。
+fn unique(addresses: impl Iterator<Item = IpData>) -> Vec<IpData> {
     let mut found = Vec::new();
-    for address in addresses.into_iter().map(IpData::from) {
+    for address in addresses {
         if !found.contains(&address) {
             found.push(address);
         }
     }
-    Ok(found)
+    found
 }
 
 fn only_v4(addresses: Vec<IpData>) -> Vec<Ipv4Addr> {
@@ -219,6 +224,19 @@ mod tests {
         address: Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 1),
         scope_id: 7,
     };
+
+    #[test]
+    fn 同じアドレスを除く() {
+        let addresses = [
+            IpData::from([1, 2, 3, 4]),
+            LINK_LOCAL.into(),
+            // スコープIDが違えば、別のアドレスである。
+            LINK_LOCAL.address.into(),
+            [1, 2, 3, 4].into(),
+            LINK_LOCAL.into(),
+        ];
+        assert_eq!(unique(addresses.into_iter()), addresses[..3]);
+    }
 
     #[test]
     fn 種類ごとに分ける() {

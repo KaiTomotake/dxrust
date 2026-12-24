@@ -626,9 +626,47 @@ fn 待たない接続の完了と失敗を調べる() {
 }
 
 #[test]
-fn 接続が完了するまでは送れない() {
+fn すべてのアドレスで受け付ける() {
     let _lock = common::lock();
     let dx = start();
+    // 127.で始まるアドレスは、どれもこのPCを指す。127.0.0.1だけで受け付けていれば、届かない。
+    let other = Ipv4Addr::new(127, 0, 0, 2);
+    let port = dx.preparation_listen_net_work(0, &raw()).unwrap();
+    let _client = dx.connect_net_work(other, port, &raw()).unwrap();
+    accept(&dx);
+
+    let socket = dx.make_udp_socket(Some(0)).unwrap();
+    dx.net_work_send_udp(&socket, other, None, b"abc").unwrap();
+    wait_until(|| dx.check_net_work_recv_udp(&socket).unwrap());
+}
+
+#[test]
+fn 帯域外データが届いた接続も完了する() {
+    use std::os::windows::io::AsRawSocket as _;
+
+    use dxrust::windows::Win32::Networking::WinSock::{MSG_OOB, SOCKET, send};
+
+    let _lock = common::lock();
+    let dx = start();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let net_work = dx.connect_net_work_async(LOCALHOST, port, &raw()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    // SAFETY: 開いているソケットに送る。
+    let sent = unsafe { send(SOCKET(peer.as_raw_socket() as usize), b"x", MSG_OOB) };
+    assert_eq!(sent, 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        dx.net_work_accept_state(&net_work).unwrap(),
+        NetWorkState::Connected
+    );
+}
+
+#[test]
+fn 接続が完了するまでは送れない() {
+    let _lock = common::lock();
+    let log = TempDir::new();
+    let dx = start_with_log(&log);
     // 完了を調べる前は、相手の応答がないときと同じ状態である。Windowsは、断られた接続を約2秒間試し続ける。
     let net_work = dx
         .connect_net_work_async(LOCALHOST, closed_port(), &dx_protocol())
@@ -643,6 +681,8 @@ fn 接続が完了するまでは送れない() {
     );
     assert_eq!(dx.net_work_recv(&net_work, &mut [0]).unwrap(), None);
     assert_eq!(dx.net_work_send_data_length(&net_work).unwrap(), 0);
+    let text = dump(&dx, &log);
+    assert!(text.contains("、接続中、未読 0バイト"), "{text}");
 }
 
 #[test]
@@ -1240,8 +1280,21 @@ fn ホスト名からアドレスを取得する() {
         network_error(host_ip_by_name_ipv6("127.0.0.1")),
         NetworkError::AddressNotFound
     );
+    // リンクローカルアドレスのスコープIDを保つ。
+    let data = host_ip_by_name_ipv6("fe80::1%1").unwrap();
+    assert_eq!(data[0].address, Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 1));
+    assert_eq!(data[0].scope_id, 1);
+    // ヌル文字の前だけを使わない。
+    for name in ["127.0.0.1\0b", "::1\0b"] {
+        for error in [
+            network_error(host_ip_by_name(name)),
+            network_error(host_ip_by_name_ipv6(name)),
+        ] {
+            assert!(matches!(error, NetworkError::HostNotFound(_)), "{error:?}");
+        }
+    }
     // `.invalid`は、存在しないことがRFC 2606で決められている。
-    for name in ["dxrust.invalid", "日本語.invalid", "a\0b"] {
+    for name in ["dxrust.invalid", "日本語.invalid"] {
         assert!(matches!(
             network_error(host_ip_by_name(name)),
             NetworkError::HostNotFound(_)
