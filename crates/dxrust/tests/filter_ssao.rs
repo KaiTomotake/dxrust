@@ -1087,21 +1087,32 @@ fn 不正な引数を拒否する() {
         cube_map: true,
         ..options(ZBufferBitDepth::Bit16)
     };
-    let cube = dx.make_graph_with_options(4, 4, &cube_options).unwrap();
-    assert_invalid(run(&SETTING.filter(&cube)), "color_with_depth");
+    let size = 32;
+    let cube = dx
+        .make_graph_with_options(size, size, &cube_options)
+        .unwrap();
+    // 大きさは同じにして、キューブマップであることだけを理由にする。
+    let square = Rect::new(0, 0, size as i32, size as i32);
+    let square = dx.derivation_graph(&source, square).unwrap();
+    assert_invalid(
+        dx.graph_filter_blt(&square, &dest, &SETTING.filter(&cube)),
+        "color_with_depth",
+    );
     assert_eq!(
         run(&SETTING.filter(&foreign)),
         Err(Error::HandleOwnerMismatch)
     );
 
-    // 逆行列のない射影と、奥のクリップ面が無限に遠い射影。
+    // 逆行列のない射影、奥のクリップ面が無限に遠い射影、`f32`で表せない射影。
     let projection = dx.transform_to_projection_matrix();
     let mut flat = projection;
     flat.m[0] = [0.0; 4];
     let mut infinite = projection;
     infinite.m[2][2] = 1.0;
     infinite.m[3][2] = -2.0;
-    for matrix in [flat, infinite] {
+    let mut huge = projection;
+    huge.m = huge.m.map(|row| row.map(|value| value * 1e60));
+    for matrix in [flat, infinite, huge] {
         let matrix: MatrixD = matrix;
         dx.set_transform_to_projection(matrix).unwrap();
         assert_invalid(run(&SETTING.filter(&graph)), "filter");
