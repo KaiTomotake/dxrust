@@ -388,6 +388,53 @@ fn 裏表に重ねた面はつなげない() {
 }
 
 #[test]
+fn 斜めに重ねた面もつなげない() {
+    // 斜めの面では、計算の誤差で、向きがちょうど逆にならないことがある。
+    let options = LoadModelOptions {
+        re_make_normal_smoothing_angle: std::f32::consts::PI,
+        ..options()
+    };
+    for index in 0..200 {
+        let (sin, cos) = (index as f32 * 0.37).sin_cos();
+        let (sin2, cos2) = (index as f32 * 0.73).sin_cos();
+        let rotate =
+            |x: f32, y: f32| v(x * cos - y * sin * cos2, x * sin + y * cos * cos2, y * sin2);
+        let positions = [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (2.0, 0.0)].map(|(x, y)| rotate(x, y));
+        let faces = vec![face(0, &[0, 1, 2]), face(0, &[1, 0, 3])];
+        let model = single(mesh(&positions, faces), vec![white()])
+            .build(&options)
+            .unwrap();
+        // z軸の負の向きを同じように回した、面の向き。
+        let front = v(-sin * sin2, cos * sin2, -cos2);
+        let normals = corners(&model).map_normals();
+        for (normals, expected) in normals.iter().zip([front, front * -1.0]) {
+            for &normal in normals {
+                assert_near(normal, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn ほとんど逆の向きの面も角度の範囲内ならつなげる() {
+    let (positions, faces) = hinge(179.0_f32.to_radians());
+    let options = LoadModelOptions {
+        re_make_normal_smoothing_angle: std::f32::consts::PI,
+        ..options()
+    };
+    let model = single(mesh(&positions, faces), vec![white()])
+        .build(&options)
+        .unwrap();
+    // 0度と179度の中間の89.5度を向く。
+    let middle = 89.5_f32.to_radians();
+    let average = v(0.0, -middle.sin(), -middle.cos());
+    let normals = corners(&model).map_normals();
+    for normal in [normals[0][0], normals[0][2], normals[1][0], normals[1][1]] {
+        assert_near(normal, average);
+    }
+}
+
+#[test]
 fn 多数の面が共有する辺でも残りの面をつなげる() {
     // 同じ辺を、同じ向きの面が100枚ずつ共有する。0.01ずつ折れた面を、2枚ずつ組にする。
     let mut positions = vec![v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0)];
