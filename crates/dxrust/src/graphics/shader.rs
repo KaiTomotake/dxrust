@@ -101,22 +101,36 @@ fn bytes(blob: &ID3DBlob) -> Vec<u8> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct EffectShader {
     pub(super) file: EffectFile,
-    /// HLSLで定義し、処理を選ぶ名前。
+    /// HLSLで定義し、処理を選ぶ名前。空白で区切って、値も付けられる。
     pub(super) define: &'static str,
     /// `PREMUL_ALPHA`も定義し、アルファが掛かった色を扱うか。
     pub(super) premul_alpha: bool,
+    /// このシェーダーを使える、最低の機能レベル。
+    pub(super) min_feature_level: FeatureLevel,
 }
 
 /// `EffectShader`のHLSLのファイル。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum EffectFile {
     FilterColor,
+    FilterSpatial,
 }
 
 impl EffectShader {
+    /// `level`のデバイスで使えなければ`Error`を返す。
+    pub(super) fn check(self, level: FeatureLevel) -> Result<(), GraphicsError> {
+        if level < self.min_feature_level {
+            return Err(GraphicsError::UnsupportedFeatureLevel {
+                required: self.min_feature_level,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn compile(self, level: FeatureLevel) -> Result<Vec<u8>, GraphicsError> {
         let source = match self.file {
             EffectFile::FilterColor => include_str!("../../shaders/filter_color.hlsl"),
+            EffectFile::FilterSpatial => include_str!("../../shaders/filter_spatial.hlsl"),
         };
         let premul_alpha = if self.premul_alpha {
             "#define PREMUL_ALPHA\n"
@@ -129,7 +143,7 @@ impl EffectShader {
     }
 }
 
-/// すべてのシェーダーを`level`向けにコンパイルできるかを調べる。
+/// `level`で使うすべてのシェーダーを`level`向けにコンパイルできるかを調べる。
 #[cfg(feature = "testing")]
 pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
     for source in [
@@ -142,7 +156,9 @@ pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsErr
         }
     }
     for shader in super::filter::shaders() {
-        shader.compile(level)?;
+        if shader.check(level).is_ok() {
+            shader.compile(level)?;
+        }
     }
     Ok(())
 }
