@@ -76,6 +76,13 @@ impl Transform {
         Ok(())
     }
 
+    /// 行列を変えずに、画面の大きさだけを変える。次に射影や画面の中心などを設定したときに、行列に反映する。
+    pub(super) fn set_screen_size(&mut self, (width, height): (u32, u32)) {
+        let (width, height) = (f64::from(width), f64::from(height));
+        self.screen_size = (width, height);
+        self.projection.set_screen_aspect(height / width);
+    }
+
     pub(super) fn set_projection(&mut self, projection: Projection) -> Result<(), CoreError> {
         self.projection_matrix = projection.matrix()?;
         self.projection = projection;
@@ -335,7 +342,7 @@ impl Dx {
     /// 2D描画の座標に掛ける行列を設定します。`SetTransformTo2D`に当たります。
     ///
     /// 描く範囲は変換しません。4列目の成分で割るため、遠近のある変形もできます。
-    /// Z座標は常に0として扱い、3行目と3列目は使いません。画面の大きさを変えても残ります。
+    /// Z座標は常に0として扱い、3行目と3列目は使いません。画面の大きさや描画先を変えても残ります。
     ///
     /// ```no_run
     /// # fn example(dx: &dxrust::Dx, graph: &dxrust::Graph) -> Result<(), dxrust::Error> {
@@ -485,23 +492,22 @@ impl Dx {
     ///
     /// 2D描画に使う行列と、[`Dx::set_draw_3d_scale`]の拡大率は変えません。
     ///
-    /// 既定のカメラは、z = 0の面の(0, 0)から(画面の幅, 画面の高さ)までが、ちょうど画面の全体に映る位置にあり、
-    /// Z軸の正の向きを向きます。Y座標は、画面の下端が0です。視野角は60度です。
+    /// 既定のカメラは、z = 0の面の(0, 0)から(描画先の幅, 描画先の高さ)までが、ちょうど描画先の全体に映る位置にあり、
+    /// Z軸の正の向きを向きます。Y座標は、描画先の下端が0です。視野角は60度です。
     ///
     /// # Errors
     ///
     /// 通常は失敗しません。行列を作れないときに[`Error::Core`]を返します。
     pub fn set_def_transform_matrix(&self) -> Result<(), Error> {
-        let inner = self.enter();
-        let screen_size = inner.window.screen_size();
-        inner
+        let screen_size = self.draw_screen_size();
+        self.enter()
             .graphics
             .update_transform(|transform| transform.reset(screen_size))
     }
 
     /// 3D描画の拡大率を設定します。`SetDraw3DScale`に当たります。
     ///
-    /// [`Dx::camera_screen_center`]を中心に拡大します。既定値は1です。画面の大きさを変えても残ります。
+    /// [`Dx::camera_screen_center`]を中心に拡大します。既定値は1です。画面の大きさや描画先を変えても残ります。
     ///
     /// # Errors
     ///

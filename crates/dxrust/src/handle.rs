@@ -136,6 +136,11 @@ impl<T: Resource> Handle<T> {
         }
     }
 
+    /// `get`で所有者を確かめたハンドルの資源を返す。
+    pub(crate) fn resource(&self) -> &T {
+        &self.shared.resource
+    }
+
     /// 資源を返す。`inner`が作ったハンドルでなければ`Error`を返す。
     pub(crate) fn get(&self, inner: &Inner) -> Result<&T, Error> {
         if self.shared.owner == inner.id() {
