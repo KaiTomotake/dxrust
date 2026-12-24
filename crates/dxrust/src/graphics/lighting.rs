@@ -4,25 +4,47 @@ use dxrust_core::{
     ColorF,
     math::{MatrixD, VectorD},
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 
 use super::{
     device::FeatureLevel,
     light::{LightParam, LightRangeAtten, LightState, LightType},
     material::MaterialSetting,
+    shadow_map::{SLOT_NUM, ShadowConstants},
     transform::Transform,
 };
 
 /// 同時に計算するライトの数の上限。`lighting.hlsl`の`LIGHT_NUM`と同じ。
 const LIGHT_NUM: usize = 6;
 
+/// `Light`の、4つの値の組の数。
+const LIGHT_ROW_NUM: usize = 7;
+
 /// `lighting.hlsl`の`Lighting`と同じ並びの値。
-pub(super) type LightingConstants = [[f32; 4]; 4 + 6 * LIGHT_NUM];
+pub(super) type LightingConstants = [[f32; 4]; 4 + LIGHT_ROW_NUM * LIGHT_NUM];
+
+/// 図形を描くときに使う、ライトの計算の値。
+#[derive(Clone, PartialEq)]
+pub(super) struct Lighting {
+    pub(super) constants: LightingConstants,
+    /// 影を付けないなら`None`。
+    pub(super) shadow: Option<Shadow>,
+}
+
+/// 影の計算に使う値と、シャドウマップ。
+#[derive(Clone, PartialEq)]
+pub(super) struct Shadow {
+    pub(super) constants: ShadowConstants,
+    pub(super) maps: [Option<ID3D11ShaderResourceView>; SLOT_NUM],
+}
 
 /// ライトの計算をする場所。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum LightingMode {
     Vertex,
     Pixel,
+    /// 画素ごとに、影も付ける。
+    PixelShadow,
 }
 
 /// 3D描画の、面の色の決め方。
@@ -38,14 +60,17 @@ pub(super) struct Surface {
 
 impl MaterialSetting {
     /// ライトの計算をする場所。計算をしないなら`None`。
-    pub(super) fn lighting_mode(&self, level: FeatureLevel) -> Option<LightingMode> {
-        self.use_lighting.then_some(
-            if self.use_pixel_lighting && level >= FeatureLevel::Level10_0 {
-                LightingMode::Pixel
-            } else {
-                LightingMode::Vertex
-            },
-        )
+    ///
+    /// 影は画素ごとに変わるので、`shadow`(影を付けるか)が真なら、設定によらず画素ごとに計算する。シャドウマップは、
+    /// 機能レベル10.0以上でだけ作れる。
+    pub(super) fn lighting_mode(&self, level: FeatureLevel, shadow: bool) -> Option<LightingMode> {
+        self.use_lighting.then_some(if shadow {
+            LightingMode::PixelShadow
+        } else if self.use_pixel_lighting && level >= FeatureLevel::Level10_0 {
+            LightingMode::Pixel
+        } else {
+            LightingMode::Vertex
+        })
     }
 }
 
@@ -65,7 +90,11 @@ fn with_w([x, y, z]: [f32; 3], w: f32) -> [f32; 4] {
 /// `Lighting`のうち、1つのライトの部分。
 ///
 /// カメラから見た位置が`f32`で表せないほど遠ければ、光が届かないので`None`を返す。
-fn light_constants(light: &LightParam, ambient: [f32; 3], view: &MatrixD) -> Option<[[f32; 4]; 6]> {
+fn light_constants(
+    light: &LightParam,
+    ambient: [f32; 3],
+    view: &MatrixD,
+) -> Option<[[f32; 4]; LIGHT_ROW_NUM]> {
     let LightRangeAtten {
         range,
         atten0,
@@ -112,6 +141,10 @@ fn light_constants(light: &LightParam, ambient: [f32; 3], view: &MatrixD) -> Opt
         with_w(rgb(light.specular), range_pow2),
         with_w(multiply(light.ambient, ambient), 0.0),
         with_w(attens, 0.0),
+        with_w(
+            light.use_shadow_maps.map(|used| f32::from(u8::from(!used))),
+            0.0,
+        ),
     ])
 }
 
@@ -129,7 +162,7 @@ impl LightState {
             .take(LIGHT_NUM)
             .filter_map(|light| light_constants(&light, ambient, &transform.camera.view))
             .collect();
-        let mut constants = [[0.0; 4]; 4 + 6 * LIGHT_NUM];
+        let mut constants = [[0.0; 4]; 4 + LIGHT_ROW_NUM * LIGHT_NUM];
         constants[0] = if transform.is_parallel_projection() {
             // 平行投影では、どの位置からも、視点は同じ向きにある。
             [0.0, 0.0, -1.0, 0.0]
@@ -149,7 +182,7 @@ impl LightState {
             (false, _) => [0.0, 1.0, 0.0, 1.0],
         };
         constants[3][0] = lights.len() as f32;
-        constants[4..][..lights.len() * 6].copy_from_slice(lights.as_flattened());
+        constants[4..][..lights.len() * LIGHT_ROW_NUM].copy_from_slice(lights.as_flattened());
         constants
     }
 }
@@ -234,17 +267,38 @@ mod tests {
             (Level::Level11_0, Pixel),
             (Level::Level11_1, Pixel),
         ] {
-            assert_eq!(setting.lighting_mode(level), Some(expected), "{level:?}");
+            assert_eq!(
+                setting.lighting_mode(level, false),
+                Some(expected),
+                "{level:?}"
+            );
             let vertex = MaterialSetting {
                 use_pixel_lighting: false,
                 ..setting
             };
-            assert_eq!(vertex.lighting_mode(level), Some(Vertex), "{level:?}");
+            assert_eq!(
+                vertex.lighting_mode(level, false),
+                Some(Vertex),
+                "{level:?}"
+            );
             let unlit = MaterialSetting {
                 use_lighting: false,
                 ..setting
             };
-            assert_eq!(unlit.lighting_mode(level), None, "{level:?}");
+            for shadow in [false, true] {
+                assert_eq!(unlit.lighting_mode(level, shadow), None, "{level:?}");
+            }
+        }
+        // 影を付けるときは、頂点ごとに計算する設定でも、画素ごとに計算する。
+        for use_pixel_lighting in [true, false] {
+            let setting = MaterialSetting {
+                use_pixel_lighting,
+                ..setting
+            };
+            assert_eq!(
+                setting.lighting_mode(Level::Level10_0, true),
+                Some(LightingMode::PixelShadow)
+            );
         }
     }
 

@@ -148,8 +148,13 @@ impl EffectShader {
 /// `level`で使うすべてのシェーダーを`level`向けにコンパイルできるかを調べる。
 #[cfg(feature = "testing")]
 pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
-    // 機能レベル10.0未満では、画素ごとにライトを計算しない。
-    let pixel_lighting = (level >= FeatureLevel::Level10_0).then_some(LightingMode::Pixel.shader());
+    // 機能レベル10.0未満では、画素ごとにライトを計算せず、シャドウマップも使わない。
+    let pixel_lighting = [
+        LightingMode::Pixel.shader(),
+        LightingMode::PixelShadow.shader(),
+        super::batch::SHADER_SHADOW_MAP,
+    ];
+    let pixel_lighting = (pixel_lighting.into_iter()).filter(|_| level >= FeatureLevel::Level10_0);
     let sources = [
         super::batch::SHADER,
         super::batch::SHADER_BLEND_GRAPH,

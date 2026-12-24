@@ -224,10 +224,7 @@ pub(super) fn filter(
         })
     };
     let filter = match *filter {
-        GraphFilter::Gauss { pixel_width, param } => Filter::Gauss {
-            pixel_width,
-            weights: gauss_weights(pixel_width, param),
-        },
+        GraphFilter::Gauss { pixel_width, param } => Filter::gauss(pixel_width, param),
         GraphFilter::DownScale { div } => Filter::DownScale(div),
         GraphFilter::BilateralBlur { premul_alpha } => {
             check(Kind::BilateralBlur)?;
@@ -396,6 +393,13 @@ pub(super) struct Source<'a> {
 }
 
 impl Filter {
+    pub(super) fn gauss(pixel_width: GaussPixelWidth, param: u32) -> Self {
+        Self::Gauss {
+            pixel_width,
+            weights: gauss_weights(pixel_width, param),
+        }
+    }
+
     /// `source`の画像の座標での`rect`を、`dest_size`の書き込み先の`position`に書き込むときの、読む範囲と書き込む範囲を返す。
     /// 書き込む画素がなければ`None`を返す。
     pub(super) fn region(

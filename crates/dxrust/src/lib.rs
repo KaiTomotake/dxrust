@@ -246,6 +246,7 @@ pub use graphics::{
     ShaderConstantBuffer,
     ShaderModel,
     ShaderType,
+    ShadowMap,
     ShapeStyle,
     SurfaceColor,
     SwapEffect,

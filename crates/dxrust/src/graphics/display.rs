@@ -800,7 +800,9 @@ impl Dx {
         image: &BaseImage<D>,
     ) -> Result<(), Error> {
         let inner = self.enter();
-        let source = inner.graphics.get()?.user_screen(image)?;
+        let graphics = inner.graphics.get()?;
+        graphics.check_not_shadow_map()?;
+        let source = graphics.user_screen(image)?;
         let result = inner.present_screen(&source);
         self.enter();
         result

@@ -314,6 +314,9 @@ impl Projection {
 /// [`Dx::set_use_set_draw_screen_setting_reset`]を使います。既定の状態は
 /// [`Dx::set_def_transform_matrix`]を参照してください。設定に失敗した関数は、何も変えません。
 ///
+/// シャドウマップに描いている間([`Dx::shadow_map_draw`])は、設定する関数が
+/// [`GraphicsError::ShadowMapDrawing`](crate::GraphicsError::ShadowMapDrawing)を返します。
+///
 /// 向きと角度、ビルボード行列を取得する関数の説明は、カメラの関数で設定した場合のものです。
 /// [`Dx::set_transform_to_view`]で、回転と平行移動だけではない行列を設定した場合は、当てはまらないことがあります。
 impl Dx {

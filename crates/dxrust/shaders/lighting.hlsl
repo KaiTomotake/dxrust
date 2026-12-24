@@ -1,4 +1,4 @@
-// ライトの計算。`base.hlsl`の前に置いてコンパイルする。
+// ライトの計算。`base.hlsl`の前に置いてコンパイルする。さらに前に`shadow.hlsl`を置くと、影を付ける。
 // 原典の`Base_3D_PixelLighting_PS.hlsl`などに当たる。座標と向きは、すべてビュー座標で表す。
 
 // 同時に計算するライトの数の上限。`lighting.rs`の`LIGHT_NUM`と同じ。
@@ -26,6 +26,9 @@ struct Light
     // 距離の0乗、1乗、2乗に掛ける、減衰の係数。
     float3 Attenuation;
     float LightReserved1;
+    // シャドウマップごとに、影を付けないなら1、付けるなら0。
+    float3 ShadowDisabled;
+    float LightReserved2;
 };
 
 cbuffer Lighting : register(b1)
@@ -72,8 +75,8 @@ float3 unit(float3 value)
     return value * inverse_length(dot(value, value));
 }
 
-// 1つのライトの光を`lit`に足す。
-void add_light(inout Lit lit, Light light, float3 position, float3 normal, float3 eye)
+// 1つのライトの光を`lit`に足す。`shadow`は、拡散反射光と鏡面反射光が、影にならずに残る割合。
+void add_light(inout Lit lit, Light light, float3 position, float3 normal, float3 eye, float shadow)
 {
     float3 offset = light.Position - position * light.Positional;
     // 計算の途中であふれないように、上限を設ける。
@@ -91,8 +94,9 @@ void add_light(inout Lit lit, Light light, float3 position, float3 normal, float
     angles = saturate(angles);
     strength *= angles.x;
 
-    lit.diffuse += light.Diffuse * (angles.y * (angles.y * Angle.z + Angle.w) * strength);
     lit.ambient += light.Ambient * strength;
+    strength *= shadow;
+    lit.diffuse += light.Diffuse * (angles.y * (angles.y * Angle.z + Angle.w) * strength);
     lit.specular += light.Specular * (pow(angles.z, Power) * strength);
 }
 
@@ -105,6 +109,9 @@ Shaded light_surface(float3 position, float3 normal, float3 diffuse, float3 spec
     lit.diffuse = 0.0f;
     lit.ambient = AmbientEmissive;
     lit.specular = 0.0f;
+#ifdef SHADOW
+    float3 rates = shadow_rates(position);
+#endif
 #ifdef PIXEL_LIGHTING
     [loop]
     for (int i = 0; i < (int)LightNum; i++)
@@ -114,7 +121,12 @@ Shaded light_surface(float3 position, float3 normal, float3 diffuse, float3 spec
     for (int i = 0; i < LIGHT_NUM; i++)
 #endif
     {
-        add_light(lit, Lights[i], position, normal, eye);
+        float shadow = 1.0f;
+#ifdef SHADOW
+        float3 light_rates = max(rates, Lights[i].ShadowDisabled);
+        shadow = light_rates.x * light_rates.y * light_rates.z;
+#endif
+        add_light(lit, Lights[i], position, normal, eye, shadow);
     }
     Shaded shaded;
     shaded.diffuse = lit.diffuse * diffuse + lit.ambient;

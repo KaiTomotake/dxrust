@@ -119,7 +119,7 @@ pub(crate) struct DrawSetting {
     /// 平行四辺形でない四角形に画像を貼るときに、細かく分けずに描くか。
     pub(super) use_old_draw_modi_graph_code: bool,
     /// 設定された描く範囲。描画先からはみ出すことがある。描画先の全体なら`None`。
-    area: Option<Rect>,
+    pub(super) area: Option<Rect>,
     /// 描画先を替えたときに、描く範囲を戻すか。
     pub(super) reset_on_set_draw_screen: bool,
     pub(super) transform_2d: Matrix2d,
@@ -242,6 +242,11 @@ impl DrawSetting {
     /// 描く範囲を、描画先の全体に戻す。
     pub(super) fn reset_area(&mut self) {
         self.area = None;
+    }
+
+    /// `size`の描画先のうち、描く範囲。
+    pub(super) fn area_in(&self, size: (u32, u32)) -> Rect {
+        area_in(self.area, size)
     }
 
     /// 混ぜない設定なら、アルファブレンドにする。不透明度は変えない。

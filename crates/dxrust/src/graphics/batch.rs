@@ -93,9 +93,10 @@ use super::{
     blend::CustomBlend,
     depth_fog::{Culling, DepthKey, FogMode, RasterizerKey, TextureAddressMode},
     device::{Device, FeatureLevel},
-    lighting::{LightingConstants, LightingMode},
+    lighting::{Lighting, LightingConstants, LightingMode},
     screen::{Screen, ZBuffer},
     shader::{self, EffectShader, Stage},
+    shadow_map::ShadowConstants,
     state::{BlendKey, CmpType, DrawMode, DrawState, SamplerKey},
 };
 use crate::{
@@ -115,6 +116,28 @@ pub(super) const SHADER_BLEND_GRAPH: &str = concat!(
 pub(super) const SHADER_3D: &str =
     concat!("#define DRAW_3D\n", include_str!("../../shaders/base.hlsl"));
 
+/// シャドウマップに3D描画をするシェーダー。
+pub(super) const SHADER_SHADOW_MAP: &str = concat!(
+    "#define DRAW_3D\n#define SHADOW_MAP\n",
+    include_str!("../../shaders/base.hlsl")
+);
+
+/// 最初に使うときに作る、3D描画のシェーダー。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LazyShader {
+    Lighting(LightingMode),
+    ShadowMap,
+}
+
+impl LazyShader {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Lighting(mode) => mode.shader(),
+            Self::ShadowMap => SHADER_SHADOW_MAP,
+        }
+    }
+}
+
 impl LightingMode {
     /// ライトを計算する3D描画のシェーダー。
     pub(super) fn shader(self) -> &'static str {
@@ -126,6 +149,12 @@ impl LightingMode {
             ),
             Self::Pixel => concat!(
                 "#define DRAW_3D\n#define LIGHTING\n#define PIXEL_LIGHTING\n",
+                include_str!("../../shaders/lighting.hlsl"),
+                include_str!("../../shaders/base.hlsl")
+            ),
+            Self::PixelShadow => concat!(
+                "#define DRAW_3D\n#define LIGHTING\n#define PIXEL_LIGHTING\n",
+                include_str!("../../shaders/shadow.hlsl"),
                 include_str!("../../shaders/lighting.hlsl"),
                 include_str!("../../shaders/base.hlsl")
             ),
@@ -343,7 +372,14 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
             flag(state.ignore_graph_alpha),
             flag(shader.mul),
         ],
-        [flag(shader.premul_alpha), 0.0, 0.0, 0.0],
+        [
+            flag(shader.premul_alpha),
+            (state.three_d.as_ref())
+                .and_then(|state| state.shadow_alpha)
+                .unwrap_or_default(),
+            flag(reversed_z),
+            0.0,
+        ],
     ]);
     if let Some(state) = &state.three_d {
         let [[u0, u1, u2], [v0, v1, v2]] = state.texture_transform;
@@ -439,15 +475,16 @@ pub(super) struct Batch {
     shaders_3d: Shaders,
     /// 最初に使うときに作る。
     shaders_blend_graph: OnceCell<Shaders>,
-    /// ライトを計算する3D描画のシェーダー。最初に使うときに作る。
-    lighting_shaders: RefCell<HashMap<LightingMode, Shaders>>,
+    /// 最初に使うときに作る、3D描画のシェーダー。
+    lazy_shaders: RefCell<HashMap<LazyShader, Shaders>>,
     /// 1画素の白い画像。
     white: ID3D11ShaderResourceView,
     constants: ID3D11Buffer,
     effect_constants: ID3D11Buffer,
     lighting_constants: ID3D11Buffer,
-    /// `lighting_constants`の内容。まだ書き込んでいなければ`None`。
-    lighting: Cell<Option<LightingConstants>>,
+    shadow_constants: ID3D11Buffer,
+    /// `lighting_constants`と`shadow_constants`の内容。まだ書き込んでいなければ`None`。
+    lighting: RefCell<Option<Lighting>>,
     /// `VERTEX_NUM`個の頂点が入る。
     vertices: ID3D11Buffer,
     /// `vertices`のうち、最後に捨ててから書き込んだ頂点の数。
@@ -533,7 +570,7 @@ impl Batch {
             shaders_2d: Shaders::new(device, SHADER)?,
             shaders_3d: Shaders::new(device, SHADER_3D)?,
             shaders_blend_graph: OnceCell::new(),
-            lighting_shaders: RefCell::default(),
+            lazy_shaders: RefCell::default(),
             white: create_white(device)?,
             constants: create_buffer(
                 device,
@@ -553,7 +590,13 @@ impl Batch {
                 D3D11_BIND_CONSTANT_BUFFER,
                 false,
             )?,
-            lighting: Cell::new(None),
+            shadow_constants: create_buffer(
+                device,
+                size_of::<ShadowConstants>(),
+                D3D11_BIND_CONSTANT_BUFFER,
+                false,
+            )?,
+            lighting: RefCell::default(),
             vertices: create_buffer(
                 device,
                 size_of::<Vertex>() * VERTEX_NUM,
@@ -586,9 +629,9 @@ impl Batch {
     pub(super) fn set_lighting(
         &self,
         destination: &Destination<'_>,
-        constants: &LightingConstants,
+        lighting: &Lighting,
     ) -> Result<(), GraphicsError> {
-        if self.lighting.get().as_ref() == Some(constants) {
+        if self.lighting.borrow().as_ref() == Some(lighting) {
             return Ok(());
         }
         let mut pending = self.pending.borrow_mut();
@@ -598,19 +641,31 @@ impl Batch {
         if uses_lighting {
             self.flush(&mut pending, destination)?;
         }
-        self.lighting.set(Some(*constants));
-        // SAFETY: バッファは`context`と同じデバイスで作り、`constants`と同じ大きさである。
+        let context = &destination.device.context;
+        let data = lighting.constants.as_ptr().cast();
+        // SAFETY: それぞれのバッファは`context`と同じデバイスで作り、書き込む配列と同じ大きさである。
         unsafe {
-            destination.device.context.UpdateSubresource(
-                &self.lighting_constants,
-                0,
-                None,
-                constants.as_ptr().cast(),
-                0,
-                0,
-            );
+            context.UpdateSubresource(&self.lighting_constants, 0, None, data, 0, 0);
+            if let Some(shadow) = &lighting.shadow {
+                let data = shadow.constants.as_ptr().cast();
+                context.UpdateSubresource(&self.shadow_constants, 0, None, data, 0, 0);
+            }
         }
+        self.lighting.replace(Some(lighting.clone()));
         Ok(())
+    }
+
+    /// `set_lighting`で設定した値が、シャドウマップを持っているか。
+    #[cfg(feature = "testing")]
+    pub(super) fn holds_shadow_map(&self) -> bool {
+        (self.lighting.borrow().as_ref()).is_some_and(|lighting| lighting.shadow.is_some())
+    }
+
+    /// `set_lighting`で設定した値を忘れ、値が持つシャドウマップを解放する。
+    ///
+    /// 追加された図形が使うことがあるため、先に`render`を呼ぶ。
+    pub(super) fn clear_lighting(&self) {
+        self.lighting.replace(None);
     }
 
     /// 図形を追加する。状態か画像が直前と違うか、上限に達したら、先にある分を`destination`に描く。
@@ -859,14 +914,18 @@ impl Batch {
             _ => (None, None),
         };
         let lighting = (state.three_d.as_ref()).and_then(|state| state.surface.lighting);
-        let lighting_shaders = lighting
-            .map(|mode| {
-                cached(device, &self.lighting_shaders, mode, |mode| {
-                    Shaders::new(device, mode.shader())
+        let lazy_shader = match &state.three_d {
+            Some(state) if state.shadow_alpha.is_some() => Some(LazyShader::ShadowMap),
+            _ => lighting.map(LazyShader::Lighting),
+        };
+        let lazy_shaders = lazy_shader
+            .map(|shader| {
+                cached(device, &self.lazy_shaders, shader, |shader| {
+                    Shaders::new(device, shader.source())
                 })
             })
             .transpose()?;
-        let shaders = match (&lighting_shaders, &state.three_d, blend) {
+        let shaders = match (&lazy_shaders, &state.three_d, blend) {
             (Some(shaders), ..) => shaders,
             (None, Some(_), _) => &self.shaders_3d,
             (None, None, Some(_)) => self.shaders_blend_graph(device)?,
@@ -876,6 +935,20 @@ impl Batch {
             Some(shader) => (shader, &self.effect_constants),
             None => (&shaders.pixel, &self.constants),
         };
+        let shadow_maps = match (lighting, &*self.lighting.borrow()) {
+            (Some(LightingMode::PixelShadow), Some(lighting)) => {
+                lighting.shadow.as_ref().map(|shadow| shadow.maps.clone())
+            }
+            _ => None,
+        };
+        let [shadow_map0, shadow_map1, shadow_map2] = shadow_maps.unwrap_or_default();
+        let shadow_sampler = SamplerKey {
+            draw_mode: DrawMode::Bilinear,
+            ..DrawState::copy().sampler
+        };
+        let shadow_sampler = cached(device, &self.samplers, shadow_sampler, |key| {
+            create_sampler(device, key)
+        })?;
         let start = self.write_vertices(device, vertices)?;
 
         let mut constants = constants(state, output.size, device.reversed_z);
@@ -910,7 +983,11 @@ impl Batch {
             context.PSSetShader(pixel_shader, None);
             context.PSSetConstantBuffers(
                 0,
-                Some(&[Some(pixel_constants.clone()), lighting_constants]),
+                Some(&[
+                    Some(pixel_constants.clone()),
+                    lighting_constants,
+                    Some(self.shadow_constants.clone()),
+                ]),
             );
             // 使わない段のシェーダーを、残っていれば外す。
             context.HSSetShader(None, None);
@@ -918,8 +995,15 @@ impl Batch {
             context.GSSetShader(None, None);
             // 以前の描画先を画像として使えるように、画像より先に描画先を替える。
             context.OMSetRenderTargets(Some(&[output.target_view.cloned()]), z_view);
-            context.PSSetShaderResources(0, Some(&[Some(texture), sub_texture]));
-            context.PSSetSamplers(0, Some(&[Some(sampler)]));
+            let textures = [
+                Some(texture),
+                sub_texture,
+                shadow_map0,
+                shadow_map1,
+                shadow_map2,
+            ];
+            context.PSSetShaderResources(0, Some(&textures));
+            context.PSSetSamplers(0, Some(&[Some(sampler), Some(shadow_sampler)]));
             context.RSSetState(&rasterizer);
             context.RSSetViewports(Some(&[viewport(output.size)]));
             context.RSSetScissorRects(Some(&[scissor]));
@@ -927,7 +1011,7 @@ impl Batch {
             context.OMSetDepthStencilState(z_state.as_ref(), 0);
             context.Draw(vertices.len() as u32, start as u32);
             // 画像を描画先にする処理のために、画像の結び付きを残さない。
-            context.PSSetShaderResources(0, Some(&[None, None]));
+            context.PSSetShaderResources(0, Some(&[const { None }; 5]));
         }
         Ok(())
     }
