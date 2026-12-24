@@ -944,7 +944,8 @@ impl Read for SwitchableStream {
         let is_unreadable = UNREADABLE_FRAMES.contains(&frame);
         let mode = self.mode.load(Ordering::SeqCst);
         if mode == PANIC || mode == PANIC_SOUND && self.is_sound {
-            panic!("読み込みでのpanic");
+            // OSは何度も読み直すので、`panic!`では、出力が数万行になる。
+            std::panic::resume_unwind(Box::new("読み込みでのpanic"));
         }
         match mode {
             FAIL => Err(io::Error::from_raw_os_error(ERROR_DISK_FULL.0 as i32)),
