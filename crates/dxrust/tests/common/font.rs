@@ -7,8 +7,8 @@ use windows::Win32::{
 
 /// 文字`A`だけを持つ、TrueTypeフォントのファイルを作る。
 ///
-/// 1000を文字の大きさとして、行の高さは1000で、字形は、大きさが`width`×`height`の長方形になる。フォント全体の情報では、
-/// 最も広い字形の幅を600とする。
+/// 1000を文字の大きさとして、行の高さは1000で、字形は、大きさが`width`×`height`の長方形になる。次の文字までの幅は800で、
+/// 字形は、それを越えてはみ出してよい。
 fn wide_font_file(name: &str, (width, height): (i32, i32)) -> Vec<u8> {
     fn join(values: &[i32]) -> Vec<u8> {
         values
@@ -18,7 +18,6 @@ fn wide_font_file(name: &str, (width, height): (i32, i32)) -> Vec<u8> {
     }
     const LEFT: i32 = 100;
     const BOTTOM: i32 = 0;
-    const MAX_RIGHT: i32 = 700;
     let (right, top) = (LEFT + width, BOTTOM + height);
 
     let mut glyph = join(&[1, LEFT, BOTTOM, right, top, 3, 0]);
@@ -47,7 +46,7 @@ fn wide_font_file(name: &str, (width, height): (i32, i32)) -> Vec<u8> {
 
     let mut head = join(&[1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5, 0, 1000]);
     head.extend([0; 16]);
-    head.extend(join(&[LEFT, BOTTOM, MAX_RIGHT, top, 0, 8, 2, 0, 0]));
+    head.extend(join(&[LEFT, BOTTOM, right, top, 0, 8, 2, 0, 0]));
     let mut cmap = join(&[0, 1, 3, 1, 0, 12]);
     cmap.extend(join(&[4, 32, 0, 4, 4, 1, 0, 0x41, 0xffff, 0]));
     cmap.extend(join(&[0x41, 0xffff, 1 - 0x41, 1, 0, 0]));
@@ -62,7 +61,24 @@ fn wide_font_file(name: &str, (width, height): (i32, i32)) -> Vec<u8> {
         (
             b"hhea",
             join(&[
-                1, 0, 800, -200, 0, 800, 100, 100, 700, 1, 0, 0, 0, 0, 0, 0, 0, 2,
+                1,
+                0,
+                800,
+                -200,
+                0,
+                800,
+                LEFT,
+                800 - right,
+                right,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                2,
             ]),
         ),
         (b"hmtx", join(&[800, 0, 800, LEFT])),

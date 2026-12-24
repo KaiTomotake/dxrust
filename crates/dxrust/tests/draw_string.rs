@@ -466,6 +466,17 @@ fn 回転の既定の設定は等倍の描画と同じ() {
 /// 補間の重みを正確に表せるように、`to_local`の結果が1/256の倍数になる位置で使う。
 #[track_caller]
 fn check_bilinear_image(image: &Image, placed: &[Placed], to_local: impl Fn(f64, f64) -> [f64; 2]) {
+    let drawn = check_bilinear_pixels(image, placed, to_local);
+    assert!(drawn > 50, "描かれた画素が少なすぎる: {drawn}");
+}
+
+/// [`check_bilinear_image`]と同じように比べて、文字が描かれるはずの画素の数を返す。0でもよい。
+#[track_caller]
+fn check_bilinear_pixels(
+    image: &Image,
+    placed: &[Placed],
+    to_local: impl Fn(f64, f64) -> [f64; 2],
+) -> u32 {
     let mut drawn = 0;
     for y in 0..image.height {
         for x in 0..image.width {
@@ -500,7 +511,7 @@ fn check_bilinear_image(image: &Image, placed: &[Placed], to_local: impl Fn(f64,
             drawn += u32::from(pixel.count > 0);
         }
     }
-    assert!(drawn > 50, "描かれた画素が少なすぎる: {drawn}");
+    drawn
 }
 
 /// 小数の座標で、線形補間して描く。
@@ -661,14 +672,17 @@ fn 使い直したテクスチャに以前の字形が残らない() {
         far(1000.0).unwrap();
     }
     for ch in ["二", "三", "伊", "H", "L", "亜", "I", "宇"] {
-        for position in [-299.4, 0.4] {
-            let [actual, expected] = [&used, &plain_font(&dx, 500)].map(|font| {
-                draw(&dx, || {
-                    dx.draw_string_f_to_handle(position, position, ch, colors(), font)
-                })
+        let placed = place(&dx, &used, ch);
+        let mut drawn = 0;
+        // 画面より大きい字形の、左上と右下の側を見る。
+        for position in [-299.25, 0.25] {
+            let image = draw(&dx, || {
+                dx.draw_string_f_to_handle(position, position, ch, colors(), &used)
             });
-            common::assert_pixels(&actual, |x, y| expected.pixel(x, y));
+            let position = f64::from(position);
+            drawn += check_bilinear_pixels(&image, &placed, |x, y| [x - position, y - position]);
         }
+        assert!(drawn > 50, "{ch}: 描かれた画素が少なすぎる: {drawn}");
     }
 }
 
@@ -2150,4 +2164,29 @@ fn 基本イメージの範囲の外には描かない() {
         }
     }
     assert!(drawn > 50);
+}
+
+#[test]
+fn 一時的な調査() {
+    let _lock = common::lock();
+    for (i, width) in [500, 700, 1000, 3000, 6000].into_iter().enumerate() {
+        let name = format!("Dxrust Probe {i}");
+        let _font = WideFont::new(&name, (width, 600));
+        let dx = init();
+        for size in [40, 1000, 4096] {
+            let font = dx.create_font_to_handle(&FontOptions {
+                name: Some(name.clone()),
+                char_set: Some(CharSet::WesternEuropean),
+                size,
+                thickness: 4,
+                ..Default::default()
+            });
+            let font = font.unwrap();
+            println!(
+                "PROBE {width} {size} {:?} {:?}",
+                dx.font_max_width_to_handle(&font),
+                dx.font_char_info(&font, "A")
+            );
+        }
+    }
 }
