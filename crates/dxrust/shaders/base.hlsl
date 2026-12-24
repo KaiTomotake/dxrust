@@ -1,5 +1,7 @@
 // 描画の基本のシェーダー。`DRAW_3D`を定義すると、3D描画用になる。
 // さらに`VERTEX_LIGHTING`か`PIXEL_LIGHTING`を定義し、`lighting.hlsl`を前に置くと、頂点か画素ごとにライトを計算する。
+// `DRAW_3D`と`SHADOW_MAP`を定義すると、色の代わりに深度を出力する、シャドウマップへの描画用になる。
+// `DRAW_3D`と`VERTEX_BUFFER`を定義すると、`vs_main`が、頂点バッファの変換前の頂点を受け取る。
 // `BLEND_GRAPH`を定義すると、2D描画で、画像にブレンド画像を合成する。`DRAW_3D`と同時には定義しない。
 // 原典の`Base_PS.hlsl`の`ps_normal`と`ps_blend_…`の種類を、定数で切り替える。計算の順序は、`ps_normal`と同じ。
 // ただし3D描画でも、アルファが掛かった色の計算は、2D描画と同じにする。
@@ -30,7 +32,11 @@ cbuffer Constants : register(b0)
     float MulBlend;
     // 0より大きければ、アルファが掛かった色として扱う。
     float PremulAlpha;
-    float3 Reserved0;
+    // シャドウマップへの描画で、アルファがこの値より小さい画素を描かない。
+    float ShadowAlpha;
+    // 0より大きければ、射影の結果の深度は、手前が1、奥が0になっている。シャドウマップへの描画だけに使う。
+    float ReversedZ;
+    float Reserved0;
 #ifdef DRAW_3D
     // 画像の座標のUとVを求める係数。U、V、1を順に掛けて足す。
     float3 TextureU;
@@ -74,6 +80,33 @@ cbuffer Constants : register(b0)
 #endif
 };
 
+#ifdef VERTEX_BUFFER
+// 頂点バッファの頂点を、ほかの描画で渡す頂点と同じ値にするための定数。
+cbuffer VertexBuffer : register(b3)
+{
+    // 変換前の座標のX、Y、Z、1に順に掛けて足すと、ビュー座標と、ワールド座標のY座標になる。
+    float4 LocalX;
+    float4 LocalY;
+    float4 LocalZ;
+    float4 LocalOrigin;
+    // 変換前の法線のX、Y、Zに順に掛けて足すと、ビュー座標での向きになる。
+    float3 NormalX;
+    float BufferReserved0;
+    float3 NormalY;
+    float BufferReserved1;
+    float3 NormalZ;
+    float BufferReserved2;
+    // 頂点の色に掛ける値と、その後に足す値。マテリアルの色を使うなら、掛ける値は0。
+    float4 DiffuseScale;
+    float4 DiffuseOffset;
+    // 頂点の鏡面反射光の色に掛ける値と、その後に足す値。
+    float3 SpecularScale;
+    float BufferReserved3;
+    float3 SpecularOffset;
+    float BufferReserved4;
+};
+#endif
+
 // 等しいとみなすアルファの差。形式の変換の誤差より大きく、8ビットの値の積の最小の差(1/65025)より小さい。
 static const float ALPHA_EPSILON = 0.000001f;
 
@@ -100,7 +133,7 @@ struct Pixel
     float4 position : SV_Position;
     float2 uv : TEXCOORD0;
 #ifdef DRAW_3D
-    // ビュー座標のZ座標と、ワールド座標のY座標。
+    // ビュー座標のZ座標と、ワールド座標のY座標。シャドウマップへの描画では、クリップ座標のZとW。
     float2 distances : TEXCOORD1;
     // 機能レベル10.0未満で1より大きい値を渡せるように、`COLOR`を使わない。
     float4 diffuse : TEXCOORD2;
@@ -123,13 +156,32 @@ struct Pixel
 Pixel vs_main(Vertex input)
 {
     Pixel output;
+#ifdef VERTEX_BUFFER
+    input.position = input.position.x * LocalX + input.position.y * LocalY
+        + input.position.z * LocalZ + LocalOrigin;
+#ifdef LIGHTING
+    input.normal = input.normal.x * NormalX + input.normal.y * NormalY + input.normal.z * NormalZ;
+#endif
+#ifdef PIXEL_LIGHTING
+    // 頂点の間で、向きを同じ重みで補間させる。
+    input.normal = unit(input.normal);
+#endif
+#endif
     output.position = input.position.x * PositionX + input.position.y * PositionY + PositionOrigin;
 #ifdef DRAW_3D
     output.position += input.position.z * PositionZ;
     float3 uv = float3(input.uv, 1.0f);
     output.uv = float2(dot(uv, TextureU), dot(uv, TextureV));
+#ifdef SHADOW_MAP
+    output.distances = output.position.zw;
+#else
     output.distances = input.position.zw;
+#endif
+#ifdef VERTEX_BUFFER
+    output.diffuse = input.diffuse * DiffuseScale + DiffuseOffset;
+#else
     output.diffuse = input.diffuse * UseVertexDiffuse + MaterialDiffuse;
+#endif
 #else
     // 画面の位置を変えずに、画像の座標と色を、奥行きに合わせて補間させる。
     output.position *= input.position.w;
@@ -142,7 +194,11 @@ Pixel vs_main(Vertex input)
     output.diffuse = input.diffuse;
 #endif
 #ifdef LIGHTING
+#ifdef VERTEX_BUFFER
+    output.specular = input.specular * SpecularScale + SpecularOffset;
+#else
     output.specular = input.specular * UseVertexSpecular + MaterialSpecular;
+#endif
 #endif
 #ifdef PIXEL_LIGHTING
     output.view_position = input.position.xyz;
@@ -195,6 +251,11 @@ float4 ps_main(Pixel input) : SV_Target
         : AlphaTest.y;
     clip(drawn - 0.5f);
 
+#ifdef SHADOW_MAP
+    clip(color.a - ShadowAlpha);
+    float depth = input.distances.x / input.distances.y;
+    return float4(ReversedZ > 0.0f ? 1.0f - depth : depth, 0.0f, 0.0f, 1.0f);
+#else
 #ifdef DRAW_3D
     float2 rest = (FogBase - input.distances) * FogScale;
     float2 exponent = max(rest, 0.0f);
@@ -207,4 +268,5 @@ float4 ps_main(Pixel input) : SV_Target
     color.rgb += PremulAlpha > 0.0f ? AddColor * graph.a : AddColor;
     color.rgb *= PremulAlpha > 0.0f ? input.diffuse.a * rate : 1.0f;
     return color;
+#endif
 }

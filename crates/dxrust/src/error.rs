@@ -140,6 +140,9 @@ pub enum GraphicsError {
     /// [`Dx::set_render_target_to_shader`](crate::Dx::set_render_target_to_shader)で描画先から外してください。
     #[error("描画先にしている画像は、描く画像や写す元の画像として使えません")]
     DrawScreenInUse,
+    /// シャドウマップに描いている間([`Dx::shadow_map_draw`](crate::Dx::shadow_map_draw))は使えない機能を使いました。
+    #[error("シャドウマップに描いている間は、この機能を使えません")]
+    ShadowMapDrawing,
     /// 使っているDirect3D 11の機能レベルでは、この機能を使えません。
     #[error("この機能には、Direct3D 11の機能レベル{required:?}以上が必要です")]
     UnsupportedFeatureLevel {
@@ -169,6 +172,11 @@ pub enum GraphicsError {
         /// データの種類。
         actual: crate::ShaderType,
     },
+    /// 頂点シェーダーが読む値のうち、頂点バッファの頂点にないものがあります。
+    ///
+    /// 使えるセマンティクスは、[`Vertex3dShader`](crate::Vertex3dShader)にあります。
+    #[error("頂点シェーダーが読む値のうち、頂点バッファの頂点にないものがあります")]
+    VertexLayoutMismatch,
     /// 同時に使えない描画先の組み合わせで、利用者のシェーダーを使って描きました。
     ///
     /// 条件は、[`Dx::set_render_target_to_shader`](crate::Dx::set_render_target_to_shader)にあります。

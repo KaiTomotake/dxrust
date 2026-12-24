@@ -50,22 +50,25 @@
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 図形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/batch/geometry.rs` | GPUのバッファにある頂点の並び`Geometry`と、頂点バッファの図形を描く命令 |
 | `crates/dxrust/src/graphics/batch/user_shader.rs` | 利用者のシェーダーで描く命令 |
 | `crates/dxrust/src/graphics/user_shader.rs` | 利用者のシェーダーの読み込みと、シェーダーを使う描画の設定。データの検査は`shader_code.rs` |
 | `crates/dxrust/src/graphics/constant_buffer.rs` | 利用者のシェーダーに値を渡す定数バッファ |
 | `crates/dxrust/src/graphics/shader_target.rs` | 画像の面とミップマップ`GraphSurface`と、シェーダーが同時に描く2つ目以降の描画先 |
 | `crates/dxrust/src/graphics/shape2d.rs` | 2D図形。`shape2d/raster.rs`は画素の並び、`shape2d/mesh.rs`は縁を滑らかにする三角形の計算 |
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
+| `crates/dxrust/src/graphics/vertex_buffer.rs` | 頂点バッファと索引バッファの作成、更新と、それを使う描画 |
 | `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点と法線の計算は`shape3d/mesh.rs` |
 | `crates/dxrust/src/graphics/light.rs` | ライトハンドル`Light`と、ライトの設定 |
 | `crates/dxrust/src/graphics/material.rs` | マテリアルと、ライトの使い方の設定 |
 | `crates/dxrust/src/graphics/lighting.rs` | ライトとマテリアルの設定からシェーダーに渡す値を求める処理、法線の変換 |
+| `crates/dxrust/src/graphics/shadow_map.rs` | シャドウマップ`ShadowMap`の作成、設定、シャドウマップへの描画、影の計算に使う値 |
 | `crates/dxrust/src/graphics/billboard.rs` | カメラの方を向く画像の描画 |
 | `crates/dxrust/src/graphics/glyph.rs` | 字形を置くテクスチャ`GlyphTexture`と、字形の四角形の描画 |
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs`、周りの画素を使う種類は`spatial.rs` |
-| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルターに使う |
+| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`shadow.hlsl`が影の計算、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルターに使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
 | `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
@@ -236,6 +239,24 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 (`LightState::constants`)を2つ目の定数バッファで渡します。頂点ごとのシェーダーは、機能レベル9.1の命令数の上限
 (256)に収める必要があります。ライトの位置と向きは、CPUで`f64`のままビュー座標に変換します。
 
+影は、画素ごとのライトのシェーダーに`shadow.hlsl`を加えたもので付けます。`Graphics::shadow`が、使うシャドウマップと、
+ビュー座標からシャドウマップの座標への行列を求め、3つ目の定数バッファと、3つ目から5つ目のテクスチャで渡します。
+
+シャドウマップへの描画(`Dx::shadow_map_draw`)は、描画先とカメラを一時的に替えます。その間、`Graphics::draw_vertices`と`Graphics::draw_buffer`は、
+3D描画の状態を`DrawState::into_shadow_map`で深度だけを描く状態に変え、2D描画を`Error`にします。これらを通らずに
+描く処理は、自分で`into_shadow_map`に当たる状態にするか、`Graphics::check_not_shadow_map`で`Error`にします。
+`Graphics::screen`はこの検査をします。`Graphics::z_buffer`や`Graphics::target`を直接使って描画先を変える処理は、自分で検査します。
+
+頂点バッファを使う3D描画は、`Painter::draw_buffer_3d`で、まとめずにすぐ描きます。先に呼ばれた描画は、その前に済ませます。
+描く頂点の並びは`Geometry`で表します。頂点の並びは、まとめて描く頂点(`batch::Vertex`)と同じで、変換前の座標を入れます。
+シェーダーは、`base.hlsl`を`VERTEX_BUFFER`も定義してコンパイルしたものです。頂点シェーダーの始めで、4つ目の定数バッファ
+(`BufferConstants`)の値を使って、CPUで変換する頂点と同じ値にします。ワールド行列とビュー行列は、CPUで`f64`のまま掛けます。
+ライトを頂点ごとに計算するものは、機能レベル9.1の命令数の上限にほとんど余裕がありません。処理を足すときは、CPUで先に計算できないかを
+考えます。上限を超えると、`compile_all_shaders`を使う試験が失敗します。
+
+`BufferResource`は、GPUのバッファと同じ内容を、CPU側にも持ちます。描く前に、索引バッファの番号が頂点バッファに収まるかを調べ、
+結果を、内容が変わるまで残します。
+
 描く内容はすぐには実行されません。次の場合は、先に`Graphics::render_vertex`を呼びます。
 
 - 画像の内容を変えるとき
@@ -305,7 +326,8 @@ DxLibのシェーダーは、設定していない定数バッファの0から3�
 描く処理は`Inner::draw_with_user_shader`から始めます。先に呼ばれた描画を済ませ、使うものを確かめてから、
 `Batch::draw_with_shaders`がすぐに描きます。描いた後は、画像、描画先、定数バッファの結び付きを外します。
 同時に使えない描画先の組み合わせは、Direct3D 11が知らせずに拒むため、`Graphics::shader_target_views`で調べます。
-今は頂点のデータを渡さないため、`SV_VertexID`などから座標を作る頂点シェーダーだけを使えます。
+頂点は`Geometry`で渡し、その並びを`VertexLayout`で選びます。入力レイアウトは、シェーダーごとに最初に使うときに作って残します。
+頂点シェーダーが、並びにない値を読むなら、`GraphicsError::VertexLayoutMismatch`にします。
 
 シェーダーのデータは、`ShaderCode::parse`で種類と必要な機能レベルを調べてから、Direct3D 11に渡します。
 

@@ -119,7 +119,7 @@ pub(crate) struct DrawSetting {
     /// 平行四辺形でない四角形に画像を貼るときに、細かく分けずに描くか。
     pub(super) use_old_draw_modi_graph_code: bool,
     /// 設定された描く範囲。描画先からはみ出すことがある。描画先の全体なら`None`。
-    area: Option<Rect>,
+    pub(super) area: Option<Rect>,
     /// 描画先を替えたときに、描く範囲を戻すか。
     pub(super) reset_on_set_draw_screen: bool,
     pub(super) transform_2d: Matrix2d,
@@ -244,6 +244,11 @@ impl DrawSetting {
         self.area = None;
     }
 
+    /// `size`の描画先のうち、描く範囲。
+    pub(super) fn area_in(&self, size: (u32, u32)) -> Rect {
+        area_in(self.area, size)
+    }
+
     /// 混ぜない設定なら、アルファブレンドにする。不透明度は変えない。
     pub(super) fn with_alpha_blend(mut self) -> Self {
         if self.blend_mode == BlendMode::NoBlend {
@@ -356,6 +361,20 @@ impl DrawSetting {
             ColorU8::new(255 - color.r, 255 - color.g, 255 - color.b, color.a)
         } else {
             color
+        }
+    }
+
+    /// 頂点の色に掛ける値と、その後に足す値。頂点バッファの描画で使う。
+    ///
+    /// `shape`なら[`DrawSetting::shape_color`]、それ以外では[`DrawSetting::vertex_color`]と同じ色になる。ただし、
+    /// 途中で8ビットに丸めない。
+    pub(super) fn vertex_color_factors(&self, shape: bool) -> ([f32; 4], [f32; 4]) {
+        let [r, g, b] = self.bright();
+        let a = f32::from(self.diffuse_color().a) / 255.0;
+        if shape && self.blend_mode.preset().shader.inverse {
+            ([-r, -g, -b, a], [1.0, 1.0, 1.0, 0.0])
+        } else {
+            ([r, g, b, a], [0.0; 4])
         }
     }
 

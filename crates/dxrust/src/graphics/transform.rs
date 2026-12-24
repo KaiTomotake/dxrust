@@ -78,6 +78,20 @@ impl Transform {
         Ok(transform)
     }
 
+    /// ビュー行列と射影行列を指定した、ほかは既定の設定を作る。画面の全体が、射影後の座標の範囲の全体になる。
+    pub(super) fn with_matrices(
+        screen_size: (u32, u32),
+        view: MatrixD,
+        projection: MatrixD,
+    ) -> Result<Self, CoreError> {
+        let mut transform = Self::new(screen_size)?;
+        transform.camera = Camera::from_view(view)?;
+        let mut setting = transform.projection;
+        setting.set_matrix(projection);
+        transform.set_projection(setting)?;
+        Ok(transform)
+    }
+
     /// 遠くのものも同じ大きさで映る射影か。
     pub(super) fn is_parallel_projection(&self) -> bool {
         let m = &self.projection_matrix.m;
@@ -208,7 +222,7 @@ impl Transform {
     }
 
     /// 画面座標をワールド座標に変換する。対応する位置がなければ`None`を返す。
-    fn screen_to_world(&self, screen_pos: VectorD) -> Option<VectorD> {
+    pub(super) fn screen_to_world(&self, screen_pos: VectorD) -> Option<VectorD> {
         let view_pos = screen_pos
             .with_w(1.0)
             .transform(self.inverse_projection_viewport.as_ref()?);
@@ -353,10 +367,14 @@ impl GraphicsState {
         read(&self.transform.borrow())
     }
 
+    /// カメラに当たる設定を変える。シャドウマップに描いている間は、何もせずに`Error`を返す。
     pub(super) fn update_transform(
         &self,
         update: impl FnOnce(&mut Transform) -> Result<(), CoreError>,
     ) -> Result<(), Error> {
+        if let Ok(graphics) = self.get() {
+            graphics.check_not_shadow_map()?;
+        }
         Ok(update(&mut self.transform.borrow_mut())?)
     }
 }
@@ -371,6 +389,9 @@ impl GraphicsState {
 /// 内部の計算はすべて`f64`で行います。座標を受け取る関数は、[`Vector`](crate::Vector)と
 /// [`VectorD`]のどちらも受け取り、同じ型で返します。行列は[`MatrixD`]で返すので、`f32`が必要なら
 /// [`to_f32`](MatrixD::to_f32)で変換します。
+///
+/// シャドウマップに描いている間([`Dx::shadow_map_draw`])に設定できるのは、ワールド行列と、2D描画の変換行列だけです。
+/// ほかを設定すると、[`GraphicsError::ShadowMapDrawing`](crate::GraphicsError::ShadowMapDrawing)を返します。
 ///
 /// ```no_run
 /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
@@ -437,11 +458,9 @@ impl Dx {
     pub fn set_transform_to_world(&self, matrix: impl Into<MatrixD>) -> Result<(), Error> {
         let graphics = &self.enter().graphics;
         let matrix = matrix.into();
-        graphics.update_transform(|transform| {
-            check_matrix(&matrix)?;
-            transform.world = matrix;
-            Ok(())
-        })
+        check_matrix(&matrix)?;
+        graphics.transform.borrow_mut().world = matrix;
+        Ok(())
     }
 
     /// ローカル座標をワールド座標に変換する行列を返します。`GetTransformToWorldMatrix`に当たります。

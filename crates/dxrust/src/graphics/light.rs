@@ -15,6 +15,7 @@ use dxrust_core::{
 use super::{
     material::{MaterialSetting, check_color},
     polygon::check_position,
+    shadow_map,
 };
 use crate::{
     Dx,
@@ -98,6 +99,8 @@ pub(super) struct LightParam {
     pub(super) range_atten: LightRangeAtten,
     /// スポットライトの、光が届く範囲と、弱まらない範囲の角度。
     pub(super) angles: (f32, f32),
+    /// スロットごとの、シャドウマップの影を付けるか。
+    pub(super) use_shadow_maps: [bool; shadow_map::SLOT_NUM],
 }
 
 impl Default for LightParam {
@@ -115,6 +118,7 @@ impl Default for LightParam {
             position: VectorD::new(0.0, 0.0, 0.0),
             range_atten: LightRangeAtten::default(),
             angles: (2.0, 2.0),
+            use_shadow_maps: [true; shadow_map::SLOT_NUM],
         }
     }
 }
@@ -313,7 +317,7 @@ impl Dx {
         light.0.resource().param.get()
     }
 
-    fn update_default_light(
+    pub(super) fn update_default_light(
         &self,
         update: impl FnOnce(&mut LightParam) -> Result<(), CoreError>,
     ) -> Result<(), Error> {
@@ -326,7 +330,7 @@ impl Dx {
         Ok(light.0.get(self.enter())?.param.get())
     }
 
-    fn update_light(
+    pub(super) fn update_light(
         &self,
         light: &Light,
         update: impl FnOnce(&mut LightParam) -> Result<(), CoreError>,

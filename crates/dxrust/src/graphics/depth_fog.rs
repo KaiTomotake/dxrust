@@ -289,6 +289,8 @@ pub(super) struct State3d {
     /// 視点からの奥行きによるフォグと、高さによるフォグ。
     pub(super) fogs: [FogParam; 2],
     pub(super) surface: Surface,
+    /// シャドウマップに描くなら`Some`。アルファがこの値より小さい画素を描かない。
+    pub(super) shadow_alpha: Option<f32>,
 }
 
 impl DrawState {
@@ -328,7 +330,29 @@ impl DrawState {
                 vertical_fog.param((vertical_fog.density_start, vertical_fog.density)),
             ],
             surface,
+            shadow_alpha: None,
         });
+        self
+    }
+
+    /// 3D描画の状態を、シャドウマップに描く状態にする。
+    ///
+    /// Zバッファとブレンドの設定によらず、最も手前の深度が残るようにする。
+    pub(super) fn into_shadow_map(mut self) -> Self {
+        let copy = Self::copy();
+        if let Some(state) = &mut self.three_d {
+            state.surface.lighting = None;
+            // 深度は混ぜられないので、透過して描くものは、アルファの半分を境に、影を落とすかどうかを決める。
+            let is_opaque = self.blend.blend == copy.blend.blend;
+            state.shadow_alpha = Some(if is_opaque { 0.0 } else { 0.5 });
+        }
+        self.blend = copy.blend;
+        self.shader = copy.shader;
+        self.depth = Some(DepthKey {
+            cmp_type: CmpType::LessEqual,
+            write: true,
+        });
+        self.rasterizer.z_bias = 0;
         self
     }
 }
