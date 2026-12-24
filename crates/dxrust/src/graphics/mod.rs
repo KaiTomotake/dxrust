@@ -25,6 +25,7 @@ mod presenter;
 mod render_target;
 mod screen;
 mod shader;
+mod shape2d;
 mod shape3d;
 mod state;
 mod surfaces;
@@ -50,6 +51,7 @@ use self::{
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
+    shape2d::ShapeTextures,
     state::{DrawSetting, DrawState},
     swap_chain::SwapChain,
     transform::Transform,
@@ -77,6 +79,7 @@ pub use self::{
     graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
+    shape2d::{LineData, PointData, RectData, ShapeStyle},
     shape3d::CubeData,
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
@@ -279,6 +282,8 @@ pub(crate) struct Graphics {
     /// 直接描けない画像にフィルターの結果を書き込むための、最後に使った作業用のテクスチャ。
     filter_work: RefCell<Option<Rc<GraphTexture>>>,
     batch: Batch,
+    /// 図形の描画に使う画像。最初に使うときに作る。
+    shape_textures: RefCell<Option<ShapeTextures>>,
     presenter: Presenter,
     swap_chain: SwapChain,
 }
@@ -393,6 +398,7 @@ impl Inner {
             user_image: RefCell::new(None),
             filter_work: RefCell::new(None),
             batch,
+            shape_textures: RefCell::new(None),
             presenter,
             swap_chain,
         }));
