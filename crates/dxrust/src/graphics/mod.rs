@@ -44,12 +44,13 @@ mod sprite;
 mod state;
 mod surfaces;
 mod swap_chain;
+mod toon;
 mod transform;
 mod user_shader;
 mod vertex_buffer;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -157,7 +158,23 @@ pub(crate) use self::{
     layout::{ImageView, visible_area},
     mask::mask_value,
     material::check_color,
-    model::{ModelBuffers, ModelDrawSetting, ModelGlobalSetting, ModelPainter, ModelSource},
+    model::{
+        MaterialExtra,
+        ModelBuffers,
+        ModelDrawSetting,
+        ModelGlobalSetting,
+        ModelPainter,
+        ModelSource,
+        ModelTextureSource,
+        blend_mode,
+        cmp_type,
+        filter_draw_mode,
+        to_address_mode,
+        to_compare_function,
+        to_draw_blend_mode,
+        to_filter_mode,
+        to_texture_address_mode,
+    },
     polygon::{check_finite, check_position},
     screen::Screen,
     state::{DrawSetting, Transparency},
@@ -378,6 +395,8 @@ pub(crate) struct Graphics {
     batch: Batch,
     /// モデルを描く利用者のシェーダーに渡す値を入れるバッファ。
     model_constants: ShaderConstantBuffers,
+    /// トゥーンレンダリングで使う画像。最初に使うときに作る。
+    toon_textures: OnceCell<toon::ToonTextures>,
     /// 図形の描画に使う画像。最初に使うときに作る。
     shape_textures: RefCell<Option<ShapeTextures>>,
     presenter: Presenter,
@@ -569,6 +588,7 @@ impl Inner {
             filter_works: RefCell::default(),
             batch,
             model_constants: ShaderConstantBuffers::default(),
+            toon_textures: OnceCell::new(),
             shape_textures: RefCell::new(None),
             presenter,
             swap_chain,

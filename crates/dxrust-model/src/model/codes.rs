@@ -89,12 +89,16 @@ code_enum! {
     #[doc(alias = "DX_MATERIAL_BLENDTYPE_TRANSLUCENT")]
     MaterialBlendType {
         /// アルファで合成する。
+        #[doc(alias = "DX_MATERIAL_BLENDTYPE_TRANSLUCENT")]
         Translucent = 0,
         /// 加算する。
+        #[doc(alias = "DX_MATERIAL_BLENDTYPE_ADDITIVE")]
         Additive = 1,
         /// 乗算する。
+        #[doc(alias = "DX_MATERIAL_BLENDTYPE_MODULATE")]
         Modulate = 2,
         /// 使わない。
+        #[doc(alias = "DX_MATERIAL_BLENDTYPE_NONE")]
         None = 3,
     }
 }
