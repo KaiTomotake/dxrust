@@ -25,6 +25,7 @@ use common::{
         Page,
         Random,
         Residue,
+        crc32,
         packed_float,
     },
     random_vorbis::random_stream,
@@ -663,6 +664,30 @@ fn 欠けたページの分だけ短くなる() {
 }
 
 #[test]
+fn ページの番号が最大値の次に0へ戻っても読める() {
+    let mut pages = small_config().pages(1, &small_packets(&[1; 6]));
+    let expected = decode(&Page::join(&pages));
+    // ページをまたぐパケットでも確かめるため、最後のページを2つに分ける。
+    let last = pages.pop().unwrap();
+    let packets = small_packets(&[1; 6]);
+    let mut long = packets[5].1.clone();
+    long.resize(300, 0);
+    let first_len = usize::from(last.segments[0]);
+    let mut split = Page::new(0, -1, 1, 0, &[&last.body[..first_len]]);
+    split.segments.push(255);
+    split.body.extend(&long[..255]);
+    let rest = Page::new(LAST | CONTINUED, last.granule, 1, 0, &[&long[255..]]);
+    pages.extend([split, rest]);
+    let count = pages.len() as u32;
+    // 番号が0になる所を、最後の2つのページの間に置く。
+    for (page, index) in pages.iter_mut().zip(1..) {
+        page.sequence = u32::wrapping_sub(index, count);
+    }
+    assert_eq!(pages[pages.len() - 2].sequence, u32::MAX);
+    assert_eq!(decode(&Page::join(&pages)), expected);
+}
+
+#[test]
 fn ページをまたぐパケットの一部が欠けたら捨てる() {
     let config = small_config();
     let packets = small_packets(&[1, 1, 1, 1]);
@@ -744,7 +769,10 @@ fn vorbisのないファイルを区別する() {
     let other = Page::new(FIRST | LAST, 0, 1, 0, &[b"OpusHead"]).bytes();
     let version = {
         let mut page = Page::parse_all(MONO)[0].bytes();
+        // CRCは合っている。
         page[4] = 1;
+        let crc = crc32(&[&page[..22], &[0; 4], &page[26..]].concat());
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
         page
     };
     for bytes in [
@@ -1018,9 +1046,12 @@ fn コメントを読む() {
     // コメントより前で終わるもの、コメントが壊れているもの、版が新しいもの。
     let first = Page::new(FIRST, 0, 1, 0, &[&identification]);
     invalid(read_comments(Cursor::new(&first.bytes())));
-    let broken = Page::new(0, 0, 1, 1, &[&comments[..comments.len() - 1]]);
-    let bytes = Page::join(&[first.clone(), broken]);
-    invalid(read_comments(Cursor::new(&bytes)));
+    let without_flag = &comments[..comments.len() - 1];
+    // 終わりの印は、最も下位のビット。
+    for broken in [without_flag, &[without_flag, &[2]].concat()] {
+        let bytes = Page::join(&[first.clone(), Page::new(0, 0, 1, 1, &[broken])]);
+        invalid(read_comments(Cursor::new(&bytes)));
+    }
     let mut newer = first;
     newer.body[7] = 1;
     assert!(matches!(
@@ -1130,7 +1161,30 @@ fn 無限大になる標本は0とする() {
     config.books[1].lookup.as_mut().unwrap().delta = packed_float(1, 200);
     let bytes = Page::join(&config.pages(1, &small_packets(&[1, 1, 1])));
     let samples = decode(&bytes);
+    // この値では、変換の途中で無限大どうしを引くため、すべて非数になる。
     assert_eq!(samples, [0.0; 256]);
+
+    // `f32`の上限に近い値では、一部の標本だけが無限大になる。
+    let (mut large, mut zeros) = (0, 0);
+    for seed in 1..=6 {
+        let mut config = small_config();
+        let lookup = config.books[1].lookup.as_mut().unwrap();
+        lookup.minimum = packed_float(-1, 125);
+        lookup.delta = packed_float(2, 125);
+        let packet = config.packet(1, |bits| {
+            bits.flag(true);
+            bits.put(255, 8);
+            bits.put(255, 8);
+            for byte in Random(seed).bytes(40) {
+                bits.put(byte.into(), 8);
+            }
+        });
+        let samples = decode(&Page::join(&config.pages(1, &vec![(1, packet); 4])));
+        assert!(samples.iter().all(|sample| sample.is_finite()));
+        large += samples.iter().filter(|sample| sample.abs() > 1e37).count();
+        zeros += samples.iter().filter(|&&sample| sample == 0.0).count();
+    }
+    assert!(large > 0 && zeros > 0, "{large} {zeros}");
 }
 
 #[test]
@@ -1464,7 +1518,10 @@ fn つないだファイル全体で表の大きさを制限する() {
         };
         64
     ];
-    for config in [books, floors] {
+    // 短いブロックの表がほとんどない設定。
+    let mut long_floors = floors.clone();
+    long_floors.block_bits = [6, 13];
+    for config in [books, floors, long_floors] {
         let part = Page::join(&config.pages(1, &small_packets(&[1, 1])));
         assert!(open(&part).is_ok());
         assert!(matches!(
@@ -1478,8 +1535,18 @@ fn つないだファイル全体で表の大きさを制限する() {
         open(&part.repeat(2000)).unwrap().total_samples(),
         128 * 2000
     );
-    let total = open(&STEREO.repeat(50)).unwrap().total_samples();
-    assert_eq!(total, 9000 * 50);
+    let total = open(&STEREO.repeat(200)).unwrap().total_samples();
+    assert_eq!(total, 9000 * 200);
+    // 大きな表も、設定ヘッダーがそれに見合う大きさなら読める。
+    let mut config = small_config();
+    config.books.push(Book {
+        dimensions: 33,
+        lengths: vec![15; 1 << 15],
+        ordered: false,
+        lookup: None,
+    });
+    let bytes = Page::join(&config.pages(1, &small_packets(&[1, 1])));
+    assert_eq!(decode(&bytes).len(), 128);
 }
 
 #[test]
@@ -1497,7 +1564,7 @@ fn 壊れたデータで異常終了しない() {
             let page = &mut pages[random.below(end) as usize];
             match random.below(10) {
                 0 => page.granule = i64::from(random.next() as i32),
-                1 => page.sequence = random.below(count),
+                1 => page.sequence = random.below(count + 1).wrapping_sub(1),
                 2 => page.flags = random.below(8) as u8,
                 3 => page.serial = random.below(3),
                 _ => {
@@ -1712,7 +1779,9 @@ fn 必要な部分だけを読む() {
     // 続けて読むときは、読み直さない。
     count.set(0);
     let mut samples = [0.0; 1000];
-    while reader.read(&mut samples).unwrap() > 0 {}
+    while reader.read(&mut samples).unwrap() > 0 {
+        reader.seek(reader.position()).unwrap();
+    }
     assert_eq!(reader.position(), reader.total_samples());
     assert!(count.get() <= bytes.len() + margin, "{}", count.get());
     // 位置を変えたときは、その近くだけを読む。

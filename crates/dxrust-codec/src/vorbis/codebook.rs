@@ -13,6 +13,7 @@ use super::{
 const SYNC_PATTERN: u32 = 0x56_4342;
 /// 表で一度に引く符号の最大の長さ。
 const FAST_BITS: u32 = 9;
+
 /// 符号から、番号とベクトルを求める表。
 pub(super) struct Codebook {
     dimensions: usize,

@@ -117,7 +117,7 @@ impl Page {
 }
 
 /// 仕様の定義どおりに、1ビットずつ割り算をする。
-fn crc32(bytes: &[u8]) -> u32 {
+pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0_u32;
     for &byte in bytes {
         for bit in (0..8).rev() {

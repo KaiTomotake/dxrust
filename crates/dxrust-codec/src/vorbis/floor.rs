@@ -127,16 +127,17 @@ impl LspFloor {
         }
         let book = bits.read(ilog(self.books.len() as u32))? as usize;
         let book = &books[*self.books.get(book)?];
-        let mut cosines: Vec<f64> = Vec::with_capacity(self.order + book.dimensions());
+        let mut cosines: Vec<f64> = Vec::with_capacity(self.order);
         let mut last = 0.0;
         while cosines.len() < self.order {
             let base = last;
-            for &value in book.decode_vector(bits)? {
+            // 最後のベクトルの、次数を超える分は使わない。
+            let rest = self.order - cosines.len();
+            for &value in book.decode_vector(bits)?.iter().take(rest) {
                 last = base + value;
                 cosines.push(f64::from(last).cos());
             }
         }
-        cosines.truncate(self.order);
 
         let max = ((1_u64 << self.amplitude_bits) - 1) as f64;
         let level = amplitude as f64 * self.amplitude_offset / max;
