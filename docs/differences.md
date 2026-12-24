@@ -560,6 +560,43 @@ dxrustでは、縁の幅はどこも1画素で、線の太さは指定したと�
 | 画像を使わない3D描画でも、`SetTextureAddressMode`が`DX_TEXADDRESS_BORDER`だと、画像の座標が0から1の外の部分は、透明な黒になる | 画像の座標によらず、頂点の色で描く | 画像を使わないため |
 | `VERTEX_3D`を使う3D描画には、フォグがかからない | かかる | 3D描画の見え方を揃えるため |
 
+### 頂点バッファと索引バッファ
+
+次の関数は、1つにまとめています。索引バッファを使う関数でも同じです。
+
+| DxLib | dxrust |
+|---|---|
+| `GetBufferVertexBuffer`、`UpdateVertexBuffer` | `update_vertex_buffer` |
+| `GetBufferIndexBuffer`、`UpdateIndexBuffer` | `update_index_buffer` |
+| `DrawPrimitive3D_UseVertexBuffer`、`DrawPrimitive3D_UseVertexBuffer2` | `draw_primitive_3d_use_vertex_buffer` |
+| `DrawPrimitive3DToShader_UseVertexBuffer`、`DrawPrimitive3DToShader_UseVertexBuffer2` | `draw_primitive_3d_to_shader_use_vertex_buffer` |
+
+通常の描画は、次の2つを除き、頂点を渡す描画と同じ結果になります。DxLibとの違いは「ポリゴン」と「ライトとマテリアル」にあります。
+
+- 頂点の色とアルファに輝度などを掛けた結果を、途中で8ビットに丸めません。アルファテストの基準の近くや、アルファが0の画素を捨てるブレンドモードの0に近いアルファでは、描く画素が変わることがあります。
+- 行列どうしは`f64`で掛けますが、頂点の座標はGPUが`f32`で変換します。頂点の座標そのものが原点から遠いと、位置がずれます。原点の近くの座標を入れて、`set_transform_to_world`で動かせば、ずれません。
+
+利用者のシェーダーを使う描画の設定の違いは、「利用者のシェーダー」にあります。
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| 頂点と番号の種類を整数で渡し、頂点の種類が関数に合わないと、描くときに失敗する。番号の種類が不正だと、16ビットとして扱う | `VertexBuffer<Vertex3d>`、`VertexBuffer<Vertex3dShader>`、`IndexBuffer<u16>`、`IndexBuffer<u32>`の別々の型にする | 取り違えをコンパイル時に防ぐため |
+| `DeleteVertexBuffer`、`InitVertexBuffer`、`DeleteIndexBuffer`、`InitIndexBuffer` | 設けない。`Drop`で解放する | 値を持っている間は、バッファが有効であるようにするため |
+| `GetBufferVertexBuffer`と`GetBufferIndexBuffer`が返すアドレスに直接書き込み、`Update…`で送る範囲を指定する | 範囲とクロージャを渡す。クロージャが終わると、範囲の全体を送る | 範囲の外への書き込みと、送り忘れを防ぐため |
+| 作った直後の内容は決まっていない | すべて0にする | 書き込みを忘れた部分があっても、結果が定まるようにするため |
+| 更新する範囲は、始めの位置と、終わりの位置だけを調べる。負の数を渡すと、範囲の外を読み書きすることがある | 始めと長さを`usize`で受け取り、はみ出せば`Error`を返す | 範囲の外の読み書きを防ぐため |
+| 描く範囲、頂点の数と図形の種類の組み合わせ、索引バッファの番号を調べない | バッファの外や、図形を作れない数なら`Error`を返す | 描かれない原因に気付けるようにするため |
+| `DrawPrimitiveIndexed3D_UseVertexBuffer2`と`DrawPrimitiveIndexed3DToShader_UseVertexBuffer2`の`StartVertex`と`UseVertexNum`は、Direct3D 11では使わない | 引数にない。使う頂点の範囲は、番号から求める | 結果に影響しないため |
+| `DX_PRIMTYPE_TRIANGLEFAN`では、描かれない | 描かれる | Direct3D 11が扱わない種類を、三角形の番号に直して渡すため |
+| 続けて描く種類では、番号の型の最大の値で図形が切れる。機能レベル10.0未満でも描こうとする | 同じ。機能レベル10.0未満では`Error`を返す | 意図しない図形を描かないようにするため |
+| 続けて描かない種類でも、16ビットの番号の65535をそのまま渡す。Direct3D 11が図形を切る番号とみなし、描かれないことがある | 普通の頂点の番号として描く | 番号の型だけで、描ける頂点が変わらないようにするため |
+| 32ビットの番号のバッファを、機能レベル9.1でも作れ、使えない形式のまま描こうとする | 作るときに`UnsupportedFeatureLevel`を返す | 描かれない原因に気付けるようにするため |
+| `GetMaxVertexIndex`は、常に65535を返す。`GetMaxPrimitiveCount`は、機能レベル10.0以上で2147483647を返す | Direct3D 11の仕様の上限を返す | 使える範囲を正しく表すため |
+| `VERTEX3D`の頂点に、無限大や非数を入れられる | `Error`を返す。`Vertex3dShader`には、どの値も入れられる | 描かれない原因に気付けるようにするため。利用者のシェーダーでは、値の意味を利用者が決めるため |
+| `VERTEX3D`の座標が、カメラから見て`float`で表せないほど遠くても描こうとする | 描くと`Error`になる。バッファのすべての頂点の、座標の絶対値の最大から判断する | 描かれない原因に気付けるようにするため。描くたびに、すべての頂点を調べないようにするため |
+| `VERTEX3DSHADER`にない値を読む頂点シェーダーでは、値が決まらないか、描かれない | `GraphicsError::VertexLayoutMismatch`を返す | 誤りに気付けるようにするため |
+| 頂点シェーダーを設定していないとき、シェーダーを使う描画では、既定の頂点シェーダーを使う | `Error`を返す | 既定の頂点シェーダーは、シェーダーを使う描画の関数を加える単位(u42)で加えるため |
+
 ### ライトとマテリアル
 
 `f32`版と`f64`版(末尾が`D`の関数)は、1つの関数にまとめています。位置と向きは、どちらの型でも渡せ、`f64`で返します。

@@ -1,6 +1,7 @@
 // 描画の基本のシェーダー。`DRAW_3D`を定義すると、3D描画用になる。
 // さらに`VERTEX_LIGHTING`か`PIXEL_LIGHTING`を定義し、`lighting.hlsl`を前に置くと、頂点か画素ごとにライトを計算する。
 // `DRAW_3D`と`SHADOW_MAP`を定義すると、色の代わりに深度を出力する、シャドウマップへの描画用になる。
+// `DRAW_3D`と`VERTEX_BUFFER`を定義すると、`vs_main`が、頂点バッファの変換前の頂点を受け取る。
 // `BLEND_GRAPH`を定義すると、2D描画で、画像にブレンド画像を合成する。`DRAW_3D`と同時には定義しない。
 // 原典の`Base_PS.hlsl`の`ps_normal`と`ps_blend_…`の種類を、定数で切り替える。計算の順序は、`ps_normal`と同じ。
 // ただし3D描画でも、アルファが掛かった色の計算は、2D描画と同じにする。
@@ -79,6 +80,33 @@ cbuffer Constants : register(b0)
 #endif
 };
 
+#ifdef VERTEX_BUFFER
+// 頂点バッファの頂点を、ほかの描画で渡す頂点と同じ値にするための定数。
+cbuffer VertexBuffer : register(b3)
+{
+    // 変換前の座標のX、Y、Z、1に順に掛けて足すと、ビュー座標と、ワールド座標のY座標になる。
+    float4 LocalX;
+    float4 LocalY;
+    float4 LocalZ;
+    float4 LocalOrigin;
+    // 変換前の法線のX、Y、Zに順に掛けて足すと、ビュー座標での向きになる。
+    float3 NormalX;
+    float BufferReserved0;
+    float3 NormalY;
+    float BufferReserved1;
+    float3 NormalZ;
+    float BufferReserved2;
+    // 頂点の色に掛ける値と、その後に足す値。マテリアルの色を使うなら、掛ける値は0。
+    float4 DiffuseScale;
+    float4 DiffuseOffset;
+    // 頂点の鏡面反射光の色に掛ける値と、その後に足す値。
+    float3 SpecularScale;
+    float BufferReserved3;
+    float3 SpecularOffset;
+    float BufferReserved4;
+};
+#endif
+
 // 等しいとみなすアルファの差。形式の変換の誤差より大きく、8ビットの値の積の最小の差(1/65025)より小さい。
 static const float ALPHA_EPSILON = 0.000001f;
 
@@ -128,6 +156,17 @@ struct Pixel
 Pixel vs_main(Vertex input)
 {
     Pixel output;
+#ifdef VERTEX_BUFFER
+    input.position = input.position.x * LocalX + input.position.y * LocalY
+        + input.position.z * LocalZ + LocalOrigin;
+#ifdef LIGHTING
+    input.normal = input.normal.x * NormalX + input.normal.y * NormalY + input.normal.z * NormalZ;
+#endif
+#ifdef PIXEL_LIGHTING
+    // 頂点の間で、向きを同じ重みで補間させる。
+    input.normal = unit(input.normal);
+#endif
+#endif
     output.position = input.position.x * PositionX + input.position.y * PositionY + PositionOrigin;
 #ifdef DRAW_3D
     output.position += input.position.z * PositionZ;
@@ -138,7 +177,11 @@ Pixel vs_main(Vertex input)
 #else
     output.distances = input.position.zw;
 #endif
+#ifdef VERTEX_BUFFER
+    output.diffuse = input.diffuse * DiffuseScale + DiffuseOffset;
+#else
     output.diffuse = input.diffuse * UseVertexDiffuse + MaterialDiffuse;
+#endif
 #else
     // 画面の位置を変えずに、画像の座標と色を、奥行きに合わせて補間させる。
     output.position *= input.position.w;
@@ -151,7 +194,11 @@ Pixel vs_main(Vertex input)
     output.diffuse = input.diffuse;
 #endif
 #ifdef LIGHTING
+#ifdef VERTEX_BUFFER
+    output.specular = input.specular * SpecularScale + SpecularOffset;
+#else
     output.specular = input.specular * UseVertexSpecular + MaterialSpecular;
+#endif
 #endif
 #ifdef PIXEL_LIGHTING
     output.view_position = input.position.xyz;

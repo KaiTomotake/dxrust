@@ -148,21 +148,37 @@ impl EffectShader {
 /// `level`で使うすべてのシェーダーを`level`向けにコンパイルできるかを調べる。
 #[cfg(feature = "testing")]
 pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
+    use super::batch::{LazyShader, buffer_shader};
     // 機能レベル10.0未満では、画素ごとにライトを計算せず、シャドウマップも使わない。
-    let pixel_lighting = [
-        LightingMode::Pixel.shader(),
-        LightingMode::PixelShadow.shader(),
-        super::batch::SHADER_SHADOW_MAP,
+    let shaders_3d = [
+        (
+            LazyShader::Lighting(LightingMode::Vertex),
+            FeatureLevel::Level9_1,
+        ),
+        (
+            LazyShader::Lighting(LightingMode::Pixel),
+            FeatureLevel::Level10_0,
+        ),
+        (
+            LazyShader::Lighting(LightingMode::PixelShadow),
+            FeatureLevel::Level10_0,
+        ),
+        (LazyShader::ShadowMap, FeatureLevel::Level10_0),
     ];
-    let pixel_lighting = (pixel_lighting.into_iter()).filter(|_| level >= FeatureLevel::Level10_0);
+    let shaders_3d = (shaders_3d.into_iter())
+        .filter(|&(_, required)| level >= required)
+        .map(|(shader, _)| shader);
     let sources = [
         super::batch::SHADER,
         super::batch::SHADER_BLEND_GRAPH,
         super::batch::SHADER_3D,
-        LightingMode::Vertex.shader(),
         super::presenter::SHADER,
     ];
-    for source in sources.into_iter().chain(pixel_lighting) {
+    // ピクセルシェーダーは、頂点バッファから描くかによらない。
+    for shader in std::iter::once(None).chain(shaders_3d.clone().map(Some)) {
+        compile(&buffer_shader(shader), Stage::Vertex, level)?;
+    }
+    for source in (sources.into_iter()).chain(shaders_3d.map(LazyShader::source)) {
         for stage in [Stage::Vertex, Stage::Pixel] {
             compile(source, stage, level)?;
         }
