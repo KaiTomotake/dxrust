@@ -116,6 +116,7 @@ pub(super) struct EffectShader {
 pub(super) enum EffectFile {
     FilterColor,
     FilterSpatial,
+    GraphBlend,
     Mask,
 }
 
@@ -134,6 +135,7 @@ impl EffectShader {
         let source = match self.file {
             EffectFile::FilterColor => include_str!("../../shaders/filter_color.hlsl"),
             EffectFile::FilterSpatial => include_str!("../../shaders/filter_spatial.hlsl"),
+            EffectFile::GraphBlend => include_str!("../../shaders/graph_blend.hlsl"),
             EffectFile::Mask => include_str!("../../shaders/mask.hlsl"),
         };
         let premul_alpha = if self.premul_alpha {

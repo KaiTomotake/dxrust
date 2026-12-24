@@ -46,7 +46,14 @@ use super::{
     MaterialParam,
     batch::{BoneRows, BufferDraw, Geometry, MeshEffect, Topology},
     blend::BlendMode,
-    depth_fog::{Culling, DepthKey, RasterizerKey, TextureAddressMode},
+    depth_fog::{
+        Culling,
+        DepthKey,
+        IDENTITY_TEXTURE_TRANSFORM,
+        RasterizerKey,
+        TextureAddressMode,
+        TextureTransform,
+    },
     device::FeatureLevel,
     lighting::{Lighting, NormalTransform, Surface},
     state::{BlendKey, CmpType, DrawMode, DrawSetting, DrawState, SamplerKey},
@@ -135,6 +142,8 @@ pub(crate) struct ModelSource<'a> {
     pub(crate) buffers: &'a ModelBuffers,
     /// フレームの座標をワールド座標に変える行列。
     pub(crate) frames: &'a [MatrixD],
+    /// フレームごとの、メッシュの画像の座標の変換。
+    pub(crate) texture_transforms: &'a [TextureTransform],
 }
 
 /// モデルを描くために集めたもの。
@@ -190,7 +199,7 @@ enum SharedGeometry {
 struct MeshDraw {
     state: DrawState,
     texture: Option<ID3D11ShaderResourceView>,
-    texture_scale: [f32; 2],
+    texture_transform: TextureTransform,
     /// 色の倍率を掛けた材質。
     material: MaterialParam,
     use_vertex_diffuse: bool,
@@ -365,7 +374,10 @@ impl<'a> ModelPainter<'a> {
                 largest_mip_map: false,
             }
         });
-        let texture_scale = texture.map_or([1.0; 2], |(texture, _)| texture.scale);
+        let [u, v] = texture.map_or([1.0; 2], |(texture, _)| texture.scale);
+        // テクスチャの倍率を掛けてから、フレームの変換をする。
+        let texture_transform =
+            self.source.texture_transforms[mesh.frame].map(|[a, b, c]| [a * u, b * v, c]);
 
         let lights = &self.state.lights;
         let shows_color = !self.graphics.draws_shadow_map() && !self.draws_normal_depth();
@@ -403,14 +415,13 @@ impl<'a> ModelPainter<'a> {
             MeshCulling::Right => Culling::Right,
         };
         if let Some(three_d) = &mut state.three_d {
-            let [u, v] = texture_scale;
-            three_d.texture_transform = [[u, 0.0, 0.0], [0.0, v, 0.0]];
+            three_d.texture_transform = texture_transform;
             three_d.effect = self.draws_normal_depth().then_some(MeshEffect::NormalDepth);
         }
         Ok(MeshDraw {
             state,
             texture: texture.map(|(_, texture)| texture.view.clone()),
-            texture_scale,
+            texture_transform,
             material: scaled,
             use_vertex_diffuse: mesh.use_vertex_diffuse_color,
             use_vertex_specular: mesh.use_vertex_specular_color,
@@ -433,14 +444,14 @@ impl<'a> ModelPainter<'a> {
         // 裏側の面だけを広げて描き、表の面からはみ出した部分を輪郭線にする。
         state.rasterizer.culling = Culling::Right;
         if let Some(three_d) = &mut state.three_d {
-            three_d.texture_transform = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+            three_d.texture_transform = IDENTITY_TEXTURE_TRANSFORM;
             three_d.effect = Some(MeshEffect::Outline);
         }
         let black = ColorF::new(0.0, 0.0, 0.0, 0.0);
         MeshDraw {
             state,
             texture: None,
-            texture_scale: [1.0; 2],
+            texture_transform: IDENTITY_TEXTURE_TRANSFORM,
             material: MaterialParam {
                 diffuse: ColorF {
                     a: 1.0,
@@ -696,7 +707,7 @@ impl<'a> ModelPainter<'a> {
             mul_alpha: draw.state.shader.mul_alpha,
             alpha_test: draw.alpha_test,
             outline_width,
-            texture_scale: draw.texture_scale,
+            texture_transform: draw.texture_transform,
             local_view,
             bones,
         });
