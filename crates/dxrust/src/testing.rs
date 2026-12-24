@@ -39,15 +39,17 @@ use windows::{
 
 pub use self::sound::{ManualSoundOutput, sound_count, use_missing_sound_device};
 use crate::{
+    BaseImage,
     Dx,
     Error,
     FeatureLevel,
     Graph,
     GraphicsError,
+    TextureFormat,
     app::Inner,
     error::{OsResultExt as _, required},
     graphics::{Graphics, Screen, compile_all_shaders},
-    handle::Handle,
+    handle::{Handle, HandleType, Resource},
     window::Message,
 };
 
@@ -79,25 +81,58 @@ pub fn read_back_screen(dx: &Dx) -> Result<Image, Error> {
 pub fn read_back_graph(dx: &Dx, graph: &Graph, mip_map: u32) -> Result<Image, Error> {
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
-    Ok(read_back(&graphics, graph.texture(inner)?, mip_map)?)
+    Ok(read_back(&graphics, graph.texture(inner)?.0, mip_map)?)
 }
 
-/// 圧縮形式の画像の、`mip_map`番目のミップマップのデータを読み戻します。
-pub fn read_back_compressed_graph(dx: &Dx, graph: &Graph, mip_map: u32) -> Result<Vec<u8>, Error> {
+/// 画像の`surface`番目の面の、`mip_map`番目のミップマップを、テクスチャの形式のまま読み戻します。
+pub fn read_back_graph_surface(
+    dx: &Dx,
+    graph: &Graph,
+    surface: u32,
+    mip_map: u32,
+) -> Result<BaseImage, Error> {
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
-    let texture = graph.texture(inner)?;
+    let (texture, format) = graph.texture(inner)?;
+    let TextureFormat::Normal(color_data) = format else {
+        panic!("{format:?}は読み戻せない");
+    };
+    let desc = texture_desc(texture);
+    let (width, height) = (
+        (desc.Width >> mip_map).max(1),
+        (desc.Height >> mip_map).max(1),
+    );
+    assert!(surface < desc.ArraySize && mip_map < desc.MipLevels);
+    let row_byte = width as usize * color_data.pixel_byte();
+    let subresource = surface * desc.MipLevels + mip_map;
+    let data = read_back_rows(&graphics, texture, subresource, row_byte, height as usize)?;
+    Ok(BaseImage::from_raw(
+        width, height, color_data, row_byte, data,
+    )?)
+}
+
+/// 圧縮形式の画像の`surface`番目の面の、`mip_map`番目のミップマップのデータを読み戻します。
+pub fn read_back_compressed_graph(
+    dx: &Dx,
+    graph: &Graph,
+    surface: u32,
+    mip_map: u32,
+) -> Result<Vec<u8>, Error> {
+    let inner = dx.enter();
+    let graphics = inner.graphics.get()?;
+    let (texture, _) = graph.texture(inner)?;
     let desc = texture_desc(texture);
     let block_byte = match desc.Format {
         DXGI_FORMAT_BC1_UNORM => 8,
         format => panic!("{format:?}は読み戻せない"),
     };
+    assert!(surface < desc.ArraySize && mip_map < desc.MipLevels);
     let blocks = |size: u32| (size >> mip_map).max(1).div_ceil(4) as usize;
     let row_byte = blocks(desc.Width) * block_byte;
     Ok(read_back_rows(
         &graphics,
         texture,
-        mip_map,
+        surface * desc.MipLevels + mip_map,
         row_byte,
         blocks(desc.Height),
     )?)
@@ -229,17 +264,17 @@ fn read_back(
     })
 }
 
-/// `texture`の`mip_map`番目のミップマップを、余白を除いた`row_byte`バイトの行(圧縮形式ではブロックの行)を
+/// `texture`の`subresource`番目のサブリソースを、余白を除いた`row_byte`バイトの行(圧縮形式ではブロックの行)を
 /// `row_num`個つなげて返す。`row_byte`と`row_num`は、テクスチャの大きさと形式に合わせる。
 fn read_back_rows(
     graphics: &Graphics,
     texture: &ID3D11Texture2D,
-    mip_map: u32,
+    subresource: u32,
     row_byte: usize,
     row_num: usize,
 ) -> Result<Vec<u8>, GraphicsError> {
     let mut desc = texture_desc(texture);
-    assert!(mip_map < desc.MipLevels);
+    assert!(subresource < desc.ArraySize * desc.MipLevels);
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -264,14 +299,14 @@ fn read_back_rows(
         device.context.CopyResource(&staging, texture);
         device
             .context
-            .Map(&staging, mip_map, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .Map(&staging, subresource, D3D11_MAP_READ, 0, Some(&mut mapped))
             .os("Map")?;
         assert!(row_byte <= mapped.RowPitch as usize);
         for y in 0..row_num {
             let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
             data.extend_from_slice(std::slice::from_raw_parts(row, row_byte));
         }
-        device.context.Unmap(&staging, mip_map);
+        device.context.Unmap(&staging, subresource);
     }
     Ok(data)
 }
@@ -291,6 +326,14 @@ pub(crate) fn handle_message(inner: &Inner, message: &Message) -> Option<LRESULT
         hook(message.id, message.wparam.0);
     }
     None
+}
+
+impl Resource for ProbeResource {
+    const HANDLE_TYPE: Option<HandleType> = None;
+
+    fn dump_info(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
 }
 
 /// `WM_TOUCH`で`inputs`が届いたときと同じ処理をします。

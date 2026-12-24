@@ -482,8 +482,8 @@ SetGraphColorBitDepth,DxLib.h,2764,1,実装,u20-graph-settings
 GetGraphColorBitDepth,DxLib.h,2765,1,実装,u20-graph-settings
 SetCreateGraphColorBitDepth,DxLib.h,2766,1,実装,u20-graph-settings
 GetCreateGraphColorBitDepth,DxLib.h,2767,1,実装,u20-graph-settings
-SetCreateGraphChannelBitDepth,DxLib.h,2768,1,実装,u20-graph-settings
-GetCreateGraphChannelBitDepth,DxLib.h,2769,1,実装,u20-graph-settings
+SetCreateGraphChannelBitDepth,DxLib.h,2768,1,実装,u24-render-target
+GetCreateGraphChannelBitDepth,DxLib.h,2769,1,実装,u24-render-target
 SetCreateGraphInitGraphDelete,DxLib.h,2770,1,実装,u20-graph-settings
 GetCreateGraphInitGraphDelete,DxLib.h,2771,1,実装,u20-graph-settings
 SetCreateGraphHandle,DxLib.h,2772,1,実装,u20-graph-settings
@@ -541,7 +541,7 @@ SetUseSystemMemGraphCreateFlag,DxLib.h,2823,1,対象外:原典でも無効,
 GetUseSystemMemGraphCreateFlag,DxLib.h,2824,1,対象外:原典でも無効,
 SetUseLoadDivGraphSizeCheckFlag,DxLib.h,2825,1,実装,u20-graph-settings
 GetUseLoadDivGraphSizeCheckFlag,DxLib.h,2826,1,実装,u20-graph-settings
-GetFullColorImage,DxLib.h,2829,1,実装,u20-graph-settings
+GetFullColorImage,DxLib.h,2829,1,実装,u52-movie
 GraphLock,DxLib.h,2831,1,実装,u21-graph-create
 GraphUnLock,DxLib.h,2832,1,実装,u21-graph-create
 SetUseGraphZBuffer,DxLib.h,2834,1,実装,u24-render-target

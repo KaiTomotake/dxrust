@@ -89,6 +89,8 @@ pub(crate) struct DrawSetting {
     add_color: [i32; 3],
     write_alpha_channel: bool,
     ignore_graph_color: bool,
+    /// `NoBlend`でも、`blend_param`を使うか。
+    use_no_blend_mode_param: bool,
     /// 画面の全体なら`None`。空の矩形なら、何も描かない。
     area: Option<Rect>,
 }
@@ -105,6 +107,7 @@ impl Default for DrawSetting {
             add_color: [0; 3],
             write_alpha_channel: true,
             ignore_graph_color: false,
+            use_no_blend_mode_param: false,
             area: None,
         }
     }
@@ -148,7 +151,7 @@ impl DrawSetting {
     pub(crate) fn diffuse_color(&self) -> ColorU8 {
         let [r, g, b] = self.bright;
         let a = match self.blend_mode {
-            BlendMode::NoBlend => 255,
+            BlendMode::NoBlend if !self.use_no_blend_mode_param => 255,
             _ => self.blend_param,
         };
         ColorU8::new(r, g, b, a)
@@ -266,6 +269,19 @@ impl Dx {
     pub fn draw_blend_mode(&self) -> (BlendMode, u8) {
         let setting = self.draw_setting();
         (setting.blend_mode, setting.blend_param)
+    }
+
+    /// [`BlendMode::NoBlend`]でも、[`Dx::set_draw_blend_mode`]の`param`を不透明度として使うかを設定します。
+    /// `SetUseNoBlendModeParam`に当たります。
+    ///
+    /// 既定値は`false`で、`NoBlend`では`param`を使わず、255とみなします。
+    pub fn set_use_no_blend_mode_param(&self, use_param: bool) {
+        self.update_draw_setting(|setting| setting.use_no_blend_mode_param = use_param);
+    }
+
+    /// [`Dx::set_use_no_blend_mode_param`]の設定を返します。
+    pub fn use_no_blend_mode_param(&self) -> bool {
+        self.draw_setting().use_no_blend_mode_param
     }
 
     /// アルファによって画素を描くかを決める方法を、比べ方と基準の値で設定します。
