@@ -2,6 +2,10 @@
 // さらに`VERTEX_LIGHTING`か`PIXEL_LIGHTING`を定義し、`lighting.hlsl`を前に置くと、頂点か画素ごとにライトを計算する。
 // `DRAW_3D`と`SHADOW_MAP`を定義すると、色の代わりに深度を出力する、シャドウマップへの描画用になる。
 // `DRAW_3D`と`VERTEX_BUFFER`を定義すると、`vs_main`が、頂点バッファの変換前の頂点を受け取る。
+// さらに`SKINNING`を定義すると、頂点をボーンの行列で変形する。
+// `OUTLINE`を定義すると、頂点を法線の向きに動かす。ライトは計算しない。
+// `NORMAL_DEPTH`を定義し、`lighting.hlsl`を前に置くと、色の代わりに、ビュー座標での法線と位置を出力する。
+// この3つは、`DRAW_3D`と`VERTEX_BUFFER`も定義するときだけに使う。
 // `BLEND_GRAPH`を定義すると、2D描画で、画像にブレンド画像を合成する。`DRAW_3D`と同時には定義しない。
 // 原典の`Base_PS.hlsl`の`ps_normal`と`ps_blend_…`の種類を、定数で切り替える。計算の順序は、`ps_normal`と同じ。
 // ただし3D描画でも、アルファが掛かった色の計算は、2D描画と同じにする。
@@ -36,7 +40,8 @@ cbuffer Constants : register(b0)
     float ShadowAlpha;
     // 0より大きければ、射影の結果の深度は、手前が1、奥が0になっている。シャドウマップへの描画だけに使う。
     float ReversedZ;
-    float Reserved0;
+    // 0より大きければ、最後に、色にアルファを掛ける。
+    float MulAlpha;
 #ifdef DRAW_3D
     // 画像の座標のUとVを求める係数。U、V、1を順に掛けて足す。
     float3 TextureU;
@@ -91,7 +96,8 @@ cbuffer VertexBuffer : register(b3)
     float4 LocalOrigin;
     // 変換前の法線のX、Y、Zに順に掛けて足すと、ビュー座標での向きになる。
     float3 NormalX;
-    float BufferReserved0;
+    // 輪郭線の太さ。変換前の座標での長さ。
+    float OutlineWidth;
     float3 NormalY;
     float BufferReserved1;
     float3 NormalZ;
@@ -107,6 +113,23 @@ cbuffer VertexBuffer : register(b3)
 };
 #endif
 
+#ifdef SKINNING
+// ボーンごとの、`LocalX`から`LocalOrigin`に当たる行列。`LocalX`から`NormalZ`の代わりに使う。
+#define BONE_NUM 54
+cbuffer SkinBones : register(b2)
+{
+    float4 Bones[BONE_NUM * 4];
+};
+#endif
+
+#if defined(LIGHTING) || defined(OUTLINE)
+#define USE_NORMAL
+#endif
+// ビュー座標での位置と法線を、画素ごとに使うか。
+#if defined(PIXEL_LIGHTING) || defined(NORMAL_DEPTH)
+#define PIXEL_SURFACE
+#endif
+
 // 等しいとみなすアルファの差。形式の変換の誤差より大きく、8ビットの値の積の最小の差(1/65025)より小さい。
 static const float ALPHA_EPSILON = 0.000001f;
 
@@ -119,12 +142,22 @@ Texture2D BlendGraph : register(t1);
 struct Vertex
 {
     // 2D描画では、画面の座標、Z値、視点からの奥行き。3D描画では、ビュー座標とワールド座標のY座標。
+    // 頂点バッファでは、変換前の座標と1。
     float4 position : POSITION;
     float2 uv : TEXCOORD0;
     float4 diffuse : COLOR0;
-#ifdef LIGHTING
+#ifdef USE_NORMAL
     float3 normal : NORMAL;
+#endif
+#ifdef LIGHTING
     float3 specular : SPECULAR;
+#endif
+#ifdef SKINNING
+    // 影響を受けるボーンの番号と、合計が1になる影響の強さ。
+    uint4 bones0 : BLENDINDICES0;
+    uint4 bones1 : BLENDINDICES1;
+    float4 weights0 : BLENDWEIGHT0;
+    float4 weights1 : BLENDWEIGHT1;
 #endif
 };
 
@@ -147,22 +180,80 @@ struct Pixel
 #ifdef LIGHTING
     float3 specular : TEXCOORD3;
 #endif
-#ifdef PIXEL_LIGHTING
+#ifdef PIXEL_SURFACE
     float3 view_position : TEXCOORD4;
     float3 normal : TEXCOORD5;
 #endif
 };
 
+#ifdef SKINNING
+struct Transform
+{
+    float4 rows[4];
+};
+
+void add_bone(inout Transform transform, uint bone, float weight)
+{
+    [unroll]
+    for (int i = 0; i < 4; i++)
+    {
+        transform.rows[i] += Bones[bone * 4 + i] * weight;
+    }
+}
+
+// 頂点に影響するボーンの行列を、影響の強さで混ぜる。
+Transform blend_bones(Vertex input)
+{
+    Transform transform = (Transform)0;
+    [unroll]
+    for (int i = 0; i < 4; i++)
+    {
+        add_bone(transform, input.bones0[i], input.weights0[i]);
+        add_bone(transform, input.bones1[i], input.weights1[i]);
+    }
+    return transform;
+}
+
+// 面に垂直なままになるように、法線を変換する。`lighting.rs`の`NormalTransform`と同じ計算。
+float3 transform_normal(Transform transform, float3 normal)
+{
+    float3 x = transform.rows[0].xyz;
+    float3 y = transform.rows[1].xyz;
+    float3 z = transform.rows[2].xyz;
+    // 積があふれないように、先に大きさをそろえる。
+    float3 largest = max(max(abs(x), abs(y)), abs(z));
+    float scale = 1.0f / max(max(largest.x, max(largest.y, largest.z)), 1e-30f);
+    x *= scale;
+    y *= scale;
+    z *= scale;
+    float3 normal_x = cross(y, z);
+    float3 result = normal.x * normal_x + normal.y * cross(z, x) + normal.z * cross(x, y);
+    return dot(x, normal_x) < 0.0f ? -result : result;
+}
+#endif
+
 Pixel vs_main(Vertex input)
 {
     Pixel output;
-#ifdef VERTEX_BUFFER
+#ifdef OUTLINE
+    input.position.xyz += input.normal * OutlineWidth;
+#endif
+#ifdef SKINNING
+    Transform transform = blend_bones(input);
+    input.position = input.position.x * transform.rows[0] + input.position.y * transform.rows[1]
+        + input.position.z * transform.rows[2] + transform.rows[3];
+#ifdef LIGHTING
+    input.normal = transform_normal(transform, input.normal);
+#endif
+#elif defined(VERTEX_BUFFER)
     input.position = input.position.x * LocalX + input.position.y * LocalY
-        + input.position.z * LocalZ + LocalOrigin;
+        + input.position.z * LocalZ + input.position.w * LocalOrigin;
 #ifdef LIGHTING
     input.normal = input.normal.x * NormalX + input.normal.y * NormalY + input.normal.z * NormalZ;
 #endif
-#ifdef PIXEL_LIGHTING
+#endif
+#ifdef VERTEX_BUFFER
+#ifdef PIXEL_SURFACE
     // 頂点の間で、向きを同じ重みで補間させる。
     input.normal = unit(input.normal);
 #endif
@@ -200,7 +291,7 @@ Pixel vs_main(Vertex input)
     output.specular = input.specular * UseVertexSpecular + MaterialSpecular;
 #endif
 #endif
-#ifdef PIXEL_LIGHTING
+#ifdef PIXEL_SURFACE
     output.view_position = input.position.xyz;
     output.normal = input.normal;
 #endif
@@ -212,7 +303,19 @@ Pixel vs_main(Vertex input)
     return output;
 }
 
+#ifdef NORMAL_DEPTH
+struct Output
+{
+    // ビュー座標での法線。-1から1の成分を、0から1にする。
+    float4 normal : SV_Target0;
+    // ビュー座標での位置。
+    float4 position : SV_Target1;
+};
+
+Output ps_main(Pixel input)
+#else
 float4 ps_main(Pixel input) : SV_Target
+#endif
 {
     float4 graph = Graph.Sample(GraphSampler, input.uv);
     // 描く割合。不透明度に掛ける。
@@ -255,6 +358,11 @@ float4 ps_main(Pixel input) : SV_Target
     clip(color.a - ShadowAlpha);
     float depth = input.distances.x / input.distances.y;
     return float4(ReversedZ > 0.0f ? 1.0f - depth : depth, 0.0f, 0.0f, 1.0f);
+#elif defined(NORMAL_DEPTH)
+    Output output;
+    output.normal = float4(unit(input.normal) * 0.5f + 0.5f, 1.0f);
+    output.position = float4(input.view_position, 1.0f);
+    return output;
 #else
 #ifdef DRAW_3D
     float2 rest = (FogBase - input.distances) * FogScale;
@@ -267,6 +375,7 @@ float4 ps_main(Pixel input) : SV_Target
 
     color.rgb += PremulAlpha > 0.0f ? AddColor * graph.a : AddColor;
     color.rgb *= PremulAlpha > 0.0f ? input.diffuse.a * rate : 1.0f;
+    color.rgb *= MulAlpha > 0.0f ? color.a : 1.0f;
     return color;
 #endif
 }

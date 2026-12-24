@@ -148,8 +148,8 @@ impl EffectShader {
 /// `level`で使うすべてのシェーダーを`level`向けにコンパイルできるかを調べる。
 #[cfg(feature = "testing")]
 pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
-    use super::batch::{LazyShader, buffer_shader};
-    // 機能レベル10.0未満では、画素ごとにライトを計算せず、シャドウマップも使わない。
+    use super::batch::{BufferShader, LazyShader, MeshEffect};
+    // 機能レベル10.0未満では、画素ごとにライトを計算せず、シャドウマップとスキニングも使わない。
     let shaders_3d = [
         (
             LazyShader::Lighting(LightingMode::Vertex),
@@ -165,18 +165,39 @@ pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsErr
         ),
         (LazyShader::ShadowMap, FeatureLevel::Level10_0),
     ];
+    let effects = [
+        (
+            LazyShader::Effect(MeshEffect::Outline),
+            FeatureLevel::Level9_1,
+        ),
+        (
+            LazyShader::Effect(MeshEffect::NormalDepth),
+            FeatureLevel::Level10_0,
+        ),
+    ];
+    let usable = |&(_, required): &(LazyShader, FeatureLevel)| level >= required;
     let shaders_3d = (shaders_3d.into_iter())
-        .filter(|&(_, required)| level >= required)
+        .filter(usable)
         .map(|(shader, _)| shader);
+    let effects = effects.into_iter().filter(usable).map(|(shader, _)| shader);
     let sources = [
         super::batch::SHADER,
         super::batch::SHADER_BLEND_GRAPH,
         super::batch::SHADER_3D,
         super::presenter::SHADER,
     ];
-    // ピクセルシェーダーは、頂点バッファから描くかによらない。
-    for shader in std::iter::once(None).chain(shaders_3d.clone().map(Some)) {
-        compile(&buffer_shader(shader), Stage::Vertex, level)?;
+    for shader in std::iter::once(None).chain((shaders_3d.clone().chain(effects)).map(Some)) {
+        for skinning in [false, true] {
+            if skinning && level < FeatureLevel::Level10_0 {
+                continue;
+            }
+            let source = BufferShader { shader, skinning }.source();
+            compile(&source, Stage::Vertex, level)?;
+            // ピクセルシェーダーは、スキニングをするかによらない。
+            if !skinning {
+                compile(&source, Stage::Pixel, level)?;
+            }
+        }
     }
     for source in (sources.into_iter()).chain(shaders_3d.map(LazyShader::source)) {
         for stage in [Stage::Vertex, Stage::Pixel] {

@@ -53,6 +53,7 @@ use super::{
     Graph,
     batch::{Geometry, Vertex, create_buffer},
     device::{Device, FeatureLevel},
+    model::ModelVertexLayout,
     polygon::{PrimitiveType, Vertex3d, check_finite},
     transform::to_f64,
 };
@@ -133,6 +134,8 @@ struct ShaderVertexLayout {
 pub(crate) enum VertexLayout {
     /// [`Vertex3dShader`]。
     Vertex3dShader,
+    /// モデルの頂点。
+    Model(ModelVertexLayout),
 }
 
 impl VertexLayout {
@@ -149,7 +152,7 @@ impl VertexLayout {
         const COLOR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 
         let elements = match self {
-            Self::Vertex3dShader => [
+            Self::Vertex3dShader => vec![
                 (s!("POSITION"), 0, FLOAT3, offset_of!(Layout, position)),
                 (s!("POSITION"), 1, FLOAT4, offset_of!(Layout, sub_position)),
                 (s!("NORMAL"), 0, FLOAT3, offset_of!(Layout, normal)),
@@ -160,15 +163,18 @@ impl VertexLayout {
                 (s!("TEXCOORD"), 0, FLOAT2, offset_of!(Layout, uv)),
                 (s!("TEXCOORD"), 1, FLOAT2, offset_of!(Layout, sub_uv)),
             ],
-        }
-        .map(|(name, index, format, offset)| D3D11_INPUT_ELEMENT_DESC {
-            SemanticName: name,
-            SemanticIndex: index,
-            Format: format,
-            AlignedByteOffset: offset as u32,
-            InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
-            ..Default::default()
-        });
+            Self::Model(layout) => layout.elements(),
+        };
+        let elements: Vec<_> = (elements.into_iter())
+            .map(|(name, index, format, offset)| D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: name,
+                SemanticIndex: index,
+                Format: format,
+                AlignedByteOffset: offset as u32,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                ..Default::default()
+            })
+            .collect();
         let mut layout = None;
         // SAFETY: 設定の構造体と、それが指すデータは、呼び出しの間有効である。`code`は、`CreateVertexShader`が
         // 受け付けたデータである。シェーダーの入力と合うかは、Direct3D 11が検査する。
@@ -245,7 +251,7 @@ impl Element for Vertex3d {
             .normalize()
             .unwrap_or(VectorD::new(0.0, 0.0, 0.0));
         Vertex::append_to(
-            [x, y, z],
+            [x, y, z, 1.0],
             [normal.x, normal.y, normal.z].map(|value| value as f32),
             self.uv.into(),
             self.diffuse,
@@ -696,7 +702,7 @@ fn check_index_level(
 }
 
 /// `indices`を入れた、1回だけ使う索引バッファを作る。
-fn create_indices(
+pub(super) fn create_indices(
     device: &Device,
     indices: &[u32],
 ) -> Result<(ID3D11Buffer, DXGI_FORMAT), GraphicsError> {
@@ -733,6 +739,7 @@ fn vertex_geometry<V: BufferVertex>(
         return Ok(None);
     }
     let mut geometry = Geometry {
+        skin: None,
         vertices: Some((vertices.buffer.clone(), V::BYTE as u32)),
         indices: None,
         primitive_topology: D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -787,6 +794,7 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
         return Ok(None);
     };
     let mut geometry = Geometry {
+        skin: None,
         vertices: Some((vertices.buffer.clone(), V::BYTE as u32)),
         indices: Some((indices.buffer.clone(), I::FORMAT)),
         primitive_topology: D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,

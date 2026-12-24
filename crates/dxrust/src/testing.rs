@@ -95,7 +95,7 @@ pub fn read_back_screen(dx: &Dx) -> Result<Image, Error> {
 
 /// モデルのデータを返します。
 pub fn model_data(dx: &Dx, model: &Model) -> Result<ModelData, Error> {
-    Ok(model.base(dx.enter())?.0.clone())
+    Ok(model.base(dx.enter())?.0)
 }
 
 /// モデルのテクスチャに使う画像を、テクスチャの番号の順に返します。

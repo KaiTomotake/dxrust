@@ -2,12 +2,14 @@ mod codes;
 mod data;
 mod normal;
 mod optimize;
+mod pose;
 mod source;
 
 pub use codes::*;
 pub use data::*;
 pub(crate) use normal::{make_simple_normals, make_tangents, smooth_normals};
 pub(crate) use optimize::{position_optimize, re_make_normals};
+pub use pose::*;
 pub use source::*;
 
 /// フレームが、親の直後に子孫が続く順に並ぶかを確かめ、子孫の数を求める。

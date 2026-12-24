@@ -44,6 +44,7 @@ use windows::{
                 D3D11_DEPTH_WRITE_MASK_ALL,
                 D3D11_DEPTH_WRITE_MASK_ZERO,
                 D3D11_FILL_SOLID,
+                D3D11_FILL_WIREFRAME,
                 D3D11_FILTER_ANISOTROPIC,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 D3D11_FILTER_MIN_MAG_MIP_POINT,
@@ -78,6 +79,8 @@ use windows::{
                 ID3D11VertexShader,
             },
             Dxgi::Common::{
+                DXGI_FORMAT,
+                DXGI_FORMAT_R8G8B8A8_UINT,
                 DXGI_FORMAT_R8G8B8A8_UNORM,
                 DXGI_FORMAT_R32G32_FLOAT,
                 DXGI_FORMAT_R32G32B32_FLOAT,
@@ -91,12 +94,12 @@ use windows::{
 
 pub(crate) use self::geometry::Geometry;
 pub(super) use self::{
-    geometry::BufferConstants,
+    geometry::{BufferConstants, BufferDraw},
     user_shader::{ConstantBuffers, ShaderOutput, ShaderSet},
 };
 use super::{
     blend::CustomBlend,
-    depth_fog::{Culling, DepthKey, FogMode, RasterizerKey, TextureAddressMode},
+    depth_fog::{Culling, DepthKey, FogMode, RasterizerKey, State3d, TextureAddressMode},
     device::{Device, FeatureLevel},
     lighting::{Lighting, LightingConstants, LightingMode},
     screen::{Screen, ZBuffer},
@@ -132,6 +135,17 @@ pub(super) const SHADER_SHADOW_MAP: &str = concat!(
 pub(super) enum LazyShader {
     Lighting(LightingMode),
     ShadowMap,
+    /// 頂点バッファから描くときだけに使う。
+    Effect(MeshEffect),
+}
+
+/// モデルのメッシュの、特別な描き方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum MeshEffect {
+    /// 法線の向きに広げて、輪郭線にする。
+    Outline,
+    /// ビュー座標での法線を1つ目、位置を2つ目の描画先に書き込む。機能レベル10.0以上でだけ使う。
+    NormalDepth,
 }
 
 impl LazyShader {
@@ -139,6 +153,15 @@ impl LazyShader {
         match self {
             Self::Lighting(mode) => mode.shader(),
             Self::ShadowMap => SHADER_SHADOW_MAP,
+            Self::Effect(MeshEffect::Outline) => concat!(
+                "#define DRAW_3D\n#define OUTLINE\n",
+                include_str!("../../shaders/base.hlsl")
+            ),
+            Self::Effect(MeshEffect::NormalDepth) => concat!(
+                "#define DRAW_3D\n#define LIGHTING\n#define NORMAL_DEPTH\n",
+                include_str!("../../shaders/lighting.hlsl"),
+                include_str!("../../shaders/base.hlsl")
+            ),
         }
     }
 }
@@ -168,13 +191,52 @@ impl LightingMode {
 }
 
 /// 頂点バッファから描く、3D描画のシェーダー。
-pub(super) fn buffer_shader(shader: Option<LazyShader>) -> String {
-    let source = shader.map_or(SHADER_3D, LazyShader::source);
-    format!("#define VERTEX_BUFFER\n{source}")
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct BufferShader {
+    /// `None`なら、ライトを計算しない。
+    pub(super) shader: Option<LazyShader>,
+    /// ボーンの行列で変形するか。機能レベル10.0以上でだけ使う。
+    pub(super) skinning: bool,
+}
+
+impl BufferShader {
+    pub(super) fn source(self) -> String {
+        let source = self.shader.map_or(SHADER_3D, LazyShader::source);
+        let skinning = if self.skinning {
+            "#define SKINNING\n"
+        } else {
+            ""
+        };
+        format!("#define VERTEX_BUFFER\n{skinning}{source}")
+    }
 }
 
 /// `base.hlsl`の`VertexBuffer`の番号。
 const BUFFER_CONSTANTS_SLOT: u32 = 3;
+/// `base.hlsl`の`SkinBones`の番号。
+const SKIN_BONES_SLOT: u32 = 2;
+/// 1回に使えるボーンの数。`base.hlsl`の`BONE_NUM`と同じ。
+pub(super) const BONE_NUM: usize = 54;
+
+/// `base.hlsl`の`SkinBones`のうち、1つのボーンの行列。`BufferConstants`の最初の4つの行と同じ形。
+pub(super) type BoneRows = [[f32; 4]; 4];
+
+/// 頂点に影響するボーン。`Vertex`とは別の頂点バッファに入れる。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub(super) struct SkinVertex {
+    /// `BoneRows`の番号。
+    pub(super) bones: [u8; 8],
+    /// 合計が1になる影響の強さ。
+    pub(super) weights: [f32; 8],
+}
+
+impl SkinVertex {
+    pub(super) fn append_to(&self, bytes: &mut Vec<u8>) {
+        bytes.extend(self.bones);
+        bytes.extend(self.weights.iter().flat_map(|weight| weight.to_le_bytes()));
+    }
+}
 
 /// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。
 const VERTEX_NUM: usize = 2048 * 6;
@@ -203,7 +265,7 @@ impl Topology {
         }
     }
 
-    fn to_d3d11(self) -> D3D_PRIMITIVE_TOPOLOGY {
+    pub(super) fn to_d3d11(self) -> D3D_PRIMITIVE_TOPOLOGY {
         match self {
             Self::Triangles => D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             Self::Lines => D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
@@ -276,10 +338,11 @@ impl Vertex {
 
     /// 頂点バッファに書き込む内容を、`bytes`の後に加える。
     ///
-    /// `position`はワールド行列で変換する前の座標、`normal`は変換する前の長さが1の法線。色には、描画の設定を
+    /// `position`は、`BufferConstants`の最初の4つの行列で変換する前の座標と、最後の行に掛ける値。最後の行に掛ける値は、
+    /// ふつうは1にする。`normal`は変換する前の長さが1の法線。色には、描画の設定を
     /// 反映しない。変換と設定の反映は、`BufferConstants`を使って、頂点シェーダーでする。
     pub(super) fn append_to(
-        [x, y, z]: [f32; 3],
+        position: [f32; 4],
         normal: [f32; 3],
         uv: [f32; 2],
         diffuse: ColorU8,
@@ -290,7 +353,7 @@ impl Vertex {
             bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
         };
         // `Vertex`のフィールドの順に並べる。
-        floats(bytes, &[x, y, z, 1.0]);
+        floats(bytes, &position);
         floats(bytes, &uv);
         bytes.extend([diffuse.r, diffuse.g, diffuse.b, diffuse.a]);
         floats(bytes, &normal);
@@ -337,14 +400,15 @@ pub(super) struct Destination<'a> {
 enum Source<'a> {
     /// `VERTEX_NUM`個以下の頂点。Zバッファの値は、そのまま使う。
     Vertices(&'a [Vertex]),
-    /// 頂点バッファと、`base.hlsl`の`VertexBuffer`の値。
-    Buffer(&'a Geometry, &'a BufferConstants),
+    Buffer(&'a BufferDraw<'a>),
 }
 
 /// 描く先。
 struct Output<'a> {
     /// `None`なら、色を書き込まない。
     target_view: Option<&'a ID3D11RenderTargetView>,
+    /// 2つ目の描画先。
+    second_target_view: Option<&'a ID3D11RenderTargetView>,
     /// `None`なら、Zバッファを使わない。
     z_buffer: Option<&'a ZBuffer>,
     size: (u32, u32),
@@ -355,6 +419,7 @@ impl<'a> Output<'a> {
     fn color(screen: &'a Screen) -> Self {
         Self {
             target_view: Some(&screen.target_view),
+            second_target_view: None,
             z_buffer: None,
             size: screen.size(),
         }
@@ -366,7 +431,24 @@ type Constants = [[f32; 4]; 16];
 /// `Constants`のうち、ブレンド画像の値の位置。3D描画の値と重なる。
 const BLEND_GRAPH_CONSTANTS: std::ops::Range<usize> = 8..11;
 
-fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -> Constants {
+/// `to_screen`で変換した画素の座標を、描画先の左上が(-1, 1)、右下が(1, -1)のクリップ座標にする行列。
+pub(super) fn to_clip(
+    to_screen: &[[f64; 4]; 4],
+    (width, height): (u32, u32),
+    reversed_z: bool,
+) -> [[f32; 4]; 4] {
+    to_screen.map(|[x, y, z, w]| {
+        [
+            x * 2.0 / f64::from(width) - w,
+            w - y * 2.0 / f64::from(height),
+            if reversed_z { w - z } else { z },
+            w,
+        ]
+        .map(|value| value as f32)
+    })
+}
+
+fn constants(state: &DrawState, size: (u32, u32), reversed_z: bool) -> Constants {
     let flag = |value: bool| f32::from(u8::from(value));
     let color = |color: [u8; 3]| {
         let [red, green, blue] = color.map(|value| f32::from(value) / 255.0);
@@ -388,16 +470,8 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
             [x, y, [0.0; 4], origin]
         }
     };
-    // 画素の座標を、描画先の左上が(-1, 1)、右下が(1, -1)のクリップ座標にする。
-    let [position_x, position_y, position_z, position_origin] = to_screen.map(|[x, y, z, w]| {
-        [
-            x * 2.0 / f64::from(width) - w,
-            w - y * 2.0 / f64::from(height),
-            if reversed_z { w - z } else { z },
-            w,
-        ]
-        .map(|value| value as f32)
-    });
+    let [position_x, position_y, position_z, position_origin] =
+        to_clip(&to_screen, size, reversed_z);
     let mut constants = [[0.0; 4]; 16];
     constants[..8].copy_from_slice(&[
         position_x,
@@ -423,7 +497,7 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
                 .and_then(|state| state.shadow_alpha)
                 .unwrap_or_default(),
             flag(reversed_z),
-            0.0,
+            flag(shader.mul_alpha),
         ],
     ]);
     if let Some(state) = &state.three_d {
@@ -522,8 +596,8 @@ pub(super) struct Batch {
     shaders_blend_graph: OnceCell<Shaders>,
     /// 最初に使うときに作る、3D描画のシェーダー。
     lazy_shaders: RefCell<HashMap<LazyShader, Shaders>>,
-    /// 最初に使うときに作る、頂点バッファから描く3D描画のシェーダー。`None`は、ライトを計算しないもの。
-    buffer_shaders: RefCell<HashMap<Option<LazyShader>, Shaders>>,
+    /// 最初に使うときに作る、頂点バッファから描く3D描画のシェーダー。
+    buffer_shaders: RefCell<HashMap<BufferShader, Shaders>>,
     /// 1画素の白い画像。
     white: ID3D11ShaderResourceView,
     constants: ID3D11Buffer,
@@ -531,6 +605,8 @@ pub(super) struct Batch {
     lighting_constants: ID3D11Buffer,
     /// `BufferConstants`の値。
     buffer_constants: ID3D11Buffer,
+    /// `BONE_NUM`個の`BoneRows`。機能レベル10.0以上で、最初に使うときに作る。
+    bone_constants: OnceCell<ID3D11Buffer>,
     shadow_constants: ID3D11Buffer,
     /// `lighting_constants`と`shadow_constants`の内容。まだ書き込んでいなければ`None`。
     lighting: RefCell<Option<Lighting>>,
@@ -551,6 +627,40 @@ pub(super) struct Batch {
 impl Shaders {
     /// `source`は、`Vertex`を受け取るシェーダー。
     fn new(device: &Device, source: &str) -> Result<Self, GraphicsError> {
+        Self::with_elements(device, source, &[])
+    }
+
+    /// `Vertex`と`SkinVertex`を受け取るシェーダーを作る。
+    fn with_skinning(device: &Device, source: &str) -> Result<Self, GraphicsError> {
+        let bones = std::mem::offset_of!(SkinVertex, bones);
+        let weights = std::mem::offset_of!(SkinVertex, weights);
+        let half = 4 * size_of::<f32>();
+        const BONES: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UINT;
+        const WEIGHTS: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let elements = [
+            (s!("BLENDINDICES"), 0, BONES, bones),
+            (s!("BLENDINDICES"), 1, BONES, bones + 4),
+            (s!("BLENDWEIGHT"), 0, WEIGHTS, weights),
+            (s!("BLENDWEIGHT"), 1, WEIGHTS, weights + half),
+        ]
+        .map(|(name, index, format, offset)| D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: name,
+            SemanticIndex: index,
+            Format: format,
+            InputSlot: 1,
+            AlignedByteOffset: offset as u32,
+            InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+            ..Default::default()
+        });
+        Self::with_elements(device, source, &elements)
+    }
+
+    /// `extra`は、`Vertex`に加えて受け取るもの。
+    fn with_elements(
+        device: &Device,
+        source: &str,
+        extra: &[D3D11_INPUT_ELEMENT_DESC],
+    ) -> Result<Self, GraphicsError> {
         let vertex_code = shader::compile(source, Stage::Vertex, device.feature_level)?;
         let pixel_code = shader::compile(source, Stage::Pixel, device.feature_level)?;
         let elements = [
@@ -587,6 +697,7 @@ impl Shaders {
             InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
             ..Default::default()
         });
+        let elements = [&elements, extra].concat();
         let mut vertex = None;
         let mut input_layout = None;
         // SAFETY: 設定の構造体と、それが指すデータは、呼び出しの間有効である。
@@ -646,6 +757,7 @@ impl Batch {
                 D3D11_BIND_CONSTANT_BUFFER,
                 false,
             )?,
+            bone_constants: OnceCell::new(),
             shadow_constants: create_buffer(
                 device,
                 size_of::<ShadowConstants>(),
@@ -913,6 +1025,7 @@ impl Batch {
             .map(|vertex| vertex.with_depth(depth));
         let output = Output {
             target_view: color.map(|_| &screen.target_view),
+            second_target_view: None,
             z_buffer: z_buffer.map(|(z_buffer, _)| z_buffer),
             size: screen.size(),
         };
@@ -979,12 +1092,24 @@ impl Batch {
         let lighting = (state.three_d.as_ref()).and_then(|state| state.surface.lighting);
         let lazy_shader = match &state.three_d {
             Some(state) if state.shadow_alpha.is_some() => Some(LazyShader::ShadowMap),
+            Some(State3d {
+                effect: Some(effect),
+                ..
+            }) => Some(LazyShader::Effect(*effect)),
             _ => lighting.map(LazyShader::Lighting),
         };
         let lazy_shaders = match (&source, lazy_shader) {
-            (Source::Buffer(..), shader) => {
-                Some(cached(device, &self.buffer_shaders, shader, |shader| {
-                    Shaders::new(device, &buffer_shader(shader))
+            (Source::Buffer(draw), shader) => {
+                let key = BufferShader {
+                    shader,
+                    skinning: draw.bones.is_some(),
+                };
+                Some(cached(device, &self.buffer_shaders, key, |key| {
+                    if key.skinning {
+                        Shaders::with_skinning(device, &key.source())
+                    } else {
+                        Shaders::new(device, &key.source())
+                    }
                 })?)
             }
             (Source::Vertices(_), Some(shader)) => {
@@ -1019,12 +1144,16 @@ impl Batch {
             create_sampler(device, key)
         })?;
         let written;
-        let (geometry, buffer_constants) = match source {
+        let (geometry, buffer_draw) = match source {
             Source::Vertices(vertices) => {
                 written = self.write_vertices(device, state.topology, vertices)?;
                 (&written, None)
             }
-            Source::Buffer(geometry, constants) => (geometry, Some(constants)),
+            Source::Buffer(draw) => (draw.geometry, Some(draw)),
+        };
+        let bones = match buffer_draw.and_then(|draw| draw.bones) {
+            Some(bones) => Some((self.bone_constants(device)?, bone_rows(bones))),
+            None => None,
         };
 
         let mut constants = constants(state, output.size, device.reversed_z);
@@ -1032,6 +1161,12 @@ impl Batch {
             constants[BLEND_GRAPH_CONSTANTS].copy_from_slice(&blend.constants);
         }
         let scissor = scissor_rect(state.area_in(output.size));
+        let target_views =
+            [output.target_view, output.second_target_view].map(|view| view.cloned());
+        let target_views = match &target_views {
+            [first, None] => std::slice::from_ref(first),
+            views => views,
+        };
         let context = &device.context;
         // SAFETY: 資源はすべて同じデバイスで作った。配列と定数は、呼び出しの間有効である。
         // `constants`と`effect.constants`は、それぞれの定数バッファと同じ大きさである。頂点バッファの内容は、`Shaders`の入力レイアウトと同じ並びである。
@@ -1041,11 +1176,15 @@ impl Batch {
                 let data = effect.constants.as_ptr().cast();
                 context.UpdateSubresource(&self.effect_constants, 0, None, data, 0, 0);
             }
-            if let Some(constants) = buffer_constants {
-                let data = constants.as_ptr().cast();
+            if let Some(draw) = buffer_draw {
+                let data = draw.constants.as_ptr().cast();
                 context.UpdateSubresource(&self.buffer_constants, 0, None, data, 0, 0);
                 let buffer = Some(self.buffer_constants.clone());
                 context.VSSetConstantBuffers(BUFFER_CONSTANTS_SLOT, Some(&[buffer]));
+            }
+            if let Some((buffer, rows)) = bones {
+                context.UpdateSubresource(buffer, 0, None, rows.as_ptr().cast(), 0, 0);
+                context.VSSetConstantBuffers(SKIN_BONES_SLOT, Some(&[Some(buffer.clone())]));
             }
             context.IASetInputLayout(&shaders.input_layout);
             context.VSSetShader(&shaders.vertex, None);
@@ -1068,7 +1207,7 @@ impl Batch {
             context.DSSetShader(None, None);
             context.GSSetShader(None, None);
             // 以前の描画先を画像として使えるように、画像より先に描画先を替える。
-            context.OMSetRenderTargets(Some(&[output.target_view.cloned()]), z_view);
+            context.OMSetRenderTargets(Some(target_views), z_view);
             let textures = [
                 Some(texture),
                 sub_texture,
@@ -1088,6 +1227,15 @@ impl Batch {
             context.PSSetShaderResources(0, Some(&[const { None }; 5]));
         }
         Ok(())
+    }
+
+    fn bone_constants(&self, device: &Device) -> Result<&ID3D11Buffer, GraphicsError> {
+        if let Some(buffer) = self.bone_constants.get() {
+            return Ok(buffer);
+        }
+        let bytes = size_of::<[BoneRows; BONE_NUM]>();
+        let buffer = create_buffer(device, bytes, D3D11_BIND_CONSTANT_BUFFER, false)?;
+        Ok(self.bone_constants.get_or_init(|| buffer))
     }
 
     /// 頂点をバッファに書き込み、それを描く並びを返す。
@@ -1123,6 +1271,7 @@ impl Batch {
         self.used_vertices.set(start + vertices.len());
         Ok(Geometry {
             vertices: Some((self.vertices.clone(), size_of::<Vertex>() as u32)),
+            skin: None,
             indices: None,
             primitive_topology: topology.to_d3d11(),
             topology,
@@ -1131,6 +1280,15 @@ impl Batch {
             base_vertex: 0,
         })
     }
+}
+
+/// `bones`を、定数バッファと同じ大きさにする。余りは0にし、`BONE_NUM`を超える分は使わない。
+fn bone_rows(bones: &[BoneRows]) -> Vec<BoneRows> {
+    let mut rows = vec![BoneRows::default(); BONE_NUM];
+    for (row, bone) in rows.iter_mut().zip(bones) {
+        *row = *bone;
+    }
+    rows
 }
 
 /// `size`の描画先の全体。
@@ -1238,6 +1396,35 @@ fn create_white(device: &Device) -> Result<ID3D11ShaderResourceView, GraphicsErr
     Ok(required(view, "CreateShaderResourceView")?)
 }
 
+/// 内容が`data`で、後から変えないバッファを作る。空か、4GiB以上なら`Error`を返す。
+pub(super) fn create_buffer_with_data(
+    device: &Device,
+    data: &[u8],
+    bind: D3D11_BIND_FLAG,
+) -> Result<ID3D11Buffer, GraphicsError> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: (data.len().try_into())
+            .map_err(|_| OsError::new("CreateBuffer", E_INVALIDARG))?,
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: bind.0 as u32,
+        ..Default::default()
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: data.as_ptr().cast(),
+        ..Default::default()
+    };
+    let mut buffer = None;
+    // SAFETY: `desc`は有効で、`data`は`desc`の大きさと同じ長さのデータを指し、呼び出しの間有効である。
+    // `buffer`は書き込み可能である。
+    unsafe {
+        device
+            .device
+            .CreateBuffer(&desc, Some(&data), Some(&mut buffer))
+    }
+    .os("CreateBuffer")?;
+    Ok(required(buffer, "CreateBuffer")?)
+}
+
 /// `bytes`バイトのバッファを作る。4GiB以上なら`Error`を返す。`dynamic`なら、CPUから`Map`で書き込めるようにする。
 pub(super) fn create_buffer(
     device: &Device,
@@ -1280,7 +1467,11 @@ fn create_rasterizer(
     (key, topology): (RasterizerKey, Topology),
 ) -> Result<ID3D11RasterizerState, GraphicsError> {
     let desc = D3D11_RASTERIZER_DESC {
-        FillMode: D3D11_FILL_SOLID,
+        FillMode: if key.wire_frame {
+            D3D11_FILL_WIREFRAME
+        } else {
+            D3D11_FILL_SOLID
+        },
         // 既定では、時計回りが表になる。
         CullMode: match key.culling {
             Culling::None => D3D11_CULL_NONE,

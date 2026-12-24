@@ -6,6 +6,7 @@
 
 pub mod font;
 pub mod graph;
+pub mod model;
 pub mod scene;
 pub mod shader;
 pub mod sprite;

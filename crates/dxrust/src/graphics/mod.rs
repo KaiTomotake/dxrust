@@ -26,6 +26,7 @@ mod layout;
 mod light;
 mod lighting;
 mod material;
+mod model;
 mod polygon;
 mod presenter;
 mod render_target;
@@ -54,12 +55,13 @@ use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
 use self::{
-    batch::{Batch, BlendTexture, BufferConstants, Destination, Vertex},
+    batch::{Batch, BlendTexture, BufferDraw, Destination, Vertex},
     device::Device,
     frame::FrameInfo,
     graph::GraphTexture,
     light::LightState,
     lighting::Lighting,
+    model::ShaderConstantBuffers,
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
@@ -107,6 +109,7 @@ pub use self::{
     graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
     light::{Light, LightRangeAtten, LightType},
     material::MaterialParam,
+    model::ModelDrawMode,
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
     shader_target::GraphSurface,
@@ -133,8 +136,12 @@ pub(crate) use self::{
     },
     glyph::{Corner, GlyphTexture},
     layout::{ImageView, visible_area},
+    material::check_color,
+    model::{ModelBuffers, ModelDrawSetting, ModelGlobalSetting, ModelPainter, ModelSource},
+    polygon::{check_finite, check_position},
     screen::Screen,
     state::{DrawSetting, Transparency},
+    transform::check_matrix,
 };
 use crate::{
     CoreError,
@@ -212,6 +219,7 @@ pub(crate) struct GraphicsState {
     draw_setting: Cell<DrawSetting>,
     transform: RefCell<Transform>,
     lights: LightState,
+    model: Cell<ModelGlobalSetting>,
     filter_blend_mode: Cell<GraphFilterBltBlendMode>,
     frame: Cell<FrameInfo>,
 }
@@ -226,6 +234,7 @@ impl GraphicsState {
             draw_setting: Cell::default(),
             transform: RefCell::new(Transform::new(screen_size)?),
             lights: LightState::default(),
+            model: Cell::default(),
             filter_blend_mode: Cell::default(),
             frame: Cell::default(),
         })
@@ -241,6 +250,13 @@ impl GraphicsState {
 
     pub(crate) fn draw_setting(&self) -> DrawSetting {
         self.draw_setting.get()
+    }
+
+    /// すべてのモデルに共通の設定を変える。
+    pub(crate) fn update_model_setting(&self, update: impl FnOnce(&mut ModelGlobalSetting)) {
+        let mut setting = self.model.get();
+        update(&mut setting);
+        self.model.set(setting);
     }
 
     /// 扱えるテクスチャの大きさの上限を返す。描画を使わない設定では、`u32::MAX`を返す。
@@ -332,6 +348,8 @@ pub(crate) struct Graphics {
     /// 用途ごとに、フィルターで最後に使った作業用のテクスチャ。
     filter_works: RefCell<[Option<Rc<GraphTexture>>; filter::WORK_NUM]>,
     batch: Batch,
+    /// モデルを描く利用者のシェーダーに渡す値を入れるバッファ。
+    model_constants: ShaderConstantBuffers,
     /// 図形の描画に使う画像。最初に使うときに作る。
     shape_textures: RefCell<Option<ShapeTextures>>,
     presenter: Presenter,
@@ -403,12 +421,11 @@ impl Graphics {
         &self,
         state: &DrawState,
         texture: &ID3D11ShaderResourceView,
-        geometry: &batch::Geometry,
-        constants: &BufferConstants,
+        draw: &BufferDraw<'_>,
     ) -> Result<(), GraphicsError> {
         let state = self.target_state(state)?;
         self.with_destination(|destination| {
-            (self.batch).draw_buffer(destination, &state, texture, geometry, constants)
+            (self.batch).draw_buffer(destination, &state, texture, draw)
         })
     }
 
@@ -507,6 +524,7 @@ impl Inner {
             user_image: RefCell::new(None),
             filter_works: RefCell::default(),
             batch,
+            model_constants: ShaderConstantBuffers::default(),
             shape_textures: RefCell::new(None),
             presenter,
             swap_chain,

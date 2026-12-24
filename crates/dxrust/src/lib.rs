@@ -158,6 +158,7 @@ pub use dxrust_model::{
     PmdPmxAnimationFpsMode,
     SaveMv1Options,
     SaveMv1Type,
+    SemiTransDrawMode,
 };
 pub use error::{
     Error,
@@ -234,6 +235,7 @@ pub use graphics::{
     LightType,
     LineData,
     MaterialParam,
+    ModelDrawMode,
     MultiSample,
     PixelShader,
     PointData,
@@ -281,7 +283,7 @@ pub use input::{
     TouchInputData,
     TouchInputPoint,
 };
-pub use model::{Model, ModelVertex};
+pub use model::{MeshCategory, Model, ModelVertex};
 pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
 pub use system::{

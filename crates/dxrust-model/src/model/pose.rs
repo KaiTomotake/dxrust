@@ -1,0 +1,321 @@
+//! モデルを描くときの、行列、色の倍率、メッシュの順序の計算。
+
+use std::cmp::Reverse;
+
+use dxrust_core::{
+    ColorF,
+    math::{MatrixD, Vector, VectorD},
+};
+
+use super::{DrawBlendMode, Frame, ModelData, SkinBone, source::to_color_u8};
+
+/// モデルの回転の指定方法です。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ModelRotation {
+    /// X軸、Y軸、Z軸の順に回転する角度。
+    Xyz(VectorD),
+    /// 回転の行列。平行移動の成分は使わない。
+    Matrix(MatrixD),
+}
+
+/// モデルの全体の位置、向き、大きさです。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelTransform {
+    /// 位置。
+    pub position: VectorD,
+    /// 拡大率。
+    pub scale: VectorD,
+    /// 回転。
+    pub rotation: ModelRotation,
+    /// `Some`なら、ほかの値の代わりに使う行列。
+    pub matrix: Option<MatrixD>,
+}
+
+impl Default for ModelTransform {
+    fn default() -> Self {
+        let zero = VectorD::new(0.0, 0.0, 0.0);
+        Self {
+            position: zero,
+            scale: VectorD::new(1.0, 1.0, 1.0),
+            rotation: ModelRotation::Xyz(zero),
+            matrix: None,
+        }
+    }
+}
+
+impl ModelRotation {
+    /// Z軸の正の向きを`z_axis`、Y軸の正の向きをできるだけ`y_axis`に向け、`twist`だけZ軸を中心にひねる回転を作ります。
+    ///
+    /// 長さが0か、2つの向きが平行で、向きが決まらなければ`None`を返します。
+    pub fn from_zy_axis(z_axis: VectorD, y_axis: VectorD, twist: f64) -> Option<Self> {
+        let z = z_axis.normalize()?;
+        // 長さによらず平行かを調べられるように、先に長さを1にする。
+        let x = y_axis.normalize()?.cross(z).normalize()?;
+        let y = z.cross(x);
+        let axes = MatrixD::from_axes(x, y, z, VectorD::new(0.0, 0.0, 0.0));
+        Some(Self::Matrix(MatrixD::rotation_z(twist) * axes))
+    }
+
+    /// 回転の行列を返します。
+    pub fn matrix(&self) -> MatrixD {
+        match self {
+            Self::Xyz(angle) => {
+                MatrixD::rotation_x(angle.x)
+                    * MatrixD::rotation_y(angle.y)
+                    * MatrixD::rotation_z(angle.z)
+            }
+            Self::Matrix(matrix) => matrix.rotation_element(),
+        }
+    }
+}
+
+impl ModelTransform {
+    /// モデルの座標をワールド座標に変える行列を返します。
+    pub fn local_world_matrix(&self) -> MatrixD {
+        self.matrix.unwrap_or_else(|| {
+            MatrixD::scaling(self.scale)
+                * self.rotation.matrix()
+                * MatrixD::translation(self.position)
+        })
+    }
+}
+
+/// メッシュを描くかと、色と不透明度に掛ける値です。DxLibの`MV1_DRAW_MATERIAL`に当たります。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawMaterial {
+    /// 描くか。
+    pub visible: bool,
+    /// ディフューズカラーに掛ける値。
+    pub diffuse_scale: ColorF,
+    /// スペキュラカラーに掛ける値。
+    pub specular_scale: ColorF,
+    /// エミッシブカラーに掛ける値。
+    pub emissive_scale: ColorF,
+    /// アンビエントカラーに掛ける値。
+    pub ambient_scale: ColorF,
+    /// 不透明度に掛ける値。
+    pub opacity_rate: f32,
+}
+
+impl Default for DrawMaterial {
+    fn default() -> Self {
+        let one = ColorF::new(1.0, 1.0, 1.0, 1.0);
+        Self {
+            visible: true,
+            diffuse_scale: one,
+            specular_scale: one,
+            emissive_scale: one,
+            ambient_scale: one,
+            opacity_rate: 1.0,
+        }
+    }
+}
+
+/// 成分ごとに掛けます。
+pub fn multiply_color(a: ColorF, b: ColorF) -> ColorF {
+    ColorF::new(a.r * b.r, a.g * b.g, a.b * b.b, a.a * b.a)
+}
+
+impl DrawMaterial {
+    /// 親の値`self`の影響を受けた、子の値を返します。
+    pub fn combine(&self, child: &Self) -> Self {
+        Self {
+            visible: self.visible && child.visible,
+            diffuse_scale: multiply_color(self.diffuse_scale, child.diffuse_scale),
+            specular_scale: multiply_color(self.specular_scale, child.specular_scale),
+            emissive_scale: multiply_color(self.emissive_scale, child.emissive_scale),
+            ambient_scale: multiply_color(self.ambient_scale, child.ambient_scale),
+            opacity_rate: self.opacity_rate * child.opacity_rate,
+        }
+    }
+
+    fn with_visible(visible: bool) -> Self {
+        Self {
+            visible,
+            ..Self::default()
+        }
+    }
+}
+
+/// 半透明のメッシュを、モデルとフレームの描画で描くかの設定です。DxLibの`DX_SEMITRANSDRAWMODE_…`に当たります。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SemiTransDrawMode {
+    /// すべてのメッシュを描く。
+    #[default]
+    #[doc(alias = "DX_SEMITRANSDRAWMODE_ALWAYS")]
+    Always,
+    /// 半透明のメッシュだけを描く。
+    #[doc(alias = "DX_SEMITRANSDRAWMODE_SEMITRANS_ONLY")]
+    SemiTransOnly,
+    /// 半透明でないメッシュだけを描く。
+    #[doc(alias = "DX_SEMITRANSDRAWMODE_NOT_SEMITRANS_ONLY")]
+    NotSemiTransOnly,
+}
+
+impl Frame {
+    /// このフレームの座標を、親のフレームの座標に変える、初期状態の行列を返します。
+    pub fn local_matrix(&self) -> MatrixD {
+        let rotation = |angle: Vector| {
+            let [x, y, z] = [angle.x, angle.y, angle.z].map(f64::from);
+            MatrixD::rotation_euler(self.rotate_order, x, y, z)
+        };
+        let mut matrix = MatrixD::scaling(self.scale.into());
+        if let Some(angle) = self.pre_rotate {
+            matrix = matrix * rotation(angle);
+        }
+        matrix = matrix * rotation(self.rotate);
+        if let Some(angle) = self.post_rotate {
+            // 回転の行列の逆行列は、転置行列と同じ。
+            matrix = matrix * rotation(angle).transpose();
+        }
+        matrix * MatrixD::translation(self.translate.into())
+    }
+}
+
+impl SkinBone {
+    /// ボーンの影響を受ける頂点の座標を、ワールド座標に変える行列を返します。
+    ///
+    /// `frames`は、[`ModelData::frame_matrices`]の結果です。
+    ///
+    /// # Panics
+    ///
+    /// ボーンのフレームが`frames`にないとき。
+    pub fn matrix(&self, frames: &[MatrixD]) -> MatrixD {
+        MatrixD::from(self.model_local_matrix) * frames[self.frame]
+    }
+}
+
+impl ModelData {
+    /// 全てのフレームの、フレームの座標をワールド座標に変える行列を返します。
+    ///
+    /// `locals`は、フレームごとの、[`Frame::local_matrix`]に当たる行列です。`model`は、モデルの座標をワールド座標に変える行列です。
+    pub fn frame_matrices(&self, locals: &[MatrixD], model: &MatrixD) -> Vec<MatrixD> {
+        let mut matrices: Vec<MatrixD> = Vec::with_capacity(self.frames.len());
+        // 親は子より前に並ぶ。
+        for (frame, &local) in self.frames.iter().zip(locals) {
+            let parent = match frame.parent {
+                Some(parent) if !frame.ignore_parent_transform => &matrices[parent],
+                _ => model,
+            };
+            matrices.push(local * *parent);
+        }
+        matrices
+    }
+
+    /// 全てのメッシュの、モデルとフレームの影響を受けた色の倍率などを返します。
+    pub fn mesh_draw_materials(&self, model: &DrawMaterial) -> Vec<DrawMaterial> {
+        let mut frames: Vec<DrawMaterial> = Vec::with_capacity(self.frames.len());
+        for frame in &self.frames {
+            let parent = frame.parent.map_or(model, |parent| &frames[parent]);
+            frames.push(parent.combine(&DrawMaterial::with_visible(frame.visible)));
+        }
+        self.meshes
+            .iter()
+            .map(|mesh| frames[mesh.frame].combine(&DrawMaterial::with_visible(mesh.visible)))
+            .collect()
+    }
+
+    /// `mesh`番目のメッシュに、半透明の部分があるかを返します。
+    ///
+    /// `texture_semi_trans`は、番号の表すテクスチャが半透明かを返す関数です。
+    ///
+    /// # Panics
+    ///
+    /// `mesh`番目のメッシュがないとき。
+    pub fn mesh_semi_trans_state(
+        &self,
+        mesh: usize,
+        draw_material: &DrawMaterial,
+        texture_semi_trans: impl Fn(usize) -> bool,
+    ) -> bool {
+        let mesh = &self.meshes[mesh];
+        let material = &self.materials[mesh.material];
+        let is_opaque_color = if mesh.use_vertex_diffuse_color {
+            !mesh.not_one_diffuse_alpha
+        } else {
+            material.diffuse.a == 1.0 && draw_material.diffuse_scale.a == 1.0
+        };
+        let texture = material.diffuse_layers.first();
+        material.draw_blend_mode != DrawBlendMode::Alpha
+            || material.draw_blend_param != 255
+            || !is_opaque_color
+            || draw_material.opacity_rate != 1.0
+            || (texture.and_then(|layer| layer.texture)).is_some_and(texture_semi_trans)
+    }
+
+    /// `frame`のメッシュ(`None`なら全てのメッシュ)のうち、描くものの番号を、描く順に返します。
+    ///
+    /// 不透明なもの、色の倍率などを変えたために半透明になったもの、元から半透明のものの順に並べます。
+    /// ただし、モデルの全体を、材質の番号の順に描く設定で描くときは、材質の番号の順に並べ、全て不透明とみなします。
+    ///
+    /// # Panics
+    ///
+    /// `frame`番目のフレームがないときと、`draw_materials`が全てのメッシュの数より少ないとき。
+    pub fn draw_order(
+        &self,
+        frame: Option<usize>,
+        draw_materials: &[DrawMaterial],
+        mode: SemiTransDrawMode,
+        texture_semi_trans: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        let range = frame.map_or(0..self.meshes.len(), |frame| {
+            self.frames[frame].meshes.clone()
+        });
+        let visible = range.filter(|&mesh| draw_materials[mesh].visible);
+        if frame.is_none() && self.material_number_order_draw {
+            if mode == SemiTransDrawMode::SemiTransOnly {
+                return Vec::new();
+            }
+            let mut meshes: Vec<_> = visible.collect();
+            // 同じ材質では、元の順序を保つ。
+            meshes.sort_by_key(|&mesh| self.meshes[mesh].material);
+            return meshes;
+        }
+        let state = |mesh, draw_material: &DrawMaterial| {
+            self.mesh_semi_trans_state(mesh, draw_material, &texture_semi_trans)
+        };
+        let mut meshes: Vec<_> = visible
+            .map(|mesh| {
+                let is_semi_trans = state(mesh, &draw_materials[mesh]);
+                let is_base_opaque = !state(mesh, &DrawMaterial::default());
+                (mesh, is_semi_trans, is_base_opaque)
+            })
+            .filter(|&(_, is_semi_trans, _)| match mode {
+                SemiTransDrawMode::Always => true,
+                SemiTransDrawMode::SemiTransOnly => is_semi_trans,
+                SemiTransDrawMode::NotSemiTransOnly => !is_semi_trans,
+            })
+            .collect();
+        meshes.sort_by_key(|&(_, is_semi_trans, is_base_opaque)| {
+            (is_semi_trans, Reverse(is_base_opaque))
+        });
+        meshes.into_iter().map(|(mesh, ..)| mesh).collect()
+    }
+
+    /// 全てのメッシュで、材質の代わりに頂点のディフューズカラーを使うかを設定します。
+    pub fn set_use_vertex_diffuse_color(&mut self, use_vertex_color: bool) {
+        for mesh in &mut self.meshes {
+            mesh.use_vertex_diffuse_color = use_vertex_color;
+        }
+    }
+
+    /// 全てのメッシュで、材質の代わりに頂点のスペキュラカラーを使うかを設定します。
+    pub fn set_use_vertex_specular_color(&mut self, use_vertex_color: bool) {
+        for mesh in &mut self.meshes {
+            mesh.use_vertex_specular_color = use_vertex_color;
+        }
+    }
+
+    /// 全ての頂点の色を、材質の色にします。0から1の範囲の外の値は、範囲に収めます。
+    pub fn refresh_vertex_colors_from_material(&mut self) {
+        for mesh in &mut self.meshes {
+            let material = &self.materials[mesh.material];
+            let [diffuse, specular] = [material.diffuse, material.specular].map(to_color_u8);
+            for vertex in &mut mesh.vertices {
+                vertex.diffuse = diffuse;
+                vertex.specular = specular;
+            }
+            mesh.not_one_diffuse_alpha = !mesh.vertices.is_empty() && diffuse.a != u8::MAX;
+        }
+    }
+}

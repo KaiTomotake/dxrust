@@ -5,7 +5,7 @@ use std::rc::Rc;
 use dxrust_core::{
     ColorU8,
     Error as CoreError,
-    math::{Real, Vector, Vector3, VectorD},
+    math::{MatrixD, Real, Vector, Vector3, VectorD},
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 
@@ -14,11 +14,11 @@ use super::{
     Graphics,
     GraphicsState,
     SurfaceColor,
-    batch::{Geometry, Topology, Vertex},
+    batch::{BufferDraw, Geometry, Topology, Vertex},
     graph::{GraphArea, GraphTexture},
     lighting::{Lighting, NormalTransform, Surface},
     state::{DrawSetting, DrawState, Transparency, without_graph_color},
-    transform::{Transform, to_f64},
+    transform::{Transform, rows_fit, to_f64, view_rows},
 };
 use crate::{Dx, Error};
 
@@ -147,7 +147,7 @@ pub struct Vertex3d<T: Real = f32> {
 }
 
 /// `values`がすべて有限の値かを確かめる。
-pub(super) fn check_finite<T: Real>(
+pub(crate) fn check_finite<T: Real>(
     name: &'static str,
     values: impl IntoIterator<Item = T>,
 ) -> Result<(), CoreError> {
@@ -159,7 +159,7 @@ pub(super) fn check_finite<T: Real>(
 }
 
 /// `position`の成分がすべて有限の値かを確かめて、`f64`にする。
-pub(super) fn check_position<T: Real>(
+pub(crate) fn check_position<T: Real>(
     name: &'static str,
     position: Vector3<T>,
 ) -> Result<VectorD, CoreError> {
@@ -250,9 +250,19 @@ pub(super) struct Painter<'a> {
     pub(super) setting: DrawSetting,
     /// 描く画像と、その中で使う範囲。画像を使わないなら`None`。
     texture: Option<(&'a GraphTexture, GraphArea)>,
+    /// 頂点の座標がワールド座標か。`false`なら、[`Dx::set_transform_to_world`]の行列で変換する。
+    in_world: bool,
 }
 
 impl Painter<'_> {
+    /// 頂点の座標を、ワールド座標とみなす。
+    pub(super) fn in_world(self) -> Self {
+        Self {
+            in_world: true,
+            ..self
+        }
+    }
+
     /// 頂点の色。
     fn vertex_color(&self, color: ColorU8) -> ColorU8 {
         match self.texture {
@@ -379,9 +389,14 @@ impl Painter<'_> {
     ) -> Result<(), Error> {
         let use_height = self.setting.depth_fog.uses_height();
         let (state, vertices, lighting) = self.state.transform(|transform| {
+            let world = if self.in_world {
+                &MatrixD::IDENTITY
+            } else {
+                &transform.world
+            };
             let light = surface.lighting.map(|_| {
                 (
-                    NormalTransform::new(&transform.world, &transform.camera.view),
+                    NormalTransform::new(world, &transform.camera.view),
                     self.lighting(transform),
                 )
             });
@@ -389,7 +404,7 @@ impl Painter<'_> {
             let vertices: Option<Vec<_>> = vertices
                 .into_iter()
                 .map(|vertex| {
-                    let world_pos = vertex.position.transform(&transform.world);
+                    let world_pos = vertex.position.transform(world);
                     let view_pos = world_pos.transform(&transform.camera.view);
                     // 高さは、高さによるフォグだけに使う。
                     let world_y = if use_height { world_pos.y } else { 0.0 };
@@ -446,28 +461,13 @@ impl Painter<'_> {
                 .graph_state(geometry.topology, trans)
                 .with_culling(&self.setting)
                 .into_3d(&self.setting, transform, surface);
-            // 原点から遠くてもずれないように、ワールド行列とビュー行列は`f64`で掛ける。
             let (world, view) = (&transform.world, &transform.camera.view);
-            let row = |i: usize| VectorD::new(world.m[i][0], world.m[i][1], world.m[i][2]);
-            let with_height = |vector: VectorD, height: f64| {
-                let height = if use_height { height } else { 0.0 };
-                [vector.x, vector.y, vector.z, height]
-            };
-            let rows = [
-                with_height(row(0).transform_sr(view), row(0).y),
-                with_height(row(1).transform_sr(view), row(1).y),
-                with_height(row(2).transform_sr(view), row(2).y),
-                with_height(row(3).transform(view), row(3).y),
-            ];
+            let rows = view_rows(world, view, use_height);
             let normals = NormalTransform::new(world, view).to_f32();
             let lighting = surface.lighting.map(|_| self.lighting(transform));
             (state, rows, normals, lighting)
         });
-        let fits = (0..4).all(|column| {
-            let axes: f64 = rows[..3].iter().map(|row| row[column].abs()).sum();
-            ((axes * f64::from(extent).max(1.0) + rows[3][column].abs()) as f32).is_finite()
-        });
-        if !fits {
+        if !rows_fit(&rows, extent) {
             return Err(CoreError::invalid_argument(
                 "vertex_buffer",
                 "カメラから見た位置か、フォグに使う高さが、f32で表せる範囲を超えることがあります",
@@ -503,9 +503,16 @@ impl Painter<'_> {
             self.graphics.set_lighting(lighting)?;
         }
         let texture = self.texture_view();
-        Ok(self
-            .graphics
-            .draw_buffer(&state, texture, geometry, &constants)?)
+        Ok(self.graphics.draw_buffer(
+            &state,
+            texture,
+            &BufferDraw {
+                geometry,
+                constants: &constants,
+                bones: None,
+                second_target: None,
+            },
+        )?)
     }
 
     /// 単色の3Dの点、線、三角形を、ライトとマテリアルの設定を使わずに描く。
@@ -607,6 +614,7 @@ impl Dx {
             graphics,
             setting: inner.graphics.draw_setting.get(),
             texture,
+            in_world: false,
         })
     }
 
