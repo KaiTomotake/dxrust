@@ -65,6 +65,9 @@ pub enum Error {
     /// フォントのエラーです。
     #[error(transparent)]
     Font(#[from] FontError),
+    /// 3Dモデルのエラーです。
+    #[error(transparent)]
+    Model(#[from] dxrust_model::ModelError),
     /// 日時を変換できません。
     #[error("日時を変換できません")]
     DateTime(#[source] OsError),

@@ -20,6 +20,8 @@ pub use archive::{
     ArchiveStreamFunction,
     DxArchivePreLoadTask,
     DxArchivePriority,
+    dxa_decode,
+    dxa_encode,
     hash_crc32,
 };
 pub use charcode::{CharCodeError, CharCodeFormat, convert_string_char_code_format};

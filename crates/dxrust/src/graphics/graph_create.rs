@@ -10,7 +10,7 @@ use super::{
     graph_source::{GraphData, GraphSource},
     surfaces::Surfaces,
 };
-use crate::{Dx, Error, Rect};
+use crate::{Dx, Error, GraphicsError, Rect};
 
 /// 画像の作成と転送の関数です。
 ///
@@ -165,6 +165,30 @@ impl Dx {
     ) -> Result<(), Error> {
         let data = self.transfer_source(graph, source, options)?;
         self.transfer(graph, data, (x, y), options)
+    }
+
+    /// 3Dモデルに貼る画像を作る。圧縮していない画像にミップマップがなければ、最も小さいものまで作る。
+    pub(crate) fn create_graph_with_mip_maps(
+        &self,
+        data: GraphData,
+        options: &GraphOptions,
+    ) -> Result<Graph, Error> {
+        let inner = self.enter();
+        let graphics = inner.graphics.get()?;
+        let texture = GraphTexture::from_data_with_mip_maps(&graphics, data, options)?;
+        Ok(Graph::from_texture(inner, texture, None))
+    }
+
+    /// 同じ内容の、別のテクスチャを使う画像を作る。`create_graph_with_mip_maps`で作った画像だけに使える。
+    pub(crate) fn clone_graph(&self, graph: &Graph) -> Result<Graph, Error> {
+        let inner = self.enter();
+        let resource = graph.get(inner)?;
+        let graphics = inner.graphics.get()?;
+        let texture = resource
+            .texture
+            .duplicate(&graphics)
+            .map_err(GraphicsError::from)?;
+        Ok(Graph::from_texture(inner, texture, None))
     }
 
     /// 転送する画素を用意する。転送先が使えなければ、読む前に失敗させる。

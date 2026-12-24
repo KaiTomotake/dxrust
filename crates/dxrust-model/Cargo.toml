@@ -1,0 +1,15 @@
+[package]
+name = "dxrust-model"
+description = "Platform-independent 3D model data and loaders for dxrust"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dxrust-core = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
