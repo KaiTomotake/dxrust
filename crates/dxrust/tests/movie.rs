@@ -509,9 +509,10 @@ fn 途中で音声だけを読めなくなると原因をログに出力し再�
             .application_log_save_directory(&dir.0),
     );
     let reading = Reading::new(&dx, &LONG);
-    reading.set(FAIL_LATER);
+    reading.set(HOLD_LATER);
     let movie = dx.open_movie_to_graph("a.avi").unwrap();
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    reading.set(FAIL_LATER);
     // 音声だけを進めて溜めた分を使い切り、復号のスレッドの失敗が記録されるのを待つ。
     let text = "動画`a.avi`の音声を途中から使えません: ";
     let read_log = || std::fs::read_to_string(dir.0.join("Log.txt")).unwrap();
@@ -886,16 +887,18 @@ const PANIC: u32 = 2;
 const BLOCK_READING: u32 = 3;
 /// `LONG`の後ろのほう(`UNREADABLE_FRAMES`)を読むと、`ERROR_DISK_FULL`で失敗する。
 ///
-/// OSは、動画を開いた直後から先を読み、すぐにファイルのほぼ全体を読み終えることがある。
-/// 途中で確実に失敗させるときは、開く前からこの読み方にする。
 const FAIL_LATER: u32 = 4;
 /// 映像の後に開かれる、音声のストリームだけがpanicする。
 const PANIC_SOUND: u32 = 5;
-
-/// `FAIL_LATER`で読めないフレーム。
+/// `UNREADABLE_FRAMES`を読むと、ほかの読み方に変わるまで戻らない。
 ///
-/// 索引があるファイルの終わりは、開くときに必要なので、読めるままにする。始まりは、開き終わる前に先読みが
-/// 達しないように、後ろにする。
+/// OSは、動画を開いた直後から先を読み、すぐにファイルのほぼ全体を読み終えることがある。失敗すると、それより前の
+/// 標本も渡さないことがある。途中で確実に失敗させるときは、開く前からこの読み方にし、失敗させるときに変える。
+const HOLD_LATER: u32 = 6;
+
+/// `FAIL_LATER`と`HOLD_LATER`で読めないフレーム。
+///
+/// 索引があるファイルの終わりは、開くときに必要なので、読めるままにする。
 const UNREADABLE_FRAMES: std::ops::Range<usize> = 45..57;
 
 struct SwitchableStream {
@@ -936,13 +939,16 @@ impl Drop for SwitchableStream {
 
 impl Read for SwitchableStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        while self.mode.load(Ordering::SeqCst) == BLOCK_READING {
-            std::thread::sleep(Duration::from_millis(5));
-        }
         let frame =
             self.file.position() as usize * LONG.frame_num as usize / self.file.get_ref().len();
         let is_unreadable = UNREADABLE_FRAMES.contains(&frame);
-        let mode = self.mode.load(Ordering::SeqCst);
+        let mode = loop {
+            let mode = self.mode.load(Ordering::SeqCst);
+            if mode != BLOCK_READING && !(mode == HOLD_LATER && is_unreadable) {
+                break mode;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         if mode == PANIC || mode == PANIC_SOUND && self.is_sound {
             // OSは何度も読み直すので、`panic!`では、出力が数万行になる。
             std::panic::resume_unwind(Box::new("読み込みでのpanic"));
@@ -1021,7 +1027,7 @@ fn 途中で読めなくなると再生を止める() {
     let _lock = common::lock();
     let (dx, output) = manual();
     let reading = Reading::new(&dx, &LONG);
-    reading.set(FAIL_LATER);
+    reading.set(HOLD_LATER);
     let first = open(&dx, &SILENT);
     let broken = dx.open_movie_to_graph("a.avi").unwrap();
     let broken2 = dx.open_movie_to_graph("b.avi").unwrap();
@@ -1030,6 +1036,8 @@ fn 途中で読めなくなると再生を止める() {
         dx.play_movie_to_graph(movie, PlayType::Back).unwrap();
     }
     assert_ne!(next_block(&output)[BLOCK - 1], [0.0; 2]);
+    // 後ろのほうだけが読めないままでも、OSの読み直しは終わる。
+    reading.set(FAIL_LATER);
     // どちらも読めない時刻まで、一度に進める。先に開いた動画のエラーを返す。
     let mut clock = 5500;
     set_movie_clock(&dx, Some(clock * 1000));
@@ -1082,7 +1090,7 @@ fn 失敗した後は動画を開き直す() {
     let reading = Reading::new(&dx, &source);
     // 開き直す途中の失敗の後も、もう一度開き直す。
     for failures in [1, 2] {
-        reading.set(FAIL_LATER);
+        reading.set(HOLD_LATER);
         let movie = dx.open_movie_to_graph("a.avi").unwrap();
         reading.set(FAIL);
         for _ in 0..failures {
@@ -1103,17 +1111,18 @@ fn 再生中の操作で失敗しても再生を止める() {
     let _lock = common::lock();
     let (dx, output) = manual();
     let reading = Reading::new(&dx, &LONG);
-    reading.set(FAIL_LATER);
     let operations: [Operation; 3] = [
         |dx, movie| dx.seek_movie_to_graph_to_frame(movie, 50),
         |dx, movie| dx.pause_movie_to_graph(movie),
         |dx, movie| dx.update_movie_to_graph(movie),
     ];
     for operation in operations {
+        reading.set(HOLD_LATER);
         set_movie_clock(&dx, Some(0));
         let movie = dx.open_movie_to_graph("a.avi").unwrap();
         dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
         assert_ne!(next_block(&output)[BLOCK - 1], [0.0; 2]);
+        reading.set(FAIL_LATER);
         set_movie_clock(&dx, Some(5_500_000));
         assert_decode_error(operation(&dx, &movie), "a.avi");
         assert_eq!(dx.movie_state_to_graph(&movie), Ok(false));
@@ -1137,15 +1146,14 @@ fn 読み込み方法のpanicを呼び出し側に伝える() {
     let open = || dx.open_movie_to_graph("a.avi");
     assert_eq!(panic_message(open), MESSAGE);
     assert_eq!(panic_message(|| dx.movie_image_size_file("a.avi")), MESSAGE);
-    reading.set(NORMAL);
+    reading.set(HOLD_LATER);
     let movie = open().unwrap();
 
-    // OSがファイルの全体を先に読んでいても、先頭に戻ると再び読む。
-    dx.play_movie_to_graph(&movie, PlayType::Loop).unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
     reading.set(PANIC);
     let mut clock = 0;
     let message = panic_message(|| {
-        for _ in 0..24 {
+        for _ in 0..12 {
             clock += 500;
             process(&dx, clock);
         }
@@ -1166,11 +1174,11 @@ fn 音声のpanicも呼び出し側に伝える() {
     let _lock = common::lock();
     let (dx, output) = manual();
     let reading = Reading::new(&dx, &LONG);
+    reading.set(HOLD_LATER);
     let movie = dx.open_movie_to_graph("a.avi").unwrap();
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
     reading.set(PANIC_SOUND);
     let message = panic_message(|| {
-        dx.seek_movie_to_graph_to_frame(&movie, 30).unwrap();
         for _ in 0..600 {
             output.render(1);
             assert_eq!(dx.process_message(), Ok(true));
