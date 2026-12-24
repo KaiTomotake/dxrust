@@ -1159,6 +1159,7 @@ fn 輪郭線を利用者のシェーダーで描く() {
             float4 main(float3 position : POSITION, float3 normal : NORMAL{skin}) : SV_Position
             {{
                 float4 p = float4(position + normal * ToonOutLineSize.xyz, 1.0);
+                p.y += 100.0 * any(TextureMatrix[0][0] - float4(1.0, 0.0, 0.0, 0.0));
                 return to_clip(float3(dot(p, {rows}[0]), dot(p, {rows}[1]), dot(p, {rows}[2])));
             }}"
         );
@@ -1193,6 +1194,13 @@ fn 輪郭線を利用者のシェーダーで描く() {
         assert_pixels(&render(&dx, || dx.draw_model(&model)), expected(true, true));
         dx.set_model_draw_mode(ModelDrawMode::Normal);
         show(MeshCategory::Normal, false);
+        // 画像を貼らないので、フレームの画像の座標の変換は渡さない。
+        dx.set_model_frame_texture_address_transform_matrix(
+            &model,
+            0,
+            MatrixD::scaling(v(3.0, 1.0, 1.0)),
+        )
+        .unwrap();
         assert_pixels(
             &render(&dx, || dx.draw_model(&model)),
             expected(false, true),
