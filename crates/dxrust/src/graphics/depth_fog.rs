@@ -459,6 +459,8 @@ impl Dx {
     ///
     /// 単位は、Zバッファで表せる最小の差です。32ビットの小数のZバッファでは、三角形のZバッファの値の最大値に応じて
     /// 変わります。既定値は0です。
+    ///
+    /// 点と、太さが1画素の線([`Dx::draw_line`]や、縁を滑らかにしない三角形と四角形の枠)には効きません。
     pub fn set_z_bias(&self, bias: i32) {
         self.update_depth_fog(|setting| {
             setting.z_2d.bias = bias;

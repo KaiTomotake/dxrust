@@ -351,7 +351,9 @@ impl DrawSetting {
     ///
     /// シェーダーで掛ける倍率と足す色は、色が0から255に収まる前の、縁の不透明度を掛けた色に効く。縁の外側に色が
     /// 足されたり、縁が濃くなったりするブレンドモードでは、頂点の色で先に計算する。
-    pub(super) fn smooth_draw(mut self, mut color: ColorU8) -> (ColorU8, DrawState) {
+    ///
+    /// `opacity`は、図形の全体の不透明度に掛ける値。縁の不透明度と同じように効く。
+    pub(super) fn smooth_draw(mut self, mut color: ColorU8, opacity: f64) -> (ColorU8, DrawState) {
         let shader = self.blend_mode.preset().shader;
         let moves_add_color = shader.mul || self.needs_premul_edge();
         let add_color = if moves_add_color {
@@ -373,14 +375,20 @@ impl DrawSetting {
             } else {
                 (1.0, 1.0)
             };
+            let edge = if self.needs_premul_edge() {
+                opacity
+            } else {
+                1.0
+            };
             for (channel, value) in [&mut color.r, &mut color.g, &mut color.b]
                 .into_iter()
                 .zip(add_color)
             {
                 let value = (f64::from(*channel) * multiplier + f64::from(value)) * alpha;
-                *channel = value.round().clamp(0.0, 255.0) as u8;
+                *channel = (value.clamp(0.0, 255.0) * edge).round() as u8;
             }
         }
+        color.a = (f64::from(color.a) * opacity).round() as u8;
         (color, state)
     }
 

@@ -1875,6 +1875,49 @@ fn 明るい色でも縁は中間の濃さになる() {
 }
 
 #[test]
+fn 細い矩形はどの方法でも縁と同じように薄くなる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(16, 16).init().unwrap();
+    let premul_alpha = BlendMode::Custom(CustomBlend {
+        rgb: BlendDesc {
+            src: Blend::One,
+            dest: Blend::InvSrcAlpha,
+            op: BlendOp::Add,
+        },
+        alpha: BlendDesc {
+            src: Blend::One,
+            dest: Blend::InvSrcAlpha,
+            op: BlendOp::Add,
+        },
+    });
+    for mode in KEEPING_MODES.into_iter().chain([premul_alpha]) {
+        for (ink, param) in [
+            (BLEND_INK, 255),
+            ([200, 90, 30, 255], 255),
+            ([200, 90, 30, 255], 128),
+        ] {
+            dx.set_draw_blend_mode(mode, param);
+            clear(&dx, BLEND_BACK);
+            // 幅が0.25の矩形と、縁が画素の4分の1にかかる矩形。
+            dx.draw_box_aa((6.375, 3.0), (6.625, 9.0), color(ink), Fill)
+                .unwrap();
+            dx.draw_box_aa((9.75, 3.0), (13.0, 9.0), color(ink), Fill)
+                .unwrap();
+            let image = screen(&dx);
+            let (thin, edge) = (image.pixel(6, 6), image.pixel(9, 6));
+            for i in 0..3 {
+                // どちらも、混ぜる前の2つの値と結果の変換で、最大で0.6の3倍ずれる。
+                let error = (f64::from(thin[i]) - f64::from(edge[i])).abs();
+                assert!(
+                    error < 2.0 * 1.8,
+                    "{mode:?}({param})、{ink:?}: {thin:?}と{edge:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn 縁を滑らかにしても色の計算は同じように0から255に収まる() {
     let _lock = common::lock();
     let dx = common::builder().graph_mode(16, 16).init().unwrap();
@@ -1926,6 +1969,21 @@ fn 描画の設定に従う() {
         check([200, 150, 100, 6], "アルファを書き込まない");
         dx.set_write_alpha_channel_flag(true);
     }
+    // Z値を比べて、手前にあるものだけを描く。
+    dx.set_use_z_buffer_flag(true);
+    for (name, draw) in solid_draws(&dx).into_iter().chain(smooth_draws(&dx)) {
+        for (z, expected) in [(0.25, INK), (0.75, BACK)] {
+            clear(&dx, BACK);
+            dx.set_write_z_buffer_flag(true);
+            dx.clear_draw_screen_z_buffer().unwrap();
+            dx.set_draw_z(0.5).unwrap();
+            dx.draw_box(rect(0, 0, 16, 16), color(BACK), Fill).unwrap();
+            dx.set_draw_z(z).unwrap();
+            draw(ink()).unwrap();
+            assert_eq!(screen(&dx).pixel(5, 5), expected, "{name}: Z値が{z}");
+        }
+    }
+    dx.set_use_z_buffer_flag(false);
     // 縁を滑らかにする描画が、ほかの描画の設定を変えない。
     let before = (dx.draw_mode(), dx.draw_blend_mode());
     dx.draw_circle_aa((5.0, 5.0), 3.0, 16, 0.0, ink(), Fill)

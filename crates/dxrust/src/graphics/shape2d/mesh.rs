@@ -1668,6 +1668,7 @@ mod tests {
         assert_eq!(Style::line(-3.0), Style::Line(0.5));
         assert_eq!(Style::line(1.0), Style::Line(0.5));
         assert_eq!(Style::line(1.005), Style::Line(0.5));
+        assert_eq!(Style::line(1.015_625), Style::Line(0.507_812_5));
         assert_eq!(Style::line(1.25), Style::Line(0.625));
         assert_eq!(Style::line(2.5), Style::Line(1.25));
     }
