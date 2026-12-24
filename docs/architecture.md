@@ -40,6 +40,9 @@
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
 | `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示に使う |
+| `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
+| `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
+| `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -158,6 +161,15 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 `Batch`は、描くたびに必要な状態をすべて設定し、ほかの処理が設定した状態に頼りません。
 `screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。コンテキストを直接使う側も、必要な状態をすべて設定します。
+
+### フォント
+
+`FontResource::glyph`で、1文字の字形`Glyph`を得ます。キャッシュになければ、`gdi.rs`で得た画像を`raster.rs`で加工して作ります。
+`Glyph`は、本体と縁の画像、置く位置、次の文字までの幅を持ちます。`Rc`で持つので、キャッシュから追い出されても使い続けられます。
+
+文字列を並べる位置は、`FontResource::layout`で計算します。描画や計測も、同じ結果になるように、この関数を使います。
+
+`Font`はテクスチャを持ちません。描画の処理は、`Glyph`の画像からテクスチャを作ります。字形は、`font_max_width_to_handle`の値より大きいことがあります。
 
 ### 音
 
