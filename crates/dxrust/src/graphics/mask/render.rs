@@ -10,6 +10,7 @@ use windows::Win32::Graphics::{
         D3D11_SUBRESOURCE_DATA,
         D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT,
+        ID3D11RenderTargetView,
         ID3D11ShaderResourceView,
         ID3D11Texture2D,
     },
@@ -19,7 +20,7 @@ use windows::Win32::Graphics::{
 use super::{
     super::{
         Graphics,
-        batch::{Blit, DrawTo, Effect},
+        batch::{Blit, Effect},
         blend::BlendMode,
         device::{Device, FeatureLevel},
         screen::Screen,
@@ -179,13 +180,6 @@ struct MaskImage<'a> {
     channel: MaskChannel,
 }
 
-fn shader_view(screen: &Screen) -> Result<ID3D11ShaderResourceView, GraphicsError> {
-    Ok(required(
-        screen.shader_view.clone(),
-        "CreateShaderResourceView",
-    )?)
-}
-
 impl MaskState {
     /// マスクを使って描く設定か。
     fn is_valid(&self) -> bool {
@@ -247,11 +241,12 @@ impl Graphics {
     /// 現在の描画先の`area`に`draw`で描く。マスクを使う設定なら、マスクに従う。
     ///
     /// `area`は、マスクを使うときだけ呼ぶ。`draw`は、渡されたビューの、`area`が返す範囲の外に描いてはならない。
-    pub(in crate::graphics) fn with_mask(
+    /// `draw`の中で、この関数と`check_mask_graph`を呼んではならない。
+    pub(in crate::graphics) fn with_mask<E: From<GraphicsError>>(
         &self,
         area: &dyn Fn() -> Rect,
-        draw: &DrawTo<'_>,
-    ) -> Result<(), GraphicsError> {
+        draw: &dyn Fn(&ID3D11RenderTargetView) -> Result<(), E>,
+    ) -> Result<(), E> {
         let target = self.target.borrow();
         let screen = &target.screen;
         let state = &mut *self.mask.borrow_mut();
@@ -308,17 +303,18 @@ impl Graphics {
         let effect = Effect {
             shader: image.shader,
             constants,
-            sub_textures: [Some(image.view), Some(&shader_view(&before)?)],
+            sub_textures: [Some(image.view), Some(before.readable_view()?)],
             draw_mode: DrawMode::Nearest,
             blend: BlendMode::NoBlend.preset().blend,
         };
         let blit = Blit {
-            texture: &shader_view(&result)?,
+            texture: result.readable_view()?,
             size: (width, height),
             source: [area.left, area.top, area.right, area.bottom].map(f64::from),
             dest: area,
         };
         // 描画先に描いた内容は、読み取る前に`resolve_target`が反映する。
-        self.batch.copy_with(device, screen, &blit, &effect)
+        self.batch.copy_with(device, screen, &blit, &effect)?;
+        Ok(())
     }
 }

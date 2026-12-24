@@ -1030,7 +1030,7 @@ fn normalize_weights(weights: &mut Vec<BoneWeight>) {
 }
 
 /// 0.0から1.0の範囲を、0から255にする。範囲外の値は端にそろえる。
-fn to_color_u8(color: ColorF) -> ColorU8 {
+pub(super) fn to_color_u8(color: ColorF) -> ColorU8 {
     let [r, g, b, a] = [color.r, color.g, color.b, color.a].map(|value| (value * 255.0) as u8);
     ColorU8::new(r, g, b, a)
 }

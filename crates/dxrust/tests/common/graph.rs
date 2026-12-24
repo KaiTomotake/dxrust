@@ -4,10 +4,16 @@
 
 use dxrust::{
     BaseImage,
+    Blend,
+    BlendDesc,
+    BlendMode,
+    BlendOp,
     ColorData,
     ColorU8,
+    CustomBlend,
     Dx,
     Graph,
+    GraphOptions,
     testing::{Image, read_back_screen},
 };
 
@@ -58,6 +64,26 @@ pub fn opaque_graph(dx: &Dx, width: u32, pixels: &[Rgba]) -> Graph {
 pub fn clear(dx: &Dx, [r, g, b, a]: Rgba) {
     dx.set_background_color(r, g, b, a);
     dx.clear_draw_screen().unwrap();
+}
+
+/// `pixels`を並べた図を、現在の描画先の左上に、アルファも含めてそのまま書き込む。
+///
+/// 後の描画の色を混ぜる方法は、既定のものになる。
+pub fn draw_raw(dx: &Dx, width: u32, pixels: &[Rgba]) {
+    let copy = BlendDesc {
+        src: Blend::One,
+        dest: Blend::Zero,
+        op: BlendOp::Add,
+    };
+    let custom = CustomBlend {
+        rgb: copy,
+        alpha: copy,
+    };
+    let image = base_image(ColorData::ARGB8, width, pixels);
+    let graph = dx.create_graph(&image, &GraphOptions::default()).unwrap();
+    dx.set_draw_blend_mode(BlendMode::Custom(custom), 255);
+    dx.draw_graph(0, 0, &graph, true).unwrap();
+    dx.set_draw_blend_mode(BlendMode::NoBlend, 255);
 }
 
 pub fn screen(dx: &Dx) -> Image {

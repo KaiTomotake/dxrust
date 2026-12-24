@@ -390,9 +390,30 @@ impl Screen {
     /// `area`は、空でなく、描画先の内側になければならない。その外側の、複製先の内容は決まっていない。
     pub(super) fn copy_to(&self, device: &Device, result: &Self, before: &Self, area: Rect) {
         debug_assert!(self.is_same(result) && !before.is_multi_sample());
+        if let (Some(source), Some(dest)) = (&self.multi_sample, &result.multi_sample) {
+            let context = &device.context;
+            // SAFETY: テクスチャは同じデバイスで作り、大きさと形式が等しい。サンプル数も等しいものに、全体を複製する。
+            unsafe {
+                // 描画先として結び付いたままのテクスチャを、読み書きしないようにする。
+                context.OMSetRenderTargets(None, None);
+                context.CopyResource(dest, source);
+                context.ResolveSubresource(&before.texture, 0, source, 0, self.format);
+            }
+            return;
+        }
+        for dest in [result, before] {
+            self.copy_part_to(device, dest, area);
+        }
+    }
+
+    /// 描画先の部分の`area`の内容を、`dest`の同じ位置に複製する。
+    ///
+    /// `dest`は、`new_work`で作った、マルチサンプルを使わないものでなければならない。`self`がマルチサンプルなら、
+    /// 先に`resolve`を呼ぶ。`area`は、空でなく、描画先の内側になければならない。
+    pub(super) fn copy_part_to(&self, device: &Device, dest: &Self, area: Rect) {
+        assert!(self.size() == dest.size() && self.format == dest.format);
+        assert!(!dest.is_multi_sample());
         let context = &device.context;
-        let (surface, mip_level) = self.part;
-        let subresource = surface * self.mip_map_count + mip_level;
         let region = D3D11_BOX {
             left: area.left as u32,
             top: area.top as u32,
@@ -401,29 +422,43 @@ impl Screen {
             bottom: area.bottom as u32,
             back: 1,
         };
-        // SAFETY: テクスチャは同じデバイスで作り、複製する部分の大きさと形式が等しい。`region`は、どのテクスチャの
-        // 部分でも内側にある。マルチサンプルのテクスチャは、サンプル数も等しいものに、全体を複製する。
+        // SAFETY: テクスチャは同じデバイスで作り、複製する部分の大きさと形式が等しい。`region`は、どちらのテクスチャの
+        // 部分でも内側にある。
         unsafe {
             // 描画先として結び付いたままのテクスチャを、読み書きしないようにする。
             context.OMSetRenderTargets(None, None);
-            if let (Some(source), Some(result)) = (&self.multi_sample, &result.multi_sample) {
-                context.CopyResource(result, source);
-                context.ResolveSubresource(&before.texture, 0, source, 0, self.format);
-                return;
-            }
-            for dest in [result, before] {
-                context.CopySubresourceRegion(
-                    &dest.texture,
-                    0,
-                    region.left,
-                    region.top,
-                    0,
-                    &self.texture,
-                    subresource,
-                    Some(&region),
-                );
-            }
+            context.CopySubresourceRegion(
+                &dest.texture,
+                0,
+                region.left,
+                region.top,
+                0,
+                &self.texture,
+                self.subresource(),
+                Some(&region),
+            );
         }
+    }
+
+    /// 描画先の部分が、テクスチャの最も大きいミップマップで、ほかの面がないか。
+    ///
+    /// `true`なら、`shader_view`から、描画先の部分の内容を読める。
+    pub(super) fn is_first_part(&self) -> bool {
+        !self.cube_map && self.part == (0, 0)
+    }
+
+    /// シェーダーから`texture`を読むためのビュー。
+    pub(super) fn readable_view(&self) -> Result<&ID3D11ShaderResourceView, GraphicsError> {
+        Ok(required(
+            self.shader_view.as_ref(),
+            "CreateShaderResourceView",
+        )?)
+    }
+
+    /// `texture`の中の、描画先の部分の番号。
+    pub(super) fn subresource(&self) -> u32 {
+        let (surface, mip_level) = self.part;
+        surface * self.mip_map_count + mip_level
     }
 
     pub(super) fn z_buffer(&self) -> Option<ZBuffer> {
