@@ -200,3 +200,132 @@ fn scaled_rows(rows: [VectorD; 3]) -> [VectorD; 3] {
     }
     rows.map(|VectorD { x, y, z }| VectorD::new(x / largest, y / largest, z / largest))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(x: f64, y: f64, z: f64) -> VectorD {
+        VectorD::new(x, y, z)
+    }
+
+    #[track_caller]
+    fn assert_near(actual: VectorD, expected: VectorD) {
+        assert!(
+            (actual - expected).size() < 1e-12,
+            "{actual:?} {expected:?}"
+        );
+    }
+
+    const IDENTITY: MatrixD = MatrixD::scaling(VectorD::new(1.0, 1.0, 1.0));
+
+    #[test]
+    fn 画素ごとの計算は機能レベル10_0以上だけで使う() {
+        use FeatureLevel as Level;
+        use LightingMode::{Pixel, Vertex};
+
+        let setting = MaterialSetting::default();
+        for (level, expected) in [
+            (Level::Level9_1, Vertex),
+            (Level::Level9_2, Vertex),
+            (Level::Level9_3, Vertex),
+            (Level::Level10_0, Pixel),
+            (Level::Level10_1, Pixel),
+            (Level::Level11_0, Pixel),
+            (Level::Level11_1, Pixel),
+        ] {
+            assert_eq!(setting.lighting_mode(level), Some(expected), "{level:?}");
+            let vertex = MaterialSetting {
+                use_pixel_lighting: false,
+                ..setting
+            };
+            assert_eq!(vertex.lighting_mode(level), Some(Vertex), "{level:?}");
+            let unlit = MaterialSetting {
+                use_lighting: false,
+                ..setting
+            };
+            assert_eq!(unlit.lighting_mode(level), None, "{level:?}");
+        }
+    }
+
+    #[test]
+    fn 法線は変換後の面に垂直で外側を向く() {
+        let rotation = MatrixD::rotation_x(0.7) * MatrixD::rotation_y(-1.9);
+        let (u, w) = (v(1.0, 2.0, -0.5), v(-0.3, 0.4, 2.0));
+        let normal = u.cross(w);
+        for scale in [
+            v(1.0, 1.0, 1.0),
+            v(3.0, 0.2, 5.0),
+            // 反転する行列。
+            v(-1.0, 1.0, 1.0),
+            v(-2.0, -3.0, -0.5),
+        ] {
+            let world = MatrixD::scaling(scale) * rotation;
+            let view = MatrixD::rotation_z(0.4) * MatrixD::translation(v(10.0, 20.0, 30.0));
+            let actual = NormalTransform::new(&world, &view).apply(normal);
+            let to_view = |value: VectorD| value.transform_sr(&world).transform_sr(&view);
+            assert!((actual.size() - 1.0).abs() < 1e-12, "{scale:?}");
+            assert!(actual.dot(to_view(u)).abs() < 1e-12, "{scale:?}");
+            assert!(actual.dot(to_view(w)).abs() < 1e-12, "{scale:?}");
+            // 元の法線の側にある点は、変換後も法線の側にある。
+            assert!(actual.dot(to_view(normal)) > 0.0, "{scale:?}");
+        }
+    }
+
+    #[test]
+    fn 極端な行列でも法線の向きが決まる() {
+        let normal = v(0.0, 3.0, 4.0);
+        for scale in [1e-150, 1e-20, 1e20, 1e200] {
+            let world = MatrixD::scaling(v(scale, scale, scale));
+            let actual = NormalTransform::new(&world, &IDENTITY).apply(normal);
+            assert_near(actual, v(0.0, 0.6, 0.8));
+            let actual = NormalTransform::new(&IDENTITY, &world).apply(normal * scale);
+            assert_near(actual, v(0.0, 0.6, 0.8));
+        }
+        // 厚さが0になる行列では、つぶれた面に垂直になる。
+        let flat = MatrixD::scaling(v(1.0, 1.0, 0.0));
+        let actual = NormalTransform::new(&flat, &IDENTITY).apply(normal);
+        assert_near(actual, v(0.0, 0.0, 1.0));
+        // 向きが決まらなければ、長さが0になる。
+        let zero = v(0.0, 0.0, 0.0);
+        let point = MatrixD::scaling(zero);
+        assert_eq!(NormalTransform::new(&point, &IDENTITY).apply(normal), zero);
+        assert_eq!(NormalTransform::new(&IDENTITY, &IDENTITY).apply(zero), zero);
+    }
+
+    #[test]
+    fn ライトの位置と向きをビュー座標に変換する() {
+        let view = MatrixD::translation(v(-1e9, 0.0, 5.0));
+        let mut light = LightParam::default();
+        light.light_type = LightType::Point;
+        light.position = v(1e9 + 0.25, 2.0, 3.0);
+        light.range_atten = LightRangeAtten {
+            range: 1e30,
+            atten0: 1.0,
+            atten1: 2.0,
+            atten2: 3.0,
+        };
+        let constants = light_constants(&light, [0.5, 1.0, 2.0], &view).unwrap();
+        // 引き算を`f64`でするので、原点から遠くても誤差が出ない。
+        assert_eq!(constants[1][..3], [0.25, 2.0, 8.0]);
+        // 2乗が`f32`の範囲を超える距離は、有限の最大の値になる。
+        assert_eq!(constants[3][3], f32::MAX);
+        assert_eq!(constants[4][..3], [0.33 * 0.5, 0.33, 0.33 * 2.0]);
+        assert_eq!(constants[5][..3], [1.0, 2.0, 3.0]);
+
+        let mut far = light;
+        far.position = v(0.0, -1e300, 0.0);
+        assert!(light_constants(&far, [1.0; 3], &view).is_none());
+        // 向きが決まらない行列では、向きを使うライトだけが照らさない。
+        let point = MatrixD::scaling(v(0.0, 0.0, 0.0));
+        for (light_type, is_lit) in [
+            (LightType::Directional, false),
+            (LightType::Spot, false),
+            (LightType::Point, true),
+        ] {
+            light.light_type = light_type;
+            let constants = light_constants(&light, [1.0; 3], &point);
+            assert_eq!(constants.is_some(), is_lit, "{light_type:?}");
+        }
+    }
+}

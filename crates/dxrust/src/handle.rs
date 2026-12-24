@@ -34,7 +34,7 @@ pub enum HandleType {
     SoftSoundPlayer,
     /// ライト([`Light`](crate::Light))。
     ///
-    /// 初めからある既定のライトも数えます。
+    /// 初めからある既定のライトは数えません。
     #[doc(alias = "DX_HANDLETYPE_LIGHT")]
     Light,
 }
@@ -122,10 +122,19 @@ struct Shared<T> {
 impl<T: Resource> Handle<T> {
     /// `inner`が所有者となるハンドルを作る。
     pub(crate) fn new(inner: &Inner, resource: T) -> Self {
+        Self::with_type(inner, resource, T::HANDLE_TYPE)
+    }
+
+    /// 利用者が作ったものではないため、`handle_num`などで数えないハンドルを作る。
+    pub(crate) fn new_builtin(inner: &Inner, resource: T) -> Self {
+        Self::with_type(inner, resource, None)
+    }
+
+    fn with_type(inner: &Inner, resource: T, handle_type: Option<HandleType>) -> Self {
         Self {
             shared: Rc::new_cyclic(|shared: &Weak<Shared<T>>| Shared {
                 resource,
-                _entry: T::HANDLE_TYPE.map(|handle_type| {
+                _entry: handle_type.map(|handle_type| {
                     let resource = shared.clone();
                     HandleEntry::new(
                         &inner.handles,

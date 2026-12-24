@@ -211,6 +211,7 @@ impl PartialEq for Light {
 impl Eq for Light {}
 
 /// ライトの資源。
+#[derive(Default)]
 struct LightResource {
     param: Cell<LightParam>,
 }
@@ -249,13 +250,8 @@ pub(super) struct LightState {
 }
 
 impl LightState {
-    fn create(&self, inner: &Inner, param: LightParam) -> Light {
-        let handle = Handle::new(
-            inner,
-            LightResource {
-                param: Cell::new(param),
-            },
-        );
+    /// 新しいライトを、一覧の最後に加える。
+    fn add(&self, handle: Handle<LightResource>) -> Light {
         let mut lights = self.lights.borrow_mut();
         lights.retain(|light| light.upgrade().is_some());
         lights.push(handle.downgrade());
@@ -264,7 +260,7 @@ impl LightState {
 
     pub(super) fn default_light(&self, inner: &Inner) -> &Light {
         self.default_light
-            .get_or_init(|| self.create(inner, LightParam::default()))
+            .get_or_init(|| self.add(Handle::new_builtin(inner, LightResource::default())))
     }
 
     /// 有効なライトを、使う順に返す。
@@ -305,7 +301,10 @@ impl Dx {
         let inner = self.enter();
         let mut param = LightParam::default();
         set(&mut param)?;
-        Ok(inner.graphics.lights.create(inner, param))
+        let resource = LightResource {
+            param: Cell::new(param),
+        };
+        Ok(inner.graphics.lights.add(Handle::new(inner, resource)))
     }
 
     fn default_light_param(&self) -> LightParam {

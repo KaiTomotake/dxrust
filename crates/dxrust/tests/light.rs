@@ -1491,7 +1491,7 @@ fn 既定のライトとハンドルは同じように設定できる() {
         assert_eq!(dx.light_angle(), (1.5, 0.5));
     };
     check_default(LightType::Directional);
-    assert_eq!(dx.enable_light_handles(), [created.clone()]);
+    assert_eq!(dx.enable_light_handles(), std::slice::from_ref(&created));
     assert_eq!(dx.light_dif_color_handle(&created), Ok(one));
     assert_eq!(dx.light_angle_handle(&created), Ok((2.0, 2.0)));
 
@@ -1567,27 +1567,53 @@ fn 作る関数は種類と引数を設定する() {
 }
 
 #[test]
+fn ライトの情報をログに出力する() {
+    let _lock = common::lock();
+    let dir = common::TempDir::new();
+    let dx = builder()
+        .out_application_log_valid_flag(true)
+        .application_log_save_directory(&dir.0)
+        .init()
+        .unwrap();
+    let _sun = dx.create_dir_light_handle(FACING).unwrap();
+    let lamp = dx
+        .create_point_light_handle(FACING, LightRangeAtten::default())
+        .unwrap();
+    dx.set_light_enable_handle(&lamp, false).unwrap();
+    dx.dump_handle_info(HandleType::Light).unwrap();
+    let log = std::fs::read(dir.0.join("Log.txt")).unwrap();
+    let log = String::from_utf8_lossy(&log).into_owned();
+    let lines: Vec<_> = log.lines().rev().take(3).collect();
+    // 既定のライトは出力しない。
+    assert!(
+        lines[2].ends_with("Light 0: 種類 Directional、有効"),
+        "{log}"
+    );
+    assert!(lines[1].ends_with("Light 1: 種類 Point、無効"), "{log}");
+    assert!(lines[0].ends_with("Lightの合計: 2"), "{log}");
+}
+
+#[test]
 fn ハンドルの数と所有者() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();
-    // 既定のライトも数える。
-    assert_eq!(dx.handle_num(HandleType::Light), 1);
+    // 既定のライトは、作ったものではないので数えない。
+    assert_eq!(dx.handle_num(HandleType::Light), 0);
     let light = dx.create_dir_light_handle(FACING).unwrap();
     let copy = light.clone();
     assert_eq!(format!("{light:?}"), "Light { .. }");
-    assert_eq!(dx.handle_num(HandleType::Light), 2);
-    drop(light);
-    assert_eq!(dx.handle_num(HandleType::Light), 2);
-    drop(copy);
     assert_eq!(dx.handle_num(HandleType::Light), 1);
-    dx.dump_handle_info(HandleType::Light).unwrap();
+    drop(light);
+    assert_eq!(dx.handle_num(HandleType::Light), 1);
+    drop(copy);
+    assert_eq!(dx.handle_num(HandleType::Light), 0);
     // `Dx`より後に破棄してもよい。
     let old = dx.create_dir_light_handle(FACING).unwrap();
     let old_default = dx.enable_light_handles()[0].clone();
     dx.end().unwrap();
 
     let dx = builder().init().unwrap();
-    assert_eq!(dx.handle_num(HandleType::Light), 1);
+    assert_eq!(dx.handle_num(HandleType::Light), 0);
     let expected = Error::HandleOwnerMismatch;
     let color = ColorF::default();
     let range_atten = LightRangeAtten::default();
