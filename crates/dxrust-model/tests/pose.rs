@@ -1,0 +1,454 @@
+//! モデルを描くときの、行列、色の倍率、メッシュの順序の試験です。
+
+use std::f64::consts::FRAC_PI_2;
+
+use dxrust_core::{
+    ColorF,
+    ColorU8,
+    math::{Matrix, MatrixD, RotationOrder, Vector, VectorD},
+};
+use dxrust_model::*;
+
+fn v(x: f64, y: f64, z: f64) -> VectorD {
+    VectorD::new(x, y, z)
+}
+
+fn f(x: f32, y: f32, z: f32) -> Vector {
+    Vector::new(x, y, z)
+}
+
+#[track_caller]
+fn assert_point(matrix: &MatrixD, point: VectorD, expected: VectorD) {
+    let actual = point.transform(matrix);
+    assert!(
+        (actual - expected).size() < 1e-6,
+        "{point:?}: {actual:?} {expected:?}"
+    );
+}
+
+/// `frames`のフレームに、材質の番号の一覧`meshes`のメッシュを1つずつ持たせたモデル。
+fn model(frames: Vec<(SourceFrame, &[usize])>, materials: Vec<Material>) -> ModelData {
+    let frames = frames
+        .into_iter()
+        .map(|(frame, meshes)| SourceFrame {
+            meshes: vec![triangles(meshes)],
+            ..frame
+        })
+        .collect();
+    let source = SourceModel {
+        frames,
+        materials,
+        textures: vec![texture(); 2],
+        ..Default::default()
+    };
+    source.build(&LoadModelOptions::default()).unwrap()
+}
+
+fn triangles(materials: &[usize]) -> SourceMesh {
+    let positions = [f(0.0, 0.0, 0.0), f(0.0, 1.0, 0.0), f(1.0, 0.0, 0.0)];
+    let faces = materials
+        .iter()
+        .map(|&material| SourceFace {
+            material,
+            corners: (0..3)
+                .map(|position| SourceCorner {
+                    position,
+                    ..Default::default()
+                })
+                .collect(),
+        })
+        .collect();
+    SourceMesh {
+        positions: positions.map(Into::into).to_vec(),
+        // 材質の色と違う、不透明な白。
+        vertex_colors: vec![ColorF::new(1.0, 1.0, 1.0, 1.0)],
+        faces,
+        ..Default::default()
+    }
+}
+
+fn texture() -> Texture {
+    Texture {
+        name: String::new(),
+        color_file_path: None,
+        alpha_file_path: None,
+        bump_image_next_pixel_length: None,
+        address_mode_u: AddressMode::Wrap,
+        address_mode_v: AddressMode::Wrap,
+        filter_mode: FilterMode::Anisotropic,
+        reverse: false,
+        bmp32_all_zero_alpha_to_xrgb8: false,
+        scale: [1.0; 2],
+    }
+}
+
+fn frame(parent: Option<usize>) -> SourceFrame {
+    SourceFrame {
+        parent,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn 拡大と回転と平行移動の順に変換する() {
+    let mut transform = ModelTransform::default();
+    assert_eq!(transform.local_world_matrix(), MatrixD::IDENTITY);
+    transform.position = v(10.0, 20.0, 30.0);
+    transform.scale = v(2.0, 3.0, 4.0);
+    // X軸を中心に90度回すとY軸がZ軸に、続けてZ軸を中心に90度回すとX軸がY軸に移る。
+    transform.rotation = ModelRotation::Xyz(v(FRAC_PI_2, 0.0, FRAC_PI_2));
+    let matrix = transform.local_world_matrix();
+    assert_point(&matrix, v(1.0, 0.0, 0.0), v(10.0, 22.0, 30.0));
+    assert_point(&matrix, v(0.0, 1.0, 0.0), v(10.0, 20.0, 33.0));
+    assert_point(&matrix, v(0.0, 0.0, 1.0), v(14.0, 20.0, 30.0));
+    // Y軸の回転は、X軸の回転の後。
+    transform.rotation = ModelRotation::Xyz(v(FRAC_PI_2, FRAC_PI_2, 0.0));
+    let matrix = transform.local_world_matrix();
+    assert_point(&matrix, v(0.0, 1.0, 0.0), v(13.0, 20.0, 30.0));
+
+    // 行列を設定すると、ほかの値を使わない。
+    transform.matrix = Some(MatrixD::translation(v(1e9, 0.25, 0.0)));
+    assert_point(
+        &transform.local_world_matrix(),
+        v(1.0, 0.0, 0.0),
+        v(1e9 + 1.0, 0.25, 0.0),
+    );
+}
+
+#[test]
+fn 回転の行列の平行移動は使わない() {
+    let rotation = MatrixD::rotation_z(FRAC_PI_2) * MatrixD::translation(v(5.0, 6.0, 7.0));
+    let matrix = ModelRotation::Matrix(rotation).matrix();
+    assert_point(&matrix, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0));
+}
+
+#[test]
+fn 軸の向きから回転を作る() {
+    // Zを+X、Yを斜め上に向ける。YのうちZに垂直な成分だけが残る。
+    let rotation = ModelRotation::from_zy_axis(v(5.0, 0.0, 0.0), v(3.0, 2.0, 0.0), 0.0).unwrap();
+    let matrix = rotation.matrix();
+    assert_point(&matrix, v(0.0, 0.0, 1.0), v(1.0, 0.0, 0.0));
+    assert_point(&matrix, v(0.0, 1.0, 0.0), v(0.0, 1.0, 0.0));
+    // 左手座標系のX軸は、Y軸とZ軸の外積。
+    assert_point(&matrix, v(1.0, 0.0, 0.0), v(0.0, 0.0, -1.0));
+    // ひねりは、向きを変える前にZ軸を中心に回す。
+    let rotation = ModelRotation::from_zy_axis(v(5.0, 0.0, 0.0), v(3.0, 2.0, 0.0), FRAC_PI_2);
+    let matrix = rotation.unwrap().matrix();
+    assert_point(&matrix, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0));
+    assert_point(&matrix, v(0.0, 0.0, 1.0), v(1.0, 0.0, 0.0));
+
+    let zero = v(0.0, 0.0, 0.0);
+    let x = v(1.0, 0.0, 0.0);
+    for (z_axis, y_axis) in [(zero, x), (x, zero), (x, x * -2.0)] {
+        assert_eq!(ModelRotation::from_zy_axis(z_axis, y_axis, 0.0), None);
+    }
+}
+
+#[test]
+fn フレームの行列は拡大と3つの回転と平行移動の順に掛ける() {
+    let right = std::f32::consts::FRAC_PI_2;
+    let mut frame = Frame {
+        translate: f(10.0, 0.0, 0.0),
+        scale: f(2.0, 1.0, 1.0),
+        rotate: f(right, right, 0.0),
+        rotate_order: RotationOrder::Xyz,
+        ..Default::default()
+    };
+    // X軸の回転でYがZに移り、Y軸の回転でZがXに移る。
+    assert_point(&frame.local_matrix(), v(0.0, 1.0, 0.0), v(11.0, 0.0, 0.0));
+    assert_point(&frame.local_matrix(), v(1.0, 0.0, 0.0), v(10.0, 0.0, -2.0));
+    // 逆の順では、Y軸の回転で動かず、X軸の回転でZに移る。
+    frame.rotate_order = RotationOrder::Yxz;
+    assert_point(&frame.local_matrix(), v(0.0, 1.0, 0.0), v(10.0, 0.0, 1.0));
+
+    frame.rotate = f(0.0, 0.0, 0.0);
+    frame.pre_rotate = Some(f(0.0, 0.0, right));
+    // 拡大の後に、XがYに移る。
+    assert_point(&frame.local_matrix(), v(1.0, 0.0, 0.0), v(10.0, 2.0, 0.0));
+    // 後の回転は逆向きで、打ち消し合う。
+    frame.post_rotate = frame.pre_rotate;
+    assert_point(&frame.local_matrix(), v(1.0, 0.0, 0.0), v(12.0, 0.0, 0.0));
+    // 軸の順序も逆になる。
+    let angles = f(0.3, -0.7, 1.1);
+    frame.pre_rotate = Some(angles);
+    frame.post_rotate = Some(angles);
+    assert_point(&frame.local_matrix(), v(1.0, 2.0, 3.0), v(12.0, 2.0, 3.0));
+    // 前の回転、回転、後の回転の順。Z軸で+90度回し、X軸で+90度回し、Z軸で-90度回す。
+    frame.pre_rotate = Some(f(0.0, 0.0, right));
+    frame.rotate = f(right, 0.0, 0.0);
+    frame.post_rotate = Some(f(0.0, 0.0, right));
+    // X→Y→Z→Z。
+    assert_point(&frame.local_matrix(), v(0.5, 0.0, 0.0), v(10.0, 0.0, 1.0));
+    // Y→-X→-X→Y。
+    assert_point(&frame.local_matrix(), v(0.0, 1.0, 0.0), v(10.0, 1.0, 0.0));
+}
+
+#[test]
+fn フレームの行列に親とモデルの行列を掛ける() {
+    let translate = |parent, x, ignore_parent_transform| {
+        let frame = SourceFrame {
+            translate: f(x, 0.0, 0.0),
+            ignore_parent_transform,
+            ..frame(parent)
+        };
+        (frame, [].as_slice())
+    };
+    let model = model(
+        vec![
+            translate(None, 1.0, false),
+            translate(Some(0), 2.0, false),
+            translate(Some(1), 4.0, false),
+            translate(Some(0), 8.0, true),
+            translate(Some(3), 16.0, false),
+            translate(None, 32.0, false),
+        ],
+        Vec::new(),
+    );
+    let locals: Vec<_> = model.frames().iter().map(Frame::local_matrix).collect();
+    let scale = MatrixD::scaling(v(2.0, 1.0, 1.0));
+    let matrices = model.frame_matrices(&locals, &(scale * MatrixD::translation(v(1e9, 0.0, 0.0))));
+    let actual: Vec<_> = matrices.iter().map(|matrix| matrix.m[3][0] - 1e9).collect();
+    assert_eq!(actual, [2.0, 6.0, 14.0, 16.0, 48.0, 64.0]);
+
+    let bone = SkinBone {
+        frame: 1,
+        model_local_matrix: Matrix::translation(f(-3.0, 5.0, 0.0)),
+    };
+    // ボーンの座標にしてから、ボーンのフレームの行列で変換する。
+    assert_point(
+        &bone.matrix(&matrices),
+        v(4.0, 0.0, 0.0),
+        v(1e9 + 8.0, 5.0, 0.0),
+    );
+}
+
+fn color(value: f32) -> ColorF {
+    ColorF::new(value, value * 2.0, value * 4.0, value * 8.0)
+}
+
+#[test]
+fn 色の倍率と不透明度を親と子で掛ける() {
+    let parent = DrawMaterial {
+        visible: true,
+        diffuse_scale: color(2.0),
+        specular_scale: color(3.0),
+        emissive_scale: color(5.0),
+        ambient_scale: color(7.0),
+        opacity_rate: 0.5,
+    };
+    let child = DrawMaterial {
+        visible: false,
+        diffuse_scale: color(1.0),
+        specular_scale: color(0.5),
+        emissive_scale: color(0.25),
+        ambient_scale: color(0.125),
+        opacity_rate: 0.25,
+    };
+    let square = |value| ColorF::new(value, value * 4.0, value * 16.0, value * 64.0);
+    assert_eq!(
+        parent.combine(&child),
+        DrawMaterial {
+            visible: false,
+            diffuse_scale: square(2.0),
+            specular_scale: square(1.5),
+            emissive_scale: square(1.25),
+            ambient_scale: square(0.875),
+            opacity_rate: 0.125,
+        }
+    );
+    assert_eq!(parent.combine(&DrawMaterial::default()), parent);
+    assert_eq!(DrawMaterial::default().combine(&parent), parent);
+}
+
+#[test]
+fn 親が非表示なら子のメッシュも非表示になる() {
+    let hidden = |parent| SourceFrame {
+        visible: false,
+        ..frame(parent)
+    };
+    let model = model(
+        vec![
+            (frame(None), &[0, 1]),
+            (hidden(Some(0)), &[0]),
+            (frame(Some(1)), &[0]),
+            (frame(Some(0)), &[0]),
+        ],
+        vec![Material::default(); 2],
+    );
+    let mut setting = DrawMaterial {
+        diffuse_scale: color(0.5),
+        ..Default::default()
+    };
+    let materials = model.mesh_draw_materials(&setting);
+    let visible: Vec<_> = materials.iter().map(|material| material.visible).collect();
+    assert_eq!(visible, [true, true, false, false, true]);
+    assert!(
+        materials
+            .iter()
+            .all(|material| material.diffuse_scale == color(0.5))
+    );
+    assert_eq!(
+        model.draw_order(None, &materials, SemiTransDrawMode::Always, |_| false),
+        [0, 1, 4]
+    );
+    setting.visible = false;
+    let materials = model.mesh_draw_materials(&setting);
+    assert!(materials.iter().all(|material| !material.visible));
+}
+
+fn textured(texture: Option<usize>) -> Material {
+    let layer = |texture| MaterialLayer {
+        texture,
+        blend_type: LayerBlendType::Translucent,
+    };
+    Material {
+        // 2枚目は判定に使わない。
+        diffuse_layers: vec![layer(texture), layer(Some(1))],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn 半透明かを材質と色の倍率から決める() {
+    let alpha = |a| Material {
+        diffuse: ColorF::new(1.0, 1.0, 1.0, a),
+        ..Default::default()
+    };
+    let materials = vec![
+        Material::default(),
+        alpha(0.5),
+        // 1より大きくても、1でなければ半透明とみなす。
+        alpha(1.5),
+        Material {
+            draw_blend_mode: DrawBlendMode::Add,
+            ..Default::default()
+        },
+        Material {
+            draw_blend_param: 254,
+            ..Default::default()
+        },
+        textured(Some(0)),
+        textured(Some(1)),
+        textured(None),
+        Material {
+            // 不透明度のほかは関係しない。
+            diffuse: ColorF::new(0.5, 0.5, 0.5, 1.0),
+            specular: ColorF::new(0.5, 0.5, 0.5, 0.5),
+            ..Default::default()
+        },
+    ];
+    let mut model = model(vec![(frame(None), &[0, 1, 2, 3, 4, 5, 6, 7, 8])], materials);
+    let states = |model: &ModelData, setting: DrawMaterial| -> Vec<_> {
+        (0..model.meshes().len())
+            .filter(|&mesh| model.mesh_semi_trans_state(mesh, &setting, |texture| texture == 1))
+            .collect()
+    };
+    let default = DrawMaterial::default();
+    assert_eq!(states(&model, default), [1, 2, 3, 4, 6]);
+    let all: Vec<_> = (0..9).collect();
+    let opacity = DrawMaterial {
+        opacity_rate: 0.99,
+        ..default
+    };
+    assert_eq!(states(&model, opacity), all);
+    let scale = DrawMaterial {
+        diffuse_scale: ColorF::new(1.0, 1.0, 1.0, 0.99),
+        ..default
+    };
+    assert_eq!(states(&model, scale), all);
+    let color_only = DrawMaterial {
+        diffuse_scale: ColorF::new(0.0, 0.0, 0.0, 1.0),
+        specular_scale: color(0.0),
+        ..default
+    };
+    assert_eq!(states(&model, color_only), [1, 2, 3, 4, 6]);
+
+    // 頂点の色を使うメッシュでは、材質の色と倍率の代わりに、頂点のアルファで決まる。
+    model.set_use_vertex_diffuse_color(true);
+    assert!(
+        model
+            .meshes()
+            .iter()
+            .all(|mesh| mesh.use_vertex_diffuse_color)
+    );
+    assert_eq!(states(&model, scale), [3, 4, 6]);
+    model.refresh_vertex_colors_from_material();
+    // 1.5は255になるので、不透明とみなす。
+    assert_eq!(states(&model, scale), [1, 3, 4, 6]);
+    let vertex = model.meshes()[8].vertices[0];
+    assert_eq!(vertex.diffuse, ColorU8::new(127, 127, 127, 255));
+    assert_eq!(vertex.specular, ColorU8::new(127, 127, 127, 127));
+    model.set_use_vertex_diffuse_color(false);
+    assert_eq!(states(&model, scale), all);
+    model.set_use_vertex_specular_color(true);
+    assert!(
+        model
+            .meshes()
+            .iter()
+            .all(|mesh| mesh.use_vertex_specular_color)
+    );
+}
+
+#[test]
+fn 不透明と後から半透明と元から半透明の順に描く() {
+    let materials = vec![textured(Some(1)), Material::default(), textured(Some(0))];
+    let frames = |materials| {
+        model(
+            vec![(frame(None), &[0, 1, 2]), (frame(None), &[2, 0, 1])],
+            materials,
+        )
+    };
+    use SemiTransDrawMode::{Always, NotSemiTransOnly, SemiTransOnly};
+    let order = |model: &ModelData, frame, setting: &DrawMaterial, mode| {
+        let materials = model.mesh_draw_materials(setting);
+        model.draw_order(frame, &materials, mode, |texture| texture == 1)
+    };
+    let model = frames(materials.clone());
+    let default = DrawMaterial::default();
+    assert_eq!(order(&model, None, &default, Always), [1, 2, 3, 5, 0, 4]);
+    assert_eq!(order(&model, None, &default, SemiTransOnly), [0, 4]);
+    assert_eq!(
+        order(&model, None, &default, NotSemiTransOnly),
+        [1, 2, 3, 5]
+    );
+    assert_eq!(order(&model, Some(1), &default, Always), [3, 5, 4]);
+    assert_eq!(order(&model, Some(1), &default, SemiTransOnly), [4]);
+    // 全体を半透明にすると、元から不透明なものを先に描く。
+    let opacity = DrawMaterial {
+        opacity_rate: 0.5,
+        ..default
+    };
+    assert_eq!(order(&model, None, &opacity, Always), [1, 2, 3, 5, 0, 4]);
+    assert_eq!(
+        order(&model, None, &opacity, SemiTransOnly),
+        [1, 2, 3, 5, 0, 4]
+    );
+    assert!(order(&model, None, &opacity, NotSemiTransOnly).is_empty());
+
+    let source = SourceModel {
+        frames: vec![
+            SourceFrame {
+                meshes: vec![triangles(&[2, 0, 1])],
+                ..frame(None)
+            },
+            SourceFrame {
+                meshes: vec![triangles(&[1, 0, 2])],
+                ..frame(None)
+            },
+        ],
+        materials,
+        textures: vec![texture(); 2],
+        material_number_order_draw: true,
+        ..Default::default()
+    };
+    let model = source.build(&LoadModelOptions::default()).unwrap();
+    // 材質の番号の順に描く設定では、半透明かによらず、材質の番号の順に並べる。
+    assert_eq!(order(&model, None, &default, Always), [1, 4, 2, 3, 0, 5]);
+    assert_eq!(
+        order(&model, None, &default, NotSemiTransOnly),
+        [1, 4, 2, 3, 0, 5]
+    );
+    assert!(order(&model, None, &default, SemiTransOnly).is_empty());
+    // フレームの描画には、この設定を使わない。
+    assert_eq!(order(&model, Some(0), &default, Always), [0, 2, 1]);
+}

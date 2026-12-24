@@ -8,10 +8,13 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11GeometryShader,
     ID3D11InputLayout,
     ID3D11PixelShader,
+    ID3D11RenderTargetView,
+    ID3D11ShaderResourceView,
     ID3D11VertexShader,
 };
 
 use super::{
+    Graphics,
     batch::{ConstantBuffers, Geometry, ShaderOutput, ShaderSet, create_pixel_shader},
     constant_buffer::ShaderConstantBuffer,
     depth_fog::STAGE_NUM,
@@ -19,6 +22,7 @@ use super::{
     graph::Graph,
     lighting::Surface,
     shader_code::ShaderCode,
+    state::{DrawSetting, DrawState, SamplerKey},
     vertex_buffer::VertexLayout,
 };
 use crate::{
@@ -210,6 +214,121 @@ fn check_code(
     Ok(())
 }
 
+/// 利用者のシェーダーで描くときに、利用者が設定していない番号で使うもの。
+#[derive(Default)]
+pub(super) struct ShaderDefaults {
+    /// 画像と、その読み方。
+    pub(super) textures: [Option<(ID3D11ShaderResourceView, SamplerKey)>; STAGE_NUM],
+    /// 頂点、ジオメトリ、ピクセルシェーダーの順。
+    pub(super) constant_buffers: [ConstantBuffers; ShaderType::ALL.len()],
+}
+
+impl UserShaderSetting {
+    /// 描くのに必要なシェーダーと、`layout`の並びの入力レイアウトを返す。
+    fn shaders(
+        &self,
+        device: &Device,
+        layout: Option<VertexLayout>,
+    ) -> Result<(&VertexShaderCode, &PixelShader, Option<ID3D11InputLayout>), Error> {
+        let (Some(vertex), Some(pixel)) = (&self.vertex, &self.pixel) else {
+            let reason = "頂点シェーダーとピクセルシェーダーを、両方とも設定してください";
+            return Err(CoreError::invalid_argument("shader", reason).into());
+        };
+        let vertex = &vertex.0.resource().shader;
+        let input_layout = layout
+            .map(|layout| vertex.input_layout(device, layout))
+            .transpose()?;
+        Ok((vertex, pixel, input_layout))
+    }
+}
+
+impl Graphics {
+    /// 設定したシェーダーで、`layout`の並びの頂点を、現在の描画先に描けるかを確かめる。
+    pub(super) fn check_user_shader(&self, layout: VertexLayout) -> Result<(), Error> {
+        let user = self.user_shader.borrow();
+        user.shaders(&self.device, Some(layout))?;
+        for graph in user.textures.iter().flatten() {
+            self.check_not_draw_screen(&graph.resource().texture)?;
+        }
+        self.shader_target_views(&self.screen()?)?;
+        Ok(())
+    }
+
+    /// 利用者のシェーダーで、`geometry`の頂点を描く。`layout`は、頂点バッファの並び。頂点バッファがなければ`None`。
+    ///
+    /// `state`の`sampler`は使わない。利用者が設定した画像は、`setting`のテクスチャアドレスモードと、拡大の方法で読む。
+    /// `masked_view`は、`with_mask`の中で呼ぶときの、渡されたビュー。先に`render_vertex`を呼んでおく。
+    pub(super) fn draw_with_user_shader(
+        &self,
+        setting: &DrawSetting,
+        state: &DrawState,
+        geometry: &Geometry,
+        layout: Option<VertexLayout>,
+        defaults: &ShaderDefaults,
+        masked_view: Option<&ID3D11RenderTargetView>,
+    ) -> Result<(), Error> {
+        let user = self.user_shader.borrow();
+        let (vertex, pixel, input_layout) = user.shaders(&self.device, layout)?;
+        let sampler = setting.graph_state(None, true).sampler;
+        let mut textures = [const { None }; STAGE_NUM];
+        let mut samplers =
+            (setting.depth_fog.texture_address).map(|address| SamplerKey { address, ..sampler });
+        let slots = textures.iter_mut().zip(&mut samplers);
+        for ((view, sampler), (graph, default)) in
+            slots.zip(user.textures.iter().zip(&defaults.textures))
+        {
+            if let Some(graph) = graph {
+                let texture = &graph.resource().texture;
+                self.check_not_draw_screen(texture)?;
+                *view = Some(texture.view.clone());
+            } else if let Some((default, key)) = default {
+                *view = Some(default.clone());
+                *sampler = *key;
+            }
+        }
+        let buffers = |shader_type: ShaderType| -> ConstantBuffers {
+            let index = shader_type.index();
+            std::array::from_fn(|slot| match &user.constant_buffers[index][slot] {
+                Some(buffer) => Some(buffer.resource().buffer.clone()),
+                None => defaults.constant_buffers[index][slot].clone(),
+            })
+        };
+
+        let screen = self.screen()?;
+        if masked_view.is_none() {
+            self.check_mask_graph()?;
+        }
+        let target_views = self.shader_target_views(&screen)?;
+        let z_buffer = state.depth.and_then(|_| self.z_buffer());
+        let size = screen.size();
+        let shaders = ShaderSet {
+            vertex: &vertex.shader,
+            input_layout,
+            geometry: (user.geometry.as_ref()).map(|shader| &shader.0.resource().shader),
+            pixel: &pixel.0.resource().shader,
+            constant_buffers: ShaderType::ALL.map(buffers),
+            textures,
+            samplers,
+        };
+        // 2つ目以降の描画先には、マスクを使わない。
+        let draw = |target_view: &ID3D11RenderTargetView| {
+            let mut target_views = target_views.clone();
+            target_views[0] = Some(target_view.clone());
+            let output = ShaderOutput {
+                target_views,
+                z_buffer: z_buffer.clone(),
+                size,
+            };
+            self.batch
+                .draw_with_shaders(&self.device, &output, state, &shaders, geometry)
+        };
+        Ok(match masked_view {
+            Some(view) => draw(view),
+            None => self.with_mask(&|| state.area_in(size), &draw),
+        }?)
+    }
+}
+
 impl Inner {
     /// 利用者のシェーダーで、`geometry`の頂点を描く。`layout`は、頂点バッファの並び。頂点バッファがなければ`None`。
     ///
@@ -224,30 +343,6 @@ impl Inner {
         three_d: bool,
     ) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
-        let user = graphics.user_shader.borrow();
-        let (Some(vertex), Some(pixel)) = (&user.vertex, &user.pixel) else {
-            let reason = "頂点シェーダーとピクセルシェーダーを、両方とも設定してください";
-            return Err(CoreError::invalid_argument("shader", reason).into());
-        };
-        let vertex = &vertex.0.resource().shader;
-        let input_layout = layout
-            .map(|layout| vertex.input_layout(&graphics.device, layout))
-            .transpose()?;
-        let mut textures = [const { None }; STAGE_NUM];
-        for (view, graph) in textures.iter_mut().zip(&user.textures) {
-            if let Some(graph) = graph {
-                let texture = &graph.resource().texture;
-                graphics.check_not_draw_screen(texture)?;
-                *view = Some(texture.view.clone());
-            }
-        }
-        let buffers = |shader_type: ShaderType| -> ConstantBuffers {
-            std::array::from_fn(|slot| {
-                let buffer = user.constant_buffers[shader_type.index()][slot].as_ref()?;
-                Some(buffer.resource().buffer.clone())
-            })
-        };
-
         let setting = self.graphics.draw_setting.get();
         let mut state = setting.graph_state(None, true).with_culling(&setting);
         if three_d {
@@ -256,35 +351,8 @@ impl Inner {
             state = state.into_3d(&setting, &self.graphics.transform.borrow(), surface);
         }
         state.topology = geometry.topology;
-
-        let screen = graphics.screen()?;
-        graphics.check_mask_graph()?;
-        let target_views = graphics.shader_target_views(&screen)?;
-        let z_buffer = state.depth.and_then(|_| graphics.z_buffer());
-        let size = screen.size();
-        let shaders = ShaderSet {
-            vertex: &vertex.shader,
-            input_layout,
-            geometry: (user.geometry.as_ref()).map(|shader| &shader.0.resource().shader),
-            pixel: &pixel.0.resource().shader,
-            constant_buffers: ShaderType::ALL.map(buffers),
-            textures,
-            texture_address: setting.depth_fog.texture_address,
-        };
-        // 2つ目以降の描画先には、マスクを使わない。
-        graphics.with_mask(&|| state.area_in(size), &|target_view| {
-            let mut target_views = target_views.clone();
-            target_views[0] = Some(target_view.clone());
-            let output = ShaderOutput {
-                target_views,
-                z_buffer: z_buffer.clone(),
-                size,
-            };
-            graphics
-                .batch
-                .draw_with_shaders(&graphics.device, &output, &state, &shaders, geometry)
-        })?;
-        Ok(())
+        let defaults = ShaderDefaults::default();
+        graphics.draw_with_user_shader(&setting, &state, geometry, layout, &defaults, None)
     }
 }
 
@@ -552,8 +620,8 @@ impl Dx {
     /// `shader_type`のシェーダーが、HLSLの`b0`から`b13`のうち`slot`番目として読む定数バッファを設定します。
     /// `SetShaderConstantBuffer`に当たります。
     ///
-    /// `None`(既定値)なら外します。定数バッファのない番号を読むと、0になります。DxLibと違い、0から3の番号で、
-    /// ライブラリが使う行列などを読むことはできません。
+    /// `None`(既定値)なら外します。定数バッファのない番号を読むと、0になります。ただし、
+    /// [`Dx::set_use_model_orig_shader`]でモデルを描くときは、0から3の番号で、ライブラリの行列などを読めます。
     /// 同じバッファを、複数の種類のシェーダーと番号に設定できます。
     ///
     /// # Errors

@@ -312,7 +312,7 @@ fn api_viewport_matrix(area: Rect) -> MatrixD {
     )
 }
 
-pub(super) fn check_matrix(matrix: &MatrixD) -> Result<(), CoreError> {
+pub(crate) fn check_matrix(matrix: &MatrixD) -> Result<(), CoreError> {
     if matrix
         .m
         .as_flattened()
@@ -337,6 +337,37 @@ fn divide_by_w(position: Vector4<f64>) -> Option<VectorD> {
 fn finite<T: Real>(vector: Vector3<T>) -> Option<Vector3<T>> {
     let Vector3 { x, y, z } = vector;
     (x.is_finite() && y.is_finite() && z.is_finite()).then_some(vector)
+}
+
+/// 頂点の座標のX、Y、Z、1に順に掛けて足すと、ビュー座標と、ワールド座標のY座標になる行。
+///
+/// 原点から遠くてもずれないように、`world`と`view`は`f64`で掛ける。`use_height`が`false`なら、Y座標は0にする。
+pub(super) fn view_rows(world: &MatrixD, view: &MatrixD, use_height: bool) -> [[f64; 4]; 4] {
+    let row = |[x, y, z, _]: [f64; 4], is_position: bool| {
+        // 4列目は使わず、平行移動を含む行列とみなす。
+        let vector = VectorD::new(x, y, z);
+        let moved = if is_position {
+            vector.transform(view)
+        } else {
+            vector.transform_sr(view)
+        };
+        [moved.x, moved.y, moved.z, if use_height { y } else { 0.0 }]
+    };
+    let [x, y, z, origin] = world.m;
+    [
+        row(x, false),
+        row(y, false),
+        row(z, false),
+        row(origin, true),
+    ]
+}
+
+/// 座標の絶対値が`extent`以下の頂点を`view_rows`の行で変換した結果が、必ず`f32`で表せるかを返す。
+pub(super) fn rows_fit(rows: &[[f64; 4]; 4], extent: f32) -> bool {
+    (0..4).all(|column| {
+        let axes: f64 = rows[..3].iter().map(|row| row[column].abs()).sum();
+        ((axes * f64::from(extent).max(1.0) + rows[3][column].abs()) as f32).is_finite()
+    })
 }
 
 pub(super) fn to_f64<T: Real>(vector: Vector3<T>) -> VectorD {

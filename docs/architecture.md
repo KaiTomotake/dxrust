@@ -17,7 +17,7 @@
 | `crates/dxrust-codec/src/ogg/` | Oggコンテナのページとパケットの読み取り。つながれたストリームから目的の形式を選ぶ処理は`chain.rs`にある。中身の形式には依存しない |
 | `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
 | `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す |
-| `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs` |
+| `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
@@ -61,6 +61,7 @@
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
 | `crates/dxrust/src/graphics/vertex_buffer.rs` | 頂点バッファと索引バッファの作成、更新と、それを使う描画 |
 | `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点と法線の計算は`shape3d/mesh.rs` |
+| `crates/dxrust/src/graphics/model.rs` | モデルの描画。三角形のリストは`model/list.rs`、頂点バッファは`model/buffers.rs`、利用者のシェーダーに渡す頂点の並びは`model/layout.rs`、定数は`model/shader_constants.rs` |
 | `crates/dxrust/src/graphics/light.rs` | ライトハンドル`Light`と、ライトの設定 |
 | `crates/dxrust/src/graphics/material.rs` | マテリアルと、ライトの使い方の設定 |
 | `crates/dxrust/src/graphics/lighting.rs` | ライトとマテリアルの設定からシェーダーに渡す値を求める処理、法線の変換 |
@@ -82,7 +83,7 @@
 | `crates/dxrust/src/font/mask.rs` | マスク画面への文字列の描画 |
 | `crates/dxrust/src/font/measure.rs` | 文字列の大きさと、文字ごとの位置を調べる関数 |
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
-| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。画像の読み込みは`texture.rs` |
+| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、描画する関数は`draw.rs`、画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
 | `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`、音声は`sound.rs` |
@@ -207,11 +208,12 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 モデルは、2つに分けて持ちます。
 
-- `ModelData`: ファイルから決まる、変わらない内容。`dxrust-model`にあり、OSを使わずに試験できます
+- `ModelBase`: 複製したモデルと共有する内容。ファイルから決まる`ModelData`、画像、GPUの頂点バッファ(`ModelBuffers`)を持ちます。`ModelData`は`dxrust-model`にあり、OSを使わずに試験できます
 - `ModelResource`: 位置や再生中のアニメーションなど、モデルごとに変わる状態。`duplicate_model`は、`ModelBase`を`Rc`で共有する新しい`ModelResource`を作ります
 
 `ModelData`の番号と範囲は、作るときに確かめます。フィールドを公開せず、変える処理は`dxrust-model`の中に書くことで、
-使う側が番号を確かめずに済むようにします。
+使う側が番号を確かめずに済むようにします。`ModelBase`の`ModelData`は`RefCell`に入れ、頂点の色のように共有する内容を
+変えられるようにします。頂点を変えたら、`ModelBuffers::clear`で頂点バッファを捨てます。次に描くときに作り直します。
 
 モデルのテクスチャの画像のファイルがないときは、DxLibと同じく、白い画像で続けてログに記録します。ファイルの内容が不正なときは、エラーを返します。
 1枚の画像がなくてもモデルを使えるようにするための例外です。
@@ -219,6 +221,24 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel::build`で`ModelData`にします。面の三角形への分割、
 法線の計算、ボーンの数による分割は`build`が行います。形式の判定は、`Dx::load_model_with_options`と`load_model_from_mem`の
 `load_mv1`の呼び出しに加えます。テクスチャの画像は、どの形式でも`model/texture.rs`で読みます。
+
+モデルの描画は、次の順に進みます。
+
+1. `ModelState`(モデルごとの設定)から、`ModelData`の関数で、フレームの行列、メッシュごとの色の倍率(`DrawMaterial`)、描く順序を求めます。
+2. `ModelPainter::prepare`で、メッシュごとに描く状態と定数を求めて溜めます。画像が使えないなどの`Error`は、ここまでで返します。
+3. `ModelPainter::draw`で、溜めたものを順に描きます。途中で失敗して、モデルの一部だけが描かれるのを防ぐための順序です。
+
+行列は`f64`で計算し、頂点をビュー座標に変える行列まで掛けてから`f32`にします。1つの頂点に影響するボーンが8個以下で、
+リスト全体で使うボーンが54個以下の三角形のリストは、GPUで頂点を動かします。それより多いものと、機能レベルが10.0より
+低いデバイスでは、CPUで(`moved_points`)動かします。
+どちらも、影響の強さの合計を1にそろえてから混ぜます。
+
+材質の色や合成の方法などの状態は、`ModelPainter::mesh_state`が、`DrawSetting`のうちモデルに影響するものだけを使って決めます。
+輪郭線(`outline_draw`)は、頂点を法線の向きに広げて、裏の面だけを描きます。広げる処理は、GPUではシェーダーの`OUTLINE`、
+CPUでは`moved_points`がします。
+
+利用者のシェーダーで描くときは、頂点を`ModelVertexLayout`の並びで、定数を`ShaderConstants`の並びで渡します。どちらも、
+DxLibのシェーダー用のヘッダーと同じ並びです。
 
 ### 描画
 
@@ -273,7 +293,7 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 図形のシェーダーは、マスクを考えなくてかまいません。`Batch`を通らずに図形を描く処理では、自分で`with_mask`を使います。
 マスクを使わない描画先では、`Target::uses_mask`を`false`にします。`Batch::copy`、`Batch::copy_with`、`Batch::fill`には働きません。
 画像をマスクにするときは、重なる図形をまとめると結果が変わるため、`draw_vertices`が、呼ばれるたびに1回で描きます。
-頂点が多くて命令を分けるときも、`with_mask`は1回だけ呼びます。
+頂点が多くて命令を分けるときも、`with_mask`は1回だけ呼びます。モデルの描画も、`ModelPainter::draw`が全体を1回で囲みます。
 
 頂点バッファを使う3D描画は、`Painter::draw_buffer_3d`で、まとめずにすぐ描きます。先に呼ばれた描画は、その前に済ませます。
 描く頂点の並びは`Geometry`で表します。頂点の並びは、まとめて描く頂点(`batch::Vertex`)と同じで、変換前の座標を入れます。
@@ -350,7 +370,8 @@ Zバッファの値は、`ZBuffer::shader_view`でシェーダーから読めま
 そのため、利用者は、定数バッファと画像のすべての番号を自由に使えます。
 
 DxLibのシェーダーは、設定していない定数バッファの0から3の番号で、ライブラリの行列などを読めます。頂点シェーダーを設定しなければ、
-既定のものを使います。どちらも、シェーダーを使う描画の単位で加えます。利用者が設定した番号では、利用者のバッファを優先します。
+既定のものを使います。モデルの描画では、`ShaderDefaults`で、定数バッファと画像の、利用者が設定していない番号に入れるものを渡します。
+頂点バッファなどのほかの描画では、シェーダーを使う描画の単位で加えます。利用者が設定した番号では、利用者のものを優先します。
 
 描く処理は`Inner::draw_with_user_shader`から始めます。先に呼ばれた描画を済ませ、使うものを確かめてから、
 `Batch::draw_with_shaders`がすぐに描きます。描いた後は、画像、描画先、定数バッファの結び付きを外します。

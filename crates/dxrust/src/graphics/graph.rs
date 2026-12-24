@@ -849,6 +849,11 @@ impl Graph {
         self.0.get(inner)
     }
 
+    /// アルファを不透明度として使う画像か。
+    pub(crate) fn has_alpha_channel(&self) -> bool {
+        self.resource().texture.transparency == Some(Transparency::AlphaChannel)
+    }
+
     /// 所有者を確かめた画像の資源を返す。
     pub(super) fn resource(&self) -> &GraphResource {
         self.0.resource()

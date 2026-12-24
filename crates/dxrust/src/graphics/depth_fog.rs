@@ -6,6 +6,7 @@ use dxrust_core::{
 };
 
 use super::{
+    batch::MeshEffect,
     lighting::Surface,
     state::{CmpType, DrawSetting, DrawState},
     transform::{Transform, check_matrix},
@@ -113,6 +114,8 @@ pub(super) struct RasterizerKey {
     pub(super) culling: Culling,
     /// 手前を0、奥を1とする値に足す。
     pub(super) z_bias: i32,
+    /// 三角形の辺だけを描くか。
+    pub(super) wire_frame: bool,
 }
 
 impl ZSetting {
@@ -226,7 +229,39 @@ pub(super) struct DepthFogSetting {
     vertical_fog: FogSetting,
 }
 
+/// 原典の`DX_D3D11_VS_CONST_FOG`に当たる、フォグの値。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ShaderFog {
+    /// 使わないなら`None`。
+    pub(super) mode: Option<FogMode>,
+    pub(super) color: [f32; 3],
+    /// 元の色が残る割合は、`linear_add + 距離 * linear_div`。
+    pub(super) linear_add: f32,
+    pub(super) linear_div: f32,
+    pub(super) density: f32,
+    pub(super) density_start: f32,
+}
+
+impl FogSetting {
+    fn shader_fog(&self) -> ShaderFog {
+        let scale = 1.0 / (f64::from(self.end) - f64::from(self.start));
+        ShaderFog {
+            mode: self.enable.then_some(self.mode),
+            color: self.color.map(|value| f32::from(value) / 255.0),
+            linear_add: (f64::from(self.end) * scale) as f32,
+            linear_div: -scale as f32,
+            density: self.density,
+            density_start: self.density_start,
+        }
+    }
+}
+
 impl DepthFogSetting {
+    /// 利用者のシェーダーに渡す、`fog`と`vertical_fog`の値。
+    pub(super) fn shader_fogs(&self) -> [ShaderFog; 2] {
+        [self.fog, self.vertical_fog].map(|fog| fog.shader_fog())
+    }
+
     /// 3D描画で、ワールド座標のY座標を使うか。
     pub(super) fn uses_height(&self) -> bool {
         self.vertical_fog.enable
@@ -291,6 +326,8 @@ pub(super) struct State3d {
     pub(super) surface: Surface,
     /// シャドウマップに描くなら`Some`。アルファがこの値より小さい画素を描かない。
     pub(super) shadow_alpha: Option<f32>,
+    /// モデルのメッシュの、特別な描き方。シャドウマップに描くときは使わない。
+    pub(super) effect: Option<MeshEffect>,
 }
 
 impl DrawState {
@@ -331,6 +368,7 @@ impl DrawState {
             ],
             surface,
             shadow_alpha: None,
+            effect: None,
         });
         self
     }
