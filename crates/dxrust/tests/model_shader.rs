@@ -1059,7 +1059,8 @@ fn 材質の画像を決まった番号に渡す() {
         let vivid = render(&dx, || dx.draw_model(&model)).pixel(1, 1);
         if is_toon {
             // 1辺が128画素なので、赤は63と64、緑は31と32、青は15と16番目の画素の中間を読む。
-            // 画素の色は、原典の`RGBtoVMaxRGBI`と同じく、座標の比の小数を切り捨てたもの。
+            // 画素の色は、最も大きい成分を255にする比で、小数を切り捨てたもの。
+            // 原典の`RGBtoVMaxRGBI`は、整数の計算を重ねるので、1段階ほど違う画素がある。
             let average = |position: u32| {
                 let texels = [(0, 0), (0, 1), (1, 0), (1, 1)]
                     .map(|(red, own)| (position + own) * 255 / (63 + red));
