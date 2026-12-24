@@ -350,6 +350,18 @@ fn white(_: f64) -> [f64; 4] {
     [1.0; 4]
 }
 
+/// 横の位置ごとに違う色のグラデーション。
+const GRAD: [Rgba; 8] = [
+    [250, 130, 90, 255],
+    [40, 220, 130, 255],
+    [180, 60, 240, 255],
+    [110, 200, 70, 255],
+    [230, 90, 160, 255],
+    [70, 150, 210, 255],
+    [160, 240, 50, 255],
+    [255, 255, 255, 255],
+];
+
 /// 帯ごとに色とアルファが違う画像。
 const GRAPH: [Rgba; 8] = [
     [255, 255, 255, 255],
@@ -916,6 +928,32 @@ fn グラデーションの端の色を反対の端と混ぜない() {
         };
         assert_bands(&render(&dx, &model), expected, &format!("{rate}"));
     }
+    // 鏡面反射光のグラデーションも、同じように読む。
+    let mut material = with_type(overwrite(), MaterialType::Toon);
+    material.power = 1.0;
+    material.toon.specular_grad_texture = GradTexture::Texture(0);
+    let model = self::model(
+        &dx,
+        material.clone(),
+        &[("a", ColorData::XRGB8, &[dark, bright])],
+    );
+    dx.set_model_texture_address_mode(&model, 0, wrap, wrap)
+        .unwrap();
+    dx.set_model_texture_sample_filter_mode(&model, 0, DrawMode::Bilinear)
+        .unwrap();
+    // 拡散光と鏡面反射光の、最も大きい成分が1を超える。
+    let lights = scaled(Lights::DEFAULT, 3.0);
+    lights.set(&dx);
+    let expected = |_| {
+        let reference = Reference {
+            material: &material,
+            lights,
+            graph: [1.0; 4],
+            specular_map: None,
+        };
+        reference.toon(steps, |_| floats(bright))
+    };
+    assert_bands(&render(&dx, &model), expected, "鏡面反射光");
     dx.end().unwrap();
 }
 
@@ -1055,15 +1093,19 @@ fn トゥーンレンダリングの影と距離による減衰() {
     // 光がすべて届かないなら、角度によらない光も弱まる。
     let atten = dxrust::LightRangeAtten {
         range: 1000.0,
-        atten0: 2.0,
+        atten0: 2.5,
         atten1: 0.0,
         atten2: 0.0,
     };
     for material_type in [MaterialType::Toon, MaterialType::Toon2] {
         let mut material = with_type(overwrite(), material_type);
-        material.toon.diffuse_grad_texture = GradTexture::Gradation;
+        // `Toon2`では、標準の画像は、どこでも白になる。
+        material.toon.diffuse_grad_texture = match material_type {
+            MaterialType::Toon => GradTexture::Gradation,
+            _ => GradTexture::Texture(0),
+        };
         material.specular = color_f([0; 4]);
-        let model = model(&dx, material.clone(), &[]);
+        let model = model(&dx, material.clone(), &[("a", ColorData::XRGB8, &GRAD)]);
         // 遠くにある点光源は、画面のどこでも、同じ向きから当たる。
         dx.change_light_type_point(
             v(0.0, 0.0, -500_000.0),
@@ -1076,7 +1118,7 @@ fn トゥーンレンダリングの影と距離による減衰() {
         Lights::DEFAULT.set(&dx);
         let lights = Lights {
             angle: 1.0,
-            ..scaled(Lights::DEFAULT, 0.5)
+            ..scaled(Lights::DEFAULT, 0.4)
         };
         let check = |lights: Lights, label: &str| {
             let expected = |_| {
@@ -1088,7 +1130,8 @@ fn トゥーンレンダリングの影と距離による減衰() {
                 };
                 match material_type {
                     MaterialType::Toon => reference.toon(gradation, white),
-                    _ => reference.toon2(white, None),
+                    // グラデーションの位置にも、減衰が掛かる。
+                    _ => reference.toon2(|_| nearest(GRAD)(0.4), None),
                 }
             };
             assert_bands(&render(&dx, &model), expected, label);
@@ -1134,10 +1177,10 @@ fn トゥーンレンダリングの影と距離による減衰() {
                 let grad = gradation(largest(reference.ambient()));
                 mul(diffuse, rgb(grad))
             }
-            _ => saturate(add(
-                mul(diffuse, Lights::DEFAULT.diffuse),
-                reference.ambient(),
-            )),
+            _ => {
+                let light = add(mul(diffuse, Lights::DEFAULT.diffuse), reference.ambient());
+                mul(saturate(light), rgb(floats(GRAD[0])))
+            }
         };
         assert_bands(&image, |_| [r, g, b, floats([230; 4])[0]], "影");
     }
@@ -1397,7 +1440,7 @@ fn 輪郭線にも色を足す() {
     let meshes: Vec<_> = faces
         .iter()
         .map(|face| {
-            let mut mesh = polygon(0, face);
+            let mut mesh = polygon(1, face);
             // 輪郭線は、法線の向きに広がる。
             mesh.normals = face
                 .iter()
@@ -1409,8 +1452,11 @@ fn 輪郭線にも色を足す() {
             mesh
         })
         .collect();
-    let model = load(&dx, source(meshes, vec![material]));
-    dx.set_model_material_draw_add_color(&model, 0, 100, 0, -20)
+    // 使わない0番の材質には、違う色を設定する。
+    let model = load(&dx, source(meshes, vec![material.clone(), material]));
+    dx.set_model_material_draw_add_color(&model, 0, 7, 7, 7)
+        .unwrap();
+    dx.set_model_material_draw_add_color(&model, 1, 100, 0, -20)
         .unwrap();
     let image = render(&dx, &model);
     let near = |x, y, expected: [u8; 3]| {
@@ -1422,10 +1468,10 @@ fn 輪郭線にも色を足す() {
     near(32, 24, [255, 150, 80]);
     near(18, 24, [150, 60, 50]);
     // 太さを0にすると、輪郭線が消える。
-    dx.set_model_material_outline_width(&model, 0, 0.0).unwrap();
+    dx.set_model_material_outline_width(&model, 1, 0.0).unwrap();
     assert_eq!(render(&dx, &model).pixel(18, 24), BACK);
-    dx.set_model_material_outline_width(&model, 0, 4.0).unwrap();
-    dx.set_model_material_outline_color(&model, 0, color_f([9, 60, 70, 0]))
+    dx.set_model_material_outline_width(&model, 1, 4.0).unwrap();
+    dx.set_model_material_outline_color(&model, 1, color_f([9, 60, 70, 0]))
         .unwrap();
     let pixel = render(&dx, &model).pixel(18, 24);
     assert!(pixel[0].abs_diff(109) <= 1, "{pixel:?}");
@@ -1485,6 +1531,9 @@ fn アルファが掛かった画像に各種の画像を合成する() {
     // アルファを掛けても、整数になる色。
     let straight: [Rgba; 8] =
         [0, 51, 102, 153, 204, 255, 51, 204].map(|alpha| [200, 100, 50, alpha]);
+    let mut sub = [[60, 90, 120, 128]; 8];
+    // アルファが0の画素の元の色は分からないが、2枚目が不透明なら、結果には関係しない。2枚目は、左右が逆の座標で読む。
+    sub[7][3] = 255;
     let premultiplied = straight.map(|[r, g, b, a]| {
         let multiply = |value: u8| (u32::from(value) * u32::from(a) / 255) as u8;
         [multiply(r), multiply(g), multiply(b), a]
@@ -1520,7 +1569,7 @@ fn アルファが掛かった画像に各種の画像を合成する() {
                 material.draw_blend_mode = mode;
                 let images: [(&str, ColorData, &[Rgba]); 2] = [
                     ("a", ColorData::ARGB8, &graph),
-                    ("b", ColorData::ARGB8, &[[60, 90, 120, 128]; 8]),
+                    ("b", ColorData::ARGB8, &sub),
                 ];
                 let model = model(&dx, material, &images);
                 dx.set_model_material_draw_add_color(&model, 0, 20, 10, 5)
@@ -1529,10 +1578,7 @@ fn アルファが掛かった画像に各種の画像を合成する() {
             };
             let expected = draw(straight, DrawBlendMode::Alpha);
             let actual = draw(premultiplied, DrawBlendMode::PmaAlpha);
-            // アルファが0の画素は、アルファを掛けると元の色が分からない。2枚目を半透明で重ねると、その色が見える。
-            let needs_color = material_type == MaterialType::Normal
-                && blend_type == MaterialBlendType::Translucent;
-            for band in u32::from(needs_color)..8 {
+            for band in 0..8 {
                 let (a, b) = (
                     actual.pixel(band * 8 + 3, 9),
                     expected.pixel(band * 8 + 3, 9),
@@ -1547,12 +1593,9 @@ fn アルファが掛かった画像に各種の画像を合成する() {
     dx.end().unwrap();
 }
 
-#[test]
-fn アルファを持たない画面のアルファを使わない() {
-    let _lock = common::lock();
-    let dx = init();
-    dx.set_use_lighting(false);
-    // 小数の画面は、アルファを使わない設定でも、描いたときのアルファが残る。
+/// アルファを使わない設定なのに、0のアルファが残る画面。色は[200, 100, 50]。
+fn transparent_target(dx: &Dx) -> dxrust::Graph {
+    // 小数の画面は、描いたときのアルファをそのまま持つ。
     let options = GraphOptions {
         draw_valid: Some(ScreenOptions {
             alpha_channel: false,
@@ -1563,10 +1606,18 @@ fn アルファを持たない画面のアルファを使わない() {
     };
     let target = dx.make_graph_with_options(8, 1, &options).unwrap();
     dx.set_draw_screen(&target).unwrap();
-    clear(&dx, [200, 100, 50, 0]);
+    clear(dx, [200, 100, 50, 0]);
     dx.set_draw_screen(DrawScreen::Back).unwrap();
-    set_ortho_camera(&dx);
+    set_ortho_camera(dx);
+    target
+}
+
+#[test]
+fn アルファを持たない画面のアルファを使わない() {
+    let _lock = common::lock();
+    let dx = init();
     dx.set_use_lighting(false);
+    let target = transparent_target(&dx);
     let mut material = overwrite();
     material.diffuse = color_f(WHITE);
     material.diffuse_layers = vec![layer(0), layer(1)];
@@ -1588,6 +1639,154 @@ fn アルファを持たない画面のアルファを使わない() {
         std::array::from_fn(|i| lerp(color[i], sub[i], sub[3]))
     };
     assert_bands(&render(&dx, &model), expected, "1枚目");
+    // 2枚目の画像を使わない種類でも、1枚目のアルファは1とみなす。
+    let value = ModelMaterialType::MatSpecPowerCmpGreaterEqual { cmp: 0.0 };
+    dx.set_model_material_type(&model, 0, value).unwrap();
+    assert_bands(&render(&dx, &model), |_| [1.0; 4], "材質の値");
+    dx.end().unwrap();
+}
+
+#[test]
+fn 材質の画像でもアルファを持たない画面のアルファを使わない() {
+    let _lock = common::lock();
+    let dx = init();
+    let target = transparent_target(&dx);
+    // `set_ortho_camera`は、ライトを使わない設定にする。
+    dx.set_use_lighting(true);
+    Lights::DEFAULT.set(&dx);
+    let color = floats([200, 100, 50, 255]);
+    let mut base = with_type(overwrite(), MaterialType::Toon);
+    base.toon.diffuse_grad_blend_type = MaterialBlendType::None;
+    base.toon.specular_grad_blend_type = MaterialBlendType::None;
+    let blend = MaterialBlendType::Translucent;
+    let check = |material: Material, specular_map: Option<[f64; 4]>, label: &str| {
+        let model = model(&dx, material.clone(), &[("a", ColorData::ARGB8, &GRAPH)]);
+        dx.set_model_texture_graph(&model, 0, &target, false)
+            .unwrap();
+        let expected = |_| {
+            let reference = Reference {
+                material: &material,
+                lights: Lights::DEFAULT,
+                graph: [1.0; 4],
+                specular_map,
+            };
+            match material.toon.material_type {
+                MaterialType::Toon => reference.toon(|_| color, |_| color),
+                _ => reference.toon2(white, Some(color)),
+            }
+        };
+        assert_bands(&render(&dx, &model), expected, label);
+    };
+
+    let mut diffuse = base.clone();
+    diffuse.toon.diffuse_grad_blend_type = blend;
+    diffuse.toon.diffuse_grad_texture = GradTexture::Texture(0);
+    check(diffuse, None, "拡散光");
+    let mut specular = base.clone();
+    specular.toon.specular_grad_blend_type = blend;
+    specular.toon.specular_grad_texture = GradTexture::Texture(0);
+    check(specular.clone(), None, "鏡面反射光");
+    specular.specular_layers = vec![layer(0)];
+    check(specular, Some(color), "スペキュラマップ");
+    let mut sphere = with_type(base, MaterialType::Toon2);
+    sphere.toon.sphere_map_texture = Some(0);
+    sphere.toon.sphere_map_blend_type = blend;
+    check(sphere, None, "スフィアマップ");
+    dx.end().unwrap();
+}
+
+/// 関数で加えた2枚目のディフューズマップは、原典の既定の値と同じく、半透明で重ねる。
+#[test]
+fn 後から2枚目のディフューズマップを加える() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_lighting(false);
+    let mut material = overwrite();
+    material.diffuse = color_f(WHITE);
+    material.diffuse_layers = vec![layer(0)];
+    let images: [(&str, ColorData, &[Rgba]); 2] = [
+        ("a", ColorData::ARGB8, &GRAPH),
+        ("b", ColorData::ARGB8, &SUB),
+    ];
+    let model = model(&dx, material, &images);
+    dx.set_model_material_sub_diffuse_map_texture(&model, 0, Some(1))
+        .unwrap();
+    let expected = |band: usize| {
+        // 読み込むときに1枚だけなら、2組目の座標は残らず、1組目の座標で読む。
+        let (base, sub) = (floats(GRAPH[band]), floats(SUB[band]));
+        std::array::from_fn(|i| lerp(base[i], sub[i], sub[3]))
+    };
+    assert_bands(&render(&dx, &model), expected, "2枚目");
+    dx.end().unwrap();
+}
+
+/// 画面の左端から`x`の範囲を覆う、奥行き`z`の、`material`番目の材質の面。
+fn left_polygon(material: usize, x: f64, z: f64) -> SourceMesh {
+    let h = f64::from(HEIGHT);
+    let points = [(0.0, 0.0), (x, 0.0), (x, h), (0.0, h)].map(|(x, y)| ortho(x, y, z));
+    polygon(material, &points)
+}
+
+#[test]
+fn 材質ごとの種類の値と足す色を使う() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_lighting(false);
+    let mut material = overwrite();
+    material.diffuse = color_f([100, 100, 100, 255]);
+    material.specular = color_f([51, 51, 51, 0]);
+    // 手前ほど幅が狭い面。
+    let meshes = (0..4)
+        .map(|index| {
+            let index_f = f64::from(index);
+            left_polygon(
+                index as usize,
+                16.0 * (index_f + 1.0),
+                20.0 + 10.0 * index_f,
+            )
+        })
+        .collect();
+    let model = load(&dx, source(meshes, vec![material; 4]));
+    dx.set_model_material_draw_add_color(&model, 1, 10, 20, 30)
+        .unwrap();
+    dx.set_model_material_draw_add_color(&model, 2, 40, 0, -50)
+        .unwrap();
+    // 0.2の値は、範囲の1/4の位置にある。
+    let value = ModelMaterialType::MatSpecLuminanceUnorm { min: 0.1, max: 0.5 };
+    dx.set_model_material_type(&model, 3, value).unwrap();
+    let image = render(&dx, &model);
+    for (x, expected) in [
+        (8, [100, 100, 100]),
+        (24, [110, 120, 130]),
+        (40, [140, 100, 50]),
+        (56, [64, 64, 64]),
+    ] {
+        let actual = image.pixel(x, 20);
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(actual.abs_diff(expected) <= 1, "{x} {actual:?}");
+        }
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 後から半透明にした材質を不透明な材質の後に描く() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_lighting(false);
+    let color = |rgba| Material {
+        diffuse: color_f(rgba),
+        ..Default::default()
+    };
+    // 手前の面を、先に置く。
+    let meshes = vec![left_polygon(0, 64.0, 20.0), left_polygon(1, 64.0, 60.0)];
+    let materials = vec![color([200, 0, 0, 255]), color([0, 100, 0, 255])];
+    let model = load(&dx, source(meshes, materials));
+    assert_eq!(render(&dx, &model).pixel(8, 8), [200, 0, 0, 255]);
+    dx.set_model_material_draw_blend_mode(&model, 0, BlendMode::Add, 255)
+        .unwrap();
+    // 奥の面を先に描かないと、背景に加えた色になる。
+    assert_eq!(render(&dx, &model).pixel(8, 8), [200, 100, 0, 255]);
     dx.end().unwrap();
 }
 
@@ -1612,17 +1811,25 @@ fn シャドウマップには2枚目のアルファも使う() {
         ),
     ];
     let model = model(&dx, material, &images);
-    let map = dx.make_shadow_map(64, 64).unwrap();
-    dx.set_shadow_map_light_direction(&map, v(0.0, 0.0, 1.0))
-        .unwrap();
-    dx.set_shadow_map_draw_area(&map, v(-32.0, -32.0, 0.0), v(32.0, 32.0, 100.0))
-        .unwrap();
-    dx.shadow_map_draw(&map, || dx.draw_model(&model)).unwrap();
-    let depths = read_back_shadow_map(&dx, &map).unwrap();
-    let is_drawn = |x: usize| depths[32 * 64 + x] < 0.9;
-    // 2枚目は左右が逆なので、左から2番目の1/4だけが加わる。
-    let columns: Vec<_> = [8, 24, 40, 56].map(is_drawn).to_vec();
-    assert_eq!(columns, [false, true, true, true]);
+    // 影の形は、材質の種類によらない。
+    for material_type in [
+        ModelMaterialType::Normal,
+        ModelMaterialType::MatSpecPowerCmpGreaterEqual { cmp: 0.0 },
+    ] {
+        dx.set_model_material_type(&model, 0, material_type)
+            .unwrap();
+        let map = dx.make_shadow_map(64, 64).unwrap();
+        dx.set_shadow_map_light_direction(&map, v(0.0, 0.0, 1.0))
+            .unwrap();
+        dx.set_shadow_map_draw_area(&map, v(-32.0, -32.0, 0.0), v(32.0, 32.0, 100.0))
+            .unwrap();
+        dx.shadow_map_draw(&map, || dx.draw_model(&model)).unwrap();
+        let depths = read_back_shadow_map(&dx, &map).unwrap();
+        let is_drawn = |x: usize| depths[32 * 64 + x] < 0.9;
+        // 2枚目は左右が逆なので、左から2番目の1/4だけが加わる。
+        let columns = [8, 24, 40, 56].map(is_drawn);
+        assert_eq!(columns, [false, true, true, true], "{material_type:?}");
+    }
     dx.end().unwrap();
 }
 

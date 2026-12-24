@@ -564,6 +564,11 @@ fn 不透明と後から半透明と元から半透明の順に描く() {
     );
     assert_eq!(order(&model, Some(1), &default, Always), [3, 5, 4]);
     assert_eq!(order(&model, Some(1), &default, SemiTransOnly), [4]);
+    // 渡した材質で、半透明かを決める。
+    let changed = vec![Material::default(), textured(Some(1)), Material::default()];
+    let setting = mesh_draw_materials(&model, &default);
+    let order_of = model.draw_order(None, &changed, &setting, Always, |texture| texture == 1);
+    assert_eq!(order_of, [0, 2, 3, 4, 1, 5]);
     // 全体を半透明にすると、元から不透明なものを先に描く。
     let opacity = DrawMaterial {
         opacity_rate: 0.5,

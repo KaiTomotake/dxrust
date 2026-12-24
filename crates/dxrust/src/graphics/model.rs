@@ -399,8 +399,13 @@ impl<'a> ModelPainter<'a> {
                 self.graphics.uses_shadow_map(),
             )
             .filter(|_| shows_color && !self.global.use_orig_shader);
-        // 利用者のシェーダーと機能レベル10.0未満では、2枚目以降の画像を使う計算をしない。
-        let can_use_maps = !self.global.use_orig_shader
+        let extra = self.source.material_extras[mesh.material];
+        // 材質の値を描く種類の、描く値。
+        let value = parameter_value(material.toon.material_type, extra.type_params, &scaled)
+            .filter(|_| shows_color && !self.global.use_orig_shader);
+        // 値を描くときと、利用者のシェーダーと、機能レベル10.0未満では、2枚目以降の画像を使う計算をしない。
+        let can_use_maps = value.is_none()
+            && !self.global.use_orig_shader
             && self.graphics.device.feature_level >= FeatureLevel::Level10_0;
         let map_use = match lighting_mode {
             Some(_) => MapUse::Lit,
@@ -424,7 +429,6 @@ impl<'a> ModelPainter<'a> {
             ..Default::default()
         };
 
-        let extra = self.source.material_extras[mesh.material];
         let mut state = self.mesh_state(material, extra, surface);
         if let Some(texture) = &texture {
             state.sampler = texture.sampler;
@@ -461,11 +465,7 @@ impl<'a> ModelPainter<'a> {
             alpha_test: material.alpha_test,
             outline: None,
         };
-        if shows_color
-            && !self.global.use_orig_shader
-            && let Some(value) =
-                parameter_value(material.toon.material_type, extra.type_params, &scaled)
-        {
+        if let Some(value) = value {
             draw.show_value(value);
         }
         Ok(draw)
@@ -998,7 +998,6 @@ impl MeshDraw {
         self.use_vertex_diffuse = false;
         self.factor_alpha = 1.0;
         self.lighting = None;
-        self.maps = None;
         self.state.ignore_graph_color = true;
         self.state.add_color = [0; 3];
         self.state.shader = ShaderBlend {

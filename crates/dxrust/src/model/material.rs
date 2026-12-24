@@ -83,10 +83,10 @@ fn sanitized(material: &Material) -> Material {
 /// 名前が`MatSpec`で始まる種類は、色の代わりに、材質の鏡面反射光の値を、黒(0.0)から白(1.0)の灰色で描きます。
 /// 画面の効果などで、材質の値を画像として使うときのものです。ライト、フォグ、不透明度の倍率は使いません。
 /// アルファはディフューズマップのもので、アルファテストと合成の方法は、ほかの種類と同じように働きます。
-/// 輪郭線を描く材質では、輪郭線も描きます。
+/// 輪郭線は描きません。
 ///
 /// `Luminance`は、鏡面反射光の色の輝度(`0.299 * 赤 + 0.587 * 緑 + 0.114 * 青`)、`Power`は、鏡面反射光の鋭さを使います。
-/// どちらも、[`Dx::set_model_specular_color_scale`]の倍率を掛けた、材質の値です。頂点の色は使いません。
+/// 色には、[`Dx::set_model_specular_color_scale`]の倍率を掛けます。頂点の色は使いません。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ModelMaterialType {
     /// 普通の材質。
@@ -824,8 +824,7 @@ impl Dx {
 
 /// 3Dモデルの材質の、トゥーンレンダリングと輪郭線の関数です。
 ///
-/// グラデーションとスフィアマップは、種類が[`ModelMaterialType::Toon`]か[`ModelMaterialType::Toon2`]の材質だけで使います。
-/// 輪郭線は、どの種類の材質でも、太さが0より大きければ描きます。
+/// グラデーション、スフィアマップ、輪郭線は、種類が[`ModelMaterialType::Toon`]か[`ModelMaterialType::Toon2`]の材質だけで使います。
 ///
 /// # Errors
 ///
@@ -1034,8 +1033,8 @@ impl Dx {
 
     /// 材質の輪郭線の太さを設定します。`MV1SetMaterialOutLineWidth`に当たります。
     ///
-    /// モデルの座標での太さです。0なら、輪郭線を描きません。
-    /// 遠くでも細くなりすぎないように、画面では[`Dx::set_model_material_outline_dot_width`]より細くなりません。
+    /// モデルの座標での太さです。遠くでも細くなりすぎないように、画面では[`Dx::set_model_material_outline_dot_width`]より細くなりません。
+    /// どちらの太さも0なら、輪郭線を描きません。
     ///
     /// # Errors
     ///

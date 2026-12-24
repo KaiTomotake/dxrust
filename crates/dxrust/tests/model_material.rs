@@ -1275,6 +1275,11 @@ fn 画像のファイルを変える() {
     };
     let some = |path: &str| Some(path.to_owned());
     assert_eq!(paths(), (some("b.png"), None));
+    // 複製したモデルも、同じフォルダーを基準にする。
+    let cloned = dx.create_clone_model(&model).unwrap();
+    dx.set_model_texture_color_file_path(&cloned, 0, Some("a.png"))
+        .unwrap();
+    assert_eq!(texture_pixels(&dx, &cloned, 0), (1, vec![RED]));
 
     // 失敗したら、画像も設定も変わらない。
     let check_open = |result: Result<(), Error>, name: &str| match result {
@@ -1616,8 +1621,7 @@ fn モデル用の画像を読み込む() {
 }
 
 #[test]
-fn 独自の読み込み関数で画像を変える() {
-    // `HashMap`から読む関数を使い、読み込む間に借用が残らないことも確かめる。
+fn 独自の読み込み関数で画像を読む() {
     let _lock = common::lock();
     let dx = init();
     let folder = Folder::new();

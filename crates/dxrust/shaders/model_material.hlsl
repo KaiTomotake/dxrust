@@ -82,15 +82,12 @@ float4 scale_alpha(float4 color, float rate, float premul)
 float4 blend_sub_graph(float4 graph, float2 uv, float premul)
 {
     graph = opaque_if(graph, GraphOpaque);
+    // 重ねるとアルファも変わるので、アルファが掛かっていない色に戻してから重ねる。
+    graph.rgb *= premul <= 0.0f ? 1.0f : graph.a > 0.0f ? 1.0f / graph.a : 0.0f;
     float4 sub = opaque_if(SubGraph.Sample(SubSampler, uv), SubOpaque);
-    graph = blend_color(graph, sub, SubBlend, premul);
-    if (is_blend(SubBlend, 1.0f))
-    {
-        float alpha = lerp(graph.a, sub.a, sub.a);
-        // 掛かっているアルファを、新しいアルファに直す。
-        graph.rgb *= premul > 0.0f && graph.a > 0.0f ? alpha / graph.a : 1.0f;
-        graph.a = alpha;
-    }
+    graph = blend_color(graph, sub, SubBlend, 0.0f);
+    graph.a = is_blend(SubBlend, 1.0f) ? lerp(graph.a, sub.a, sub.a) : graph.a;
+    graph.rgb *= coverage_of(graph, premul);
     return graph;
 }
 
