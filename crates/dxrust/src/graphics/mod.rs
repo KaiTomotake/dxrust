@@ -7,7 +7,9 @@
 mod batch;
 mod billboard;
 mod blend;
+mod blend_graph;
 mod camera;
+mod constant_buffer;
 mod depth_fog;
 mod device;
 mod display;
@@ -29,13 +31,17 @@ mod presenter;
 mod render_target;
 mod screen;
 mod shader;
+mod shader_code;
+mod shader_target;
 mod shadow_map;
 mod shape2d;
 mod shape3d;
+mod sprite;
 mod state;
 mod surfaces;
 mod swap_chain;
 mod transform;
+mod user_shader;
 
 use std::{
     cell::{Cell, RefCell},
@@ -47,9 +53,9 @@ use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
 #[cfg(feature = "testing")]
-pub(crate) use self::shader::compile_all_shaders;
+pub(crate) use self::{batch::Topology, shader::compile_all_shaders};
 use self::{
-    batch::{Batch, Destination, Vertex},
+    batch::{Batch, BlendTexture, Destination, Vertex},
     device::Device,
     frame::FrameInfo,
     graph::GraphTexture,
@@ -58,15 +64,19 @@ use self::{
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
+    shader_target::ShaderTargets,
     shape2d::ShapeTextures,
     state::DrawState,
     swap_chain::SwapChain,
     transform::Transform,
+    user_shader::UserShaderSetting,
 };
 pub use self::{
     billboard::{BillboardStyle, RotaGraph3dStyle},
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
+    blend_graph::{BlendGraph, BlendGraphPosMode, BlendGraphType},
     camera::CameraClip,
+    constant_buffer::{ShaderConstant, ShaderConstantBuffer},
     depth_fog::{Culling, FogMode, TextureAddressMode, WriteZMode},
     device::{AdapterLuid, FeatureLevel},
     display::{
@@ -95,11 +105,14 @@ pub use self::{
     material::MaterialParam,
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
+    shader_target::GraphSurface,
     shadow_map::ShadowMap,
     shape2d::{LineData, PointData, RectData, ShapeStyle},
     shape3d::{CubeData, SurfaceColor},
+    sprite::{ChipMap, CircleGaugeStyle, RotaGraphStyle},
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
+    user_shader::{GeometryShader, PixelShader, ShaderModel, ShaderType, VertexShader},
 };
 pub(crate) use self::{
     display::{
@@ -298,10 +311,15 @@ pub(crate) struct Graphics {
     main_desc: ScreenDesc,
     /// 現在の描画先。
     target: RefCell<Target>,
+    /// 利用者のシェーダーが同時に描く、2つ目以降の描画先。
+    shader_targets: RefCell<ShaderTargets>,
+    user_shader: RefCell<UserShaderSetting>,
     /// Zバッファを使う画像。`None`なら、描画先に合わせて選ぶ。
     z_buffer_graph: RefCell<Option<Graph>>,
     /// 影を付けるために使うシャドウマップ。
     shadow_maps: shadow_map::Slots,
+    /// 画像に合成する画像。
+    blend_graph: RefCell<Option<BlendGraph>>,
     /// 表画面に描いているときに、最後に表示した時刻。
     front_copied_at: Cell<Instant>,
     /// 描画画面の代わりに表示する、利用者の画像。最初に使うときに、画面と同じ大きさで作る。
@@ -345,6 +363,17 @@ impl Graphics {
         texture: &ID3D11ShaderResourceView,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
+        self.draw_blended_vertices(state, texture, None, vertices)
+    }
+
+    /// `blend`の画像を合成して、`draw_vertices`と同じように描く。3D描画では、`blend`は`None`でなければならない。
+    fn draw_blended_vertices(
+        &self,
+        state: &DrawState,
+        texture: &ID3D11ShaderResourceView,
+        blend: Option<&BlendTexture>,
+        vertices: &[Vertex],
+    ) -> Result<(), GraphicsError> {
         let shadow_state;
         let state = if self.draws_shadow_map() {
             // 2D描画には、光源から見た位置がない。
@@ -356,7 +385,10 @@ impl Graphics {
         } else {
             state
         };
-        self.with_destination(|destination| self.batch.push(destination, state, texture, vertices))
+        self.with_destination(|destination| {
+            self.batch
+                .push(destination, state, texture, blend, vertices)
+        })
     }
 
     /// `Surface::lighting`を使う図形の、ライトの計算の値を設定する。
@@ -443,10 +475,13 @@ impl Inner {
         *self.graphics.graphics.borrow_mut() = Some(Rc::new(Graphics {
             device,
             target: RefCell::new(Target::back(&main)),
+            shader_targets: RefCell::default(),
+            user_shader: RefCell::default(),
             main: RefCell::new(main),
             main_desc,
             z_buffer_graph: RefCell::default(),
             shadow_maps: RefCell::default(),
+            blend_graph: RefCell::default(),
             front_copied_at: Cell::new(Instant::now()),
             user_image: RefCell::new(None),
             filter_works: RefCell::default(),
@@ -638,6 +673,8 @@ impl Dx {
     /// 描画先の全体を背景色で塗りつぶし、Zバッファを最も遠い値(1.0)にします。
     /// `ClearDrawScreen`と`ClsDrawScreen`に当たります。
     ///
+    /// [`Dx::set_render_target_to_shader`]で設定した描画先も塗りつぶします。
+    ///
     /// # Errors
     ///
     /// 描画を使わない設定のときと、先に呼んだ描画に失敗したときは[`Error::Graphics`]を返します。
@@ -650,11 +687,14 @@ impl Dx {
         if let Some(z_buffer) = graphics.z_buffer() {
             z_buffer.clear(&graphics.device);
         }
-        // SAFETY: ビューは、このコンテキストと同じデバイスで作った。
-        unsafe {
-            graphics
-                .context()
-                .ClearRenderTargetView(&screen.target_view, &inner.graphics.background_color());
+        let color = inner.graphics.background_color();
+        for screen in [vec![screen], graphics.shader_target_screens()].concat() {
+            // SAFETY: ビューは、このコンテキストと同じデバイスで作った。
+            unsafe {
+                graphics
+                    .context()
+                    .ClearRenderTargetView(&screen.target_view, &color);
+            }
         }
         Ok(())
     }
@@ -663,11 +703,12 @@ impl Dx {
     /// 引数を付けた`ClearDrawScreen`に当たります。
     ///
     /// 描画先からはみ出した部分は無視します。重なる部分がなければ何もしません。
+    /// [`Dx::set_render_target_to_shader`]で設定した描画先も、同じ範囲を塗りつぶします。
     ///
     /// # Errors
     ///
     /// 描画を使わない設定のときと、描画に失敗したときは[`Error::Graphics`]を返します。
-    /// 失敗したときは、塗りつぶしません。
+    /// 描画に失敗したときは、一部の描画先だけを塗りつぶしていることがあります。
     pub fn clear_draw_screen_rect(&self, rect: Rect) -> Result<(), Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;

@@ -157,6 +157,7 @@ pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsErr
     let pixel_lighting = (pixel_lighting.into_iter()).filter(|_| level >= FeatureLevel::Level10_0);
     let sources = [
         super::batch::SHADER,
+        super::batch::SHADER_BLEND_GRAPH,
         super::batch::SHADER_3D,
         LightingMode::Vertex.shader(),
         super::presenter::SHADER,

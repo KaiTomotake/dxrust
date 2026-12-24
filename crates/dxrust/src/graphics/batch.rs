@@ -1,88 +1,94 @@
 //! 同じ状態で描く図形(三角形、線分、点)をまとめて、GPUに渡す処理。
 
+mod user_shader;
+
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     hash::Hash,
 };
 
 use dxrust_core::{ColorU8, math::VectorD};
 use windows::{
-    Win32::Graphics::{
-        Direct3D::{
-            D3D_PRIMITIVE_TOPOLOGY,
-            D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
-            D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
-            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-        },
-        Direct3D11::{
-            D3D11_BIND_CONSTANT_BUFFER,
-            D3D11_BIND_FLAG,
-            D3D11_BIND_SHADER_RESOURCE,
-            D3D11_BIND_VERTEX_BUFFER,
-            D3D11_BLEND_DESC,
-            D3D11_BUFFER_DESC,
-            D3D11_COMPARISON_ALWAYS,
-            D3D11_COMPARISON_EQUAL,
-            D3D11_COMPARISON_FUNC,
-            D3D11_COMPARISON_GREATER,
-            D3D11_COMPARISON_GREATER_EQUAL,
-            D3D11_COMPARISON_LESS,
-            D3D11_COMPARISON_LESS_EQUAL,
-            D3D11_COMPARISON_NEVER,
-            D3D11_COMPARISON_NOT_EQUAL,
-            D3D11_CPU_ACCESS_WRITE,
-            D3D11_CULL_BACK,
-            D3D11_CULL_FRONT,
-            D3D11_CULL_NONE,
-            D3D11_DEPTH_STENCIL_DESC,
-            D3D11_DEPTH_WRITE_MASK_ALL,
-            D3D11_DEPTH_WRITE_MASK_ZERO,
-            D3D11_FILL_SOLID,
-            D3D11_FILTER_ANISOTROPIC,
-            D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            D3D11_FILTER_MIN_MAG_MIP_POINT,
-            D3D11_FLOAT32_MAX,
-            D3D11_INPUT_ELEMENT_DESC,
-            D3D11_INPUT_PER_VERTEX_DATA,
-            D3D11_MAP_WRITE_DISCARD,
-            D3D11_MAP_WRITE_NO_OVERWRITE,
-            D3D11_MAPPED_SUBRESOURCE,
-            D3D11_MIP_LOD_BIAS_MIN,
-            D3D11_RASTERIZER_DESC,
-            D3D11_SAMPLER_DESC,
-            D3D11_SUBRESOURCE_DATA,
-            D3D11_TEXTURE_ADDRESS_BORDER,
-            D3D11_TEXTURE_ADDRESS_CLAMP,
-            D3D11_TEXTURE_ADDRESS_MIRROR,
-            D3D11_TEXTURE_ADDRESS_WRAP,
-            D3D11_TEXTURE2D_DESC,
-            D3D11_USAGE_DEFAULT,
-            D3D11_USAGE_DYNAMIC,
-            D3D11_USAGE_IMMUTABLE,
-            D3D11_VIEWPORT,
-            ID3D11BlendState,
-            ID3D11Buffer,
-            ID3D11DepthStencilState,
-            ID3D11InputLayout,
-            ID3D11PixelShader,
-            ID3D11RasterizerState,
-            ID3D11RenderTargetView,
-            ID3D11SamplerState,
-            ID3D11ShaderResourceView,
-            ID3D11VertexShader,
-        },
-        Dxgi::Common::{
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_FORMAT_R32G32_FLOAT,
-            DXGI_FORMAT_R32G32B32_FLOAT,
-            DXGI_FORMAT_R32G32B32A32_FLOAT,
-            DXGI_SAMPLE_DESC,
+    Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Direct3D::{
+                D3D_PRIMITIVE_TOPOLOGY,
+                D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+                D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
+                D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            },
+            Direct3D11::{
+                D3D11_BIND_CONSTANT_BUFFER,
+                D3D11_BIND_FLAG,
+                D3D11_BIND_SHADER_RESOURCE,
+                D3D11_BIND_VERTEX_BUFFER,
+                D3D11_BLEND_DESC,
+                D3D11_BUFFER_DESC,
+                D3D11_COMPARISON_ALWAYS,
+                D3D11_COMPARISON_EQUAL,
+                D3D11_COMPARISON_FUNC,
+                D3D11_COMPARISON_GREATER,
+                D3D11_COMPARISON_GREATER_EQUAL,
+                D3D11_COMPARISON_LESS,
+                D3D11_COMPARISON_LESS_EQUAL,
+                D3D11_COMPARISON_NEVER,
+                D3D11_COMPARISON_NOT_EQUAL,
+                D3D11_CPU_ACCESS_WRITE,
+                D3D11_CULL_BACK,
+                D3D11_CULL_FRONT,
+                D3D11_CULL_NONE,
+                D3D11_DEPTH_STENCIL_DESC,
+                D3D11_DEPTH_WRITE_MASK_ALL,
+                D3D11_DEPTH_WRITE_MASK_ZERO,
+                D3D11_FILL_SOLID,
+                D3D11_FILTER_ANISOTROPIC,
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                D3D11_FILTER_MIN_MAG_MIP_POINT,
+                D3D11_FLOAT32_MAX,
+                D3D11_INPUT_ELEMENT_DESC,
+                D3D11_INPUT_PER_VERTEX_DATA,
+                D3D11_MAP_WRITE_DISCARD,
+                D3D11_MAP_WRITE_NO_OVERWRITE,
+                D3D11_MAPPED_SUBRESOURCE,
+                D3D11_MIP_LOD_BIAS_MIN,
+                D3D11_RASTERIZER_DESC,
+                D3D11_SAMPLER_DESC,
+                D3D11_SUBRESOURCE_DATA,
+                D3D11_TEXTURE_ADDRESS_BORDER,
+                D3D11_TEXTURE_ADDRESS_CLAMP,
+                D3D11_TEXTURE_ADDRESS_MIRROR,
+                D3D11_TEXTURE_ADDRESS_WRAP,
+                D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC,
+                D3D11_USAGE_IMMUTABLE,
+                D3D11_VIEWPORT,
+                ID3D11BlendState,
+                ID3D11Buffer,
+                ID3D11DepthStencilState,
+                ID3D11InputLayout,
+                ID3D11PixelShader,
+                ID3D11RasterizerState,
+                ID3D11RenderTargetView,
+                ID3D11SamplerState,
+                ID3D11ShaderResourceView,
+                ID3D11VertexShader,
+            },
+            Dxgi::Common::{
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R32G32_FLOAT,
+                DXGI_FORMAT_R32G32B32_FLOAT,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                DXGI_SAMPLE_DESC,
+            },
         },
     },
     core::s,
 };
 
+pub(super) use self::user_shader::{ConstantBuffers, ShaderOutput, ShaderSet};
 use super::{
     blend::CustomBlend,
     depth_fog::{Culling, DepthKey, FogMode, RasterizerKey, TextureAddressMode},
@@ -101,6 +107,11 @@ use crate::{
 
 /// 2D描画のシェーダー。
 pub(super) const SHADER: &str = include_str!("../../shaders/base.hlsl");
+/// ブレンド画像を合成する、2D描画のシェーダー。
+pub(super) const SHADER_BLEND_GRAPH: &str = concat!(
+    "#define BLEND_GRAPH\n",
+    include_str!("../../shaders/base.hlsl")
+);
 /// 3D描画のシェーダー。
 pub(super) const SHADER_3D: &str =
     concat!("#define DRAW_3D\n", include_str!("../../shaders/base.hlsl"));
@@ -307,6 +318,8 @@ impl<'a> Output<'a> {
 
 /// `base.hlsl`の`Constants`と同じ並びの値。
 type Constants = [[f32; 4]; 16];
+/// `Constants`のうち、ブレンド画像の値の位置。3D描画の値と重なる。
+const BLEND_GRAPH_CONSTANTS: std::ops::Range<usize> = 8..11;
 
 fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -> Constants {
     let flag = |value: bool| f32::from(u8::from(value));
@@ -390,6 +403,14 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
     constants
 }
 
+/// 描く画像に合成する画像。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BlendTexture {
+    pub(super) view: ID3D11ShaderResourceView,
+    /// `BLEND_GRAPH`を定義した`base.hlsl`の、定数の最後の部分。
+    pub(super) constants: [[f32; 4]; 3],
+}
+
 /// `EffectShader`の定数バッファの内容。使わない部分は0にする。
 pub(super) type EffectConstants = [[f32; 4]; 16];
 
@@ -402,6 +423,22 @@ pub(super) struct Effect<'a> {
     /// 画素の間の色の決め方。
     pub(super) draw_mode: DrawMode,
     pub(super) blend: CustomBlend,
+}
+
+/// 2つ目の画像を使う描き方。
+#[derive(Clone, Copy)]
+enum Extra<'a> {
+    Effect(&'a Effect<'a>),
+    /// 2D描画だけで使う。
+    BlendGraph(&'a BlendTexture),
+}
+
+/// まとめて描けるかを決めるもの。
+#[derive(PartialEq)]
+struct Material {
+    state: DrawState,
+    texture: ID3D11ShaderResourceView,
+    blend: Option<BlendTexture>,
 }
 
 /// 画像の一部を、大きさを変えて写す範囲。
@@ -418,8 +455,8 @@ pub(super) struct Blit<'a> {
 /// まだGPUに渡していない図形。
 #[derive(Default)]
 struct Pending {
-    /// 描画の状態と画像。`vertices`が空なら`None`。
-    state: Option<(DrawState, ID3D11ShaderResourceView)>,
+    /// `vertices`が空なら`None`。
+    material: Option<Material>,
     /// `DrawState::topology`の図形ごとに並ぶ。長さは`VERTEX_NUM`以下。
     vertices: Vec<Vertex>,
 }
@@ -436,6 +473,9 @@ struct Shaders {
 pub(super) struct Batch {
     shaders_2d: Shaders,
     shaders_3d: Shaders,
+    /// 最初に使うときに作る。
+    shaders_blend_graph: OnceCell<Shaders>,
+    /// 最初に使うときに作る、3D描画のシェーダー。
     lazy_shaders: RefCell<HashMap<LazyShader, Shaders>>,
     /// 1画素の白い画像。
     white: ID3D11ShaderResourceView,
@@ -529,6 +569,7 @@ impl Batch {
         Ok(Self {
             shaders_2d: Shaders::new(device, SHADER)?,
             shaders_3d: Shaders::new(device, SHADER_3D)?,
+            shaders_blend_graph: OnceCell::new(),
             lazy_shaders: RefCell::default(),
             white: create_white(device)?,
             constants: create_buffer(
@@ -574,6 +615,14 @@ impl Batch {
         })
     }
 
+    fn shaders_blend_graph(&self, device: &Device) -> Result<&Shaders, GraphicsError> {
+        if let Some(shaders) = self.shaders_blend_graph.get() {
+            return Ok(shaders);
+        }
+        let shaders = Shaders::new(device, SHADER_BLEND_GRAPH)?;
+        Ok(self.shaders_blend_graph.get_or_init(|| shaders))
+    }
+
     /// `Surface::lighting`を使う図形の、ライトの計算の値を設定する。図形を追加する前に呼ぶ。
     ///
     /// 値が変わるなら、前の値を使う図形を、先に`destination`に描く。
@@ -586,8 +635,8 @@ impl Batch {
             return Ok(());
         }
         let mut pending = self.pending.borrow_mut();
-        let uses_lighting = (pending.state.as_ref())
-            .and_then(|(state, _)| state.three_d.as_ref())
+        let uses_lighting = (pending.material.as_ref())
+            .and_then(|material| material.state.three_d.as_ref())
             .is_some_and(|state| state.surface.lighting.is_some());
         if uses_lighting {
             self.flush(&mut pending, destination)?;
@@ -606,16 +655,31 @@ impl Batch {
         Ok(())
     }
 
+    /// `set_lighting`で設定した値が、シャドウマップを持っているか。
+    #[cfg(feature = "testing")]
+    pub(super) fn holds_shadow_map(&self) -> bool {
+        (self.lighting.borrow().as_ref()).is_some_and(|lighting| lighting.shadow.is_some())
+    }
+
+    /// `set_lighting`で設定した値を忘れ、値が持つシャドウマップを解放する。
+    ///
+    /// 追加された図形が使うことがあるため、先に`render`を呼ぶ。
+    pub(super) fn clear_lighting(&self) {
+        self.lighting.replace(None);
+    }
+
     /// 図形を追加する。状態か画像が直前と違うか、上限に達したら、先にある分を`destination`に描く。
     ///
-    /// `vertices`には、`state.topology`の図形ごとに頂点を並べる。
+    /// `vertices`には、`state.topology`の図形ごとに頂点を並べる。`blend`は、2D描画の画像に合成する画像。
     pub(super) fn push(
         &self,
         destination: &Destination<'_>,
         state: &DrawState,
         texture: &ID3D11ShaderResourceView,
+        blend: Option<&BlendTexture>,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
+        debug_assert!(blend.is_none() || state.three_d.is_none());
         debug_assert!(vertices.len().is_multiple_of(state.topology.vertex_num()));
         if state.area_in(destination.screen.size()).is_empty() {
             return Ok(());
@@ -625,13 +689,16 @@ impl Batch {
         let z = state.z.take();
         for vertices in vertices.chunks(VERTEX_NUM) {
             let mut pending = self.pending.borrow_mut();
-            let same_state = pending
-                .state
-                .as_ref()
-                .is_some_and(|(last, last_texture)| *last == state && last_texture == texture);
-            if !same_state || pending.vertices.len() + vertices.len() > VERTEX_NUM {
+            let same_material = pending.material.as_ref().is_some_and(|last| {
+                last.state == state && last.texture == *texture && last.blend.as_ref() == blend
+            });
+            if !same_material || pending.vertices.len() + vertices.len() > VERTEX_NUM {
                 self.flush(&mut pending, destination)?;
-                pending.state = Some((state, texture.clone()));
+                pending.material = Some(Material {
+                    state,
+                    texture: texture.clone(),
+                    blend: blend.cloned(),
+                });
             }
             if state.three_d.is_some() {
                 pending.vertices.extend_from_slice(vertices);
@@ -666,9 +733,14 @@ impl Batch {
         pending: &mut Pending,
         destination: &Destination<'_>,
     ) -> Result<(), GraphicsError> {
-        let Some((state, texture)) = pending.state.take() else {
+        let Some(material) = pending.material.take() else {
             return Ok(());
         };
+        let Material {
+            state,
+            texture,
+            blend,
+        } = material;
         let z_buffer = state.depth.and_then(|_| (destination.z_buffer)());
         let output = Output {
             z_buffer: z_buffer.as_ref(),
@@ -679,7 +751,7 @@ impl Batch {
             &output,
             &state,
             texture,
-            None,
+            blend.as_ref().map(Extra::BlendGraph),
             &pending.vertices,
         );
         pending.vertices.clear();
@@ -754,12 +826,13 @@ impl Batch {
             state.sampler.largest_mip_map = true;
         }
         let output = Output::color(screen);
+        let extra = effect.map(Extra::Effect);
         self.draw(
             device,
             &output,
             &state,
             blit.texture.clone(),
-            effect,
+            extra,
             &vertices,
         )
     }
@@ -795,16 +868,21 @@ impl Batch {
         self.draw(device, &output, &state, self.white.clone(), None, &vertices)
     }
 
-    /// `vertices`のZバッファの値は、そのまま使う。`effect`は、2D描画の`state`とだけ組み合わせる。
+    /// `vertices`のZバッファの値は、そのまま使う。`extra`は、2D描画の`state`とだけ組み合わせる。
     fn draw(
         &self,
         device: &Device,
         output: &Output<'_>,
         state: &DrawState,
         texture: ID3D11ShaderResourceView,
-        effect: Option<&Effect<'_>>,
+        extra: Option<Extra<'_>>,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
+        let (effect, blend) = match extra {
+            Some(Extra::Effect(effect)) => (Some(effect), None),
+            Some(Extra::BlendGraph(blend)) => (None, Some(blend)),
+            None => (None, None),
+        };
         let effect_shader = effect
             .map(|effect| {
                 cached(device, &self.effect_shaders, effect.shader, |shader| {
@@ -812,7 +890,10 @@ impl Batch {
                 })
             })
             .transpose()?;
-        let sub_texture = effect.and_then(|effect| effect.sub_texture.cloned());
+        let sub_texture = effect
+            .and_then(|effect| effect.sub_texture)
+            .or(blend.map(|blend| &blend.view))
+            .cloned();
         let blend_state = cached(device, &self.blend_states, state.blend, |key| {
             create_blend_state(device, key)
         })?;
@@ -844,10 +925,11 @@ impl Batch {
                 })
             })
             .transpose()?;
-        let shaders = match (&lazy_shaders, &state.three_d) {
-            (Some(shaders), _) => shaders,
-            (None, Some(_)) => &self.shaders_3d,
-            (None, None) => &self.shaders_2d,
+        let shaders = match (&lazy_shaders, &state.three_d, blend) {
+            (Some(shaders), ..) => shaders,
+            (None, Some(_), _) => &self.shaders_3d,
+            (None, None, Some(_)) => self.shaders_blend_graph(device)?,
+            (None, None, None) => &self.shaders_2d,
         };
         let (pixel_shader, pixel_constants) = match &effect_shader {
             Some(shader) => (shader, &self.effect_constants),
@@ -869,15 +951,11 @@ impl Batch {
         })?;
         let start = self.write_vertices(device, vertices)?;
 
-        let (width, height) = output.size;
-        let constants = constants(state, output.size, device.reversed_z);
-        let area = state.area_in(output.size);
-        let scissor = windows::Win32::Foundation::RECT {
-            left: area.left,
-            top: area.top,
-            right: area.right,
-            bottom: area.bottom,
-        };
+        let mut constants = constants(state, output.size, device.reversed_z);
+        if let Some(blend) = blend {
+            constants[BLEND_GRAPH_CONSTANTS].copy_from_slice(&blend.constants);
+        }
+        let scissor = scissor_rect(state.area_in(output.size));
         let context = &device.context;
         // SAFETY: 資源はすべて同じデバイスで作った。配列と定数は、呼び出しの間有効である。
         // `constants`と`effect.constants`は、それぞれの定数バッファと同じ大きさである。描く頂点は、`write_vertices`が書き込んだ。
@@ -927,14 +1005,7 @@ impl Batch {
             context.PSSetShaderResources(0, Some(&textures));
             context.PSSetSamplers(0, Some(&[Some(sampler), Some(shadow_sampler)]));
             context.RSSetState(&rasterizer);
-            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]));
+            context.RSSetViewports(Some(&[viewport(output.size)]));
             context.RSSetScissorRects(Some(&[scissor]));
             context.OMSetBlendState(&blend_state, None, u32::MAX);
             context.OMSetDepthStencilState(z_state.as_ref(), 0);
@@ -975,6 +1046,27 @@ impl Batch {
     }
 }
 
+/// `size`の描画先の全体。
+fn viewport((width, height): (u32, u32)) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: width as f32,
+        Height: height as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }
+}
+
+fn scissor_rect(area: Rect) -> RECT {
+    RECT {
+        left: area.left,
+        top: area.top,
+        right: area.right,
+        bottom: area.bottom,
+    }
+}
+
 /// 1つのキャッシュに残す状態やシェーダーの数の上限。
 ///
 /// Direct3D 11は、同時に持てる状態の数を種類ごとに4096個に制限する。Z値をずらす量などは値の種類が多く、
@@ -1003,9 +1095,12 @@ fn cached<K: Copy + Eq + Hash, V: Clone>(
     Ok(value)
 }
 
-fn create_pixel_shader(device: &Device, code: &[u8]) -> Result<ID3D11PixelShader, GraphicsError> {
+pub(super) fn create_pixel_shader(
+    device: &Device,
+    code: &[u8],
+) -> Result<ID3D11PixelShader, GraphicsError> {
     let mut shader = None;
-    // SAFETY: `code`は、コンパイルしたピクセルシェーダーで、呼び出しの間有効である。`shader`は書き込み可能である。
+    // SAFETY: `code`は、呼び出しの間有効である。内容は、Direct3D 11が検査する。`shader`は書き込み可能である。
     unsafe {
         device
             .device
@@ -1057,7 +1152,7 @@ fn create_white(device: &Device) -> Result<ID3D11ShaderResourceView, GraphicsErr
 }
 
 /// バッファを作る。`dynamic`なら、CPUから`Map`で書き込めるようにする。
-fn create_buffer(
+pub(super) fn create_buffer(
     device: &Device,
     bytes: usize,
     bind: D3D11_BIND_FLAG,

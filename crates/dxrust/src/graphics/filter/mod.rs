@@ -717,6 +717,7 @@ impl Dx {
     ///
     /// 結果は、色もアルファも置き換えます。書き込み先と混ぜるには、[`Dx::set_graph_filter_blt_blend_mode`]を使います。
     /// 描く範囲や輝度などの、描画の設定は使いません。`dest`にミップマップがあれば、作り直します。
+    /// ただし、小さいミップマップを描画先にした画像では変わりません([`ScreenOptions::mip_levels`](crate::ScreenOptions::mip_levels))。
     ///
     /// `source`と`dest`は、同じ画像でも、現在の描画先でもかまいません。
     /// 描画先にできない画像でもかまいませんが、`dest`がそうであれば、GPUの処理が終わるのを待つため、時間がかかります。
@@ -741,7 +742,7 @@ impl Dx {
     /// - [`GraphFilter::Ssao`]で、現在のカメラの設定ではZバッファの値から位置を求められないとき: [`CoreError::InvalidArgument`]
     /// - デバイスの機能レベルが、`filter`の説明にあるものより低いとき:
     ///   [`GraphicsError::UnsupportedFeatureLevel`](crate::GraphicsError::UnsupportedFeatureLevel)
-    /// - 渡した画像がキューブマップのとき: [`CoreError::InvalidArgument`]
+    /// - 渡した画像がキューブマップのときと、`dest`がほかの面か小さいミップマップのとき: [`CoreError::InvalidArgument`]
     /// - `rect`が空のとき: [`ImageError::InvalidRect`]
     /// - `dest`が圧縮形式のときと、`source`か`dest`の形式の計算にデバイスが対応していないとき: [`ImageError::UnsupportedFormat`]
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
@@ -763,7 +764,11 @@ impl Dx {
         check_not_cube_map("source", source)?;
         let mut blend_mode = inner.graphics.filter_blend_mode.get();
         let mut same_graph = false;
-        let (dest, dest_area) = match dest.into() {
+        let (dest, dest_area) = match dest.into().normalized() {
+            DrawScreen::GraphSurface(_) => {
+                let reason = "最初の面の、最も大きいミップマップのほかは指定できません";
+                return Err(CoreError::invalid_argument("dest", reason).into());
+            }
             DrawScreen::Graph(dest) => {
                 let dest = dest.get(inner)?;
                 check_not_cube_map("dest", dest)?;

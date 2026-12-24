@@ -13,13 +13,17 @@ use common::{
     assert_pixels,
     graph::{Rgba, alpha_graph, clear, color, opaque_graph, screen},
     scene::{FACING, HEIGHT, WIDTH, builder, ortho, set_ortho_camera, set_perspective_camera, v},
+    shader,
 };
 use dxrust::{
+    BaseImage,
     BillboardStyle,
     BlendMode,
     CmpType,
+    ColorData,
     ColorF,
     CoreError,
+    DrawMode,
     DrawScreen,
     Dx,
     Error,
@@ -33,13 +37,14 @@ use dxrust::{
     MaterialParam,
     MatrixD,
     Rect,
+    RotaGraphStyle,
     ShadowMap,
     ShapeStyle,
     Vector,
     VectorD,
     Vertex2d,
     Vertex3d,
-    testing::{Image, read_back_graph, read_back_shadow_map, read_back_z_buffer},
+    testing::{Image, holds_shadow_map, read_back_graph, read_back_shadow_map, read_back_z_buffer},
 };
 
 const BACK: Rgba = [9, 8, 7, 255];
@@ -300,7 +305,7 @@ fn 射影の行列は光の向きと範囲から決まる() {
         Some(v(-5.0, 2.0, -0.1)),
         Some(v(0.0, 7.0, 0.0)),
         // 真下に近く、横の向きの決め方が変わる境目の両側。
-        Some(v(0.0003, -1.0, 0.0)),
+        Some(v(0.0, -1.0, 0.0003)),
         Some(v(0.0, -1.0, 0.0004)),
     ] {
         if let Some(direction) = direction {
@@ -398,7 +403,8 @@ fn 描いたものの深度を記録する() {
         let quad = tilted_quad();
         dx.shadow_map_draw(&map, || draw_quad(&dx, quad)).unwrap();
         assert_depths(&dx, &map, plane_depth(LightView::standard(), quad));
-        // 描き直すと、前の内容は残らない。
+        // 描き直すと、前の内容は残らない。手前の深度で覆った後でも、奥に描ける。
+        fill_map(&dx, &map, 0.25);
         let quad = quad.map(|corner| corner + v(20.0, -10.0, 5.0));
         dx.shadow_map_draw(&map, || draw_quad(&dx, quad)).unwrap();
         assert_depths(&dx, &map, plane_depth(LightView::standard(), quad));
@@ -526,6 +532,9 @@ fn 不透明度が半分より小さい画素は影を落とさない() {
     );
     assert_eq!(is_drawn([255, 255, 255, 127], None, true), [false; 2]);
     assert_eq!(is_drawn([255, 255, 255, 128], None, true), [true; 2]);
+    // 色を変えないモードでも、影を落とす。
+    dx.set_draw_blend_mode(BlendMode::DestColor, 255);
+    assert_eq!(is_drawn(WHITE, None, false), [true; 2]);
     // ブレンドモードの値も掛ける。
     for blend_mode in [BlendMode::Alpha, BlendMode::MulAlpha] {
         dx.set_draw_blend_mode(blend_mode, 127);
@@ -787,7 +796,7 @@ fn 原点から遠くても影がずれない() {
         dx.set_use_shadow_map(0, Some(&map)).unwrap();
         draw(&dx, || draw_floor(&dx, offset))
     };
-    for offset in [ZERO, v(3e7, -2e7, 5e7)] {
+    for offset in [ZERO, v(3e7, -2e7, 5e7), v(3e9, -2e9, 5e9)] {
         assert_shadow(&render(offset), DIRECTION, COLOR_TOLERANCE, |rate| {
             floor_color(DIRECTION, rate, 1.0)
         });
@@ -1236,7 +1245,15 @@ fn 描き終えると失敗してもパニックしても元の状態に戻る()
         assert!(result.is_err());
         assert_eq!(settings(&dx), before);
 
-        // シャドウマップに描くはずだったものは、描画先に残らない。
+        // パニックで描かれなかったものは、描画先に残らない。
+        let quad = LightView::standard().facing_quad((0.0, 0.0), 1.5, 0.25);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _ = dx.shadow_map_draw(&map, || {
+                draw_quad(&dx, quad)?;
+                panic!("試験のためのパニック");
+            });
+        }));
+        assert!(result.is_err());
         dx.set_draw_area(Rect::new(0, 0, 40, 30));
         let image = match &target {
             DrawScreen::Graph(graph) => read_back_graph(&dx, graph, 0).unwrap(),
@@ -1410,14 +1427,24 @@ fn 描いている間に使えない関数はエラーになり内容を変え�
     let other = make_map(&dx);
     let graph = dx.make_screen(8, 8, false).unwrap();
     let drawing = Err(Error::Graphics(GraphicsError::ShadowMapDrawing));
+    // 奥のものを後に描いても、手前の深度が残る。
     let quad = tilted_quad();
-    let before = dx.camera_position();
+    let behind = quad.map(|corner| corner + unit(DIRECTION) * 10.0);
+    let rota_style = RotaGraphStyle::default();
+    let camera = (
+        dx.camera_position(),
+        (dx.camera_near(), dx.camera_far()),
+        dx.camera_dot_aspect(),
+    );
+    dx.set_use_set_draw_screen_setting_reset(false);
+    shader::use_pixel_shader(&dx, "float4 main() : SV_Target { return 0.0; }");
     let vertices = [(0.0, 0.0), (90.0, 0.0), (0.0, 90.0)].map(|(x, y)| Vertex2d {
         position: Vector::new(x, y, 0.0),
         rhw: 1.0,
         diffuse: color(WHITE),
         uv: (0.0, 0.0),
     });
+    let user_screen = BaseImage::new(WIDTH, HEIGHT, ColorData::XRGB8).unwrap();
     dx.shadow_map_draw(&map, || {
         draw_quad(&dx, quad)?;
         let results = [
@@ -1430,7 +1457,23 @@ fn 描いている間に使えない関数はエラーになり内容を変え�
                 "clear_draw_screen_rect",
                 dx.clear_draw_screen_rect(Rect::new(0, 0, 9, 9)),
             ),
+            (
+                "clear_draw_screen_z_buffer",
+                dx.clear_draw_screen_z_buffer(),
+            ),
+            (
+                "clear_draw_screen_z_buffer_rect",
+                dx.clear_draw_screen_z_buffer_rect(Rect::new(0, 0, 256, 256)),
+            ),
             ("screen_flip", dx.screen_flip()),
+            (
+                "screen_flip_user_screen_image",
+                dx.screen_flip_user_screen_image(&user_screen),
+            ),
+            (
+                "set_render_target_to_shader",
+                dx.set_render_target_to_shader(0, Some((&graph).into())),
+            ),
             ("set_graph_mode", dx.set_graph_mode(100, 100).map(drop)),
             (
                 "draw_box",
@@ -1439,6 +1482,11 @@ fn 描いている間に使えない関数はエラーになり内容を変え�
             ("draw_line", dx.draw_line((0, 0), (90, 90), color(WHITE), 1)),
             ("draw_pixel", dx.draw_pixel((1, 1), color(WHITE))),
             ("draw_graph", dx.draw_graph(0, 0, &graph, false)),
+            ("draw_with_user_shader", shader::try_draw(&dx)),
+            (
+                "draw_rota_graph",
+                dx.draw_rota_graph(9, 9, &rota_style, &graph, false),
+            ),
             (
                 "draw_polygon_2d",
                 dx.draw_polygon_2d(&vertices, None, false),
@@ -1452,23 +1500,55 @@ fn 描いている間に使えない関数はエラーになり内容を変え�
                 dx.set_camera_position_and_target_up_vec_y(ZERO, v(1.0, 0.0, 0.0)),
             ),
             ("setup_camera_ortho", dx.setup_camera_ortho(3.0)),
-            ("set_camera_near_far", dx.setup_camera_perspective(1.0)),
+            ("setup_camera_perspective", dx.setup_camera_perspective(1.0)),
+            ("set_camera_near_far", dx.set_camera_near_far(5.0, 77.0)),
+            ("set_camera_dot_aspect", dx.set_camera_dot_aspect(2.0)),
+            (
+                "set_transform_to_view",
+                dx.set_transform_to_view(MatrixD::IDENTITY),
+            ),
+            (
+                "set_transform_to_projection",
+                dx.set_transform_to_projection(MatrixD::IDENTITY),
+            ),
+            (
+                "set_transform_to_viewport",
+                dx.set_transform_to_viewport(MatrixD::IDENTITY),
+            ),
             (
                 "set_camera_screen_center",
                 dx.set_camera_screen_center(0.0, 0.0),
             ),
             ("set_draw_3d_scale", dx.set_draw_3d_scale(2.0)),
+            ("set_draw_3d_scale", dx.set_draw_3d_scale(1.0)),
             ("set_def_transform_matrix", dx.set_def_transform_matrix()),
         ];
         for (name, result) in results {
             assert_eq!(result, drawing, "{name}");
         }
-        Ok(())
+        // ワールド行列の設定は使え、ほかの理由の失敗も伝わる。
+        let mut matrix = MatrixD::IDENTITY;
+        matrix.m[0][0] = f64::NAN;
+        assert_invalid(dx.set_transform_to_world(matrix), "matrix");
+        assert_eq!(dx.transform_to_world_matrix(), MatrixD::IDENTITY);
+        draw_quad(&dx, behind)
     })
     .unwrap();
     // 失敗した関数は、何も変えない。
-    assert_depths(&dx, &map, plane_depth(LightView::standard(), quad));
-    assert_eq!(dx.camera_position(), before);
+    let front = plane_depth(LightView::standard(), quad);
+    let back = plane_depth(LightView::standard(), behind);
+    assert_depths(&dx, &map, |x, y| match (front(x, y), back(x, y)) {
+        (Recorded::Empty, back) => back,
+        (front, _) => front,
+    });
+    assert_eq!(
+        (
+            dx.camera_position(),
+            (dx.camera_near(), dx.camera_far()),
+            dx.camera_dot_aspect()
+        ),
+        camera
+    );
     assert_eq!(dx.shadow_map_view_projection_matrix(&other), Ok(None));
     // 描き終えれば使える。
     dx.set_draw_screen(&graph).unwrap();
@@ -1546,6 +1626,8 @@ fn 破棄しても使う設定の間は影が付く() {
     assert_color(screen(&dx).pixel(9, 9), flat_color(0.0), (9, 9));
     dx.set_use_shadow_map(2, None).unwrap();
     assert_eq!(dx.handle_num(HandleType::ShadowMap), 0);
+    // 先に描いたもののために残していた分も、解放する。
+    assert_eq!(holds_shadow_map(&dx), Ok(false));
     draw_even(&dx);
     assert_color(screen(&dx).pixel(9, 9), flat_color(1.0), (9, 9));
     dx.end().unwrap();
@@ -1603,7 +1685,9 @@ fn 不正な引数を拒否し設定を変えない() {
             })))
         );
     }
-    assert!(dx.make_shadow_map(1, 1).is_ok());
+    for (width, height) in [(1, 1), (16384, 1), (1, 16384)] {
+        assert!(dx.make_shadow_map(width, height).is_ok());
+    }
 
     let _light = use_flat_light(&dx);
     let map = make_map(&dx);
@@ -1670,7 +1754,7 @@ fn 不正な引数を拒否し設定を変えない() {
 }
 
 #[test]
-fn 描く範囲が空なら記録する範囲を設定する必要がある() {
+fn 映る範囲が決まらないカメラでは記録する範囲を設定する必要がある() {
     let _lock = common::lock();
     let dx = init();
     let map = dx.make_shadow_map(16, 16).unwrap();
@@ -1798,5 +1882,155 @@ fn 影の付いた色にフォグとブレンドを使う() {
             fogged * 0.6 + f64::from(BACK[i]) * 0.4
         })
     });
+    dx.end().unwrap();
+}
+
+#[test]
+fn 失敗しても描いたものはぼかさずに残る() {
+    let _lock = common::lock();
+    let dx = init();
+    let map = make_map(&dx);
+    dx.set_shadow_map_blur_param(&map, 1000).unwrap();
+    let quad = tilted_quad();
+    let error = Error::Graphics(GraphicsError::OutputNotFound);
+    let result = dx.shadow_map_draw(&map, || {
+        draw_quad(&dx, quad)?;
+        Err(error.clone())
+    });
+    assert_eq!(result, Err(error));
+    assert_depths(&dx, &map, plane_depth(LightView::standard(), quad));
+    dx.end().unwrap();
+}
+
+#[test]
+fn 描いている間に変えた設定は次に描くときから使う() {
+    let _lock = common::lock();
+    let dx = init();
+    let map = make_map(&dx);
+    let quad = tilted_quad();
+    dx.shadow_map_draw(&map, || draw_quad(&dx, quad)).unwrap();
+    let before = dx.shadow_map_view_projection_matrix(&map).unwrap();
+    let area = (v(-30.0, -40.0, 0.0), v(50.0, 40.0, 90.0));
+    dx.shadow_map_draw(&map, || {
+        dx.set_shadow_map_blur_param(&map, 1000)?;
+        dx.set_shadow_map_light_direction(&map, v(0.1, 0.2, 1.0))?;
+        dx.set_shadow_map_draw_area(&map, area.0, area.1)?;
+        draw_quad(&dx, quad)
+    })
+    .unwrap();
+    assert_depths(&dx, &map, plane_depth(LightView::standard(), quad));
+    let after = dx.shadow_map_view_projection_matrix(&map).unwrap();
+    assert_eq!(after, before);
+
+    // ぼかしの設定も使われたことを、戻す前に確かめる。
+    let view = LightView::new(v(0.1, 0.2, 1.0), &corners(area));
+    let draw = || {
+        dx.shadow_map_draw(&map, || draw_quad(&dx, quad)).unwrap();
+        read_back_shadow_map(&dx, &map).unwrap()
+    };
+    let blurred = draw();
+    dx.set_shadow_map_blur_param(&map, 0).unwrap();
+    assert_ne!(draw(), blurred);
+    assert_depths(&dx, &map, plane_depth(view, quad));
+    dx.end().unwrap();
+}
+
+#[test]
+fn シャドウマップの隣の画素の間は線形に補間する() {
+    let _lock = common::lock();
+    let dx = init();
+    let _light = use_flat_light(&dx);
+    // 画像の描画の設定は使わない。
+    dx.set_draw_mode(DrawMode::Nearest);
+    let view = LightView::standard();
+    let map = dx.make_shadow_map(4, 1).unwrap();
+    dx.set_shadow_map_light_direction(&map, DIRECTION).unwrap();
+    dx.set_shadow_map_draw_area(&map, AREA.0, AREA.1).unwrap();
+    // 左の2画素を0.25、右の2画素を0.5にする。
+    dx.shadow_map_draw(&map, || {
+        draw_quad(&dx, view.facing_quad((0.0, 0.0), 1.5, 0.5))?;
+        draw_quad(&dx, view.facing_quad((-1.5, 0.0), 1.5, 0.25))
+    })
+    .unwrap();
+    dx.set_shadow_map_adjust_depth(&map, 0.0).unwrap();
+    dx.set_shadow_map_gradation_param(&map, 0.25).unwrap();
+    dx.set_use_shadow_map(0, Some(&map)).unwrap();
+    clear(&dx, BACK);
+    draw_even(&dx);
+    let image = screen(&dx);
+    // 補間の重みの精度は1/256以上で、明るさは、重みに対して最大で1.5倍の傾きで変わる。
+    let tolerance = COLOR_TOLERANCE + 200.0 * 1.5 / 256.0;
+    let mut middle = 0;
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let base = ortho(f64::from(x) + 0.5, f64::from(y) + 0.5, 0.0);
+            let z = (0.5 - view.project(base)[2]) * view.size[2] / view.axes[2].z;
+            let px = view.project(base + v(0.0, 0.0, z))[0];
+            // 2番目と3番目の画素の中心は、-0.25と0.25になる。
+            let weight = ((px + 0.25) / 0.5).clamp(0.0, 1.0);
+            let rate = rate(0.25 + 0.25 * weight, 0.5, 0.0, 0.25);
+            middle += u32::from(weight > 0.1 && weight < 0.9);
+            assert_color_within(image.pixel(x, y), flat_color(rate), (x, y), tolerance);
+        }
+    }
+    assert!(middle > 100, "{middle}");
+    dx.end().unwrap();
+}
+
+#[test]
+fn 画像に描いているときは画像に映る範囲を使う() {
+    let _lock = common::lock();
+    let dx = init();
+    let graph = dx.make_screen(200, 100, false).unwrap();
+    dx.set_draw_screen(&graph).unwrap();
+    set_ortho_camera(&dx);
+    let map = dx.make_shadow_map(16, 16).unwrap();
+    dx.set_shadow_map_light_direction(&map, DIRECTION).unwrap();
+    dx.shadow_map_draw(&map, || Ok(())).unwrap();
+    let matrix = dx.shadow_map_view_projection_matrix(&map).unwrap().unwrap();
+    // 高さは48、幅は96。左右と上下に半分ずつ、手前にクリップ面の間の距離だけ広がる。
+    let view = LightView::new(
+        DIRECTION,
+        &corners((v(-96.0, -48.0, -100.0), v(96.0, 48.0, 100.0))),
+    );
+    for point in [
+        v(-96.0, -48.0, -100.0),
+        v(96.0, 48.0, 100.0),
+        v(1.0, 2.0, 3.0),
+    ] {
+        let actual = point.transform(&matrix);
+        let expected = view.project(point);
+        for (actual, expected) in [actual.x, actual.y, actual.z].into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} {expected}");
+        }
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 描いていないシャドウマップはライトの計算の方法を変えない() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_pixel_lighting(false);
+    dx.set_use_lighting(true);
+    dx.set_light_enable(false);
+    // 床の中央の近くだけが明るくなり、頂点ごとの計算では暗くなる光。
+    let atten = LightRangeAtten {
+        range: 1e6,
+        atten0: 0.0,
+        atten1: 0.05,
+        atten2: 0.0,
+    };
+    let _light = dx
+        .create_point_light_handle(v(0.0, 0.0, 70.0), atten)
+        .unwrap();
+    let map = make_map(&dx);
+    let floor = || draw(&dx, || draw_floor(&dx, ZERO));
+    let by_vertex = floor();
+    dx.set_use_shadow_map(0, Some(&map)).unwrap();
+    assert_eq!(floor(), by_vertex);
+    // 描くと、画素ごとの計算になる。
+    dx.shadow_map_draw(&map, || Ok(())).unwrap();
+    assert!(floor().pixel(32, 24)[0] > by_vertex.pixel(32, 24)[0] + 50);
     dx.end().unwrap();
 }

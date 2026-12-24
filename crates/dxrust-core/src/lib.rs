@@ -66,7 +66,7 @@ pub use image::{
 };
 pub use private_profile::PrivateProfile;
 pub use random::RandHandle;
-pub use rect::Rect;
+pub use rect::{Rect, RectF};
 pub use sound::{
     LoopArea,
     MAX_CHANNELS,

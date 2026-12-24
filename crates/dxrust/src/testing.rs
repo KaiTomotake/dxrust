@@ -64,7 +64,7 @@ use crate::{
     ZBufferBitDepth,
     app::Inner,
     error::{OsResultExt as _, required},
-    graphics::{Composition, Graphics, Screen, compile_all_shaders},
+    graphics::{Composition, Graphics, Screen, Topology, compile_all_shaders},
     handle::{Handle, HandleType, Resource},
     window::Message,
 };
@@ -189,6 +189,11 @@ pub fn read_back_shadow_map(dx: &Dx, shadow_map: &ShadowMap) -> Result<Vec<f32>,
         .collect()
 }
 
+/// 影の計算のために、シャドウマップが描画の処理に残っているかを返します。
+pub fn holds_shadow_map(dx: &Dx) -> Result<bool, Error> {
+    Ok(dx.enter().graphics.get()?.holds_shadow_map())
+}
+
 /// 画像の`surface`番目の面の、`mip_map`番目のミップマップを、テクスチャの形式のまま読み戻します。
 pub fn read_back_graph_surface(
     dx: &Dx,
@@ -262,6 +267,14 @@ pub fn bound_sampler(dx: &Dx) -> Result<(i32, u32), Error> {
             .GetDesc(&mut desc);
     }
     Ok((desc.Filter.0, desc.MaxAnisotropy))
+}
+
+/// 設定した利用者のシェーダーで、頂点のデータを渡さずに、三角形のリストとして`vertex_num`個の頂点を描きます。
+///
+/// `three_d`なら、3D描画用のZバッファの設定を使います。
+pub fn draw_with_user_shader(dx: &Dx, vertex_num: u32, three_d: bool) -> Result<(), Error> {
+    dx.enter()
+        .draw_with_user_shader(Topology::Triangles, vertex_num, three_d)
 }
 
 /// 裏画面を、`width`×`height`のウィンドウに表示するときの画像にします。

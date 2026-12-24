@@ -73,7 +73,6 @@ use windows::Win32::Graphics::{
 
 use super::{
     Graphics,
-    batch::rectangle,
     device::FeatureLevel,
     graph_options::GraphOptions,
     graph_source::GraphData,
@@ -98,7 +97,7 @@ use crate::{
 ///
 /// 同じテクスチャを使うすべての画像を破棄すると、テクスチャを解放します。
 /// `DeleteGraph`と`DeleteSharingGraph`に当たる関数はありません。
-/// [`Dx::set_draw_screen`]か[`Dx::set_draw_z_buffer`]で設定した画像は、設定を変えるまで残ります。
+/// [`Dx::set_draw_screen`]、[`Dx::set_draw_z_buffer`]、[`Dx::set_blend_graph`]で設定した画像は、設定を変えるまで残ります。
 /// 描いた直後に破棄しても、描画の結果は変わりません。
 #[derive(Clone)]
 #[doc(alias = "DeleteGraph")]
@@ -463,12 +462,17 @@ impl GraphTexture {
         Rect::new(0, 0, self.width as i32, self.height as i32)
     }
 
-    /// 三角形に貼って描けない画像なら、`Error`を返す。
-    pub(super) fn check_drawable(&self, graphics: &Graphics) -> Result<(), Error> {
+    pub(super) fn check_not_cube_map(&self) -> Result<(), CoreError> {
         if self.cube_map {
             let reason = "キューブマップは、描画する画像には使えません";
-            return Err(CoreError::invalid_argument("graph", reason).into());
+            return Err(CoreError::invalid_argument("graph", reason));
         }
+        Ok(())
+    }
+
+    /// 三角形に貼って描けない画像なら、`Error`を返す。
+    pub(super) fn check_drawable(&self, graphics: &Graphics) -> Result<(), Error> {
+        self.check_not_cube_map()?;
         Ok(graphics.check_not_draw_screen(self)?)
     }
 
@@ -505,7 +509,7 @@ impl GraphTexture {
     ) -> Result<bool, Error> {
         let src_rect = Rect::new(0, 0, surfaces.width as i32, surfaces.height as i32);
         let whole = src == (0, 0) && rect == self.rect() && rect == src_rect;
-        // 描画先にできる画像の小さいミップマップは、いつも最も大きい画像から作る。
+        // 描画先にできる画像の小さいミップマップは、渡された画素を使わず、`Screen::resolve`に任せる。
         let has_mip_maps = self.mip_map_count == 1
             || self.screen.is_none() && surfaces.mip_map_count >= self.mip_map_count;
         let level = |surface: u32, mip_map: u32| {
@@ -1126,7 +1130,8 @@ impl Dx {
 
     /// 画像の全体を、`color`で塗ります。`FillGraph`に当たります。アルファも`color`の値にします。
     ///
-    /// ミップマップがあれば、作り直します。キューブマップでは、6つの面をすべて塗ります。
+    /// ミップマップがあれば、作り直します。ただし、小さいミップマップを描画先にした画像では変わりません
+    /// ([`ScreenOptions::mip_levels`](crate::ScreenOptions::mip_levels))。キューブマップでは、6つの面をすべて塗ります。
     /// 同じテクスチャを使うほかの画像では、重なる部分だけが変わります。
     ///
     /// # Errors
@@ -1170,15 +1175,17 @@ impl Dx {
     /// アルファを持たない画像では、透過色の画素を描きません。
     ///
     /// 色は、[`Dx::set_draw_blend_mode`]と[`Dx::set_draw_bright`]などの設定で変わります。
+    /// [`Dx::set_blend_graph`]で、別の画像を合成できます。
     ///
     /// # Errors
     ///
     /// 描画を使わない設定のとき、別の[`Dx`]の画像のとき、描画の資源を作れないときに、`Error`を返します。
-    /// `graph`が、同じテクスチャを使う画像も含めて、現在の描画先のときは、[`GraphicsError::DrawScreenInUse`]を返します。
+    /// `graph`が、同じテクスチャを使う画像も含めて、現在の描画先か、[`Dx::set_render_target_to_shader`]の描画先のときは、
+    /// [`GraphicsError::DrawScreenInUse`]を返します。
     /// `graph`がキューブマップのときは、[`CoreError::InvalidArgument`]を返します。
     /// 描画はまとめて行うため、先に呼んだ描画の失敗を返すことがあります。このときは、`graph`も描きません。
     pub fn draw_graph(&self, x: i32, y: i32, graph: &Graph, trans: bool) -> Result<(), Error> {
-        self.draw_graph_at(x as f32, y as f32, graph, trans, true)
+        self.draw_graph_at((x.into(), y.into()), graph, trans, true, None)
     }
 
     /// 画像を、左上が小数の座標`(x, y)`になるように描きます。`DrawGraphF`に当たります。
@@ -1191,36 +1198,7 @@ impl Dx {
     ///
     /// 座標が無限大か非数のときは、[`CoreError::InvalidArgument`]を返します。ほかは、[`Dx::draw_graph`]と同じです。
     pub fn draw_graph_f(&self, x: f32, y: f32, graph: &Graph, trans: bool) -> Result<(), Error> {
-        self.enter();
-        if !(x.is_finite() && y.is_finite()) {
-            return Err(CoreError::invalid_argument("x, y", "座標は有限の値にしてください").into());
-        }
-        self.draw_graph_at(x, y, graph, trans, false)
-    }
-
-    fn draw_graph_at(
-        &self,
-        x: f32,
-        y: f32,
-        graph: &Graph,
-        trans: bool,
-        integer: bool,
-    ) -> Result<(), Error> {
-        let inner = self.enter();
-        let GraphResource { texture, area, .. } = graph.get(inner)?;
-        let graphics = inner.graphics.get()?;
-        texture.check_drawable(&graphics)?;
-        let setting = inner.graphics.draw_setting.get();
-        let transparency = texture.transparency.filter(|_| trans);
-        let state = setting.graph_state(transparency, integer);
-        let diffuse = setting.diffuse_color();
-        let (right, bottom) = (x + area.width, y + area.height);
-        let (width, height) = (texture.width as f32, texture.height as f32);
-        let (u1, v1) = (area.x / width, area.y / height);
-        let u2 = (area.x + area.width) / width;
-        let v2 = (area.y + area.height) / height;
-        let vertices = rectangle([x, y, right, bottom], [u1, v1, u2, v2], diffuse);
-        Ok(graphics.draw_vertices(&state, &texture.view, &vertices)?)
+        self.draw_graph_at((x.into(), y.into()), graph, trans, false, None)
     }
 }
 

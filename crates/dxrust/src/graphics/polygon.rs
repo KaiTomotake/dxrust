@@ -320,10 +320,15 @@ impl Painter<'_> {
     /// 現在の設定での、面の色の決め方。原典の`VERTEX3D`を使う描画に当たる。
     fn surface(&self) -> Surface {
         let material = self.state.lights.material.get();
-        let lighting = material.lighting_mode(
-            self.graphics.device.feature_level,
-            self.graphics.uses_shadow_map(),
-        );
+        // シャドウマップには深度だけを描くので、ライトの計算はいらない。
+        let lighting = if self.graphics.draws_shadow_map() {
+            None
+        } else {
+            material.lighting_mode(
+                self.graphics.device.feature_level,
+                self.graphics.uses_shadow_map(),
+            )
+        };
         let specular = if lighting.is_none() {
             None
         } else if !material.use_specular {

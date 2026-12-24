@@ -367,25 +367,15 @@ impl GraphicsState {
         read(&self.transform.borrow())
     }
 
-    /// シャドウマップに描いている間は、カメラに当たる設定を変えずに`Error`を返す。
+    /// カメラに当たる設定を変える。シャドウマップに描いている間は、何もせずに`Error`を返す。
     pub(super) fn update_transform(
         &self,
         update: impl FnOnce(&mut Transform) -> Result<(), CoreError>,
     ) -> Result<(), Error> {
-        let result = (self.get()).map_or(Ok(()), |graphics| graphics.check_not_shadow_map());
-        let mut transform = self.transform.borrow_mut();
-        let Err(error) = result else {
-            return Ok(update(&mut transform)?);
-        };
-        let mut updated = transform.clone();
-        update(&mut updated)?;
-        if updated.camera.view != transform.camera.view
-            || updated.projection_viewport != transform.projection_viewport
-        {
-            return Err(error.into());
+        if let Ok(graphics) = self.get() {
+            graphics.check_not_shadow_map()?;
         }
-        transform.world = updated.world;
-        Ok(())
+        Ok(update(&mut self.transform.borrow_mut())?)
     }
 }
 
@@ -465,11 +455,9 @@ impl Dx {
     pub fn set_transform_to_world(&self, matrix: impl Into<MatrixD>) -> Result<(), Error> {
         let graphics = &self.enter().graphics;
         let matrix = matrix.into();
-        graphics.update_transform(|transform| {
-            check_matrix(&matrix)?;
-            transform.world = matrix;
-            Ok(())
-        })
+        check_matrix(&matrix)?;
+        graphics.transform.borrow_mut().world = matrix;
+        Ok(())
     }
 
     /// ローカル座標をワールド座標に変換する行列を返します。`GetTransformToWorldMatrix`に当たります。

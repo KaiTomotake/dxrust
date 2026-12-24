@@ -11,6 +11,7 @@ use dxrust_core::{
     ChannelType,
     ColorU8,
     Error as CoreError,
+    ImageError,
     Rect,
     math::{MatrixD, Real, Vector3, VectorD},
 };
@@ -28,6 +29,7 @@ use super::{
     lighting::Shadow,
     polygon::check_position,
     render_target::{ScreenOptions, Target, ZBufferBitDepth},
+    screen::Screen,
     transform::Transform,
 };
 #[cfg(feature = "testing")]
@@ -83,6 +85,8 @@ impl Eq for ShadowMap {}
 struct ShadowMapResource {
     /// 赤の成分に、手前を0、奥を1とする深度を記録する。
     texture: Rc<GraphTexture>,
+    /// `texture`を描画先とする資源。
+    screen: Screen,
     setting: Cell<ShadowMapSetting>,
 }
 
@@ -244,6 +248,20 @@ fn check_slot(slot: usize) -> Result<usize, CoreError> {
     }
 }
 
+/// シャドウマップを使えるデバイスかを確かめる。影の計算が、機能レベル9のシェーダーの命令数の上限に収まらない。
+fn check_feature_level(level: FeatureLevel) -> Result<(), GraphicsError> {
+    let required = FeatureLevel::Level10_0;
+    if level < required {
+        return Err(GraphicsError::UnsupportedFeatureLevel { required });
+    }
+    Ok(())
+}
+
+/// 影の濃さが変わる深度の幅の逆数。0でも有限の値にする。
+fn sharpness(gradation: f32) -> f32 {
+    gradation.max(MIN_GRADATION).recip()
+}
+
 fn check_not_negative(name: &'static str, value: f32) -> Result<f32, CoreError> {
     if value.is_finite() && value >= 0.0 {
         Ok(value)
@@ -256,6 +274,11 @@ fn check_not_negative(name: &'static str, value: f32) -> Result<f32, CoreError> 
 }
 
 impl Graphics {
+    #[cfg(feature = "testing")]
+    pub(crate) fn holds_shadow_map(&self) -> bool {
+        self.batch.holds_shadow_map()
+    }
+
     /// 影を付けるシャドウマップがあるか。まだ描いていないシャドウマップは、設定しても影を付けない。
     pub(super) fn uses_shadow_map(&self) -> bool {
         self.shadow_maps.borrow().iter().flatten().any(|map| {
@@ -293,7 +316,7 @@ impl Graphics {
                 continue;
             }
             let [x, y, z, _] = columns;
-            let sharpness = setting.gradation.max(MIN_GRADATION).recip();
+            let sharpness = sharpness(setting.gradation);
             *constants = [x, y, z, [setting.adjust_depth, sharpness, 1.0, 0.0]];
             *texture = Some(resource.texture.view.clone());
         }
@@ -404,10 +427,7 @@ impl Dx {
     pub fn make_shadow_map(&self, width: u32, height: u32) -> Result<ShadowMap, Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
-        let required = FeatureLevel::Level10_0;
-        if graphics.device.feature_level < required {
-            return Err(GraphicsError::UnsupportedFeatureLevel { required }.into());
-        }
+        check_feature_level(graphics.device.feature_level)?;
         let options = GraphOptions {
             draw_valid: Some(ScreenOptions {
                 alpha_channel: false,
@@ -418,8 +438,10 @@ impl Dx {
             ..Default::default()
         };
         let texture = GraphTexture::empty(&graphics, width, height, &options)?;
+        let screen = (texture.screen.clone()).ok_or(image_error(ImageError::UnsupportedFormat))?;
         let resource = ShadowMapResource {
             texture: Rc::new(texture),
+            screen,
             setting: Cell::default(),
         };
         Ok(ShadowMap(Handle::new(inner, resource)))
@@ -565,19 +587,23 @@ impl Dx {
     ///
     /// - カリング([`Dx::set_use_back_culling`])と、アルファテスト([`Dx::set_draw_alpha_test`])
     /// - 透過して描くか、ブレンドモードを設定していれば、不透明度が半分より小さい画素は、影を落としません。
+    ///   不透明度は、画像、頂点の色、ブレンドモードの値から求めます。ほかの点は、ブレンドモードによりません。
+    ///   [`BlendMode::DestColor`](crate::BlendMode::DestColor)で描くと、画面には見えないものの影だけを落とせます。
     ///
     /// Zバッファ、色、ライト、フォグの設定は、結果に影響しません。
     ///
     /// `draw`の中では、次の点に注意してください。
     ///
     /// - ワールド行列は、単位行列から始まります。
-    /// - 2D描画の関数、描画先を替えるか塗りつぶすか読み取る関数、カメラを設定する関数、[`Dx::screen_flip`]、画面の大きさを
-    ///   変える関数、この関数は、[`GraphicsError::ShadowMapDrawing`]を返します。
+    /// - 2D描画の関数、利用者のシェーダーで描く関数、描画先を替えるか塗りつぶす関数、Zバッファを消す関数、
+    ///   カメラを設定する関数、[`Dx::screen_flip`]、画面の大きさを変える関数、この関数は、
+    ///   [`GraphicsError::ShadowMapDrawing`]を返します。
     /// - このシャドウマップの設定を変えると、次に描くときから使います。
     ///
     /// # Errors
     ///
-    /// - `draw`が`Error`を返したときは、そのエラー。シャドウマップには、それまでに描いたものだけが残ります。
+    /// - `draw`が`Error`を返したときは、そのエラー。シャドウマップには、それまでに描いたものが、ぼかさずに残ります。
+    ///   次に描くまで、その内容で影が付きます。
     /// - シャドウマップに描いている間に呼んだとき: [`GraphicsError::ShadowMapDrawing`]
     /// - 記録する範囲に大きさがないときと、大きすぎて表せないとき: [`CoreError::InvalidArgument`]
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったシャドウマップのとき: [`Error::HandleOwnerMismatch`]
@@ -594,11 +620,7 @@ impl Dx {
         let graphics = inner.graphics.get()?;
         graphics.check_not_shadow_map()?;
         let state = &inner.graphics;
-        let texture = &resource.texture;
-        let screen = texture
-            .screen
-            .as_ref()
-            .ok_or(GraphicsError::ShadowMapDrawing)?;
+        let screen = &resource.screen;
 
         let setting = resource.setting.get();
         let corners = match setting.draw_area {
@@ -615,11 +637,8 @@ impl Dx {
                 "shadow_map",
                 "記録する範囲が決まりません。`set_shadow_map_draw_area`で範囲を設定してください",
             ))?;
-        let transform = Transform::with_matrices(
-            (texture.width, texture.height),
-            matrices.view,
-            matrices.projection,
-        )?;
+        let transform =
+            Transform::with_matrices(screen.size(), matrices.view, matrices.projection)?;
         // 影を付ける図形が残っていれば、シャドウマップを変える前に描く。
         graphics.resolve_target()?;
 
@@ -635,11 +654,14 @@ impl Dx {
                 .ClearRenderTargetView(&screen.target_view, &[1.0; 4]);
         }
         resource.update(|setting| setting.view_projection = Some(matrices.view_projection()));
-        draw()?;
-        graphics.render_vertex()?;
+        let result = draw();
+        // `draw`が失敗しても、それまでに描いたものを記録する。
+        let rendered = graphics.render_vertex();
         drop(drawing);
+        result?;
+        rendered?;
         if setting.blur > 0 {
-            graphics.blur(texture, setting.blur)?;
+            graphics.blur(&resource.texture, setting.blur)?;
         }
         Ok(())
     }
@@ -659,6 +681,7 @@ impl Dx {
     /// - `slot`が3以上のとき: [`CoreError::InvalidArgument`]
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったシャドウマップのとき: [`Error::HandleOwnerMismatch`]
     /// - 描画を使わない設定のとき: [`GraphicsError::Disabled`]
+    /// - 先に呼んだ描画に失敗したとき: [`Error::Graphics`]
     pub fn set_use_shadow_map(
         &self,
         slot: usize,
@@ -670,6 +693,12 @@ impl Dx {
             shadow_map.0.get(inner)?;
         }
         let graphics = inner.graphics.get()?;
+        if graphics.shadow_maps.borrow()[slot].as_ref() == shadow_map {
+            return Ok(());
+        }
+        // 前のシャドウマップを使って描くものを先に描き、`Batch`に残さない。
+        graphics.render_vertex()?;
+        graphics.batch.clear_lighting();
         let old = std::mem::replace(
             &mut graphics.shadow_maps.borrow_mut()[slot],
             shadow_map.cloned(),
@@ -697,7 +726,7 @@ impl Dx {
     ///
     /// 記録した内容を目で確かめるための関数です。深度は、赤の明るさになります。手前ほど暗く、何も描いていない所は最も明るくなります。
     ///
-    /// 2D描画のブレンドモードなどの設定を使います。輝度([`Dx::set_draw_bright`])は使いません。
+    /// 2D描画のブレンドモードなどの設定を使います。輝度([`Dx::set_draw_bright`])と、ブレンドモードに付ける不透明度は使いません。
     ///
     /// # Errors
     ///
@@ -753,5 +782,55 @@ impl Dx {
             param.use_shadow_maps[check_slot(slot)?] = use_shadow_map;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 機能レベル10_0以上で使える() {
+        use FeatureLevel::*;
+        let required = Level10_0;
+        for level in [Level9_1, Level9_2, Level9_3] {
+            assert_eq!(
+                check_feature_level(level),
+                Err(GraphicsError::UnsupportedFeatureLevel { required })
+            );
+        }
+        for level in [Level10_0, Level10_1, Level11_0, Level11_1] {
+            assert_eq!(check_feature_level(level), Ok(()));
+        }
+    }
+
+    #[test]
+    fn 影の濃さが変わる幅が0でも計算できる() {
+        assert_eq!(sharpness(0.25), 4.0);
+        assert_eq!(sharpness(0.0007), 1.0 / 0.0007);
+        for gradation in [0.0, f32::MIN_POSITIVE, 1e-40] {
+            let sharpness = sharpness(gradation);
+            // 深度の差がなければ影にならず、16ビットの小数の深度の、0.5から1の間の最小の差(2^-11)があれば影になる。
+            assert_eq!(0.0 * sharpness + 1.0, 1.0);
+            assert!(-(2.0_f32.powi(-11)) * sharpness + 1.0 <= 0.0);
+        }
+    }
+
+    #[test]
+    fn 範囲に大きさがないか大きすぎれば行列を求めない() {
+        let direction = VectorD::new(0.0, -1.0, 0.0);
+        let point = VectorD::new(1.0, 2.0, 3.0);
+        let new = |max| LightMatrices::new(direction, &box_corners((point, max)));
+        assert!(new(VectorD::new(2.0, 3.0, 4.0)).is_some());
+        for max in [
+            point,
+            VectorD::new(1.0, 3.0, 4.0),
+            VectorD::new(2.0, 2.0, 4.0),
+            VectorD::new(2.0, 3.0, 3.0),
+            VectorD::new(f64::INFINITY, 3.0, 4.0),
+            VectorD::new(f64::NAN, 3.0, 4.0),
+        ] {
+            assert_eq!(new(max), None, "{max:?}");
+        }
     }
 }
