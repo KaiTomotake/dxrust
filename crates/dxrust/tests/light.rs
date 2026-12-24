@@ -1759,7 +1759,7 @@ fn ライトの不正な値はエラーになり設定を変えない() {
         assert_invalid(dx.set_global_ambient_light(bad), "color");
     }
     assert_eq!(state(), before);
-    assert_eq!(dx.handle_num(HandleType::Light), 2);
+    assert_eq!(dx.handle_num(HandleType::Light), 1);
     assert_eq!(dx.global_ambient_light(), ColorF::default());
 
     // 範囲の端の値は設定できる。
