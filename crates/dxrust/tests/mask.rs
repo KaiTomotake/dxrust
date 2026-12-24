@@ -1750,9 +1750,31 @@ fn モデルの描画にマスクが働く() {
     dx.set_render_target_to_shader(1, None).unwrap();
 
     let vertex = vertex_shader(&dx, FULL_SCREEN);
-    let pixel = pixel_shader(&dx, "float4 main() : SV_Target { return 0.5; }");
+    let pixel = pixel_shader(
+        &dx,
+        "
+struct Output { float4 first : SV_Target0; float4 second : SV_Target1; };
+Output main()
+{
+    Output output;
+    output.first = 0.5;
+    output.second = float4(0.0, 1.0, 0.0, 1.0);
+    return output;
+}",
+    );
     dx.set_use_vertex_shader(Some(&vertex)).unwrap();
     dx.set_use_pixel_shader(Some(&pixel)).unwrap();
+    let second = dx.make_screen(SCREEN.0, SCREEN.1, true).unwrap();
+    dx.set_use_model_orig_shader(true);
+    dx.set_render_target_to_shader(1, Some(GraphSurface::from(&second)))
+        .unwrap();
+    set_mask_screen(&dx, pattern);
+    clear(&dx, BACK);
+    draw();
+    assert_pixels(&read_back_graph(&dx, &second, 0).unwrap(), |_, _| {
+        [0, 255, 0, 255]
+    });
+    dx.set_render_target_to_shader(1, None).unwrap();
     for use_orig_shader in [true, false] {
         dx.set_use_model_orig_shader(use_orig_shader);
         assert_masked(&dx, "利用者のシェーダー", draw);
@@ -1768,6 +1790,37 @@ fn モデルの描画にマスクが働く() {
         dx.set_draw_screen(DrawScreen::Back).unwrap();
         set_ortho_camera(&dx);
     }
+}
+
+#[test]
+fn 前に描いた図形はモデルの描く範囲の外でも残る() {
+    let _lock = common::lock();
+    let dx = init();
+    set_ortho_camera(&dx);
+    let points = [(-9.0, -9.0), (400.0, -9.0), (400.0, 300.0), (-9.0, 300.0)]
+        .map(|(x, y)| ortho(x, y, 50.0));
+    let green = Material {
+        diffuse: ColorF::new(0.0, 1.0, 0.0, 1.0),
+        ..Default::default()
+    };
+    let model = load(&dx, source(vec![polygon(0, &points)], vec![green]));
+    set_mask_screen(&dx, pattern);
+    clear(&dx, BACK);
+    // この図形は、モデルを描くときまで描かれない。
+    fill_screen(&dx, RED);
+    let area = Rect::new(0, 0, 100, 90);
+    dx.set_draw_area(area);
+    dx.draw_model(&model).unwrap();
+    dx.set_draw_area_full();
+    assert_pixels(&screen(&dx), |x, y| {
+        if pattern(x, y) != 0 {
+            BACK
+        } else if area.contains_point((x as i32, y as i32)) {
+            [0, 255, 0, 255]
+        } else {
+            RED
+        }
+    });
 }
 
 #[test]
@@ -1817,7 +1870,6 @@ float4 main() : SV_Target { return Diffuse; }",
     for use_orig_shader in [false, true] {
         dx.set_use_model_orig_shader(use_orig_shader);
         clear(&dx, [0, 0, 200, 255]);
-        // まだ描いていない図形は、モデルより先に、マスクを使って描かれる。
         dx.draw_box(
             Rect::new(0, 0, 100, 240),
             color([200, 0, 200, 255]),
