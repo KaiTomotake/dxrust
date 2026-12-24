@@ -1,9 +1,11 @@
 //! 画像のフィルター。
 //!
-//! 種類と引数は`GraphFilter`にまとめる。種類ごとの計算は、`Pass`にして`Graphics::draw_filter`に渡す。
+//! 種類と引数は`GraphFilter`にまとめる。種類ごとの1回の計算は、`Pass`にして`Graphics::draw_filter`に渡す。
+//! 何回かに分ける計算は、途中の結果を作業用のテクスチャに描き、最後の計算だけを`Graphics::draw_filter`に渡す。
 //! 書き込み先への直接の描画と、作業用のテクスチャの使い分けは、`Graphics::draw_filter`が行う。
 
 mod color;
+mod spatial;
 
 use std::rc::Rc;
 
@@ -17,20 +19,26 @@ use dxrust_core::{
     ImageError,
     TextureFormat,
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 
-#[cfg(feature = "testing")]
-pub(super) use self::color::shaders;
 use super::{
     Graphics,
-    batch::{Effect, EffectConstants},
+    batch::{Blit, Effect, EffectConstants},
     blend::BlendMode,
     graph::{Graph, GraphResource, GraphTexture, image_error},
     graph_options::GraphOptions,
     render_target::{DrawScreen, ScreenOptions},
     screen::Screen,
     shader::EffectShader,
+    state::DrawMode,
 };
 use crate::{Dx, Error, Rect};
+
+/// フィルターが使う、すべてのシェーダー。
+#[cfg(feature = "testing")]
+pub(super) fn shaders() -> impl Iterator<Item = EffectShader> {
+    color::shaders().chain(spatial::shaders())
+}
 
 /// 画像に掛けるフィルターの種類と引数です。[`Dx::graph_filter`]などに渡します。DxLibの`DX_GRAPH_FILTER_…`に当たります。
 ///
@@ -206,6 +214,135 @@ pub enum GraphFilter {
         /// 引く値。
         pre_sub: ColorF,
     },
+    /// 周りの画素を、近いほど大きい重みで平均してぼかします。
+    ///
+    /// 色とアルファを別々に平均します。透明な画素の色が混ざらないようにするには、乗算済みアルファの画像を使います。
+    #[doc(alias = "DX_GRAPH_FILTER_GAUSS")]
+    Gauss {
+        /// 使う画素の範囲。
+        pixel_width: GaussPixelWidth,
+        /// ぼかしの強さ。0ならぼかしません。100なら、標準偏差がおよそ2画素になり、4倍にするごとに2倍になります。
+        ///
+        /// `pixel_width`の範囲に収まらない部分は、使わずに残りの重みを大きくします。
+        param: u32,
+    },
+    /// 縦と横を`div`分の1に縮小します。`div`×`div`画素の平均を、1画素に書き込みます。
+    ///
+    /// 指定した範囲を左上から`div`画素ずつに分け、余った右と下の画素は使いません。
+    /// 一部が画像からはみ出す組も、書き込みません。
+    ///
+    /// 元の画像と書き込み先が同じ画像なら、元の範囲の全体を透明な黒にしてから、結果を書き込みます。
+    /// 書き込む画素が1つもなければ、透明な黒にもしません。
+    #[doc(alias = "DX_GRAPH_FILTER_DOWN_SCALE")]
+    DownScale {
+        /// 縮小する割合。
+        div: DownScaleDiv,
+    },
+    /// 色の差が大きい境界を残して、ぼかします。アルファは変えません。
+    ///
+    /// 縦と横に9画素ずつの範囲を、色が近いほど大きい重みで平均します。
+    ///
+    /// 機能レベル10.0以上のデバイスで使えます。
+    #[doc(alias = "DX_GRAPH_FILTER_BILATERAL_BLUR")]
+    #[doc(alias = "DX_GRAPH_FILTER_PMA_BILATERAL_BLUR")]
+    BilateralBlur {
+        /// 画像の色にアルファが掛かっているか。`true`なら、周りの画素の重みに、色のない画素を含めません。
+        premul_alpha: bool,
+    },
+    /// 指定した範囲を、双3次補間で`width`×`height`画素に拡大か縮小をします。
+    ///
+    /// 境界をはっきりさせるため、元の画像にない、より明るい色や暗い色ができることがあります。
+    /// 縮小では、縦と横に4画素ずつしか使わないので、2分の1より小さくするとちらつきやすくなります。
+    #[doc(alias = "DX_GRAPH_FILTER_BICUBIC_SCALE")]
+    BicubicScale {
+        /// 書き込む幅。0は指定できません。
+        width: u32,
+        /// 書き込む高さ。0は指定できません。
+        height: u32,
+    },
+    /// 指定した範囲を、Lanczos-3補間で`width`×`height`画素に拡大か縮小をします。
+    ///
+    /// 縦と横に6画素ずつを使い、[`GraphFilter::BicubicScale`]より細かい模様を残します。ほかの性質は同じです。
+    ///
+    /// 機能レベル9.3以上のデバイスで使えます。
+    #[doc(alias = "DX_GRAPH_FILTER_LANCZOS3_SCALE")]
+    Lanczos3Scale {
+        /// 書き込む幅。0は指定できません。
+        width: u32,
+        /// 書き込む高さ。0は指定できません。
+        height: u32,
+    },
+    /// 物の隅やすき間を暗くします(SSAO)。結果のアルファは255になります。
+    ///
+    /// 元の画像には、画素ごとの面の向き(法線)を入れます。向きはビュー座標で表し、X、Y、Z座標の-1から1を、
+    /// 赤、緑、青の0から255にします。長さは1でなくてもかまいません。すべての座標がほぼ0の画素は、暗くしません。
+    ///
+    /// `color_with_depth`のZバッファと、現在のカメラの設定から、画素ごとの位置を求めます。カメラは、
+    /// `color_with_depth`を描画先にしてから設定し、それを使って描いた後も、同じ設定のままにします。
+    /// 既定では、描画先を変えるとカメラが既定の状態に戻るので、同じカメラを設定し直してください。
+    /// 設定したときの描画先と`color_with_depth`の大きさが違えば、描画先の全体に映る範囲が、
+    /// `color_with_depth`の全体に映るものとみなします。そのため、縦横比が同じ描画先で設定します。
+    ///
+    /// 画素ごとに、面の手前の、半径`kernel_radius`の半球の中の64か所を調べます。描かれているものより奥にある場所を、
+    /// 遮られているとみなし、その数に応じて暗くします。
+    ///
+    /// 機能レベル10.0以上のデバイスで使えます。
+    #[doc(alias = "DX_GRAPH_FILTER_SSAO")]
+    Ssao {
+        /// 暗くする画像。元の画像と同じ大きさで、マルチサンプルでないZバッファを持つものにします。
+        color_with_depth: Graph,
+        /// 調べる半径。ビュー座標の長さです。
+        kernel_radius: f32,
+        /// 遮られているとみなす、奥行きの差の下限。画面の中央での、手前のクリップ面から奥のクリップ面までを1とします。
+        ///
+        /// 平らな面が、計算の誤差で暗くなるのを防ぎます。
+        min_distance: f32,
+        /// 遮られているとみなす、奥行きの差の上限。単位は`min_distance`と同じです。
+        ///
+        /// 遠く離れた手前の物の周りが、暗くなるのを防ぎます。
+        max_distance: f32,
+        /// 遮られた割合に掛ける値。掛けた結果を1から引いて、0から1の範囲に収めたものが、明るさになります。
+        strength: f32,
+        /// 明るさが0の画素の色。明るさが1なら、`color_with_depth`の色のままです。アルファは使いません。
+        occlusion_color: ColorU8,
+        /// 明るさを累乗する指数。大きいほど暗くなります。負の値は指定できません。
+        occlusion_power: f32,
+    },
+}
+
+/// [`GraphFilter::Gauss`]で使う画素の範囲です。広いほど、強いぼかしでも滑らかになり、重くなります。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GaussPixelWidth {
+    /// 上下左右に6画素ずつ。
+    Pixel8,
+    /// 上下左右に14画素ずつ。
+    Pixel16,
+    /// 上下左右に30画素ずつ。
+    Pixel32,
+}
+
+/// [`GraphFilter::DownScale`]で縮小する割合です。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DownScaleDiv {
+    /// 縮小しません。
+    Div1,
+    /// 2分の1。
+    Div2,
+    /// 4分の1。
+    Div4,
+    /// 8分の1。
+    Div8,
+}
+
+impl DownScaleDiv {
+    fn value(self) -> u32 {
+        match self {
+            Self::Div1 => 1,
+            Self::Div2 => 2,
+            Self::Div4 => 4,
+            Self::Div8 => 8,
+        }
+    }
 }
 
 /// [`GraphFilter::BrightClip`]で除く画素です。
@@ -244,10 +381,78 @@ pub enum GraphFilterBltBlendMode {
 struct Pass {
     shader: EffectShader,
     constants: EffectConstants,
-    /// 2つ目に読む画像。
-    sub_graph: Option<Rc<GraphTexture>>,
+    sub_texture: Option<SubTexture>,
+    /// 画素の間の色の決め方。
+    draw_mode: DrawMode,
     /// 書き込まない画素があるか。
     discards: bool,
+}
+
+/// 2つ目に読む画像。
+#[derive(Clone)]
+enum SubTexture {
+    Graph(Rc<GraphTexture>),
+    /// Zバッファを読むためのビュー。
+    Depth(ID3D11ShaderResourceView),
+}
+
+/// 読む範囲と、書き込む範囲。大きさが違えば、拡大か縮小をする。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Region {
+    /// 左、上、右、下の座標。
+    source: [f64; 4],
+    dest: Rect,
+}
+
+impl Region {
+    /// `rect`を、同じ大きさで`(x, y)`に写す範囲。
+    fn same_size(rect: Rect, (x, y): (i32, i32)) -> Self {
+        let (width, height) = (rect.width() as i32, rect.height() as i32);
+        Self {
+            source: edges(rect),
+            dest: Rect::new(x, y, x + width, y + height),
+        }
+    }
+
+    /// 読む座標に`source`の左上、書き込む座標に`dest`の左上の座標を足す。
+    fn offset(self, source: Rect, dest: Rect) -> Self {
+        let [left, top, right, bottom] = self.source;
+        let (x, y) = (f64::from(source.left), f64::from(source.top));
+        Self {
+            source: [left + x, top + y, right + x, bottom + y],
+            dest: offset(self.dest, dest.left, dest.top),
+        }
+    }
+}
+
+/// `rect`の左、上、右、下の座標。
+fn edges(rect: Rect) -> [f64; 4] {
+    [rect.left, rect.top, rect.right, rect.bottom].map(f64::from)
+}
+
+fn offset(rect: Rect, x: i32, y: i32) -> Rect {
+    Rect::new(rect.left + x, rect.top + y, rect.right + x, rect.bottom + y)
+}
+
+/// 作業用のテクスチャの用途。
+#[derive(Debug, Clone, Copy)]
+enum Work {
+    /// 直接描けない画像に書き込む前の結果。
+    Dest,
+    /// 途中の結果。
+    First,
+    /// `First`と同時に使う、途中の結果。
+    Second,
+}
+
+/// `Work`の種類の数。
+pub(super) const WORK_NUM: usize = 3;
+
+/// フィルターごとの計算。
+enum Plan {
+    /// 画素ごとの、1回の計算。
+    Color(Box<Pass>),
+    Spatial(spatial::Filter),
 }
 
 /// フィルターの結果を書き込む先。
@@ -322,57 +527,57 @@ fn work_channel_type(format: TextureFormat) -> Result<ChannelType, ImageError> {
 }
 
 impl Graphics {
-    /// `source`の`rect`を`pass`で加工し、`dest`の`(x, y)`に書き込む。座標はテクスチャの座標で、どちらからもはみ出してはならない。
+    /// `source`の`region.source`を`pass`で加工し、`dest`の`region.dest`に書き込む。座標は、それぞれのテクスチャの座標。
     ///
-    /// 先に`resolve_target`を呼ぶ。
+    /// 範囲の条件は、`Batch::copy_with`と同じ。先に`resolve_target`を呼ぶ。
     fn draw_filter(
         &self,
         source: &Rc<GraphTexture>,
-        rect: Rect,
+        region: Region,
         dest: &Dest,
-        (x, y): (i32, i32),
         pass: &Pass,
         blend_mode: GraphFilterBltBlendMode,
     ) -> Result<(), Error> {
         let dest = match dest {
             Dest::Screen(screen) => {
-                self.draw_pass(source, rect, screen, (x, y), pass, blend_mode)?;
+                self.draw_pass(source, region, screen, pass, blend_mode)?;
                 return Ok(());
             }
             Dest::Graph(dest) => dest,
         };
         // Direct3D 11は、同じテクスチャの読み取りと描画を同時にできない。
-        let reads_dest = [Some(source), pass.sub_graph.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|texture| Rc::ptr_eq(texture, dest));
+        let reads_dest = Rc::ptr_eq(source, dest)
+            || matches!(&pass.sub_texture, Some(SubTexture::Graph(graph)) if Rc::ptr_eq(graph, dest));
         if let Some(screen) = dest.screen.as_ref().filter(|_| !reads_dest) {
-            self.draw_pass(source, rect, screen, (x, y), pass, blend_mode)?;
+            self.draw_pass(source, region, screen, pass, blend_mode)?;
             return Ok(());
         }
 
-        let (width, height) = (rect.width(), rect.height());
-        let work = self.filter_work(width, height, dest.format)?;
+        let area = region.dest;
+        let channel_type = work_channel_type(dest.format).map_err(image_error)?;
+        let work = self.filter_work(Work::Dest, area.width(), area.height(), channel_type)?;
         let screen = work
             .screen
             .as_ref()
             .ok_or(image_error(ImageError::UnsupportedFormat))?;
         if pass.discards || blend_mode == GraphFilterBltBlendMode::Alpha {
             // 書き込まない画素と、混ぜる画素のために、先に元の内容を写す。
-            let area = Rect::new(x, y, x + width as i32, y + height as i32);
             self.blt(dest, area, &work, (0, 0))?;
         }
-        self.draw_pass(source, rect, screen, (0, 0), pass, blend_mode)?;
-        self.blt(&work, work.rect(), dest, (x, y))
+        let region = Region {
+            dest: work.rect(),
+            ..region
+        };
+        self.draw_pass(source, region, screen, pass, blend_mode)?;
+        self.blt(&work, work.rect(), dest, (area.left, area.top))
     }
 
-    /// `source`の`rect`を`pass`で加工し、`screen`の`position`に描く。
+    /// `source`の`region.source`を`pass`で加工し、`screen`の`region.dest`に描く。
     fn draw_pass(
         &self,
         source: &GraphTexture,
-        rect: Rect,
+        region: Region,
         screen: &Screen,
-        position: (i32, i32),
         pass: &Pass,
         blend_mode: GraphFilterBltBlendMode,
     ) -> Result<(), Error> {
@@ -383,30 +588,34 @@ impl Graphics {
         let effect = Effect {
             shader: pass.shader,
             constants: pass.constants,
-            sub_texture: pass.sub_graph.as_ref().map(|graph| &graph.view),
+            sub_texture: pass.sub_texture.as_ref().map(|texture| match texture {
+                SubTexture::Graph(graph) => &graph.view,
+                SubTexture::Depth(view) => view,
+            }),
+            draw_mode: pass.draw_mode,
             blend: blend_mode.preset().blend,
         };
-        self.batch.copy_with(
-            &self.device,
-            screen,
-            position,
-            &source.view,
-            (source.width, source.height),
-            rect,
-            Some(&effect),
-        )?;
+        let blit = Blit {
+            texture: &source.view,
+            size: (source.width, source.height),
+            source: region.source,
+            dest: region.dest,
+        };
+        self.batch.copy_with(&self.device, screen, &blit, &effect)?;
         screen.resolve(&self.device);
         Ok(())
     }
 
-    /// `format`の画像に書き込む前の値を入れる、作業用の描画先を返す。内容は決まっていない。
+    /// 4つの成分が`channel_type`の、`work`のための描画先を返す。内容は決まっていない。
+    ///
+    /// 前に同じ`work`で返したテクスチャを、使い終わってから呼ぶ。
     fn filter_work(
         &self,
+        work: Work,
         width: u32,
         height: u32,
-        format: TextureFormat,
+        channel_type: ChannelType,
     ) -> Result<Rc<GraphTexture>, Error> {
-        let channel_type = work_channel_type(format).map_err(image_error)?;
         let channel_format = ChannelFormat::new(4, channel_type).map_err(image_error)?;
         let options = GraphOptions {
             draw_valid: Some(ScreenOptions {
@@ -417,8 +626,8 @@ impl Graphics {
             }),
             ..Default::default()
         };
-        let mut cache = self.filter_work.borrow_mut();
-        if let Some(work) = &*cache
+        let cache = &mut self.filter_works.borrow_mut()[work as usize];
+        if let Some(work) = cache
             && (work.width, work.height) == (width, height)
             && work.format == TextureFormat::Normal(channel_format.into())
         {
@@ -481,7 +690,11 @@ impl Dx {
     /// `GraphFilterRectBlt`に当たります。
     ///
     /// `dest`には、画像か[`DrawScreen::Back`]を渡します。[`DrawScreen::Front`]は、[`DrawScreen::Back`]と同じです。
+    /// 拡大か縮小をするフィルターでは、結果の左上が`(dest_x, dest_y)`になります。
     /// どちらの画像からはみ出す部分も無視します。残る部分がなければ、何もしません。
+    ///
+    /// 周りの画素を使うフィルターは、`rect`の外側でも、`source`の内側なら使います。そのため結果は、
+    /// `source`の全体に掛けた結果の一部と同じになります。`source`の外側は、最も近い端の画素とみなします。
     ///
     /// 結果は、色もアルファも置き換えます。書き込み先と混ぜるには、[`Dx::set_graph_filter_blt_blend_mode`]を使います。
     /// 描く範囲や輝度などの、描画の設定は使いません。`dest`にミップマップがあれば、作り直します。
@@ -503,12 +716,15 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// どの場合も、画像は変わりません。書き込む部分がなくても、引数は確かめます。
+    /// 引数の誤りでは、画像は変わりません。書き込む部分がなくても、引数は確かめます。
     ///
     /// - `filter`の引数が、説明した範囲にないとき: [`CoreError::InvalidArgument`]
+    /// - [`GraphFilter::Ssao`]で、現在のカメラの設定ではZバッファの値から位置を求められないとき: [`CoreError::InvalidArgument`]
+    /// - デバイスの機能レベルが、`filter`の説明にあるものより低いとき:
+    ///   [`GraphicsError::UnsupportedFeatureLevel`](crate::GraphicsError::UnsupportedFeatureLevel)
     /// - 渡した画像がキューブマップのとき: [`CoreError::InvalidArgument`]
     /// - `rect`が空のとき: [`ImageError::InvalidRect`]
-    /// - `dest`が圧縮形式のときと、`dest`の形式の計算にデバイスが対応していないとき: [`ImageError::UnsupportedFormat`]
+    /// - `dest`が圧縮形式のときと、`source`か`dest`の形式の計算にデバイスが対応していないとき: [`ImageError::UnsupportedFormat`]
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     /// - 終了した[`Dx`]か別の[`Dx`]の画像のとき: [`Error::HandleOwnerMismatch`]
     /// - 先に呼んだ描画と、フィルターの描画に失敗したとき: [`Error::Graphics`]
@@ -527,12 +743,14 @@ impl Dx {
         let source = source.get(inner)?;
         check_not_cube_map("source", source)?;
         let mut blend_mode = inner.graphics.filter_blend_mode.get();
+        let mut same_graph = false;
         let (dest, dest_area) = match dest.into() {
             DrawScreen::Graph(dest) => {
                 let dest = dest.get(inner)?;
                 check_not_cube_map("dest", dest)?;
                 work_channel_type(dest.texture.format).map_err(image_error)?;
                 if Rc::ptr_eq(&source.texture, &dest.texture) && source.area == dest.area {
+                    same_graph = true;
                     blend_mode = GraphFilterBltBlendMode::NoBlend;
                 }
                 (Dest::Graph(Rc::clone(&dest.texture)), dest.area.pixels)
@@ -544,29 +762,42 @@ impl Dx {
                 (Dest::Screen(screen), area)
             }
         };
-        let pass = color::pass(filter, inner, source)?;
+        let plan = match color::pass(filter, inner, source)? {
+            Some(pass) => Plan::Color(Box::new(pass)),
+            None => Plan::Spatial(spatial::filter(filter, inner, &graphics, source)?),
+        };
         if rect.is_empty() {
             return Err(image_error(ImageError::InvalidRect(rect)));
         }
-        let Some((rect, (x, y))) = clip(
-            rect,
-            filter.source_size(source.size()),
-            (dest_x, dest_y),
-            (dest_area.width(), dest_area.height()),
-        ) else {
+        let (source_size, dest_size) = (source.size(), (dest_area.width(), dest_area.height()));
+        let position = (dest_x, dest_y);
+        let region = match &plan {
+            Plan::Color(_) => clip(rect, filter.source_size(source_size), position, dest_size)
+                .map(|(rect, position)| Region::same_size(rect, position)),
+            Plan::Spatial(filter) => filter.region(rect, source_size, position, dest_size),
+        };
+        let Some(region) = region else {
             return Ok(());
         };
         graphics.resolve_target()?;
         // それぞれのテクスチャの座標に直す。
         let source_area = source.area.pixels;
-        let rect = Rect::new(
-            source_area.left + rect.left,
-            source_area.top + rect.top,
-            source_area.left + rect.right,
-            source_area.top + rect.bottom,
-        );
-        let position = (dest_area.left + x, dest_area.top + y);
-        graphics.draw_filter(&source.texture, rect, &dest, position, &pass, blend_mode)
+        let region = region.offset(source_area, dest_area);
+        match &plan {
+            Plan::Color(pass) => {
+                graphics.draw_filter(&source.texture, region, &dest, pass, blend_mode)
+            }
+            Plan::Spatial(filter) => {
+                let rect = clip(rect, source_size, (rect.left, rect.top), source_size)
+                    .map(|(rect, _)| offset(rect, source_area.left, source_area.top))
+                    .filter(|_| same_graph);
+                let source = spatial::Source {
+                    texture: &source.texture,
+                    area: source_area,
+                };
+                graphics.draw_spatial(filter, &source, region, &dest, rect, blend_mode)
+            }
+        }
     }
 
     /// [`Dx::graph_filter_blt`]と[`Dx::graph_filter_rect_blt`]の結果を書き込む方法を設定します。

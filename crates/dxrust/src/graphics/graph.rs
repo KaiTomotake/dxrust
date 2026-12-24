@@ -677,7 +677,12 @@ impl GraphTexture {
     }
 
     /// すべての面の`rect`を`color`で塗る。`rect`は空でなく、テクスチャの内側になければならない。
-    fn fill_rect(&self, graphics: &Graphics, rect: Rect, color: ColorU8) -> Result<(), Error> {
+    pub(super) fn fill_rect(
+        &self,
+        graphics: &Graphics,
+        rect: Rect,
+        color: ColorU8,
+    ) -> Result<(), Error> {
         let TextureFormat::Normal(color_data) = self.format else {
             return Err(image_error(ImageError::UnsupportedFormat));
         };

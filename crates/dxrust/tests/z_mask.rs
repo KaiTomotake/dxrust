@@ -228,6 +228,7 @@ fn zバッファのない描画先には何も書き込まない() {
     let options = GraphOptions {
         draw_valid: Some(ScreenOptions {
             z_buffer: None,
+            alpha_channel: true,
             ..Default::default()
         }),
         ..Default::default()
