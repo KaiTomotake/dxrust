@@ -275,6 +275,22 @@ fn フレームのメッシュを調べる() {
     for position in [max(2), min(2), avg(2)] {
         assert_eq!(position, Ok(None));
     }
+
+    // 和が`f32`の範囲を超える座標の中間。
+    let mut far = frame("far", None, zero);
+    let (a, b) = (2.0_f32.powi(127), 1.5 * 2.0_f32.powi(127));
+    let points = [
+        Vector::new(a, -a, 3e8),
+        Vector::new(b, -a, 5e8),
+        Vector::new(a, -b, 5e8),
+    ];
+    far.meshes = vec![polygon(0, &points.map(VectorD::from))];
+    let model = load_frames(&dx, vec![far]);
+    let middle = 1.25 * 2.0_f32.powi(127);
+    assert_eq!(
+        dx.model_frame_avg_vertex_local_position(&model, 0),
+        Ok(Some(Vector::new(middle, -middle, 4e8)))
+    );
     dx.end().unwrap();
 }
 
@@ -397,6 +413,22 @@ fn 利用者の行列でフレームを動かす() {
     dx.set_model_position(&model, v(-20.0, 1.0, 40.0)).unwrap();
     dx.reset_model_frame_user_local_world_matrix(&model, 1)
         .unwrap();
+    check(base);
+    // 逆の順で設定しても、親の座標への行列を使う。もう一方を取り消しても残る。
+    let world_matrix = affine;
+    let set_world = || dx.set_model_frame_user_local_world_matrix(&model, 1, world_matrix);
+    set_world().unwrap();
+    dx.set_model_frame_user_local_matrix(&model, 1, local)
+        .unwrap();
+    check(by_local);
+    dx.reset_model_frame_user_local_matrix(&model, 1).unwrap();
+    check(by_world);
+    dx.set_model_frame_user_local_matrix(&model, 1, local)
+        .unwrap();
+    dx.reset_model_frame_user_local_world_matrix(&model, 1)
+        .unwrap();
+    check(by_local);
+    dx.reset_model_frame_user_local_matrix(&model, 1).unwrap();
     check(base);
     // 設定していなくても、取り消せる。
     dx.reset_model_frame_user_local_matrix(&model, 1).unwrap();
@@ -1080,6 +1112,21 @@ fn 正しくない値を拒んで設定を変えない() {
     let dx = init();
     let model = textured(&dx, [1.0, 1.0]);
     dx.set_camera_near_far(-1.0, 100.0).unwrap();
+    // 失敗したときに、既定値に戻る誤りも見つけられるように、初めに別の値にする。
+    let local = MatrixD::translation(v(1.0, 2.0, 3.0));
+    let world = MatrixD::translation(v(4.0, -5.0, 6.0));
+    let half = ColorF::new(0.5, 0.75, 0.25, 0.5);
+    dx.set_model_frame_user_local_matrix(&model, 0, local)
+        .unwrap();
+    dx.set_model_frame_user_local_world_matrix(&model, 1, world)
+        .unwrap();
+    let uv_matrix = MatrixD::scaling(v(2.0, 3.0, 1.0));
+    dx.set_model_frame_texture_address_transform_matrix(&model, 0, uv_matrix)
+        .unwrap();
+    for (set, ..) in COLOR_SCALES {
+        set(&dx, &model, 0, half).unwrap();
+    }
+    dx.set_model_frame_opacity_rate(&model, 0, 0.5).unwrap();
     let before = render(&dx, || dx.draw_model(&model));
     let (zero, one) = (uv(0.0, 0.0), uv(1.0, 1.0));
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -1088,7 +1135,7 @@ fn 正しくない値を拒んで設定を変えない() {
             matrix.m[index / 4][index % 4] = bad.into();
             for result in [
                 dx.set_model_frame_user_local_matrix(&model, 0, matrix),
-                dx.set_model_frame_user_local_world_matrix(&model, 0, matrix),
+                dx.set_model_frame_user_local_world_matrix(&model, 1, matrix),
                 dx.set_model_frame_texture_address_transform_matrix(&model, 0, matrix),
             ] {
                 assert_invalid(result, "matrix");
@@ -1136,17 +1183,18 @@ fn 正しくない値を拒んで設定を変えない() {
         dx.set_model_frame_texture_address_transform_matrix(&model, 0, scaling),
     );
     for (_, get, _) in COLOR_SCALES {
-        assert_eq!(get(&dx, &model, 0), Ok(ONE));
+        assert_eq!(get(&dx, &model, 0), Ok(half));
     }
-    assert_eq!(dx.model_frame_opacity_rate(&model, 0), Ok(1.0));
-    let identity = Ok(MatrixD::IDENTITY);
-    assert_eq!(dx.model_frame_local_matrix(&model, 0), identity);
-    assert_eq!(dx.model_frame_local_world_matrix(&model, 0), identity);
+    assert_eq!(dx.model_frame_opacity_rate(&model, 0), Ok(0.5));
+    assert_eq!(dx.model_frame_local_matrix(&model, 0), Ok(local));
+    assert_eq!(dx.model_frame_local_world_matrix(&model, 1), Ok(world));
     let after = render(&dx, || dx.draw_model(&model));
     assert!(painted_bounds(&after, BACK).is_some());
     assert_pixels(&after, |x, y| before.pixel(x, y));
 
     // 掛け合わせた結果が`f64`で表せない行列。描くこともできない。
+    dx.reset_model_frame_user_local_world_matrix(&model, 1)
+        .unwrap();
     let scaling = MatrixD::scaling(v(1e200, 1.0, 1.0));
     dx.set_model_frame_user_local_matrix(&model, 0, scaling)
         .unwrap();
@@ -1156,5 +1204,11 @@ fn 正しくない値を拒んで設定を変えない() {
     assert_not_representable(dx.model_frame_local_world_matrix(&model, 1));
     assert_not_representable(dx.model_frame_position(&model, 1));
     assert_invalid(dx.draw_model(&model), "model");
+    // 平行移動だけが表せない。
+    let far = MatrixD::translation(v(1e200, 0.0, 0.0));
+    dx.set_model_frame_user_local_matrix(&model, 1, far)
+        .unwrap();
+    assert_not_representable(dx.model_frame_local_world_matrix(&model, 1));
+    assert_not_representable(dx.model_frame_position(&model, 1));
     dx.end().unwrap();
 }

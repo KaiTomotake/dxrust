@@ -435,6 +435,7 @@ impl Dx {
         frame_index: usize,
         matrix: impl Into<MatrixD>,
     ) -> Result<(), Error> {
+        // 利用者の型の変換が、このモデルを使ってもよいように、借りる前に変換する。
         let matrix = matrix.into();
         let mut state = self.model_frame_state_mut(model, frame_index)?;
         state.user_local_matrix = Some(to_affine(matrix)?);
@@ -456,7 +457,8 @@ impl Dx {
     /// フレームの座標をワールド座標に変える行列を設定します。
     /// `MV1SetFrameUserLocalWorldMatrix`と`MV1SetFrameUserLocalWorldMatrixD`に当たります。
     ///
-    /// 親のフレームとモデルの行列は掛けません。モデルを動かしても、このフレームは動きません。子のフレームは、このフレームと一緒に動きます。
+    /// 親のフレームとモデルの行列は掛けません。モデルを動かしても、このフレームは動きません。子のフレームは、
+    /// 親の変換を無視する設定のものを除いて、このフレームと一緒に動きます。
     /// [`Dx::set_model_frame_user_local_matrix`]も設定しているときは、そちらを使います。行列の4列目は使いません。
     #[doc(alias = "MV1SetFrameUserLocalWorldMatrix")]
     #[doc(alias = "MV1SetFrameUserLocalWorldMatrixD")]
@@ -466,6 +468,7 @@ impl Dx {
         frame_index: usize,
         matrix: impl Into<MatrixD>,
     ) -> Result<(), Error> {
+        // 利用者の型の変換が、このモデルを使ってもよいように、借りる前に変換する。
         let matrix = matrix.into();
         let mut state = self.model_frame_state_mut(model, frame_index)?;
         state.user_local_world_matrix = Some(to_affine(matrix)?);
@@ -489,7 +492,7 @@ impl Dx {
 /// 3Dモデルのフレームごとの、表示と色の関数です。
 ///
 /// 設定は、フレームのメッシュと、子孫のフレームのメッシュに影響します。色の倍率と不透明度は、モデル、親のフレーム、
-/// 子のフレームの値をすべて掛けます。モデルか、親や、その親などのフレームのどれかを表示しない設定にすると、描きません。
+/// 子のフレームの値をすべて掛けます。色の倍率を掛けた結果は、-1,000,000から1,000,000の範囲に収めます。モデルか、親や、その親などのフレームのどれかを表示しない設定にすると、描きません。
 ///
 /// [`Dx::set_model_frame_base_visible`]のほかの設定は、[`Dx::duplicate_model`]で作ったモデルでも別々です。
 ///
@@ -535,8 +538,7 @@ impl Dx {
         frame_index: usize,
         visible: bool,
     ) -> Result<(), Error> {
-        let (resource, data) = self.model_frame(model, frame_index)?;
-        drop(data);
+        let (resource, _) = self.model_frame(model, frame_index)?;
         let mut data = resource.base.data.borrow_mut();
         data.set_frame_visible(frame_index, visible);
         Ok(())
@@ -764,6 +766,7 @@ impl Dx {
         frame_index: usize,
         matrix: impl Into<MatrixD>,
     ) -> Result<(), Error> {
+        // 利用者の型の変換が、このモデルを使ってもよいように、借りる前に変換する。
         let matrix = matrix.into();
         let mut state = self.model_frame_state_mut(model, frame_index)?;
         state.texture_transform = matrix_texture_transform(&matrix)?;

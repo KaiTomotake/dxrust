@@ -190,6 +190,14 @@ fn フレームの行列は拡大と3つの回転と平行移動の順に掛け�
     assert_point(&frame.local_matrix(), v(0.0, 1.0, 0.0), v(10.0, 1.0, 0.0));
 }
 
+/// 親の変換を無視するフレーム。
+fn ignoring(parent: Option<usize>) -> SourceFrame {
+    SourceFrame {
+        ignore_parent_transform: true,
+        ..frame(parent)
+    }
+}
+
 #[test]
 fn フレームの行列に親とモデルの行列を掛ける() {
     let translate = |parent, x, ignore_parent_transform| {
@@ -301,7 +309,8 @@ fn 親が非表示なら子のメッシュも非表示になる() {
         vec![
             (frame(None), &[0, 1]),
             (hidden(Some(0)), &[0]),
-            (frame(Some(1)), &[0]),
+            // 行列では親を使わなくても、表示は親に従う。
+            (ignoring(Some(1)), &[0]),
             (frame(Some(0)), &[0]),
         ],
         vec![Material::default(); 2],
@@ -333,7 +342,8 @@ fn 色の倍率などをモデルと祖先のフレームのすべてで掛け�
         vec![
             (frame(None), &[0]),
             (frame(Some(0)), &[0]),
-            (frame(Some(1)), &[0]),
+            // 行列では親を使わなくても、色は親に従う。
+            (ignoring(Some(1)), &[0]),
             (frame(Some(0)), &[0]),
             (frame(None), &[0]),
         ],
@@ -363,6 +373,45 @@ fn 色の倍率などをモデルと祖先のフレームのすべてで掛け�
     assert_eq!(red, expected);
     let visible: Vec<_> = materials.iter().map(|m| m.visible).collect();
     assert_eq!(visible, [true, false, false, true, true]);
+}
+
+#[test]
+fn 掛け合わせた色の倍率を範囲に収める() {
+    let last = 9;
+    let model = model(
+        (0..=last)
+            .map(|index: usize| (frame(index.checked_sub(1)), &[0][..]))
+            .collect(),
+        vec![Material::default()],
+    );
+    let limit = 1e6;
+    // 上限の値を、`f32`の範囲を超える数だけ重ねてから、0を掛ける。
+    let materials = model.mesh_draw_materials(&DrawMaterial::default(), |frame| {
+        let g = if frame == last { 0.0 } else { limit };
+        let scale = ColorF::new(-limit, g, 0.5, 1.0);
+        DrawMaterial {
+            diffuse_scale: scale,
+            specular_scale: scale,
+            emissive_scale: scale,
+            ambient_scale: scale,
+            ..Default::default()
+        }
+    });
+    let check = |index: usize, expected| {
+        let m = &materials[index];
+        for scale in [
+            m.diffuse_scale,
+            m.specular_scale,
+            m.emissive_scale,
+            m.ambient_scale,
+        ] {
+            assert_eq!(scale, expected, "{index}");
+        }
+    };
+    check(0, ColorF::new(-limit, limit, 0.5, 1.0));
+    check(1, ColorF::new(limit, limit, 0.25, 1.0));
+    check(8, ColorF::new(-limit, limit, 0.5_f32.powi(9), 1.0));
+    check(9, ColorF::new(limit, 0.0, 0.5_f32.powi(10), 1.0));
 }
 
 fn textured(texture: Option<usize>) -> Material {

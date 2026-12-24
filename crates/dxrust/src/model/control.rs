@@ -469,6 +469,8 @@ impl Dx {
     /// - 材質か頂点の、使う方のディフューズカラーのアルファか、ディフューズカラーの倍率のアルファが1.0でない
     /// - 不透明度に掛ける値が1.0でない
     /// - ディフューズマップの画像に、半透明の画素がある
+    ///
+    /// 倍率と不透明度には、フレームに設定した値も掛けます。
     #[doc(alias = "MV1GetSemiTransState")]
     pub fn model_semi_trans_state(&self, model: &Model) -> Result<bool, Error> {
         let resource = model.0.get(self.enter())?;

@@ -116,15 +116,27 @@ pub fn multiply_color(a: ColorF, b: ColorF) -> ColorF {
     ColorF::new(a.r * b.r, a.g * b.g, a.b * b.b, a.a * b.a)
 }
 
+/// 掛け合わせた色の倍率の、成分の絶対値の上限。何段のフレームで掛けても、`f32`の範囲を超えないようにする。
+const SCALE_LIMIT: f32 = 1e6;
+
+/// 色の倍率を成分ごとに掛けて、範囲に収める。
+fn multiply_scale(a: ColorF, b: ColorF) -> ColorF {
+    let ColorF { r, g, b, a } = multiply_color(a, b);
+    let [r, g, b, a] = [r, g, b, a].map(|value| value.clamp(-SCALE_LIMIT, SCALE_LIMIT));
+    ColorF::new(r, g, b, a)
+}
+
 impl DrawMaterial {
     /// 親の値`self`の影響を受けた、子の値を返します。
+    ///
+    /// 色の倍率の成分は、掛けるたびに、-1,000,000から1,000,000の範囲に収めます。
     pub fn combine(&self, child: &Self) -> Self {
         Self {
             visible: self.visible && child.visible,
-            diffuse_scale: multiply_color(self.diffuse_scale, child.diffuse_scale),
-            specular_scale: multiply_color(self.specular_scale, child.specular_scale),
-            emissive_scale: multiply_color(self.emissive_scale, child.emissive_scale),
-            ambient_scale: multiply_color(self.ambient_scale, child.ambient_scale),
+            diffuse_scale: multiply_scale(self.diffuse_scale, child.diffuse_scale),
+            specular_scale: multiply_scale(self.specular_scale, child.specular_scale),
+            emissive_scale: multiply_scale(self.emissive_scale, child.emissive_scale),
+            ambient_scale: multiply_scale(self.ambient_scale, child.ambient_scale),
             opacity_rate: self.opacity_rate * child.opacity_rate,
         }
     }

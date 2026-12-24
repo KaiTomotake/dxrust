@@ -147,6 +147,25 @@ fn フレームのメッシュの頂点と面を数える() {
 }
 
 #[test]
+fn 絶対値の大きい座標の範囲を求める() {
+    let far = |sign: f32| {
+        let mut frame = frame("", None);
+        let positions = [2e8, 3e8, 4e8].map(|x| f(sign * x, sign * (6e8 - x), sign * f32::MAX));
+        frame.meshes = vec![mesh(&positions, &[(0, [0, 1, 2])])];
+        frame
+    };
+    let model = build(vec![far(1.0), far(-1.0)], &LoadModelOptions::default());
+    assert_eq!(
+        model.frame_bounds(0),
+        Some((f(2e8, 2e8, f32::MAX), f(4e8, 4e8, f32::MAX)))
+    );
+    assert_eq!(
+        model.frame_bounds(1),
+        Some((f(-4e8, -4e8, -f32::MAX), f(-2e8, -2e8, -f32::MAX)))
+    );
+}
+
+#[test]
 fn 三角形のリストが共有する頂点はそれぞれで数える() {
     // 頂点`0`と`1`を、すべての面が使う。残りの頂点は、別々のボーンで動く。
     let bone_num = 40;
