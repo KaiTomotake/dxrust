@@ -50,15 +50,26 @@ pub fn set_cursor_brink_elapsed(dx: &Dx, elapsed: Duration) {
 
 /// IMEで入力中の文字列と変換候補を設定します。
 pub fn set_ime_composition(dx: &Dx, composition: &ImeComposition<'_>) {
-    let candidates = composition.candidates.map(|(list, selected)| {
-        Candidates::new(
-            list.iter().map(|text| (*text).to_owned()).collect(),
-            selected,
-        )
-    });
+    let candidates = composition
+        .candidates
+        .map(|(list, selected)| candidates(list, selected));
     dx.enter()
         .text_input
         .set_ime_composition(&composition.raw(), candidates);
+}
+
+fn candidates(list: &[&str], selected: usize) -> Candidates {
+    Candidates::new(
+        list.iter().map(|text| (*text).to_owned()).collect(),
+        selected,
+    )
+}
+
+/// TSFから得た変換候補の一覧と、選んでいる候補の番号を設定します。TSFを使っていなければpanicします。
+pub fn set_tsf_candidates(dx: &Dx, list: &[&str], selected: usize) {
+    dx.enter()
+        .text_input
+        .set_tsf_candidates(candidates(list, selected));
 }
 
 /// 変換候補をTSFから得る状態かを返します。

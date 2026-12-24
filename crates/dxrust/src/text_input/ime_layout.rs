@@ -287,6 +287,9 @@ mod tests {
         let positions: Vec<_> = layout.letters.iter().map(|ch| (ch.x, ch.y)).collect();
         // 左端の文字は、はみ出しても折り返さない。
         assert_eq!(positions, [(100, 76), (100, 102)]);
+        let Ok(layout) = ImeLayout::new(&composition, (100, 50), area, (20, 20), 26, width);
+        let positions: Vec<_> = layout.letters.iter().map(|ch| (ch.x, ch.y)).collect();
+        assert_eq!(positions, [(100, 50), (100, 76)]);
     }
 
     #[test]

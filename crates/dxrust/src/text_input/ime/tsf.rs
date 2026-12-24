@@ -210,6 +210,11 @@ impl Tsf {
         self.elements.borrow().current().cloned()
     }
 
+    #[cfg(feature = "testing")]
+    pub(super) fn set_candidates(&self, candidates: Candidates) {
+        self.elements.borrow_mut().update(u32::MAX, candidates);
+    }
+
     /// 読み取った候補を捨てる。
     pub(super) fn clear(&self) {
         self.elements.take();

@@ -476,13 +476,20 @@ impl Dx {
     /// カーソルが点滅する間隔を設定します。`SetKeyInputCursorBrinkTime`に当たります。既定値は500ミリ秒です。
     ///
     /// この時間ごとに、表示するかを切り替えます。0なら、常に表示します。
+    /// カーソルを表示した状態からやり直します。
     pub fn set_key_input_cursor_brink_time(&self, time: Duration) {
-        self.enter().text_input.brink_time.set(time);
+        let state = &self.enter().text_input;
+        state.brink_time.set(time);
+        state.reset_brink();
     }
 
     /// カーソルを点滅させるかを設定します。`SetKeyInputCursorBrinkFlag`に当たります。既定値は`false`です。
+    ///
+    /// カーソルを表示した状態から始めます。
     pub fn set_key_input_cursor_brink_flag(&self, brinks: bool) {
-        self.enter().text_input.brinks.set(brinks);
+        let state = &self.enter().text_input;
+        state.brinks.set(brinks);
+        state.reset_brink();
     }
 
     /// 入力欄とIMEを描くフォントを設定します。`SetKeyInputStringFont`に当たります。

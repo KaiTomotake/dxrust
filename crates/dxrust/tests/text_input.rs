@@ -257,6 +257,31 @@ fn assert_background(actual: &Image) {
     common::assert_pixels(actual, |_, _| BACKGROUND);
 }
 
+/// ほかのスレッドがクリップボードを使っている間に、`operate`を呼ぶ。
+fn with_clipboard(operate: impl FnOnce()) {
+    let (opened, wait_opened) = mpsc::channel();
+    let (release, wait_release) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // SAFETY: 所有者のウィンドウは指定しない。開いたスレッドで閉じる。
+            unsafe {
+                let limit = Instant::now() + Duration::from_secs(10);
+                while OpenClipboard(None).is_err() {
+                    assert!(Instant::now() < limit, "クリップボードを開けない");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                opened.send(()).unwrap();
+                // `operate`が終わるかpanicすると、送る側が破棄され、先に進む。
+                let _ = wait_release.recv();
+                CloseClipboard().unwrap();
+            }
+        });
+        let _release = release;
+        wait_opened.recv().unwrap();
+        operate();
+    });
+}
+
 #[test]
 fn 文字を古い順に取り出す() {
     let _lock = common::lock();
@@ -475,35 +500,12 @@ fn クリップボードを使う() {
 
     // ほかのスレッドが使っていて格納できなければ、文字列を消さず、入力を続ける。
     dx.set_key_input_select_area(Some((0, 4)), &input).unwrap();
-    let (opened, wait_opened) = mpsc::channel();
-    let (release, wait_release) = mpsc::channel::<()>();
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            // SAFETY: 所有者のウィンドウは指定しない。開いたスレッドで閉じる。
-            unsafe {
-                let limit = Instant::now() + Duration::from_secs(10);
-                while OpenClipboard(None).is_err() {
-                    assert!(Instant::now() < limit, "クリップボードを開けない");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                opened.send(()).unwrap();
-                // 失敗しても、送る側が破棄されると先に進む。
-                let _ = wait_release.recv();
-                CloseClipboard().unwrap();
-            }
-        });
-        let release = release;
-        wait_opened.recv().unwrap();
+    with_clipboard(|| {
         send_text(&dx, "\u{18}\u{16}");
         process(&dx);
-        assert_eq!(
-            dx.key_input_select_area(&input).unwrap(),
-            Some((0, 4)),
-            "選択範囲が残る"
-        );
-        assert_eq!(dx.key_input_string(&input).unwrap(), "a貼1");
-        drop(release);
     });
+    assert_eq!(dx.key_input_select_area(&input).unwrap(), Some((0, 4)));
+    assert_eq!(dx.key_input_string(&input).unwrap(), "a貼1");
     send_text(&dx, "\u{18}");
     assert_text(&dx, &input, "1", 0);
 }
@@ -1201,6 +1203,24 @@ fn 入力中の文字列を描く() {
     assert_eq!(data.candidates, Vec::<String>::new());
     assert_eq!(data.select_candidate, None);
     assert!(data.convert);
+    // 文節の途中にあるカーソルは、文節を選んでいないとみなす。
+    testing::set_ime_composition(
+        &dx,
+        &ImeComposition {
+            cursor: 1,
+            ..composition.clone()
+        },
+    );
+    assert_eq!(dx.ime_input_data().unwrap().select_clause, None);
+    testing::set_ime_composition(
+        &dx,
+        &ImeComposition {
+            cursor: 2,
+            ..composition.clone()
+        },
+    );
+    assert_eq!(dx.ime_input_data().unwrap().select_clause, Some(1));
+    testing::set_ime_composition(&dx, &composition);
 
     let expected = drawn(&dx, || {
         cell(&dx, (30, 40), 40, RED);
@@ -1692,6 +1712,17 @@ fn 再変換する文字列を渡す() {
     assert_eq!(request(Some(&mut buffer)), 0);
     assert!(buffer[1..].iter().all(|value| *value == 0));
 
+    // ちょうどの大きさなら、終端まで書く。
+    dx.set_key_input_string("aあい", &input).unwrap();
+    let mut buffer = [u32::MAX; HEADER / 4 + 2];
+    assert_eq!(request(Some(&mut buffer)), HEADER + 8);
+    let text = [0x61u16, 0x3042, 0x3044, 0].map(u32::from);
+    assert_eq!(
+        buffer[HEADER / 4..],
+        [text[0] | text[1] << 16, text[2] | text[3] << 16]
+    );
+    dx.set_key_input_string("aあ😀", &input).unwrap();
+
     let read = |select: Option<(usize, usize)>| {
         dx.set_key_input_cursor_position(1, &input).unwrap();
         dx.set_key_input_select_area(select, &input).unwrap();
@@ -1731,6 +1762,62 @@ fn 変換候補の取得元を選ぶ() {
     dx.end().unwrap();
     let dx = common::builder().init().unwrap();
     assert!(testing::uses_tsf(&dx));
+}
+
+#[test]
+fn tsfの変換候補を使う() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_ime_flag(true);
+    let composition = ImeComposition {
+        text: "か",
+        ..Default::default()
+    };
+    testing::set_ime_composition(&dx, &composition);
+    let select = |dx: &Dx| {
+        let data = dx.ime_input_data().unwrap();
+        (data.candidates, data.select_candidate)
+    };
+    let expected = (vec!["蚊".to_owned(), "科".to_owned()], Some(1));
+    testing::set_tsf_candidates(&dx, &["蚊", "科"], 1);
+    assert_eq!(select(&dx), expected);
+    // 候補を閉じるか、確定すると、候補だけを捨てる。
+    send(&dx, WM_IME_NOTIFY, IMN_CLOSECANDIDATE as usize);
+    assert_eq!(select(&dx), (vec![], None));
+    testing::set_tsf_candidates(&dx, &["蚊", "科"], 1);
+    assert_eq!(select(&dx), expected);
+    testing::receive_ime_composition(&dx, Some("蚊"), &composition);
+    assert_eq!(select(&dx), (vec![], None));
+    // 空の一覧は、候補がないとみなす。
+    testing::set_tsf_candidates(&dx, &[], 0);
+    assert_eq!(select(&dx), (vec![], None));
+}
+
+#[test]
+fn 入力した文字列をログに出さない() {
+    let _lock = common::lock();
+    let directory = common::TempDir::new();
+    let dx = common::builder()
+        .out_application_log_valid_flag(true)
+        .application_log_save_directory(&directory.0)
+        .init()
+        .unwrap();
+    let input = active(&dx, &KeyInputOptions::new(12));
+    dx.set_key_input_string("secret", &input).unwrap();
+    dx.dump_handle_info(HandleType::KeyInput).unwrap();
+    let read = || std::fs::read_to_string(directory.0.join("Log.txt")).unwrap();
+    assert!(read().contains("最大12文字"));
+
+    // クリップボードを使えなかったことは、ログに出す。
+    dx.set_key_input_select_area(Some((0, 6)), &input).unwrap();
+    assert!(!read().contains("クリップボードを使えません"));
+    with_clipboard(|| {
+        send_text(&dx, "\u{3}");
+        process(&dx);
+    });
+    let log = read();
+    assert!(log.contains("クリップボードを使えません"));
+    assert!(!log.contains("secret"));
 }
 
 #[test]
@@ -1919,6 +2006,8 @@ fn 既定のフォントで折り返す() {
     };
     dx.set_key_input_string_font(Some(&font)).unwrap();
     let expected = draw();
+    dx.set_key_input_string_font(Some(&test_font(&dx))).unwrap();
+    assert_ne!(draw().pixels, expected.pixels);
     dx.set_key_input_string_font(None).unwrap();
     assert_same(&draw(), &expected);
 }
@@ -1981,35 +2070,31 @@ fn 描く範囲で矩形を折り返す() {
 /// 画面が条件に合うかを調べる関数と、合ったら送るメッセージ。
 type Step = (fn(&Image) -> bool, &'static [(u32, usize)]);
 
-/// 待つ関数を呼ぶ間に、最後に描いた画面を調べる。破棄すると、調べるのをやめる。
-struct Watch {
-    found: Rc<RefCell<Vec<Image>>>,
+/// 画面を表示した回数。
+fn present_count(dx: &Dx) -> u32 {
+    testing::presentation(dx).unwrap().present_count
+}
+
+/// 待つ関数を呼ぶ間に、10ミリ秒ごとに関数を呼ばせる。破棄すると、呼ばせるのをやめる。
+struct Ticker {
     finished: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl Watch {
-    /// `steps`の順に、条件に合う画面が描かれるのを待ち、その画面を残す。30秒たっても描かれなければ、待つ関数を終わらせる。
-    fn new(dx: &Rc<Dx>, steps: &'static [Step]) -> Self {
-        let found = Rc::new(RefCell::new(Vec::new()));
+impl Ticker {
+    /// メッセージの処理中に`tick`を呼ぶ。30秒たつと、代わりに、待つ関数を終わらせる。
+    fn new(dx: &Rc<Dx>, tick: impl Fn(&Dx) + 'static) -> Self {
         let limit = Instant::now() + Duration::from_secs(30);
-        let (weak, stored) = (Rc::downgrade(dx), Rc::clone(&found));
+        let weak = Rc::downgrade(dx);
         testing::set_message_hook(dx, move |message, _| {
-            let step = steps.get(stored.borrow().len());
-            let Some((until, messages)) = step.filter(|_| message == WM_APP) else {
+            if message != WM_APP {
                 return;
-            };
+            }
             let dx = weak.upgrade().unwrap();
             if Instant::now() > limit {
                 post(&dx, WM_CLOSE, 0);
-                return;
-            }
-            let image = screen(&dx);
-            if until(&image) {
-                stored.borrow_mut().push(image);
-                for (message, wparam) in *messages {
-                    post(&dx, *message, *wparam);
-                }
+            } else {
+                tick(&dx);
             }
         });
         let finished = Arc::new(AtomicBool::new(false));
@@ -2029,22 +2114,14 @@ impl Watch {
             }
         });
         Self {
-            found,
             finished,
             thread: Some(thread),
         }
     }
+}
 
-    /// 各段階の画面を返す。
-    fn finish<const NUM: usize>(mut self) -> [Image; NUM] {
-        self.stop();
-        self.found
-            .take()
-            .try_into()
-            .unwrap_or_else(|images: Vec<_>| panic!("{}段階で止まった", images.len()))
-    }
-
-    fn stop(&mut self) {
+impl Drop for Ticker {
+    fn drop(&mut self) {
         self.finished.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
@@ -2052,9 +2129,47 @@ impl Watch {
     }
 }
 
-impl Drop for Watch {
-    fn drop(&mut self) {
-        self.stop();
+/// 待つ関数を呼ぶ間に、最後に描いた画面を調べる。
+struct Watch {
+    dx: Rc<Dx>,
+    /// 各段階の画面と、それまでに表示した回数。
+    found: Rc<RefCell<Vec<(Image, u32)>>>,
+    _ticker: Ticker,
+}
+
+impl Watch {
+    /// `steps`の順に、条件に合う画面が描かれるのを待ち、その画面を残す。
+    fn new(dx: &Rc<Dx>, steps: &'static [Step]) -> Self {
+        let found = Rc::new(RefCell::new(Vec::new()));
+        let stored = Rc::clone(&found);
+        let ticker = Ticker::new(dx, move |dx| {
+            let Some((until, messages)) = steps.get(stored.borrow().len()) else {
+                return;
+            };
+            let image = screen(dx);
+            if until(&image) {
+                stored.borrow_mut().push((image, present_count(dx)));
+                for (message, wparam) in *messages {
+                    post(dx, *message, *wparam);
+                }
+            }
+        });
+        Self {
+            dx: Rc::clone(dx),
+            found,
+            _ticker: ticker,
+        }
+    }
+
+    /// 各段階の画面を返す。段階ごとと、終わった後に、画面を表示したことも確かめる。
+    #[track_caller]
+    fn finish<const NUM: usize>(self) -> [Image; NUM] {
+        let (images, mut counts): (Vec<_>, Vec<_>) = self.found.take().into_iter().unzip();
+        counts.push(present_count(&self.dx));
+        assert!(counts.is_sorted_by(|a, b| a < b), "{counts:?}");
+        images
+            .try_into()
+            .unwrap_or_else(|images: Vec<_>| panic!("{}段階で止まった", images.len()))
     }
 }
 
@@ -2292,28 +2407,68 @@ fn 待つ間に変えた描画の設定を残す() {
     let _lock = common::lock();
     let (dx, _) = init_draw();
     let dx = Rc::new(dx);
-    let (weak, count) = (Rc::downgrade(&dx), Cell::new(0));
-    testing::set_message_hook(&dx, move |message, _| {
-        if message != WM_APP {
-            return;
-        }
-        let dx = weak.upgrade().unwrap();
-        count.set(count.get() + 1);
-        if count.get() == 1 {
-            dx.set_draw_blend_mode(BlendMode::Add, 77);
-            post(&dx, WM_APP, 0);
-        } else {
-            // 描いている間だけ、既定の設定になる。
-            assert_eq!(dx.draw_blend_mode(), (BlendMode::Add, 77));
-            post_text(&dx, "\r");
+    let changed = Cell::new(None);
+    let _ticker = Ticker::new(&dx, move |dx| {
+        let count = present_count(dx);
+        match changed.get() {
+            None => {
+                dx.set_draw_blend_mode(BlendMode::Add, 77);
+                changed.set(Some(count));
+            }
+            // 設定を変えた後に描いてから、調べる。
+            Some(changed) if count > changed => {
+                assert_eq!(dx.draw_blend_mode(), (BlendMode::Add, 77));
+                post_text(dx, "\r");
+            }
+            Some(_) => {}
         }
     });
-    post(&dx, WM_APP, 0);
     assert_eq!(
         dx.key_input_string_wait(0, 0, 10, true).unwrap(),
         KeyInputResult::Ended(String::new())
     );
     assert_eq!(dx.draw_blend_mode(), (BlendMode::Add, 77));
+}
+
+#[test]
+fn 待つ間に変換候補を描くかを選ぶ() {
+    let _lock = common::lock();
+    let (dx, _) = init_draw();
+    let dx = Rc::new(dx);
+    for draws in [true, false] {
+        let found = Rc::new(RefCell::new(None));
+        let (stored, changed) = (Rc::clone(&found), Cell::new(None));
+        let _ticker = Ticker::new(&dx, move |dx| {
+            let count = present_count(dx);
+            match changed.get() {
+                None => {
+                    testing::set_ime_composition(
+                        dx,
+                        &ImeComposition {
+                            text: "か",
+                            candidates: Some((&["蚊"], 0)),
+                            ..Default::default()
+                        },
+                    );
+                    changed.set(Some(count));
+                }
+                Some(changed) if count > changed => {
+                    stored.replace(Some(screen(dx).pixel(0, 30)));
+                    dx.stock_input_char(CtrlCode::Enter).unwrap();
+                }
+                Some(_) => {}
+            }
+        });
+        assert_eq!(
+            dx.input_string_to_custom(0, 0, &KeyInputOptions::new(5), draws)
+                .unwrap(),
+            KeyInputResult::Ended(String::new())
+        );
+        testing::set_ime_composition(&dx, &ImeComposition::default());
+        // 一覧の枠は、文字の下に10画素を空けた位置にある。
+        let expected = if draws { YELLOW } else { BACKGROUND };
+        assert_eq!(found.take(), Some(expected));
+    }
 }
 
 #[test]

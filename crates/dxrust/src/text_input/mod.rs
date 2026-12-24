@@ -153,6 +153,11 @@ impl TextInputState {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) fn set_tsf_candidates(&self, candidates: Candidates) {
+        self.ime.set_tsf_candidates(candidates);
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) fn uses_tsf(&self) -> bool {
         self.ime.uses_tsf()
     }

@@ -54,6 +54,7 @@ pub use self::{
         receive_ime_composition,
         set_cursor_brink_elapsed,
         set_ime_composition,
+        set_tsf_candidates,
         uses_tsf,
     },
 };

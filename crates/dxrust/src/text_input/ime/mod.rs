@@ -134,6 +134,14 @@ impl ImeState {
     }
 
     #[cfg(feature = "testing")]
+    pub(super) fn set_tsf_candidates(&self, candidates: Candidates) {
+        let tsf = self.tsf.borrow();
+        tsf.as_ref()
+            .expect("TSFを使っていない")
+            .set_candidates(candidates);
+    }
+
+    #[cfg(feature = "testing")]
     pub(super) fn uses_tsf(&self) -> bool {
         self.tsf.borrow().is_some()
     }
@@ -268,8 +276,8 @@ impl Inner {
         let Some(composition) = state.composition() else {
             return;
         };
-        let remaining = state.sync_max_length.get().then_some(remaining);
-        let Some(text) = truncate(&composition.text, remaining, state.max_length.get()) else {
+        let (sync, max_length) = (state.sync_max_length.get(), state.max_length.get());
+        let Some(text) = truncate(&composition.text, remaining, sync, max_length) else {
             return;
         };
         if let Some(context) = self.ime_context() {
@@ -422,10 +430,11 @@ impl Inner {
     }
 }
 
-/// 入力中の文字列が、入力欄の残りの文字数`remaining`と上限`max_length`の小さい方を超えていれば、収まる部分を返す。
+/// 入力中の文字列が、上限`max_length`と、`sync`なら入力欄の残りの文字数`remaining`も超えないように、収まる部分を返す。
 ///
-/// どちらも`None`なら制限しない。収まっていれば`None`を返す。
-fn truncate(text: &str, remaining: Option<usize>, max_length: Option<usize>) -> Option<&str> {
+/// 収まっていれば`None`を返す。
+fn truncate(text: &str, remaining: usize, sync: bool, max_length: Option<usize>) -> Option<&str> {
+    let remaining = sync.then_some(remaining);
     let max_length = [remaining, max_length].into_iter().flatten().min()?;
     let truncated = take(text, max_length);
     (truncated.len() < text.len()).then_some(truncated)
@@ -465,13 +474,15 @@ mod tests {
         ] {
             // 異体字の番号は、前の文字に含める。
             let text = "あ葛\u{E0100}😀";
+            // 同期しなければ、残りの文字数によらない。
+            let (remaining, sync) = (remaining.unwrap_or(0), remaining.is_some());
             assert_eq!(
-                truncate(text, remaining, max_length),
+                truncate(text, remaining, sync, max_length),
                 expected,
-                "{remaining:?} {max_length:?}"
+                "{remaining} {sync} {max_length:?}"
             );
         }
-        assert_eq!(truncate("", Some(0), None), None);
+        assert_eq!(truncate("", 0, true, None), None);
     }
 
     #[test]

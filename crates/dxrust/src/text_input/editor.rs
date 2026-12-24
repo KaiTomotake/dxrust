@@ -60,6 +60,8 @@ pub struct KeyInputOptions {
     /// 入力できる文字の数。1以上にしてください。
     ///
     /// 全角と半角は区別しません。異体字の番号を表す文字は、前の文字と合わせて1文字と数えます。
+    ///
+    /// 貼り付けにかかる時間は、文字数の2乗に比例します。数万文字以上にすると、長い文字列の貼り付けで処理が止まることがあります。
     pub max_length: usize,
     /// Escキーで、入力を取り消せるか。
     pub cancel_valid: bool,
@@ -552,6 +554,11 @@ mod tests {
         type_text(&mut editor, "辻", mode);
         editor.set_text("葛");
         editor.paste(&VS.to_string(), mode);
+        assert_eq!(editor.text(), format!("葛{VS}"));
+        // 貼り付けの終わりで捨てた文字は、次の入力に影響しない。
+        editor.set_text("葛");
+        editor.paste("\t", mode);
+        type_text(&mut editor, &VS.to_string(), mode);
         assert_eq!(editor.text(), format!("葛{VS}"));
     }
 

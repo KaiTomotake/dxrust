@@ -359,6 +359,13 @@ mod tests {
         assert_eq!(decoder.push(0xD83D), None);
         assert_eq!(decoder.push(0xDE00), Some('😀'));
         assert_eq!(decoder.push(0x3042), Some('あ'));
+        // 範囲の両端。
+        for (units, expected) in [
+            ([0xD800, 0xDC00], '\u{10000}'),
+            ([0xDBFF, 0xDFFF], '\u{10FFFF}'),
+        ] {
+            assert_eq!(units.map(|unit| decoder.push(unit)), [None, Some(expected)]);
+        }
     }
 
     #[test]
