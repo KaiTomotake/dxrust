@@ -118,6 +118,13 @@ impl GraphicsState {
             .ok_or(GraphicsError::Disabled)
     }
 
+    /// 扱えるテクスチャの大きさの上限を返す。描画を使わない設定では、`u32::MAX`を返す。
+    pub(crate) fn max_texture_size(&self) -> u32 {
+        self.get().map_or(u32::MAX, |graphics| {
+            graph::max_texture_size(graphics.device.feature_level)
+        })
+    }
+
     /// 新しい大きさの描画画面を作る。描画を使わない設定では`None`を返す。
     pub(crate) fn prepare_screen(
         &self,
