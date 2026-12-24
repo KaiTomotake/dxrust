@@ -641,7 +641,13 @@ impl Batch {
     }
 }
 
-/// `cache`から値を返す。なければ`create`で作り、`cache`に残す。
+/// 1つのキャッシュに残す状態の数の上限。
+///
+/// Direct3D 11は、同時に持てる状態の数を種類ごとに4096個に制限する。Z値をずらす量などは値の種類が多く、
+/// すべてを残すと、この制限を超えることがある。
+const CACHE_NUM: usize = 256;
+
+/// `cache`から値を返す。なければ`create`で作り、`cache`に残す。上限に達していれば、先に空にする。
 fn cached<K: Copy + Eq + Hash, V: Clone>(
     cache: &RefCell<HashMap<K, V>>,
     key: K,
@@ -650,6 +656,9 @@ fn cached<K: Copy + Eq + Hash, V: Clone>(
     let mut cache = cache.borrow_mut();
     if let Some(value) = cache.get(&key) {
         return Ok(value.clone());
+    }
+    if cache.len() >= CACHE_NUM {
+        cache.clear();
     }
     let value = create(key)?;
     cache.insert(key, value.clone());

@@ -274,7 +274,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | DxLib | dxrust | 理由 |
 |---|---|---|
 | `SetUseReversedZ`は、初期化の後に呼ぶと失敗する | `DxBuilder::use_reversed_z`で設定する | 誤った順序の呼び出しを、コンパイルの時点で防ぐため |
-| `SetUseReversedZ`を使うと、`SetDrawZ`、`SetZBufferCmpType`、`SetZBias`では、手前が1、奥が0になる。`GetTransformToProjectionMatrix`は、反転した行列を返す。`ConvWorldPosToScreenPos`では、手前が0、奥が1のまま | どの関数でも、手前が0、奥が1とする。Zバッファに書き込むときだけ反転する。`DX_CMP_GREATEREQUAL`などに変えていた移植元では、元の向きに戻す | 設定を切り替えても、ほかのコードを変えずに済むようにするため |
+| `SetUseReversedZ`を使うと、`SetDrawZ`、`SetZBufferCmpType`、`SetZBias`では、手前が1、奥が0になる。`GetTransformToProjectionMatrix`の行列と、`ConvWorldPosToScreenPosPlusW`のZ座標も反転する。`ConvWorldPosToScreenPos`では、手前が0、奥が1のまま | どの関数でも、手前が0、奥が1とする。Zバッファに書き込むときだけ反転する。`DX_CMP_GREATEREQUAL`などに変えていた移植元では、元の向きに戻す | 設定を切り替えても、ほかのコードを変えずに済むようにするため |
 | `SetUseReversedZ`を使っても、`SetTransformToProjection`などで設定した射影行列は反転しないため、利用者が反転した行列を渡す | 同じように反転する。手前が0、奥が1になる行列を渡す | 同上 |
 | Zバッファの設定を取得する関数がない | `use_z_buffer_flag`などで取得できる | 一時的に変えた設定を、元に戻せるようにするため |
 | `SetDrawZ`に0から1の外の値を設定すると、描かれない | `Error`を返す | 見えなくなる原因に気付けるようにするため |
@@ -291,10 +291,10 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | フォグの濃さを頂点ごとに計算し、間を補間する | 画素ごとに計算する | 大きなポリゴンで、指数関数のフォグの濃さがずれるのを防ぐため |
 | `DX_FOGMODE_NONE`で、フォグをかけない | 設けない。`set_fog_enable(false)`か`set_vertical_fog_enable(false)`を使う | 同じ設定を2つ設けないため |
 | 高さによるフォグは、モードの既定値が`DX_FOGMODE_NONE`で、有効にするだけではかからない。色の既定値は黒 | 既定値は、`FogMode::Linear`、白、始まりが0、終わりが1 | 有効にするだけで使えるようにし、奥行きによるフォグとそろえるため |
-| 乗算済みアルファの画像でも、フォグの色にアルファを掛けない | 画像のアルファを掛ける | 透明な部分に、フォグの色が出るのを防ぐため |
-| `GetFogDensity`の既定値は0だが、描画には1を使う | 既定値は1 | 取得する値と、描画に使う値を一致させるため |
+| 乗算済みアルファの3D描画では、フォグの色と`SetDrawAddColor`の色に、画像のアルファと頂点の不透明度を掛けない | どちらにも両方を掛ける。`SetDrawAddColor`の色は、2D描画と同じ計算になる | 透明な部分に、フォグの色や足した色が出るのを防ぐため |
+| `GetFogDensity`と`GetVerticalFogDensity`の密度、`GetVerticalFogStartEnd`の終わりの既定値は0だが、描画には1を使う | 既定値は1 | 取得する値と、描画に使う値を一致させるため |
 | `SetVerticalFogDensity`は、密度が前と同じなら、始まりの高さを変えても反映しない。`GetVerticalFogDensity`は、始まりの高さを常に0と返す | 始まりの高さも、設定して取得できる | 設定した値を使うため |
-| 始まりと終わりが同じ値や、奥行きによるフォグの負の密度も設定できる | `Error`を返す | 濃さが決まらない値や、フォグがかからない値を防ぐため |
+| 始まりと終わりが同じ値や、奥行きによるフォグの負の密度も設定できる | `Error`を返す。始まりと終わりの差が約8.5e37を超えるときも同じ | 濃さが決まらない値を防ぐため。負の密度では、`DX_FOGMODE_EXP`はフォグがかからず、`DX_FOGMODE_EXP2`は正の密度と同じになる |
 
 ## カメラと座標変換
 

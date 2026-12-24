@@ -25,6 +25,7 @@ use dxrust::{
     FogMode,
     Graph,
     GraphOptions,
+    GraphicsError,
     Matrix,
     MatrixD,
     Rect,
@@ -100,8 +101,20 @@ fn draw_quad_uv(
     graph: &Graph,
     trans: bool,
 ) {
+    draw_quad_color(dx, corners, [left, top, right, bottom], graph, trans, WHITE);
+}
+
+/// `draw_quad_uv`の、頂点の色を指定するもの。
+fn draw_quad_color(
+    dx: &Dx,
+    corners: [VectorD; 4],
+    [left, top, right, bottom]: [f32; 4],
+    graph: &Graph,
+    trans: bool,
+    diffuse: Rgba,
+) {
     let [a, b, c, d] = corners;
-    let diffuse = color(WHITE);
+    let diffuse = color(diffuse);
     let [a, b, c, d] = [
         (a, [left, top], diffuse),
         (b, [right, top], diffuse),
@@ -308,8 +321,14 @@ fn 不正な値を拒む() {
         assert_invalid(dx.set_vertical_fog_density(value, 1.0), "start");
         assert_invalid(dx.set_vertical_fog_density(1.0, value), "density");
     }
-    // 差の逆数が`f32`で表せない。
-    for (start, end) in [(3.0, 3.0), (0.0, 1e-40), (1e-40, 0.0)] {
+    // 差の逆数が、`f32`の正規化数で表せない。
+    for (start, end) in [
+        (3.0, 3.0),
+        (0.0, 1e-40),
+        (1e-40, 0.0),
+        (0.0, 1e38),
+        (f32::MAX, -f32::MAX),
+    ] {
         assert_invalid(dx.set_fog_start_end(start, end), "end");
         assert_invalid(dx.set_vertical_fog_start_end(start, end), "end");
     }
@@ -505,8 +524,15 @@ fn z値をずらす() {
         dx.set_z_bias(0);
         dx.set_z_bias_3d(10);
         dx.draw_graph(3, 0, &graph, false).unwrap();
+        // 極端な値でも、向きは変わらない。
+        dx.set_draw_z(0.75).unwrap();
+        dx.set_z_bias(i32::MIN);
+        dx.draw_graph(4, 0, &graph, false).unwrap();
+        dx.set_draw_z(0.125).unwrap();
+        dx.set_z_bias(i32::MAX);
+        dx.draw_graph(5, 0, &graph, false).unwrap();
         assert_pixels(&screen(&dx), |x, y| {
-            if y == 0 && [0, 1, 3].contains(&x) {
+            if y == 0 && [0, 1, 3, 4].contains(&x) {
                 RED
             } else {
                 BACK
@@ -514,6 +540,88 @@ fn z値をずらす() {
         });
         dx.end().unwrap();
     }
+}
+
+#[test]
+fn ずらす量を何度変えても描ける() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let graph = opaque_graph(&dx, 1, &[RED]);
+    clear(&dx, BACK);
+    dx.set_use_z_buffer_flag(true);
+    // Direct3D 11が同時に持てる状態の数(4096)より多くする。
+    for bias in 0..4200 {
+        dx.set_z_bias(bias);
+        dx.draw_graph(bias % 64, bias / 64 % 48, &graph, false)
+            .unwrap();
+    }
+    assert_pixels(&screen(&dx), |_, _| RED);
+    dx.end().unwrap();
+}
+
+#[test]
+fn zバッファを変える前に描いてあるものを反映する() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let red = opaque_graph(&dx, 1, &[RED]);
+    let green = opaque_graph(&dx, 1, &[GREEN]);
+    let [target, dest] = [(); 2].map(|()| dx.make_screen(WIDTH, HEIGHT, true).unwrap());
+    dx.set_draw_screen(&target).unwrap();
+    clear(&dx, BACK);
+    dx.set_use_z_buffer_flag(true);
+    dx.set_write_z_buffer_flag(true);
+    let draw = |x, z, graph| {
+        dx.set_draw_z(z).unwrap();
+        dx.draw_graph(x, 0, graph, false).unwrap();
+    };
+    let pixel = |x| read_back_graph(&dx, &target, 0).unwrap().pixel(x, 0);
+
+    // 消す前に描いたもののZ値は残らない。より奥にも描ける。
+    draw(0, 0.25, &red);
+    dx.clear_draw_screen_z_buffer().unwrap();
+    assert_eq!(z_value(&dx, 0, 0), 65535);
+    draw(0, 0.75, &green);
+    assert_eq!(pixel(0), GREEN);
+    draw(0, 0.25, &red);
+    dx.clear_draw_screen_z_buffer_rect(ALL).unwrap();
+    assert_eq!(z_value(&dx, 0, 0), 65535);
+
+    // 複製には、先に描いたもののZ値を含む。
+    draw(1, 0.25, &red);
+    dx.copy_graph_z_buffer_image(&dest, &target).unwrap();
+    dx.set_draw_screen(&dest).unwrap();
+    assert_eq!(z_value(&dx, 1, 0), 16384);
+
+    // 解放する前に描いたものは、解放する前のZバッファで比べる。
+    dx.set_draw_screen(&target).unwrap();
+    fill_z_buffer(&dx, ALL, 0.0).unwrap();
+    draw(2, 0.5, &red);
+    dx.set_use_graph_z_buffer(&target, None).unwrap();
+    assert_eq!(pixel(2), [9, 8, 7, 255]);
+    dx.end().unwrap();
+}
+
+#[test]
+fn zバッファを使っても透過が無効なら画像のアルファを使わない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let transparent = [255, 0, 0, 0];
+    let graph = alpha_graph(&dx, 1, &[transparent]);
+    set_ortho_camera(&dx);
+    clear(&dx, BACK);
+    dx.set_use_z_buffer_flag(true);
+    dx.set_draw_alpha_test(Some((CmpType::Greater, 128)));
+    dx.draw_graph(0, 0, &graph, false).unwrap();
+    dx.draw_graph(1, 0, &graph, true).unwrap();
+    draw_ortho(&dx, Rect::new(2, 0, 3, 1), (10.0, 10.0), &graph);
+    assert_pixels(&screen(&dx), |x, y| {
+        if y == 0 && [0, 2].contains(&x) {
+            RED
+        } else {
+            BACK
+        }
+    });
+    dx.end().unwrap();
 }
 
 #[test]
@@ -774,6 +882,9 @@ fn 逆zでは遠くの前後を区別できる() {
         dx.set_use_z_buffer_flag(true);
         dx.set_write_z_buffer_flag(true);
         dx.set_z_buffer_cmp_type(CmpType::Less);
+        // 行列で設定した射影でも、同じ結果になる。
+        dx.set_transform_to_projection(dx.transform_to_projection_matrix())
+            .unwrap();
         let draw = |z: f64, graph: &Graph| {
             let (x, y) = (z * 2.0, z);
             let corners = [v(-x, y, z), v(x, y, z), v(-x, -y, z), v(x, -y, z)];
@@ -1010,7 +1121,7 @@ fn フォグとほかの色の計算の順序() {
     dx.set_fog_color(200, 0, 40);
     // 奥行きが10の面では、元の色が0.75だけ残る。
     dx.set_fog_start_end(0.0, 40.0).unwrap();
-    let draw = |graph: &Graph, trans| {
+    let draw_with = |graph: &Graph, trans, diffuse| {
         clear(&dx, [0, 0, 0, 255]);
         let corners = [
             ortho(0.0, 0.0, 10.0),
@@ -1018,9 +1129,10 @@ fn フォグとほかの色の計算の順序() {
             ortho(0.0, 48.0, 10.0),
             ortho(64.0, 48.0, 10.0),
         ];
-        draw_quad_uv(&dx, corners, [0.0, 0.0, 1.0, 1.0], graph, trans);
+        draw_quad_color(&dx, corners, [0.0, 0.0, 1.0, 1.0], graph, trans, diffuse);
         screen(&dx).pixel(30, 10)
     };
+    let draw = |graph: &Graph, trans| draw_with(graph, trans, WHITE);
     let opaque = opaque_graph(&dx, 1, &[[100, 60, 20, 255]]);
 
     // 高さによるフォグは、奥行きによるフォグの後にかける。すべての高さで、元の色が約0.5だけ残る。
@@ -1044,6 +1156,21 @@ fn フォグとほかの色の計算の順序() {
     assert_color(draw(&opaque, false), multiplied, "4倍");
     dx.set_draw_blend_mode(BlendMode::NoBlend, 0);
 
+    // アルファが小さいほど白に近付けるのも、フォグの前である。
+    let quarter = alpha_graph(&dx, 1, &[[100, 60, 20, 51]]);
+    dx.set_draw_blend_mode(BlendMode::MulAlpha, 255);
+    let whitened = [100.0, 60.0, 20.0].map(|value| 255.0 + (value - 255.0) * 0.2);
+    let expected = mix(whitened, [200.0, 0.0, 40.0], 0.75);
+    clear(&dx, WHITE);
+    draw_full(&dx, [0.0, 0.0, 1.0, 1.0], &quarter, true);
+    assert_color(screen(&dx).pixel(30, 10), expected, "乗算");
+    dx.set_draw_blend_mode(BlendMode::NoBlend, 0);
+
+    // 頂点の色は、フォグの前に掛ける。
+    let white = opaque_graph(&dx, 1, &[WHITE]);
+    let actual = draw_with(&white, false, [100, 60, 20, 255]);
+    assert_color(actual, first, "頂点の色");
+
     // アルファテストには影響しない。
     let half = alpha_graph(&dx, 1, &[[100, 60, 20, 128]]);
     dx.set_draw_alpha_test(Some((CmpType::Greater, 128)));
@@ -1059,6 +1186,14 @@ fn フォグとほかの色の計算の順序() {
     let premultiplied = alpha_graph(&dx, 1, &[[50, 30, 10, 128]]);
     let expected = mix([50.0, 30.0, 10.0], [200.0 * alpha, 0.0, 40.0 * alpha], 0.75);
     assert_color(draw(&premultiplied, true), expected, "乗算済み");
+    // 頂点の不透明度は、フォグの色と足す色にも掛ける。
+    let actual = draw_with(&premultiplied, true, [255, 255, 255, 128]);
+    assert_color(actual, expected.map(|value| value * alpha), "不透明度");
+    dx.set_draw_add_color(100, 0, 0);
+    let actual = draw_with(&premultiplied, true, [255, 255, 255, 128]);
+    let added = [expected[0] + 100.0 * alpha, expected[1], expected[2]];
+    assert_color(actual, added.map(|value| value * alpha), "乗算済みで足す色");
+    dx.set_draw_add_color(0, 0, 0);
     let transparent = alpha_graph(&dx, 1, &[[0, 0, 0, 0]]);
     assert_eq!(draw(&transparent, true), [0, 0, 0, 255]);
     // 透過を無効にすると、アルファのない画像と同じになる。
@@ -1208,6 +1343,11 @@ fn 画像の座標を変換する() {
     };
     let (zero, one) = ([0.0; 2], [1.0; 2]);
     check("変換しない", &|u, v| (u, v));
+    // 失敗したときは、何も変えない。
+    let mut invalid = Matrix::translation(Vector::new(0.5, 0.5, 0.0));
+    invalid.m[2][3] = f32::NAN;
+    assert_invalid(dx.set_texture_address_transform_matrix(invalid), "matrix");
+    check("失敗", &|u, v| (u, v));
     set([0.25, -0.5], one, zero, 0.0);
     check("平行移動", &|u, v| (u + 0.25, v - 0.5));
     set(zero, [2.0, 0.5], zero, 0.0);
@@ -1273,5 +1413,47 @@ fn 続けて描いたポリゴンを設定ごとに描き分ける() {
         Some(&color) if y == 0 => color,
         _ => BACK,
     });
+    dx.end().unwrap();
+}
+
+#[test]
+fn ポリゴンの画像を補間する() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let graph = opaque_graph(&dx, 2, &[[0, 0, 0, 255], [255, 255, 255, 255]]);
+    set_ortho_camera(&dx);
+    // 2画素の画像を、64画素に広げる。
+    draw_full(&dx, [0.0, 0.0, 1.0, 1.0], &graph, false);
+    let image = screen(&dx);
+    assert_eq!(
+        (image.pixel(31, 9), image.pixel(32, 9)),
+        ([0, 0, 0, 255], WHITE)
+    );
+    dx.set_draw_mode(DrawMode::Bilinear);
+    draw_full(&dx, [0.0, 0.0, 1.0, 1.0], &graph, false);
+    let image = screen(&dx);
+    // 画像の画素の中心は16と48で、その間を比で分ける。
+    let quarter = image.pixel(24, 9)[0];
+    assert!((60..=75).contains(&quarter), "{quarter}");
+    dx.end().unwrap();
+}
+
+#[test]
+fn ポリゴンに使えない画像() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let target = dx.make_screen(4, 4, true).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    let vertex = (v(0.0, 0.0, 0.0), [0.0; 2], color(WHITE));
+    assert_eq!(
+        draw_polygon_3d(&dx, &[vertex; 3], &target, false),
+        Err(Error::Graphics(GraphicsError::DrawScreenInUse))
+    );
+    let options = GraphOptions {
+        cube_map: true,
+        ..Default::default()
+    };
+    let cube = dx.make_graph_with_options(4, 4, &options).unwrap();
+    assert_invalid(draw_polygon_3d(&dx, &[vertex; 3], &cube, false), "graph");
     dx.end().unwrap();
 }

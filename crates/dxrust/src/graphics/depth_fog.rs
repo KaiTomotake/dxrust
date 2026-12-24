@@ -167,10 +167,11 @@ impl FogSetting {
     fn set_start_end(&mut self, start: f32, end: f32) -> Result<(), CoreError> {
         check_finite("start", start)?;
         check_finite("end", end)?;
-        if !linear_scale(start, end).is_finite() {
+        // GPUは、正規化数でない値を0とみなす。
+        if !linear_scale(start, end).is_normal() {
             return Err(CoreError::invalid_argument(
                 "end",
-                "`start`と違う値にしてください",
+                "`start`との差を、0や極端な大きさにしないでください",
             ));
         }
         (self.start, self.end) = (start, end);
@@ -251,19 +252,19 @@ pub(super) struct State3d {
 
 impl DrawState {
     /// カリングの設定も使う状態にする。原典の`DRAWPREP_CULLING`に当たる。
-    fn with_culling(mut self, setting: &DrawSetting) -> Self {
+    pub(super) fn with_culling(mut self, setting: &DrawSetting) -> Self {
         self.rasterizer.culling = setting.depth_fog.culling;
         self
     }
 
     /// テクスチャアドレスモードの設定も使う状態にする。原典の`DRAWPREP_TEXADDRESS`に当たる。
-    fn with_texture_address(mut self, setting: &DrawSetting) -> Self {
+    pub(super) fn with_texture_address(mut self, setting: &DrawSetting) -> Self {
         self.sampler.address = setting.depth_fog.texture_address[0];
         self
     }
 
     /// 2D描画の状態を、3D描画の状態にする。原典の`DRAWPREP_3D`と`DRAWPREP_FOG`に当たる。
-    fn into_3d(mut self, setting: &DrawSetting, transform: &Transform) -> Self {
+    pub(super) fn into_3d(mut self, setting: &DrawSetting, transform: &Transform) -> Self {
         let DepthFogSetting {
             z_3d,
             texture_transform,
@@ -737,7 +738,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 有限でない値と、2つの差が0か極端に小さいときは、[`CoreError::InvalidArgument`]を返します。
+    /// 有限でない値と、2つの差が0か、極端に小さいか、極端に大きい(約8.5e37を超える)ときは、[`CoreError::InvalidArgument`]を返します。
     pub fn set_fog_start_end(&self, start: f32, end: f32) -> Result<(), Error> {
         self.try_update_fog(|setting| setting.fog.set_start_end(start, end))
     }
