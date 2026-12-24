@@ -17,6 +17,7 @@ use crate::{
     network::NetworkState,
     sound::{SoundConfig, SoundState},
     system::SystemState,
+    text_input::{TextInputConfig, TextInputState},
     window::{WindowConfig, WindowState},
 };
 
@@ -33,6 +34,7 @@ pub struct DxBuilder {
     pub(crate) font: FontConfig,
     pub(crate) input: InputConfig,
     pub(crate) sound: SoundConfig,
+    pub(crate) text_input: TextInputConfig,
 }
 
 impl DxBuilder {
@@ -78,6 +80,7 @@ impl DxBuilder {
                 input: InputState::new(&self.input),
                 network: NetworkState::default(),
                 system: SystemState::new(),
+                text_input: TextInputState::new(&self.text_input),
                 handles: Rc::default(),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
@@ -96,6 +99,7 @@ impl DxBuilder {
         inner.create_window(&self.window)?;
         inner.create_graphics(&self.window, &self.graphics)?;
         inner.create_input()?;
+        inner.create_text_input()?;
         inner.finish_window_init(&self.window)?;
         inner.log_initialized()
     }
@@ -182,6 +186,7 @@ pub(crate) struct Inner {
     pub(crate) input: InputState,
     pub(crate) network: NetworkState,
     pub(crate) system: SystemState,
+    pub(crate) text_input: TextInputState,
     pub(crate) handles: Rc<HandleList>,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
@@ -203,6 +208,7 @@ impl Inner {
     fn shut_down(&self) -> Result<(), Error> {
         self.release_window_hooks();
         self.release_input();
+        self.release_text_input();
         self.sound.shut_down();
         self.network.shut_down();
         self.log_draw.release();

@@ -160,14 +160,14 @@ impl Inner {
         Ok(Clipboard::open(self.window.hwnd().ok())?)
     }
 
-    fn clipboard_text(&self) -> Result<Option<String>, Error> {
+    pub(crate) fn clipboard_text(&self) -> Result<Option<String>, Error> {
         let bytes = self.open_clipboard()?.text().map_err(SystemError::from)?;
         Ok(bytes
             .map(|bytes| CharCodeFormat::Utf16Le.decode(&bytes))
             .transpose()?)
     }
 
-    fn set_clipboard_text(&self, text: &str) -> Result<(), Error> {
+    pub(crate) fn set_clipboard_text(&self, text: &str) -> Result<(), Error> {
         let text = wide("text", text)?;
         Ok(self
             .open_clipboard()?
