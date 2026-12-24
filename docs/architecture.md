@@ -235,6 +235,8 @@ MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel:
 `locals`は、`ModelData::anim_local_matrices`が、初期状態と、取り付けたアニメーション(`AnimPlayback`)から計算します。
 計算した結果は、時間や合成率を変えるまで持ち続けます。`AnimPlayback`はキーを持たないので、`ModelAnimation`が、
 キーを持つモデルの`ModelBase`を`Rc`で共有し、元のモデルを解放した後も使えるようにします。
+1つのアニメーションだけの姿勢を調べる関数は、`locals`ではなく、取り付けたものごとの`AnimPoseCache`を使います。
+キーセットの番号は、`ModelBase`に1回だけ作る`AnimKeySetTable`で引きます。
 
 シェイプで変形するメッシュは、`ModelData::shape_offsets`の変化を加えた頂点バッファ(`DeformedMeshes`)を、モデルごとに持ちます。
 強さか共有する頂点を変えると、次に描くときに作り直します。変形しないメッシュは、`ModelBuffers`の共有の頂点バッファで描きます。CPUで動かす頂点には、ボーンで動かす前に変化を加えます。

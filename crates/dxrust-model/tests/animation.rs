@@ -1791,8 +1791,20 @@ fn 反対の向きでは軸ごとに時刻が近い方のキーを選ぶ() {
         key_set(AnimTarget::RotateX, AnimKeys::Linear(vec![0.0, half])),
         slow,
     ];
-    let actual = local_matrix(frame("", None), anim_set(vec![anim(0, sets)]), 0.5);
+    let set = anim_set(vec![anim(0, sets)]);
+    let actual = local_matrix(frame("", None), set.clone(), 0.5);
     assert_matrix(&actual, &rotate([0, 1, 2], [PI, 0.5, 0.0]));
+    // 足すアニメーションでは、選んだキーに初期状態の角度を足す。
+    let target = SourceFrame {
+        rotate: f(0.0, 0.25, 0.0),
+        ..Default::default()
+    };
+    let set = AnimSet {
+        is_add: true,
+        ..set
+    };
+    let actual = local_matrix(target, set, 0.5);
+    assert_matrix(&actual, &rotate([0, 1, 2], [PI, 0.75, 0.0]));
 }
 
 #[test]

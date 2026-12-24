@@ -41,7 +41,8 @@ struct FramePlayback {
 /// [`AnimPlayback::pose`]が使い回す、計算したキーの値です。
 ///
 /// 同じ動きに対応するフレームが多くても、同じ時刻のキーの値は、1回だけ計算します。
-/// 時刻ごとの値を持ち続けるので、時間を変えたら新しくします。
+/// 時間を変えても、返す値は正しいままです。ただし、時刻ごとの値を持ち続けるので、メモリを増やさないように、
+/// 時間を変えたら新しくします。
 #[derive(Default)]
 pub struct AnimPoseCache(HashMap<(usize, u32), AnimValues>);
 

@@ -58,7 +58,7 @@ pub(super) struct ModelAnimation {
 struct Attached {
     id: AttachedAnim,
     playback: AnimPlayback,
-    /// 1つだけの姿勢を調べるときに使う。設定を変えたら、空にする。
+    /// 1つだけの姿勢を調べるときに使う。メモリを増やさないように、設定を変えたら空にする。
     pose_cache: RefCell<AnimPoseCache>,
     /// キーを持つモデル。元のモデルを解放した後も使う。
     source: Rc<ModelBase>,
