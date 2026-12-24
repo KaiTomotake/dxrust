@@ -248,24 +248,23 @@ impl FontResource {
         // 行の座標での、文字の並ぶ向きと、行の並ぶ向きの範囲。
         let mut length = 0;
         let (mut top, mut bottom) = (i64::MAX, 0);
-        let end = self.layout(text, false, ignore_lf, |x, y, glyph| {
+        // 見える文字がある行のうち、最も下の行の位置。
+        let mut last_line = 0;
+        self.layout(text, false, ignore_lf, |x, y, glyph| {
             let (width, height) = glyph.size();
             length = length.max(x + i64::from(width));
             if glyph.body.is_some() {
                 top = top.min(y);
                 bottom = bottom.max(y + i64::from(height));
+                let line = y - i64::from(glyph.y) + i64::from(self.gdi.add_height / 2);
+                last_line = last_line.max(line);
             }
             Ok(())
         })?;
         Ok(match line_right {
             None => [0.0, 0.0, length as f64, bottom as f64],
             // 見える文字がなければ、`right`は負の値になる。
-            Some(right) => [
-                -end.line.max(0) as f64,
-                0.0,
-                right - top as f64,
-                length as f64,
-            ],
+            Some(right) => [-last_line as f64, 0.0, right - top as f64, length as f64],
         })
     }
 }
@@ -904,7 +903,8 @@ impl Dx {
     /// `points`は、文字列の左上、右上、右下、左下を合わせる位置です。`vertical`が`true`なら、縦書きにします。
     ///
     /// 文字の並ぶ向きは、描き始める位置から、最も遠い画素か、末尾の空白の始まる位置までを四角形に合わせます。
-    /// 行の並ぶ向きは、横書きでは描き始める位置から最も下の画素まで、縦書きでは最後の行の左端から最も右の画素までです。
+    /// 行の並ぶ向きは、横書きでは描き始める位置から最も下の画素まで、縦書きでは見える文字がある最後の行の左端から
+    /// 最も右の画素までです。
     /// 四角形からはみ出す部分は描きません。見える文字がなければ、何も描きません。
     ///
     /// 縁のあるフォントでは、すべての縁の上に、すべての本体を重ねます。

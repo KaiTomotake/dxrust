@@ -1160,9 +1160,13 @@ fn 空白と改行を含む文字列を変形する() {
             dx.draw_modi_string_to_handle(points, text, colors(), &font, vertical)
         })
     };
-    // 横書きの高さは、見える文字だけで決まる。
+    // 行の並ぶ向きの範囲は、見える文字だけで決まる。
     assert_same(&modi("MM\n ", false), &modi("MM", false), "空白の行");
     assert_same(&modi("MM\n", false), &modi("MM", false), "末尾の改行");
+    for text in ["MM\n", "MM\n\n", "MM\n "] {
+        assert_same(&modi(text, true), &modi("MM", true), "縦書きの空白の行");
+    }
+    assert_same(&modi("M\nM\n", true), &modi("M\nM", true), "2行の縦書き");
     // 末尾の空白は、その始まりまでを幅に含める。
     let placed = place(&dx, &font, "M");
     let length = f64::from(dx.font_char_info(&font, "M").unwrap().next_char_x * 2);
