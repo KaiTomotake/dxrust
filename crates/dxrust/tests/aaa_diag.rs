@@ -2092,96 +2092,119 @@ fn guard(name: &'static str, limit: u64, action: impl FnOnce()) {
     );
 }
 
+fn case(name: &'static str) {
+    match name {
+        "later" => {
+            for i in 0..3 {
+                guard("後ろを読めない", 12, || {
+                    let _lock = common::lock();
+                    let dir = TempDir::new();
+                    let (dx, output) = manual_with(
+                        common::builder()
+                            .out_application_log_valid_flag(true)
+                            .application_log_save_directory(&dir.0),
+                    );
+                    let reading = Reading::new(&dx, &LONG);
+                    reading.set(FAIL_LATER);
+                    let a = dx.open_movie_to_graph("a.avi").unwrap();
+                    std::thread::sleep(Duration::from_millis(i * 100));
+                    dx.play_movie_to_graph(&a, PlayType::Back).unwrap();
+                    let sound = next_block(&output)[BLOCK - 1];
+                    let r = dx.process_message();
+                    set_movie_clock(&dx, Some(3_000_000));
+                    let r1 = dx.process_message();
+                    set_movie_clock(&dx, Some(5_500_000));
+                    let r2 = dx.process_message();
+                    let log = std::fs::read_to_string(dir.0.join("Log.txt")).unwrap();
+                    let log: Vec<_> = log.lines().filter(|l| l.contains("使えません")).collect();
+                    say!("sound={sound:?} r={r:?} r1={r1:?} r2={r2:?} log={log:?}");
+                });
+            }
+        }
+        "loop_fail" | "loop_panic" => {
+            let mode = if name == "loop_fail" { FAIL } else { PANIC };
+            guard(name, 12, move || {
+                let _lock = common::lock();
+                let (dx, _output) = manual();
+                let reading = Reading::new(&dx, &LONG);
+                let movie = dx.open_movie_to_graph("a.avi").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                dx.play_movie_to_graph(&movie, PlayType::Loop).unwrap();
+                reading.set(mode);
+                for k in 1..=24 {
+                    set_movie_clock(&dx, Some(k * 500_000));
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dx.process_message()));
+                    let is_ok = matches!(r, Ok(Ok(_)));
+                    say!("{k} {:?} pos={:?}", r.map_err(|_| "panic"), position(&dx, &movie));
+                    if !is_ok {
+                        break;
+                    }
+                }
+                let seek = || dx.seek_movie_to_graph_to_frame(&movie, 59);
+                for _ in 0..3 {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(seek));
+                    say!("seek {:?}", r.map_err(|_| "panic"));
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dx.process_message()));
+                    say!("process {:?}", r.map_err(|_| "panic"));
+                }
+                drop(movie);
+                say!("dropped");
+            });
+        }
+        "t1" => guard("途中で読めなくなると", 25, 途中で読めなくなると再生を止める),
+        "t2" => guard("失敗した後は", 25, 失敗した後は動画を開き直す),
+        "t3" => guard("再生中の操作で", 25, 再生中の操作で失敗しても再生を止める),
+        "t4" => guard("途中で音声だけを", 25, 途中で音声だけを読めなくなると原因をログに出力し再生し直せば鳴る),
+        "t5" => guard("読み込み方法のpanic", 25, 読み込み方法のpanicを呼び出し側に伝える),
+        "t6" => guard("音声のpanicも", 25, 音声のpanicも呼び出し側に伝える),
+        "t7" => guard("途中で切れた", 25, 途中で切れた動画でもpanicしない),
+        _ => unreachable!(),
+    }
+}
+
 #[test]
 fn 診断() {
-    // SAFETY: この試験だけが動いている。
-    unsafe { std::env::set_var("DXRUST_DIAG", "1") };
-    for i in 0..10 {
-        guard("待たせてから失敗", 20, || {
-            let _lock = common::lock();
-            let (dx, output) = manual();
-            let reading = Reading::new(&dx, &LONG);
-            reading.set(HOLD_LATER);
-            let a = dx.open_movie_to_graph("a.avi").unwrap();
-            let b = dx.open_movie_to_graph("b.avi").unwrap();
-            for movie in [&a, &b] {
-                dx.play_movie_to_graph(movie, PlayType::Back).unwrap();
-            }
-            let sound = next_block(&output)[BLOCK - 1];
-            std::thread::sleep(Duration::from_millis(i * 20));
-            reading.set(FAIL);
-            set_movie_clock(&dx, Some(5_500_000));
-            let r = dx.process_message();
-            say!(
-                "sound={sound:?} r={r:?} a={:?} b={:?}",
-                dx.movie_state_to_graph(&a),
-                dx.movie_state_to_graph(&b)
-            );
-        });
-        guard("後ろを読めない", 20, || {
-            let _lock = common::lock();
-            let dir = TempDir::new();
-            let (dx, output) = manual_with(
-                common::builder()
-                    .out_application_log_valid_flag(true)
-                    .application_log_save_directory(&dir.0),
-            );
-            let reading = Reading::new(&dx, &LONG);
-            reading.set(FAIL_LATER);
-            let a = dx.open_movie_to_graph("a.avi").unwrap();
-            std::thread::sleep(Duration::from_millis(i * 20));
-            dx.play_movie_to_graph(&a, PlayType::Back).unwrap();
-            let sound = next_block(&output)[BLOCK - 1];
-            let r = dx.process_message();
-            set_movie_clock(&dx, Some(5_500_000));
-            let r2 = dx.process_message();
-            say!(
-                "sound={sound:?} r={r:?} r2={r2:?} log={:?}",
-                std::fs::read_to_string(dir.0.join("Log.txt"))
-                    .unwrap()
-                    .lines()
-                    .filter(|l| l.contains("使えません"))
-                    .collect::<Vec<_>>()
-            );
-        });
+    use std::io::Write as _;
+    const CASES: [&str; 10] = [
+        "later",
+        "loop_fail",
+        "loop_panic",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7",
+    ];
+    if let Ok(name) = std::env::var("DXRUST_CASE") {
+        case(CASES.into_iter().find(|case| *case == name).unwrap());
+        return;
     }
-    guard("失敗の試験", 60, 途中で読めなくなると再生を止める);
-    guard("失敗の試験2", 60, 失敗した後は動画を開き直す);
-    guard("音声のpanic", 60, 音声のpanicも呼び出し側に伝える);
-    for (mode, name) in [(FAIL, "Loop FAIL"), (PANIC, "Loop PANIC")] {
-        guard(name, 40, move || {
-            let _lock = common::lock();
-            let (dx, _output) = manual();
-            let reading = Reading::new(&dx, &LONG);
-            let movie = dx.open_movie_to_graph("a.avi").unwrap();
-            std::thread::sleep(Duration::from_millis(300));
-            dx.play_movie_to_graph(&movie, PlayType::Loop).unwrap();
-            reading.set(mode);
-            for k in 1..=24 {
-                set_movie_clock(&dx, Some(k * 500_000));
-                let r =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dx.process_message()));
-                say!(
-                    "{k} {:?} pos={:?}",
-                    r.as_ref().map_err(|_| "panic"),
-                    position(&dx, &movie)
-                );
-                if !matches!(r, Ok(Ok(_))) {
-                    break;
+    for policy in [2, 1, 3, 0] {
+        for name in CASES {
+            if policy == 0 && name != "loop_fail" {
+                continue;
+            }
+            let _ = writeln!(std::io::stderr(), "DIAG 0 #### policy={policy} {name}");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["診断", "--test-threads=1"])
+                .env("DXRUST_CASE", name)
+                .env("DXRUST_POLICY", policy.to_string())
+                .env("DXRUST_DIAG", "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stderr).into_owned();
+            let lines: Vec<_> = text.lines().filter(|l| l.contains("DIAG")).collect();
+            for (i, line) in lines.iter().enumerate() {
+                if line.starts_with("DIAG   ") && line.contains("Ok(()) flags=0 ")
+                    || line.ends_with("ReadSample>") && i + 3 < lines.len()
+                {
+                    continue;
                 }
+                let _ = writeln!(std::io::stderr(), "{line}");
             }
-            let seek = || dx.seek_movie_to_graph_to_frame(&movie, 59);
-            for _ in 0..3 {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(seek));
-                say!("seek {:?}", r.map_err(|_| "panic"));
-                let r =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dx.process_message()));
-                say!("process {:?}", r.map_err(|_| "panic"));
-            }
-            drop(movie);
-            say!("dropped");
-        });
+        }
     }
-    guard("panicの試験", 60, 読み込み方法のpanicを呼び出し側に伝える);
     std::process::exit(4);
 }

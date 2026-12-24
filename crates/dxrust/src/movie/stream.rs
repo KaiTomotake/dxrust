@@ -138,6 +138,11 @@ struct ReadStream {
     file: Arc<SharedFile>,
     /// 複製したストリームが互いに影響しないように、別々に持つ位置。
     position: Mutex<u64>,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+fn policy() -> u32 {
+    std::env::var("DXRUST_POLICY").map_or(0, |v| v.parse().unwrap())
 }
 
 // `#[implement]`は確かめないので、ここで確かめる。
@@ -152,6 +157,7 @@ pub(super) fn create_stream(file: FileRead, failure: StreamFailure) -> IStream {
     ReadStream {
         file: Arc::new(SharedFile { file, failure }),
         position: Mutex::new(0),
+        failed: std::sync::atomic::AtomicBool::new(false),
     }
     .into()
 }
@@ -182,9 +188,23 @@ impl ISequentialStream_Impl for ReadStream_Impl {
             buffer.write_bytes(0, len);
             std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len)
         };
-        let result = self.with_file(|file| {
-            io::Read::read(file, bytes).map_err(|error| self.file.failure.record(&error))
-        });
+        // 0: 今のまま、1: 失敗し続ける、2: 初めから終わりとして返す、3: 1回だけ失敗を返し、後は終わりとして返す
+        let policy = policy();
+        let order = std::sync::atomic::Ordering::SeqCst;
+        let was_failed = policy != 0 && self.failed.load(order);
+        let mut result = if was_failed {
+            Err(E_FAIL.into())
+        } else {
+            self.with_file(|file| {
+                io::Read::read(file, bytes).map_err(|error| self.file.failure.record(&error))
+            })
+        };
+        if result.is_err() {
+            self.failed.store(true, order);
+            if policy == 2 || policy == 3 && was_failed {
+                result = Ok(0);
+            }
+        }
         if !read.is_null() {
             let count = result.as_ref().map_or(0, |count| *count);
             // SAFETY: 約束により、ヌルでない`read`は書き込み可能である。`count`は`len`以下である。
@@ -266,6 +286,9 @@ impl IStream_Impl for ReadStream_Impl {
         Ok(ReadStream {
             file: Arc::clone(&self.file),
             position: Mutex::new(position),
+            failed: std::sync::atomic::AtomicBool::new(
+                self.failed.load(std::sync::atomic::Ordering::SeqCst),
+            ),
         }
         .into())
     }
