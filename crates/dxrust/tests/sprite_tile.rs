@@ -317,6 +317,14 @@ fn タイルの範囲と描く範囲の端で切る() {
             assert_eq!(image.pixel(x, y)[2..], [200, 255], "画素({x}, {y})");
         }
     }
+    // ずらす量は、画像の大きさを周期に繰り返す。
+    let rect = Rect::new(4, 4, 20, 20);
+    let offset = (i32::MIN, i32::MAX);
+    let image = draw(&dx, || dx.draw_tile(rect, offset, 1.0, 0.0, &graph, false));
+    assert_tiled(&image, rect, size, |x, y| {
+        let offset = (f64::from(offset.0), f64::from(offset.1));
+        tile_position(rect, offset, (7.0, 5.0), (1.0, 0.0), (x, y))
+    });
 }
 
 #[test]
@@ -407,6 +415,12 @@ fn タイルの誤った引数がエラーになる() {
             tile(rect, rate, angle),
             "rect, rate, angle"
         ));
+    }
+    // 片方の辺の長さだけが、丸められて0になる。
+    for (width, height) in [(200, 1), (1, 200)] {
+        let graph = sheet(&dx, width, height);
+        let result = dx.draw_tile(rect, (0, 0), 1e-15, 0.0, &graph, false);
+        assert!(is_invalid_argument(result, "rect, rate, angle"));
     }
     assert_nothing(&screen(&dx));
     // 画面より大きい範囲は、画面の中の数だけを数える。行列があると、範囲の全体を数える。

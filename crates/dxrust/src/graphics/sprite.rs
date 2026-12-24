@@ -6,7 +6,7 @@ use std::{path::Path, rc::Rc};
 
 use dxrust_core::{ColorU8, Error as CoreError, ImageError};
 
-use self::quad::{Bounds, Point, Quad};
+use self::quad::{Bounds, Lattice, Point, Quad};
 use super::{
     Graph,
     Graphics,
@@ -142,10 +142,13 @@ impl ChipMap<'_> {
         }
         Ok(self.data.len() / self.width)
     }
-}
 
-/// 1回に描くタイルの数の上限。3840×2160の画面を、1画素のタイルで埋められる数にする。
-const MAX_TILE_NUM: f64 = (1 << 23) as f64;
+    /// マップの全体。
+    fn area(&self) -> Result<Rect, CoreError> {
+        let limit = |size: usize| i32::try_from(size).unwrap_or(i32::MAX);
+        Ok(Rect::new(0, 0, limit(self.width), limit(self.height()?)))
+    }
+}
 
 /// タイルの頂点を、これだけ集めるたびに描く。
 const TILE_VERTEX_NUM: usize = 6 * 1024;
@@ -225,28 +228,44 @@ impl Sprite<'_> {
             return Ok(());
         };
         let blend = self.blend_texture(origin);
-        let divisions = if self.divides { quad.divisions() } else { 1 };
-        let mut vertices = Vec::with_capacity(6 * divisions * divisions);
+        let vertices = |cell: &Quad| -> Result<[Vertex; 6], CoreError> {
+            let bounds = self.sampling_bounds(cell, quad.image);
+            let mut vertices = [Vertex::new([0.0; 2], [0.0; 2], self.diffuse); 6];
+            for (vertex, point) in vertices.iter_mut().zip(cell.triangles()) {
+                *vertex = self.vertex(name, point, bounds)?;
+            }
+            Ok(vertices)
+        };
+        let divisions = if self.divides {
+            self.transformed(&quad).divisions()
+        } else {
+            1
+        };
+        if divisions == 1 {
+            return self.draw_vertices(blend.as_ref(), &vertices(&quad)?);
+        }
+        let mut all = Vec::with_capacity(6 * divisions * divisions);
         for y in 0..divisions {
             for x in 0..divisions {
-                let cell = quad.cell(x, y, divisions);
-                let bounds = self.sampling_bounds(&cell, quad.image);
-                for point in cell.triangles() {
-                    vertices.push(self.vertex(name, point, bounds)?);
-                }
+                all.extend(vertices(&quad.cell(x, y, divisions))?);
             }
         }
-        self.draw_vertices(blend.as_ref(), &vertices)
+        self.draw_vertices(blend.as_ref(), &all)
     }
 
-    /// `quad`に貼る画像の、読んでよい範囲。`image`は、`quad`を含む画像の範囲。
-    fn sampling_bounds(&self, quad: &Quad, image: Bounds) -> Bounds {
+    /// `quad`の角を、2D描画の変換行列で変換する。遠近が付く行列では、角が無限大や非数になることがある。
+    fn transformed(&self, quad: &Quad) -> Quad {
         let [row_x, row_y, origin] = self.state.transform_2d.map(|row| row.map(f64::from));
         let corners = quad.corners.map(|[x, y]| {
             let [x, y, w] = [0, 1, 2].map(|i| x * row_x[i] + y * row_y[i] + origin[i]);
             [x / w, y / w]
         });
-        quad::inset(image, Quad { corners, ..*quad }.margin())
+        Quad { corners, ..*quad }
+    }
+
+    /// `quad`に貼る画像の、読んでよい範囲。`image`は、`quad`を含む画像の範囲。
+    fn sampling_bounds(&self, quad: &Quad, image: Bounds) -> Bounds {
+        quad::inset(image, self.transformed(quad).margin())
     }
 
     /// `quad`を、大きさが`(width, height)`の画面の`area`の内側に、繰り返し並べる。
@@ -268,18 +287,15 @@ impl Sprite<'_> {
         };
         let area = [area.left, area.top, area.right, area.bottom].map(f64::from);
         let lattice = Lattice::new(quad);
-        let (columns, rows) = lattice.covering(area);
-        let num = (columns.1 - columns.0) * (rows.1 - rows.0);
-        // 縮めた幅が0になると、数を求められない。
-        if num.is_nan() || num > MAX_TILE_NUM {
+        let Some((columns, rows)) = lattice.covering(area) else {
             let reason = "並べるタイルの数を減らしてください";
             return Err(CoreError::invalid_argument(name, reason).into());
-        }
+        };
         let blend = self.blend_texture([0.0; 2]);
         let bounds = self.sampling_bounds(quad, quad.image);
         let mut vertices = Vec::with_capacity(TILE_VERTEX_NUM);
-        for row in rows.0 as i64..rows.1 as i64 {
-            for column in columns.0 as i64..columns.1 as i64 {
+        for row in rows {
+            for column in columns.clone() {
                 let corners = lattice.corners(column as f64, row as f64, quad.image);
                 for point in quad::fan(&quad::clip(corners, area)) {
                     vertices.push(self.vertex(name, point, bounds)?);
@@ -292,61 +308,6 @@ impl Sprite<'_> {
             }
         }
         self.draw_vertices(blend.as_ref(), &vertices)
-    }
-}
-
-/// 平行四辺形のタイルを並べる格子。隣り合うタイルの角が、正確に同じ座標になる。
-struct Lattice {
-    origin: [f64; 2],
-    /// 右と下の隣のタイルまでの差。
-    right: [f64; 2],
-    down: [f64; 2],
-}
-
-impl Lattice {
-    fn new(quad: &Quad) -> Self {
-        let [origin, right_top, _, left_bottom] = quad.corners;
-        Self {
-            origin,
-            right: [right_top[0] - origin[0], right_top[1] - origin[1]],
-            down: [left_bottom[0] - origin[0], left_bottom[1] - origin[1]],
-        }
-    }
-
-    fn position(&self, column: f64, row: f64) -> [f64; 2] {
-        [0, 1].map(|axis| self.origin[axis] + self.right[axis] * column + self.down[axis] * row)
-    }
-
-    /// `(column, row)`のタイルの、左上、右上、右下、左下の点。
-    fn corners(&self, column: f64, row: f64, [left, top, right, bottom]: Bounds) -> Vec<Point> {
-        let at = |x: f64, y: f64, image| Point {
-            position: self.position(column + x, row + y),
-            image,
-        };
-        vec![
-            at(0.0, 0.0, [left, top]),
-            at(1.0, 0.0, [right, top]),
-            at(1.0, 1.0, [right, bottom]),
-            at(0.0, 1.0, [left, bottom]),
-        ]
-    }
-
-    /// 画面の`area`を覆うタイルの、列と行の範囲。終わりは含まない。
-    fn covering(&self, [left, top, right, bottom]: Bounds) -> ((f64, f64), (f64, f64)) {
-        let ([a, c], [b, d]) = (self.right, self.down);
-        let determinant = a * d - b * c;
-        let corners = [[left, top], [right, top], [left, bottom], [right, bottom]].map(|[x, y]| {
-            let (x, y) = (x - self.origin[0], y - self.origin[1]);
-            [(d * x - b * y) / determinant, (a * y - c * x) / determinant]
-        });
-        let range = |axis: usize| {
-            let values = corners.map(|corner| corner[axis]);
-            (
-                values.into_iter().fold(f64::INFINITY, f64::min).floor(),
-                values.into_iter().fold(f64::NEG_INFINITY, f64::max).ceil(),
-            )
-        };
-        (range(0), range(1))
     }
 }
 
@@ -364,7 +325,7 @@ fn source_bounds(source: Rect) -> Result<Bounds, Error> {
     Ok([left, top, right, bottom].map(f64::from))
 }
 
-fn source_bounds_f(source: RectF) -> Result<Bounds, CoreError> {
+fn source_bounds_f(source: RectF) -> Result<Bounds, Error> {
     let RectF {
         left,
         top,
@@ -374,7 +335,7 @@ fn source_bounds_f(source: RectF) -> Result<Bounds, CoreError> {
     check_finite("source", [left, top, right, bottom])?;
     if !(left < right && top < bottom) {
         let reason = "幅と高さを0より大きくしてください";
-        return Err(CoreError::invalid_argument("source", reason));
+        return Err(CoreError::invalid_argument("source", reason).into());
     }
     Ok([left, top, right, bottom].map(f64::from))
 }
@@ -483,15 +444,17 @@ impl Dx {
         sprite.draw_quad(name, &quad(sprite.size())?)
     }
 
-    /// 画像の`source`の範囲を描く。`quad`は、範囲の大きさから四角形を作る関数。
+    /// 画像の`source`の範囲を描く。`source`は、範囲を調べた結果。`quad`は、範囲の大きさから四角形を作る関数。
     fn draw_source(
         &self,
         name: &'static str,
-        (graph, source): (&Graph, Bounds),
+        (graph, source): (&Graph, Result<Bounds, Error>),
         trans: bool,
         integer: bool,
         quad: impl FnOnce((f64, f64)) -> Result<Quad, CoreError>,
     ) -> Result<(), Error> {
+        self.enter();
+        let source = source?;
         let sprite = self.sprite(graph, trans, integer, None)?;
         let quad = Quad {
             image: source,
@@ -727,7 +690,7 @@ impl Dx {
         graph: &Graph,
         trans: bool,
     ) -> Result<(), Error> {
-        let source = source_bounds(source)?;
+        let source = source_bounds(source);
         self.draw_source("x, y", (graph, source), trans, true, |size| {
             placed((x.into(), y.into()), size)
         })
@@ -746,7 +709,7 @@ impl Dx {
         graph: &Graph,
         trans: bool,
     ) -> Result<(), Error> {
-        let source = source_bounds_f(source.into())?;
+        let source = source_bounds_f(source.into());
         self.draw_source("x, y", (graph, source), trans, false, |size| {
             placed((x.into(), y.into()), size)
         })
@@ -765,7 +728,7 @@ impl Dx {
         graph: &Graph,
         trans: bool,
     ) -> Result<(), Error> {
-        let source = source_bounds(source)?;
+        let source = source_bounds(source);
         self.draw_source("x, y", (graph, source), trans, false, |size| {
             Ok(placed((x.into(), y.into()), size)?.reversed(reverse))
         })
@@ -786,7 +749,7 @@ impl Dx {
         graph: &Graph,
         trans: bool,
     ) -> Result<(), Error> {
-        let source = source_bounds_f(source.into())?;
+        let source = source_bounds_f(source.into());
         self.draw_source("x, y", (graph, source), trans, false, |size| {
             Ok(placed((x.into(), y.into()), size)?.reversed(reverse))
         })
@@ -802,7 +765,7 @@ impl Dx {
         graph: &Graph,
         trans: bool,
     ) -> Result<(), Error> {
-        let source = source_bounds(source)?;
+        let source = source_bounds(source);
         self.draw_source("rect", (graph, source), trans, false, |size| {
             Ok(extended_rect(rect, size))
         })
@@ -822,7 +785,7 @@ impl Dx {
         trans: bool,
     ) -> Result<(), Error> {
         const NAME: &str = "corner1, corner2";
-        let source = source_bounds_f(source.into())?;
+        let source = source_bounds_f(source.into());
         self.draw_source(NAME, (graph, source), trans, false, |size| {
             extended(NAME, corner1, corner2, size)
         })
@@ -847,7 +810,7 @@ impl Dx {
         trans: bool,
     ) -> Result<(), Error> {
         const NAME: &str = "x, y, style";
-        let source = source_bounds(source)?;
+        let source = source_bounds(source);
         self.draw_source(NAME, (graph, source), trans, false, |size| {
             Ok(style.quad(NAME, (x.into(), y.into()), size)?.aligned())
         })
@@ -872,7 +835,7 @@ impl Dx {
         trans: bool,
     ) -> Result<(), Error> {
         const NAME: &str = "x, y, style";
-        let source = source_bounds_f(source.into())?;
+        let source = source_bounds_f(source.into());
         self.draw_source(NAME, (graph, source), trans, false, |size| {
             style.quad(NAME, (x.into(), y.into()), size)
         })
@@ -888,7 +851,7 @@ impl Dx {
         graph: &Graph,
         trans: bool,
     ) -> Result<(), Error> {
-        let source = source_bounds(source)?;
+        let source = source_bounds(source);
         self.draw_source("corners", (graph, source), trans, false, |size| {
             modified(corners_from_i32(corners), size)
         })
@@ -904,7 +867,7 @@ impl Dx {
         graph: &Graph,
         trans: bool,
     ) -> Result<(), Error> {
-        let source = source_bounds_f(source.into())?;
+        let source = source_bounds_f(source.into());
         self.draw_source("corners", (graph, source), trans, false, |size| {
             modified(corners.map(to_f64), size)
         })
@@ -947,9 +910,7 @@ impl Dx {
         trans: bool,
     ) -> Result<(), Error> {
         self.enter();
-        let size = |size: usize| i32::try_from(size).unwrap_or(i32::MAX);
-        let area = Rect::new(0, 0, size(map.width), size(map.height()?));
-        self.draw_chip_map_rect(x, y, map, area, chips, trans)
+        self.draw_chip_map_rect(x, y, map, map.area()?, chips, trans)
     }
 
     /// チップを並べて、マップの一部を描きます。引数の多い`DrawChipMap`に当たります。
@@ -984,9 +945,7 @@ impl Dx {
         trans: bool,
     ) -> Result<(), Error> {
         self.enter().graphics.get()?;
-        let limit = |size: usize| i32::try_from(size).unwrap_or(i32::MAX);
-        let whole = Rect::new(0, 0, limit(map.width), limit(map.height()?));
-        let Some(visible) = area.intersect(whole) else {
+        let Some(visible) = area.intersect(map.area()?) else {
             return Ok(());
         };
         let mut cells = Vec::new();

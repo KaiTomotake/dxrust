@@ -643,3 +643,65 @@ fn 使えないブレンド画像がエラーになる() {
     let disabled = Err(GraphicsError::Disabled.into());
     assert_eq!(dx.set_blend_graph(None), disabled);
 }
+
+#[test]
+fn 透過色だけの画像にもブレンド画像のアルファが混ざる() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    // `make_graph`の画像は、透過色だけで透過する。
+    let graph = dx.make_graph(1, 1).unwrap();
+    dx.fill_graph(&graph, common::graph::color([200, 100, 50, 255]))
+        .unwrap();
+    let blend = alpha_graph(&dx, 1, &[[100, 50, 200, 102]]);
+    let setting = BlendGraph::new(&blend, BlendGraphType::Normal { ratio: 255 });
+    let image = draw(&dx, || dx.draw_blend_graph(0, 0, &graph, true, &setting));
+    assert_blended(&image, |x, y| {
+        (x == 0 && y == 0).then(|| over([100.0, 50.0, 200.0, 102.0], 0.4))
+    });
+}
+
+#[test]
+fn アルファを使わない混ぜ方でも境界の外を描かない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let graph = opaque_graph(&dx, 1, &[[100, 50, 20, 255]]);
+    let blend = alpha_graph(&dx, 1, &[[0, 0, 0, 50]]);
+    let wipe = |border| BlendGraph::new(&blend, BlendGraphType::Wipe { border, range: 1 });
+    for blend_mode in [
+        BlendMode::Mul,
+        BlendMode::InvDestColor,
+        BlendMode::SrcColor,
+        BlendMode::HalfAdd,
+    ] {
+        dx.set_draw_blend_mode(blend_mode, 255);
+        for (border, drawn) in [(50, true), (51, false)] {
+            let image = draw(&dx, || {
+                dx.draw_blend_graph(0, 0, &graph, true, &wipe(border))
+            });
+            assert_eq!(image.pixel(0, 0) != BACK, drawn, "{blend_mode:?}, {border}");
+        }
+    }
+}
+
+#[test]
+fn 乗算済みアルファでは足す色にも割合が掛かる() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let graph = alpha_graph(&dx, 1, &[[100, 40, 120, 150]]);
+    let blend = alpha_graph(&dx, 1, &[[0, 0, 0, 102]]);
+    dx.set_draw_blend_mode(BlendMode::PmaAlpha, 255);
+    dx.set_draw_add_color(60, 80, 100);
+    let setting = BlendGraph::new(&blend, BlendGraphType::Alpha);
+    let actual = draw(&dx, || dx.draw_blend_graph(0, 0, &graph, true, &setting)).pixel(0, 0);
+    let alpha = 150.0 / 255.0;
+    for (i, (color, add)) in [(100.0, 60.0), (40.0, 80.0), (120.0, 100.0)]
+        .into_iter()
+        .enumerate()
+    {
+        // 足す色には、画像のアルファと、描く割合の0.4を1回ずつ掛ける。
+        let source = (color + add * alpha) * 0.4;
+        let expected = source + f64::from(BACK[i]) * (1.0 - alpha * 0.4);
+        let difference = (f64::from(actual[i]) - expected).abs();
+        assert!(difference <= 1.51, "{actual:?}, {expected}");
+    }
+}

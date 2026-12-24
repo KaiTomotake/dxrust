@@ -1,5 +1,7 @@
 //! 画像を貼る四角形と多角形の計算。OSの機能は使わない。
 
+use std::ops::Range;
+
 /// 画面の座標と、画像の座標(左上が(0, 0)、単位は画素)の組。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Point {
@@ -25,6 +27,9 @@ const EPSILON: f64 = 0.001;
 
 /// 1辺を分ける数の上限。
 const MAX_DIVISIONS: usize = 64;
+
+/// 1回に描くタイルの数の上限。3840×2160の画面を、1画素のタイルで埋められる数にする。
+const MAX_TILE_NUM: f64 = (1 << 23) as f64;
 
 fn lerp(a: f64, b: f64, t: f64) -> f64 {
     // `t`が0と1のときに、`a`と`b`に正確に一致する式にする。
@@ -256,6 +261,76 @@ pub(super) fn inset([left, top, right, bottom]: Bounds, [x, y]: [f64; 2]) -> Bou
     [left + x, top + y, right - x, bottom - y]
 }
 
+/// 平行四辺形のタイルを並べる格子。隣り合うタイルの角が、正確に同じ座標になる。
+pub(super) struct Lattice {
+    origin: [f64; 2],
+    /// 右と下の隣のタイルまでの差。
+    right: [f64; 2],
+    down: [f64; 2],
+}
+
+impl Lattice {
+    pub(super) fn new(quad: &Quad) -> Self {
+        let [origin, right_top, _, left_bottom] = quad.corners;
+        Self {
+            origin,
+            right: [right_top[0] - origin[0], right_top[1] - origin[1]],
+            down: [left_bottom[0] - origin[0], left_bottom[1] - origin[1]],
+        }
+    }
+
+    fn position(&self, column: f64, row: f64) -> [f64; 2] {
+        [0, 1].map(|axis| self.origin[axis] + self.right[axis] * column + self.down[axis] * row)
+    }
+
+    /// `(column, row)`のタイルの、左上、右上、右下、左下の点。
+    pub(super) fn corners(
+        &self,
+        column: f64,
+        row: f64,
+        [left, top, right, bottom]: Bounds,
+    ) -> Vec<Point> {
+        let at = |x: f64, y: f64, image| Point {
+            position: self.position(column + x, row + y),
+            image,
+        };
+        vec![
+            at(0.0, 0.0, [left, top]),
+            at(1.0, 0.0, [right, top]),
+            at(1.0, 1.0, [right, bottom]),
+            at(0.0, 1.0, [left, bottom]),
+        ]
+    }
+
+    /// 画面の`area`を覆うタイルの、列と行の範囲。数が`MAX_TILE_NUM`を超えるか、求められなければ`None`。
+    pub(super) fn covering(
+        &self,
+        [left, top, right, bottom]: Bounds,
+    ) -> Option<(Range<i64>, Range<i64>)> {
+        let ([a, c], [b, d]) = (self.right, self.down);
+        let determinant = a * d - b * c;
+        let corners = [[left, top], [right, top], [left, bottom], [right, bottom]].map(|[x, y]| {
+            let (x, y) = (x - self.origin[0], y - self.origin[1]);
+            [(d * x - b * y) / determinant, (a * y - c * x) / determinant]
+        });
+        // 縮めた幅か高さが丸められて0になると、無限大か非数になる。
+        if !corners.as_flattened().iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let range = |axis: usize| {
+            let values = corners.map(|corner| corner[axis]);
+            (
+                values.into_iter().fold(f64::INFINITY, f64::min).floor(),
+                values.into_iter().fold(f64::NEG_INFINITY, f64::max).ceil(),
+            )
+        };
+        let (columns, rows) = (range(0), range(1));
+        let num = (columns.1 - columns.0) * (rows.1 - rows.0);
+        let to_i64 = |(start, end): (f64, f64)| start as i64..end as i64;
+        (num <= MAX_TILE_NUM).then(|| (to_i64(columns), to_i64(rows)))
+    }
+}
+
 /// 凸多角形の頂点を、三角形ごとに並べ直す。
 pub(super) fn fan(points: &[Point]) -> impl Iterator<Item = Point> + '_ {
     points
@@ -370,7 +445,7 @@ mod tests {
         quad.corners.concat()
     }
 
-    fn area(points: &[[f64; 2]]) -> f64 {
+    fn area_of(points: &[[f64; 2]]) -> f64 {
         let next = points.iter().cycle().skip(1);
         let cross = points
             .iter()
@@ -525,6 +600,45 @@ mod tests {
     }
 
     #[test]
+    fn 範囲を覆うタイルを数える() {
+        let lattice = |size: (f64, f64), rate: f64, angle: f64| {
+            let quad = Quad::rotated([30.0, 20.0], size, (0.0, 0.0), (rate, rate), angle);
+            Lattice::new(&quad)
+        };
+        let covering = lattice((10.0, 5.0), 1.0, 0.0).covering([25.0, 20.0, 61.0, 40.0]);
+        assert_eq!(covering, Some((-1..4, 0..4)));
+        // 範囲の角のどれも、覆うタイルの中にある。
+        let tilted = lattice((10.0, 5.0), 0.7, 0.4);
+        let area = [-13.0, 7.0, 90.0, 60.0];
+        let (columns, rows) = tilted.covering(area).unwrap();
+        let mut points = Vec::new();
+        for row in rows {
+            for column in columns.clone() {
+                let corners = tilted.corners(column as f64, row as f64, [0.0; 4]);
+                points.extend(fan(&clip(corners, area)).map(|point| point.position));
+            }
+        }
+        let sum: f64 = points
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|triangle| area_of(triangle))
+            .sum();
+        assert!((sum - 103.0 * 53.0).abs() < 1e-6, "{sum}");
+        // 数の上限。
+        let pixel = lattice((1.0, 1.0), 1.0, 0.0);
+        let limit = pixel.covering([0.0, 0.0, 4096.0, 2048.0]);
+        assert_eq!(limit, Some((-30..4066, -20..2028)));
+        assert_eq!(pixel.covering([0.0, 0.0, 4096.0, 2049.0]), None);
+        // 片方か両方の辺の長さが0になる。
+        for size in [(200.0, 1.0), (1.0, 200.0), (1.0, 1.0)] {
+            for angle in [0.0, 0.3] {
+                assert_eq!(lattice(size, 1e-15, angle).covering(area), None);
+            }
+        }
+    }
+
+    #[test]
     fn 多角形を矩形で切る() {
         let quad = Quad::rotated([0.0, 0.0], SIZE, (10.0, 5.0), (1.0, 1.0), 0.6);
         let points = |quad: &Quad| -> Vec<Point> {
@@ -559,7 +673,7 @@ mod tests {
                 .as_chunks::<3>()
                 .0
                 .iter()
-                .map(|triangle| area(triangle))
+                .map(|triangle| area_of(triangle))
                 .sum::<f64>();
         }
         assert_near([sum], [200.0]);
@@ -598,7 +712,8 @@ mod tests {
         for start in [0.0, 0.1, 0.3, 0.62, 0.97] {
             for size in [0.01, 0.2, 0.5, 0.77, 0.99] {
                 let end = start + size;
-                let sum = area(&sector(SIZE, start, end)) + area(&sector(SIZE, end, start + 1.0));
+                let sum =
+                    area_of(&sector(SIZE, start, end)) + area_of(&sector(SIZE, end, start + 1.0));
                 assert_near([sum], [200.0]);
             }
         }

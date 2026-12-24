@@ -12,13 +12,16 @@ use dxrust::{
     BlendGraphType,
     BlendMode,
     CmpType,
+    DrawScreen,
     Dx,
     Error,
+    GraphOptions,
     Rect,
+    ScreenOptions,
     ShapeStyle,
     ZWriteMode,
     get_color,
-    testing::read_back_z_buffer,
+    testing::{read_back_graph, read_back_z_buffer},
 };
 
 const WIDTH: u32 = 16;
@@ -54,6 +57,8 @@ fn 描いた形の値だけを書き込む() {
     let _lock = common::lock();
     for reversed in [false, true] {
         let dx = builder().use_reversed_z(reversed).init().unwrap();
+        // Z値をずらす設定は使わない。
+        dx.set_z_bias(40);
         // 左の列が不透明、中央が最も薄い半透明、右が透明。
         let graph = alpha_graph(&dx, 3, &[[200, 0, 0, 255], [200, 0, 0, 1], [200, 0, 0, 0]]);
         clear(&dx, BACK);
@@ -214,4 +219,28 @@ fn 不透明度や描く範囲とブレンド画像の設定も効く() {
         if drawn { 0.0 } else { 1.0 }
     });
     common::assert_pixels(&screen(&dx), |_, _| BACK);
+}
+
+#[test]
+fn zバッファのない描画先には何も書き込まない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let options = GraphOptions {
+        draw_valid: Some(ScreenOptions {
+            z_buffer: None,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let target = dx.make_graph_with_options(5, 5, &options).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    clear(&dx, BACK);
+    let white = get_color(255, 255, 255);
+    dx.draw_to_z_buffer(ZWriteMode::Mask, || {
+        dx.draw_box(Rect::new(0, 0, 5, 5), white, ShapeStyle::Fill)
+    })
+    .unwrap();
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    let image = read_back_graph(&dx, &target, 0).unwrap();
+    assert!(image.pixels.iter().all(|pixel| pixel[..3] == BACK[..3]));
 }

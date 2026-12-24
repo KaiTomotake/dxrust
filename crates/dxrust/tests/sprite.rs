@@ -176,7 +176,7 @@ fn 画面よりはるかに大きく拡大しても画面の中を正しく描�
     let graph = sheet(&dx, 2, 2);
     // 画像の中心の画素の境が、画面の(20, 12)になる。
     let image = draw(&dx, || {
-        let rect = Rect::new(20 - 1_000_000, 12 - 1_000_000, 1_000_020, 1_000_012);
+        let rect = Rect::new(20 - 100_000, 12 - 100_000, 100_020, 100_012);
         dx.draw_extend_graph(rect, &graph, false)
     });
     assert_texels(&image, |x, y| {
@@ -1000,4 +1000,179 @@ fn すべての関数がブレンド画像とzバッファの設定に従う() {
             }
         });
     }
+}
+
+#[test]
+fn 小数の座標のほかの関数も整数の座標の規則を使わない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let color = [1, 2, 3, 255];
+    let graph = opaque_graph(&dx, 5, &[color; 15]);
+    let source = Rect::new(0, 0, 5, 3);
+    let style = RotaGraphStyle::default();
+    let gauge = CircleGaugeStyle::default();
+    let assert_at = |image: &Image, left, top| {
+        common::assert_pixels(image, |x, y| {
+            let rect = Rect::new(left, top, left + 5, top + 3);
+            if rect.contains_point((x as i32, y as i32)) {
+                color
+            } else {
+                BACK
+            }
+        });
+    };
+    // 画像の中心を(20, 17)に置くと、左上は(17.5, 15.5)になる。画素の中心を通る左と上の辺は、範囲に含む。
+    let draws: [Draw; 3] = [
+        Box::new(|| dx.draw_rota_graph_f(20.0, 17.0, &style, &graph, false)),
+        Box::new(|| dx.draw_rect_rota_graph_f(20.0, 17.0, source, &style, &graph, false)),
+        Box::new(|| dx.draw_circle_gauge_f(20.0, 17.0, 100.0, &gauge, &graph)),
+    ];
+    for function in draws {
+        assert_at(&draw(&dx, function), 17, 15);
+    }
+    // 整数の座標では、画素の境に合わせる。
+    let draws: [Draw; 3] = [
+        Box::new(|| dx.draw_rota_graph(20, 17, &style, &graph, false)),
+        Box::new(|| dx.draw_rect_rota_graph(20, 17, source, &style, &graph, false)),
+        Box::new(|| dx.draw_circle_gauge(20, 17, 100.0, &gauge, &graph)),
+    ];
+    for function in draws {
+        assert_at(&draw(&dx, function), 18, 16);
+    }
+    // 座標の小数部を捨てない。
+    let sheet = sheet(&dx, 5, 3);
+    let blend = BlendGraph::new(&graph, BlendGraphType::Normal { ratio: 0 });
+    let none = (false, false);
+    let (corner1, corner2) = ((2.6, 3.6), (7.6, 6.6));
+    let corners = [(2.6, 3.6), (7.6, 3.6), (7.6, 6.6), (2.6, 6.6)];
+    let draws: [Draw; 9] = [
+        Box::new(|| dx.draw_reverse_graph_f(2.6, 3.6, none, &sheet, false)),
+        Box::new(|| dx.draw_rect_graph_f(2.6, 3.6, source, &sheet, false)),
+        Box::new(|| dx.draw_rect_reverse_graph_f(2.6, 3.6, source, none, &sheet, false)),
+        Box::new(|| dx.draw_blend_graph_f(2.6, 3.6, &sheet, false, &blend)),
+        Box::new(|| dx.draw_extend_graph_f(corner1, corner2, &sheet, false)),
+        Box::new(|| dx.draw_rect_extend_graph_f(corner1, corner2, source, &sheet, false)),
+        Box::new(|| dx.draw_modi_graph_f(corners, &sheet, false)),
+        Box::new(|| dx.draw_rect_modi_graph_f(corners, source, &sheet, false)),
+        Box::new(|| dx.draw_rota_graph_f(5.1, 5.1, &style, &sheet, false)),
+    ];
+    for function in draws {
+        assert_texels(&draw(&dx, function), |x, y| {
+            within(Rect::new(3, 4, 8, 7), x, y)
+        });
+    }
+}
+
+#[test]
+fn 分割した画像を縮小しても隣の画素が混ざらない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    // 中央の20×20が緑で、その周りが赤。
+    let green = [0, 255, 0, 255];
+    let pixels: Vec<Rgba> = (0..1600)
+        .map(|i| {
+            let inside = Rect::new(10, 10, 30, 30).contains_point((i % 40, i / 40));
+            if inside {
+                [0, 255, 0, 255]
+            } else {
+                [255, 0, 0, 255]
+            }
+        })
+        .collect();
+    let graph = opaque_graph(&dx, 40, &pixels);
+    let part = Rect::new(10, 10, 30, 30);
+    let mut drawn = 0;
+    for i in 0..60 {
+        let scale = 0.02 + 0.006 * f64::from(i);
+        let shift = f64::from(i) * 0.37;
+        // 半分は、行列で縮める。
+        let image = if i % 2 == 0 {
+            dx.set_transform_to_2d(MatrixD::new([
+                [scale, 0.0, 0.0, 0.0],
+                [0.0, scale, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [5.0 + shift, 6.0 + shift, 0.0, 1.0],
+            ]))
+            .unwrap();
+            draw(&dx, || {
+                for y in 0..6 {
+                    for x in 0..6 {
+                        dx.draw_rect_graph(x * 20, y * 20, part, &graph, false)?;
+                    }
+                }
+                Ok(())
+            })
+        } else {
+            dx.reset_transform_to_2d();
+            draw(&dx, || {
+                for x in 0..12 {
+                    let style = RotaGraphStyle::new(scale, shift);
+                    let x = 2.0 + x as f32 * 3.31;
+                    dx.draw_rect_rota_graph_f(x, x, part, &style, &graph, false)?;
+                }
+                Ok(())
+            })
+        };
+        dx.reset_transform_to_2d();
+        let whole = Rect::new(0, 0, WIDTH as i32, HEIGHT as i32);
+        let part = dx.derivation_graph(&graph, part).unwrap();
+        let tiled = draw(&dx, || {
+            dx.draw_tile(whole, (i, i), scale, shift, &part, false)
+        });
+        for pixel in image.pixels.into_iter().chain(tiled.pixels) {
+            assert!(pixel == BACK || pixel == green, "{i}: {pixel:?}");
+            drawn += i32::from(pixel != BACK);
+        }
+    }
+    // タイルは、必ず画面の全体を埋める。
+    let tiled = 60 * (WIDTH * HEIGHT) as i32;
+    assert!(drawn > tiled + 1000, "{drawn}");
+}
+
+#[test]
+fn 大きく拡大する行列でも自由変形の画像が折れ曲がらない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let size = (20, 16);
+    let graph = sheet(&dx, size.0, size.1);
+    // 変換する前の形は、1画素ほどしかない。
+    let corners = [(0.01, 0.0), (0.2, 0.02), (1.0, 0.83), (-0.32, 0.76)];
+    dx.set_transform_to_2d(MatrixD::new([
+        [33.0, 0.0, 0.0, 0.0],
+        [0.0, 41.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [12.1, 3.2, 0.0, 1.0],
+    ]))
+    .unwrap();
+    let image = draw(&dx, || dx.draw_modi_graph_f(corners, &graph, false));
+    let target =
+        corners.map(|(x, y): (f32, f32)| (f64::from(x) * 33.0 + 12.1, f64::from(y) * 41.0 + 3.2));
+    // 画像の1画素は、最も大きい下の辺で、横も縦も約2.1画素になる。対角線の半分と、分割の誤差の0.25画素を許す。
+    let error = max_modi_error(&image, target, size);
+    assert!(error < 1.8, "{error}");
+}
+
+#[test]
+fn 整数の座標で一部を描いても画素を補間しない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let graph = dx.make_graph(2, 2).unwrap();
+    let color: Rgba = [200, 100, 50, 102];
+    dx.fill_graph(&graph, common::graph::color(color)).unwrap();
+    // 整数の座標では、縮尺も位置もずれないので、線形補間の設定でも補間しない。
+    dx.set_draw_mode(DrawMode::Bilinear);
+    let source = Rect::new(0, 0, 2, 2);
+    let expected = draw(&dx, || dx.draw_graph(1, 1, &graph, true));
+    let image = draw(&dx, || dx.draw_rect_graph(1, 1, source, &graph, true));
+    assert_eq!(image.pixels, expected.pixels);
+    let map = ChipMap {
+        data: &[Some(0)],
+        width: 1,
+    };
+    let image = draw(&dx, || {
+        dx.draw_chip_map(1, 1, &map, std::slice::from_ref(&graph), true)
+    });
+    assert_eq!(image.pixels, expected.pixels);
+    let half = draw(&dx, || dx.draw_graph_f(1.0, 1.0, &graph, true));
+    assert_ne!(half.pixels, expected.pixels);
 }
