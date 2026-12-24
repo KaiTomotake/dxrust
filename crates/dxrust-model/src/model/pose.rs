@@ -117,6 +117,7 @@ pub fn multiply_color(a: ColorF, b: ColorF) -> ColorF {
 }
 
 /// 掛け合わせた色の倍率の、成分の絶対値の上限。何段のフレームで掛けても、`f32`の範囲を超えないようにする。
+/// `dxrust`が受け付ける色の成分の上限と同じ値。
 const SCALE_LIMIT: f32 = 1e6;
 
 /// 色の倍率を成分ごとに掛けて、範囲に収める。

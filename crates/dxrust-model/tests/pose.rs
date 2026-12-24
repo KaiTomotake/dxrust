@@ -261,6 +261,27 @@ fn フレームの行列に親とモデルの行列を掛ける() {
     }
 }
 
+#[test]
+fn 一つのフレームの行列は丸めの誤差も全体と同じになる() {
+    let model = model(
+        (0..6_usize)
+            .map(|index| (frame(index.checked_sub(1)), [].as_slice()))
+            .collect(),
+        Vec::new(),
+    );
+    let local = |index: usize| {
+        let x = 0.1 * (index + 1) as f64;
+        let rotation = MatrixD::rotation_x(x) * MatrixD::rotation_z(0.7 - x);
+        FrameMatrix::Local(rotation * MatrixD::translation(v(x, 0.3, -1.1)))
+    };
+    let transform = MatrixD::rotation_y(0.3) * MatrixD::translation(v(1e3 / 3.0, 0.1, 0.7));
+    let matrices = model.frame_matrices(local, &transform);
+    for (index, matrix) in matrices.iter().enumerate() {
+        let actual = model.frame_local_world_matrix(index, local, &transform);
+        assert_eq!(actual, *matrix, "{index}");
+    }
+}
+
 fn color(value: f32) -> ColorF {
     ColorF::new(value, value * 2.0, value * 4.0, value * 8.0)
 }
@@ -388,7 +409,7 @@ fn 掛け合わせた色の倍率を範囲に収める() {
     // 上限の値を、`f32`の範囲を超える数だけ重ねてから、0を掛ける。
     let materials = model.mesh_draw_materials(&DrawMaterial::default(), |frame| {
         let g = if frame == last { 0.0 } else { limit };
-        let scale = ColorF::new(-limit, g, 0.5, 1.0);
+        let scale = ColorF::new(-limit, g, limit, -limit);
         DrawMaterial {
             diffuse_scale: scale,
             specular_scale: scale,
@@ -408,10 +429,10 @@ fn 掛け合わせた色の倍率を範囲に収める() {
             assert_eq!(scale, expected, "{index}");
         }
     };
-    check(0, ColorF::new(-limit, limit, 0.5, 1.0));
-    check(1, ColorF::new(limit, limit, 0.25, 1.0));
-    check(8, ColorF::new(-limit, limit, 0.5_f32.powi(9), 1.0));
-    check(9, ColorF::new(limit, 0.0, 0.5_f32.powi(10), 1.0));
+    check(0, ColorF::new(-limit, limit, limit, -limit));
+    check(1, ColorF::new(limit, limit, limit, limit));
+    check(8, ColorF::new(-limit, limit, limit, -limit));
+    check(9, ColorF::new(limit, 0.0, limit, limit));
 }
 
 fn textured(texture: Option<usize>) -> Material {

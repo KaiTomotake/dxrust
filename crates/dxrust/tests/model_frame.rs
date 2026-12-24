@@ -280,16 +280,16 @@ fn フレームのメッシュを調べる() {
     let mut far = frame("far", None, zero);
     let (a, b) = (2.0_f32.powi(127), 1.5 * 2.0_f32.powi(127));
     let points = [
-        Vector::new(a, -a, 3e8),
-        Vector::new(b, -a, 5e8),
-        Vector::new(a, -b, 5e8),
+        Vector::new(a, -a, a),
+        Vector::new(b, -a, b),
+        Vector::new(a, -b, b),
     ];
     far.meshes = vec![polygon(0, &points.map(VectorD::from))];
     let model = load_frames(&dx, vec![far]);
     let middle = 1.25 * 2.0_f32.powi(127);
     assert_eq!(
         dx.model_frame_avg_vertex_local_position(&model, 0),
-        Ok(Some(Vector::new(middle, -middle, 4e8)))
+        Ok(Some(Vector::new(middle, -middle, middle)))
     );
     dx.end().unwrap();
 }
@@ -1006,6 +1006,35 @@ fn 初めの行列は回転も含む() {
     dx.set_model_frame_user_local_matrix(&model, 1, base)
         .unwrap();
     assert_polygons(&render(&dx, || dx.draw_model(&model)), &[points]);
+    dx.end().unwrap();
+}
+
+/// 行列への変換の中で、利用者の型がモデルを使う。
+struct UsesModel<'a>(&'a Dx, &'a Model, MatrixD);
+
+impl From<UsesModel<'_>> for MatrixD {
+    fn from(UsesModel(dx, model, matrix): UsesModel<'_>) -> Self {
+        dx.set_model_frame_visible(model, 0, true).unwrap();
+        dx.model_frame_base_local_matrix(model, 0).unwrap() * matrix
+    }
+}
+
+#[test]
+fn 行列への変換の中でモデルを使える() {
+    let _lock = common::lock();
+    let dx = init();
+    let model = load_frames(&dx, vec![frame("", None, Vector::new(0.0, 0.0, 0.0))]);
+    let local = MatrixD::translation(v(1.0, 2.0, 3.0));
+    let world = MatrixD::translation(v(4.0, 5.0, 6.0));
+    let uses_model = |matrix| UsesModel(&dx, &model, matrix);
+    dx.set_model_frame_user_local_world_matrix(&model, 0, uses_model(world))
+        .unwrap();
+    assert_eq!(dx.model_frame_local_world_matrix(&model, 0), Ok(world));
+    dx.set_model_frame_user_local_matrix(&model, 0, uses_model(local))
+        .unwrap();
+    assert_eq!(dx.model_frame_local_matrix(&model, 0), Ok(local));
+    dx.set_model_frame_texture_address_transform_matrix(&model, 0, uses_model(local))
+        .unwrap();
     dx.end().unwrap();
 }
 
