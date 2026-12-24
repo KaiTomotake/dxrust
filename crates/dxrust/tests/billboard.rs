@@ -236,7 +236,7 @@ fn ビルボードを回転する() {
     set_ortho_camera(&dx);
     let graph = quarters(&dx);
     // 中心を軸に回る。画素の中心が辺に重ならないように、少しずらす。
-    let screen_pos = (30.3, 25.2);
+    let screen_pos = (30.75, 25.1);
     let position = ortho(screen_pos.0, screen_pos.1, 30.0);
     // 反転しても、回転の向きと画像の範囲は変わらない。
     for (angle, reverse) in [0.5_f32, -1.2, 2.5]

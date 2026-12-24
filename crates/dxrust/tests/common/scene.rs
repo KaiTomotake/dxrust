@@ -69,13 +69,16 @@ pub fn painted_bounds(image: &Image, back: [u8; 4]) -> Option<Rect> {
 #[track_caller]
 pub fn in_polygon(points: &[(f64, f64)], x: u32, y: u32) -> bool {
     let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-    let sides = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .map(|(a, b)| (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0));
+    let sides = points.iter().zip(points.iter().cycle().skip(1));
     let (mut positive, mut negative) = (false, false);
-    for side in sides {
-        assert!(side.abs() > 1e-3, "画素({x}, {y})の中心が辺の上にある");
+    for (a, b) in sides {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let side = dx * (y - a.1) - dy * (x - a.0);
+        // 辺の上の最も近い点までの距離。
+        let rate = ((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy);
+        let rate = rate.clamp(0.0, 1.0);
+        let distance = (a.0 + dx * rate - x).hypot(a.1 + dy * rate - y);
+        assert!(distance > 2e-3, "画素({x}, {y})の中心が辺の上にある");
         positive |= side > 0.0;
         negative |= side < 0.0;
     }
