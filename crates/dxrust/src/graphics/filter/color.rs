@@ -309,6 +309,7 @@ pub(super) fn pass(
         shader,
         constants,
         sub_texture,
+        sub_sampler: None,
         draw_mode: DrawMode::Nearest,
         discards,
     }))

@@ -100,6 +100,7 @@ impl Kind {
             shader: self.shader(premul_alpha),
             constants: all,
             sub_texture: None,
+            sub_sampler: None,
             draw_mode: match self {
                 Self::Gauss(_) | Self::DownScale(_) => DrawMode::Bilinear,
                 _ => DrawMode::Nearest,

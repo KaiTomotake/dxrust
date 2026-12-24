@@ -304,6 +304,7 @@ impl Graphics {
             shader: image.shader,
             constants,
             sub_textures: [Some(image.view), Some(before.readable_view()?)],
+            sub_sampler: None,
             draw_mode: DrawMode::Nearest,
             blend: BlendMode::NoBlend.preset().blend,
         };
