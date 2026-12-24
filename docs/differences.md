@@ -1599,16 +1599,16 @@ DxLibの`…StreamSoundMem`の関数と、`SetCreateSoundDataType`、`LoadBGM`�
 
 | DxLib | dxrust | 理由 |
 |---|---|---|
-| `AddStreamSoundMem`などは、音のハンドルに音を加える。`SetupStreamSoundMem`を呼ぶまで再生できない | `add_stream_sound_mem`などは、`StreamSound`に音を加える。`setup_stream_sound_mem`が、それを再生できる`Sound`に変える | 準備の済んでいない音を、再生などの関数に渡せないようにするため |
+| `AddStreamSoundMem`などは、音のハンドルに音を加える。準備は`SetupStreamSoundMem`で行い、呼ばなくても、再生するときに自動で行う | `add_stream_sound_mem`などは、`StreamSound`に音を加える。`setup_stream_sound_mem`が、それを再生できる`Sound`に変える | 音を加え終えたものだけを、再生できるようにするため |
 | `PlayStreamSoundMem`、`CheckStreamSoundMem`、`StopStreamSoundMem`、`SetStreamSoundCurrentPosition`、`GetStreamSoundCurrentPosition`、`SetStreamSoundCurrentTime`、`GetStreamSoundCurrentTime`がある | 作らない。`play_sound_mem`、`check_sound_mem`、`stop_sound_mem`、`set_sound_current_position`、`sound_current_position`、`set_sound_current_time`、`sound_current_time`を使う | どの音も、同じ関数で扱えるようにするため |
 | `ProcessStreamSoundMem`と`ProcessStreamSoundMemAll`で、続きの標本を用意する(通常は自動で呼ばれる) | 作らない。音ごとのスレッドが用意する | 呼び忘れや、メインループの遅れで、音が途切れないようにするため |
 | 繰り返す回数`LoopNum`は、-1で終わりなく繰り返し、0以上なら、その回数だけ余分に再生する。8ビットの整数に切り詰める | `StreamLoop::Infinite`か`StreamLoop::Count`で指定する。`Count`の意味は同じで、32ビットの範囲を使える | 特別な数を覚えなくて済むようにするため |
 | 1つのハンドルに加えられる音は、3つまで | 上限はない | 不要な制限をなくすため |
 | `UnionHandle`で、ほかのハンドルと再生用のバッファを共有し、片方を再生すると、もう片方を止められる | 指定できない | 再生用のバッファをOSから借りないため。同時に鳴らさない音は、`stop_sound_mem`で止める |
-| `AddStreamSoundMem`と`AddStreamSoundMemToMem`は、渡した読み込み元やメモリを、音を削除するまで使い続けることがある | 読み込み元は所有権を受け取り、メモリの内容は複製する | 解放した後のメモリを読まないようにするため |
-| 音の種類の値が範囲外だと、設定を変えずに成功を返す。`DX_SOUNDDATATYPE_MEMNOPRESS_PLUS`は、`DX_SOUNDDATATYPE_MEMNOPRESS`として扱う | `SoundDataType`の3つの値だけを受け付ける | 誤った値と、選んでも効果のない値を渡せないようにするため |
+| `AddStreamSoundMem`に`DX_SOUNDDATATYPE_FILE`を指定すると、渡した読み込み元を、音を削除するまで使い続ける | 読み込み元の所有権を受け取る | 使っている間に、読み込み元を解放できないようにするため |
+| 音の種類の値が範囲外だと、設定を変えずに失敗を返す。`DX_SOUNDDATATYPE_MEMNOPRESS_PLUS`は、`DX_SOUNDDATATYPE_MEMNOPRESS`として扱う | `SoundDataType`の3つの値だけを受け付ける | 誤った値と、選んでも効果のない値を渡せないようにするため |
 | 2つ以上の音をつなぐと、位置の変更とループ範囲の設定ができない | できる。位置と長さは、すべての音を、決まった回数の繰り返しも含めて順に並べたものとして数える | 1つの音と同じように扱えるようにするため |
-| 長さには、決まった回数の繰り返しを含めない。位置には含める | どちらにも含める | 位置が長さを超えないようにするため |
+| 長さには、決まった回数の繰り返しを含めない。位置には含める。つないだ音の途中にある終わりのない繰り返しが先頭に戻ると、位置は0になる | 長さにも位置にも、決まった回数の繰り返しを含める。終わりのない繰り返しが戻ると、その音の始まりの位置になる | 位置が長さを超えず、どの音を再生しているかが分かるようにするため |
 | 終わりのない繰り返しの後に加えた音は、次の周回の終わりで止めるときに、1回ずつ鳴る | 同じ。止めるまでの間に位置を後の音に移したときは、`StreamLoop::Count`の回数だけ繰り返す | 位置の変更でも、順に再生したときと同じ音にするため |
 | つないだ音の全体を`DX_PLAYTYPE_LOOP`で繰り返す | 同じ。終わりのない繰り返しを含む音では、そこを抜けた後は、全体を繰り返さずに終わる | 止めるように求めた音が、先頭に戻って鳴り続けないようにするため |
 | 標本の用意が間に合わないと、再生用のバッファに残る前の音が、繰り返し鳴ることがある | 間に合わない部分を無音にし、時間のとおりに先へ進む | 雑音を防ぐため |

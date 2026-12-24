@@ -25,7 +25,16 @@ pub trait SampleSource: Send {
     /// 音を出力するスレッドから呼びます。長い時間止まると、音が途切れます。
     fn read(&mut self, position: u64, samples: &mut [f32]);
 
+    /// 直前の[`Self::read`]で、まだ用意していない標本などを無音にしたかを返します。
+    ///
+    /// `true`を返すと、次に混ぜるときに読み直します。
+    fn is_incomplete(&self) -> bool {
+        false
+    }
+
     /// 途中を繰り返す音で、つなげた音のそれぞれの範囲を返します。空なら、全体を1つの音として扱います。
+    ///
+    /// [`StreamSource`](super::StreamSource)のためのものです。ほかの供給元では、空のままにします。
     fn sections(&self) -> Arc<[StreamSection]> {
         Arc::default()
     }

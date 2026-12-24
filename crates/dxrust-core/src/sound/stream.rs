@@ -211,10 +211,17 @@ fn read_repeated(
     Ok(())
 }
 
+/// 読めなかった塊。
+struct Failure {
+    error: SoundDataError,
+    /// この塊を無音にした原因として、`State::error`に伝えた。
+    reported: bool,
+}
+
 /// 用意した標本と、用意するスレッドへの指示。
 struct State {
-    /// `BLOCK_SAMPLES`ごとに分けた標本。読めなかったものは`None`とする。
-    blocks: BTreeMap<u64, Option<Vec<f32>>>,
+    /// `BLOCK_SAMPLES`ごとに分けた標本。
+    blocks: BTreeMap<u64, Result<Vec<f32>, Failure>>,
     /// ミキサーが伝えた予定。
     plan: Option<PlayPlan>,
     /// `StreamBuffer::prepare`で求められた予定。
@@ -223,7 +230,7 @@ struct State {
     dirty: bool,
     /// 予定した範囲を、すべて用意した。
     filled: bool,
-    /// 読めなかった原因。取り出すまで残す。
+    /// 読めない標本を無音にして鳴らした原因。取り出すまで残す。
     error: Option<SoundDataError>,
     closed: bool,
 }
@@ -330,16 +337,11 @@ impl StreamBuffer {
             let count = (self.total_samples - start).min(BLOCK_SAMPLES) as usize;
             let mut samples = vec![0.0; count * self.channels];
             let result = parts.read(start, self.channels, &mut samples);
-            let mut state = self.lock();
-            let samples = match result {
-                Ok(()) => Some(samples),
-                Err(error) => {
-                    state.error.get_or_insert(error);
-                    None
-                }
-            };
-            state.blocks.insert(block, samples);
-            drop(state);
+            let samples = result.map(|()| samples).map_err(|error| Failure {
+                error,
+                reported: false,
+            });
+            self.lock().blocks.insert(block, samples);
             self.changed.notify_all();
         }
     }
@@ -411,22 +413,22 @@ impl StreamBuffer {
         Self::blocks_of(&plan, ready.clamp(1, MAX_AHEAD_SAMPLES), &mut needed);
 
         let mut state = self.lock();
-        state.blocks.retain(|_, samples| samples.is_some());
-        state.error = None;
+        state.blocks.retain(|_, samples| samples.is_ok());
         state.request = Some(plan);
         state.change();
         self.changed.notify_all();
         let prepared = PreparedStream(Arc::clone(self));
-        let (mut state, _) = self
+        let (state, _) = self
             .changed
             .wait_timeout_while(state, timeout, |state| {
                 !state.closed && !state.is_ready(&needed)
             })
             .unwrap_or_else(PoisonError::into_inner);
-        let failed = needed
-            .iter()
-            .any(|block| matches!(state.blocks.get(block), Some(None)));
-        let error = if failed { state.error.take() } else { None };
+        // 必要な塊のほかの失敗は、その部分を鳴らすまで伝えない。
+        let error = needed.iter().find_map(|block| {
+            let failure = state.blocks.get(block)?.as_ref().err()?;
+            Some(failure.error.clone())
+        });
         drop(state);
         match error {
             Some(error) => Err(error),
@@ -434,7 +436,7 @@ impl StreamBuffer {
         }
     }
 
-    /// 標本を読めなかった原因を、1回だけ返します。
+    /// 読めない標本を無音にして鳴らしたときに、その原因を1回だけ返します。
     pub fn take_error(&self) -> Option<SoundDataError> {
         self.lock().error.take()
     }
@@ -454,6 +456,13 @@ impl StreamBuffer {
 #[derive(Debug)]
 pub struct PreparedStream(Arc<StreamBuffer>);
 
+impl PreparedStream {
+    /// 前の再生で標本を読めなかった原因を捨てます。新しい再生を始めた後に呼びます。
+    pub fn discard_error(&self) {
+        self.0.take_error();
+    }
+}
+
 impl Drop for PreparedStream {
     fn drop(&mut self) {
         let mut state = self.0.lock();
@@ -468,56 +477,82 @@ impl Drop for PreparedStream {
 ///
 /// まだ用意していない標本と、読めなかった標本は無音になります。
 #[derive(Debug)]
-pub struct StreamSource(Arc<StreamBuffer>);
+pub struct StreamSource {
+    buffer: Arc<StreamBuffer>,
+    /// 直前に読んだ標本に、無音にした部分がある。
+    is_incomplete: bool,
+}
 
 impl StreamSource {
     /// `buffer`の標本を渡す供給元を作ります。1つの[`StreamBuffer`]から、1つだけ作ってください。
     pub fn new(buffer: Arc<StreamBuffer>) -> Self {
-        Self(buffer)
+        Self {
+            buffer,
+            is_incomplete: false,
+        }
     }
 }
 
 impl Drop for StreamSource {
     fn drop(&mut self) {
-        self.0.close();
+        self.buffer.close();
     }
 }
 
 impl SampleSource for StreamSource {
     fn format(&self) -> SoundFormat {
-        self.0.format
+        self.buffer.format
     }
 
     fn total_samples(&self) -> u64 {
-        self.0.total_samples
+        self.buffer.total_samples
     }
 
     fn read(&mut self, mut position: u64, mut samples: &mut [f32]) {
-        let channels = self.0.channels;
-        let state = self.0.lock();
+        let channels = self.buffer.channels;
+        let mut state = self.buffer.lock();
+        let State { blocks, error, .. } = &mut *state;
+        self.is_incomplete = false;
         while !samples.is_empty() {
             let offset = (position % BLOCK_SAMPLES) as usize * channels;
             let rest = BLOCK_SAMPLES as usize * channels - offset;
             let (now, later) = samples.split_at_mut(rest.min(samples.len()));
-            let block = state.blocks.get(&(position / BLOCK_SAMPLES));
-            match block
-                .and_then(Option::as_ref)
-                .and_then(|block| block.get(offset..offset + now.len()))
-            {
-                Some(block) => now.copy_from_slice(block),
-                None => now.fill(0.0),
+            let silence = match blocks.get_mut(&(position / BLOCK_SAMPLES)) {
+                Some(Ok(block)) => match block.get(offset..offset + now.len()) {
+                    Some(block) => {
+                        now.copy_from_slice(block);
+                        false
+                    }
+                    None => true,
+                },
+                Some(Err(failure)) => {
+                    if !failure.reported {
+                        failure.reported = true;
+                        error.get_or_insert_with(|| failure.error.clone());
+                    }
+                    true
+                }
+                None => true,
+            };
+            if silence {
+                now.fill(0.0);
+                self.is_incomplete = true;
             }
             position += (now.len() / channels) as u64;
             samples = later;
         }
     }
 
+    fn is_incomplete(&self) -> bool {
+        self.is_incomplete
+    }
+
     fn sections(&self) -> Arc<[StreamSection]> {
-        Arc::clone(&self.0.sections)
+        Arc::clone(&self.buffer.sections)
     }
 
     fn plan(&mut self, plan: &PlayPlan) {
-        let mut state = self.0.lock();
+        let mut state = self.buffer.lock();
         let is_same = state.plan.as_ref().is_some_and(|old| {
             old.position / BLOCK_SAMPLES == plan.position / BLOCK_SAMPLES
                 && old.follows_same_path(plan)
@@ -526,7 +561,7 @@ impl SampleSource for StreamSource {
             state.plan = Some(plan.clone());
             state.change();
             drop(state);
-            self.0.changed.notify_all();
+            self.buffer.changed.notify_all();
         }
     }
 }

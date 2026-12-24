@@ -210,7 +210,7 @@ impl Dx {
     /// 利用者が定義した読み込み元の、音声ファイルの内容を加えます。`AddStreamSoundMem`に当たります。
     ///
     /// [`SoundDataType::File`]では、音を破棄するまで、再生に合わせて別のスレッドで`source`を読みます。`source`がpanicすると、
-    /// [`Dx::play_sound_mem`]や[`Dx::check_sound_mem`]などで再開します。ほかの種類では、この関数の中ですべて読みます。
+    /// [`Dx::play_sound_mem`]や[`Dx::check_sound_mem`]などで再開し、その後の音は無音になります。ほかの種類では、この関数の中ですべて読みます。
     /// 音を破棄するときは、読み取りの途中なら、終わるのを待ちます。
     ///
     /// # Errors

@@ -80,7 +80,7 @@ pub(super) fn read(source: &mut (impl Read + Seek)) -> Result<Wav, SoundDataErro
             _ => {}
         }
         // チャンクは偶数の位置から始まる。
-        position = start + size + size % 2;
+        position = (start + size).saturating_add(size % 2);
     }
 
     let invalid = |reason| SoundDataError::InvalidWav { reason };
@@ -757,5 +757,41 @@ mod tests {
             sample_data(&bytes, &parse(&bytes).unwrap()),
             [1, 2, 3, 4, 5, 6]
         );
+    }
+
+    /// 大きさを`u64::MAX`と答えるファイル。
+    struct Endless(Cursor<Vec<u8>>);
+
+    impl Read for Endless {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl Seek for Endless {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            match position {
+                SeekFrom::End(0) => Ok(u64::MAX),
+                position => self.0.seek(position),
+            }
+        }
+    }
+
+    #[test]
+    fn 極端な大きさを答えるファイルでも位置があふれない() {
+        let mut sizes = [0; 28];
+        sizes[8..16].fill(0xFF);
+        let mut bytes = riff(
+            b"RF64",
+            &[
+                chunk(b"ds64", &sizes),
+                chunk(b"fmt ", &fmt(1, 1, 8000, 2, 16)),
+                chunk(b"data", &[]),
+            ],
+        );
+        let size = bytes.len() - 4;
+        bytes[size..].fill(0xFF);
+        let wav = read(&mut Endless(Cursor::new(bytes))).unwrap();
+        assert_eq!(wav.data.end, u64::MAX);
     }
 }

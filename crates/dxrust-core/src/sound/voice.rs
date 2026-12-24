@@ -238,6 +238,10 @@ impl Voice {
             self.record(frame, 0, route);
             return;
         }
+        // 短い繰り返しでは、読み直さないと、標本がそろった後も無音のままになる。
+        if self.reader.source.is_incomplete() {
+            self.reader.chunk.clear();
+        }
         let mut finished = None;
         match route.advance(self.position, 0) {
             Ok(position) if position == self.position => {}

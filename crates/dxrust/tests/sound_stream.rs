@@ -13,6 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
@@ -170,6 +171,10 @@ struct State {
 /// `state.mode`の値。0なら正しく読む。
 const FAIL: u32 = 1;
 const PANIC: u32 = 2;
+/// 読むたびに、少し待つ。
+const SLOW: u32 = 3;
+/// ほかの読み方に変わるまで戻らない。
+const BLOCKED: u32 = 4;
 
 impl Files {
     fn new(data: Vec<(&'static str, Vec<u8>)>) -> Self {
@@ -222,6 +227,12 @@ impl Read for File {
         match self.state.mode.load(Ordering::SeqCst) {
             FAIL => return Err(ErrorKind::PermissionDenied.into()),
             PANIC => resume_unwind(Box::new("読み込みでのpanic")),
+            SLOW => std::thread::sleep(Duration::from_millis(50)),
+            BLOCKED => {
+                while self.state.mode.load(Ordering::SeqCst) == BLOCKED {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
             _ => {}
         }
         let read = self.data.read(buffer)?;
@@ -462,7 +473,7 @@ fn 終わりのある音をつないで全体を繰り返す() {
     assert_left(&actual, expected);
     // `PlayType::Normal`は、終わるまで待つ。
     std::thread::scope(|scope| {
-        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let (sender, receiver) = mpsc::channel::<()>();
         let output = &output;
         scope.spawn(move || {
             while receiver.try_recv().is_err() {
@@ -696,6 +707,13 @@ fn ファイルなしの再生でもストリームを使う() {
     assert_eq!(dx.check_sound_file(), Ok(false));
 }
 
+fn is_denied<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
+    match data_error(result) {
+        SoundDataError::Read { source } => source.kind() == ErrorKind::PermissionDenied,
+        _ => false,
+    }
+}
+
 /// ファイルが閉じるのを待つ。
 #[track_caller]
 fn wait_closed(files: &Files) {
@@ -728,7 +746,18 @@ fn 鳴り終わった後や終了したときにファイルを閉じる() {
 
     let sound = load();
     dx.play_sound_mem(&sound, PlayType::Loop, true).unwrap();
+    // 鳴り終わるのを待つ音は、ほかの音が残っていても、終了すると閉じる。
+    let other = load();
+    dx.set_play_finish_delete_sound_mem(true, &other).unwrap();
+    dx.play_sound_mem(&other, PlayType::Loop, true).unwrap();
+    drop(other);
+    assert_eq!(files.opened(), 2);
     drop(dx);
+    let start = Instant::now();
+    while files.opened() > 1 {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(1));
+    }
     drop(sound);
     wait_closed(&files);
 }
@@ -741,10 +770,6 @@ fn 再生中に読めなくなった原因を返す() {
     let sound = dx.load_sound_mem("long.wav").unwrap();
     dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
     render(&dx, &output, &sound, BLOCK);
-    let is_read_error = |error: SoundDataError| match error {
-        SoundDataError::Read { source } => source.kind() == ErrorKind::PermissionDenied,
-        _ => false,
-    };
     assert_eq!(dx.check_sound_mem(&sound), Ok(true));
     let position = || dx.current_position_sound_mem(&sound).unwrap();
     let before = position();
@@ -753,20 +778,22 @@ fn 再生中に読めなくなった原因を返す() {
     files.set_mode(FAIL);
     let far = LONG as u64 / 2;
     let result = dx.set_current_position_sound_mem(far, &sound);
-    assert!(is_read_error(data_error(result)));
+    assert!(is_denied(result));
     assert_eq!(position(), before);
 
+    // 失敗した変更の原因を、再生の原因としてもう一度返さない。用意してあった約2秒分は、続けて鳴る。
+    let ready = 80_000;
+    let actual = render(&dx, &output, &sound, ready);
+    let start = before as usize;
+    assert_left(&actual, values(start..start + actual.len()));
+    assert_eq!(dx.check_sound_mem(&sound), Ok(true));
+
     // 進んだ先を読めないと、無音にして進み、原因を1回だけ返す。
-    let start = Instant::now();
-    let error = loop {
-        output.render(10);
-        wait_stream_sound(&dx, &sound);
-        if let Err(error) = dx.check_sound_mem(&sound) {
-            break error;
-        }
-        assert!(start.elapsed() < Duration::from_secs(60));
-    };
-    assert!(is_read_error(data_error(Err::<(), _>(error))));
+    let actual = render(&dx, &output, &sound, ready);
+    assert_eq!(actual.last(), Some(&[0.0; 2]));
+    assert!(is_denied(dx.check_sound_mem(&sound)));
+    assert_eq!(dx.check_sound_mem(&sound), Ok(true));
+    assert_eq!(position(), before + 2 * blocks(ready) as u64);
     dx.stop_sound_mem(&sound, false).unwrap();
     assert_eq!(dx.check_sound_mem(&sound), Ok(false));
 
@@ -834,5 +861,218 @@ fn 別のdxのストリームを拒否する() {
         ] {
             assert_eq!(result, Err(Error::HandleOwnerMismatch));
         }
+    }
+}
+
+#[test]
+fn 読めなければ範囲を変えない() {
+    let _lock = common::lock();
+    let (dx, _output, files) = long();
+    dx.set_create_sound_data_type(SoundDataType::File);
+    let sound = dx.load_sound_mem("long.wav").unwrap();
+    let far = area(500_000, 600_000);
+    let set_area = || dx.set_loop_area_sample_pos_sound_mem(Some(500_000..600_000), &sound);
+    dx.set_current_position_sound_mem(2_000_000, &sound)
+        .unwrap();
+    wait_stream_sound(&dx, &sound);
+    // 今の位置は範囲の終わりを過ぎているので、範囲を変えると、離れた位置へ戻る。
+    files.set_mode(FAIL);
+    assert!(is_denied(set_area()));
+    let current = || dx.loop_area_sample_pos_sound_mem(&sound).unwrap();
+    assert_eq!(current(), LoopArea::default());
+    files.set_mode(0);
+    set_area().unwrap();
+    assert_eq!(current(), far);
+    wait_stream_sound(&dx, &sound);
+}
+
+#[test]
+fn 始めの標本を読めなければ再生を始めない() {
+    let _lock = common::lock();
+    let (dx, output, files) = long();
+    dx.set_create_sound_data_type(SoundDataType::File);
+    let sound = dx.load_sound_mem("long.wav").unwrap();
+    // 離れた位置に移すと、先頭の4096サンプルだけが残る。再生を始めるには、0.2秒分(8820サンプル)が要る。
+    dx.set_current_position_sound_mem(2_000_000, &sound)
+        .unwrap();
+    wait_stream_sound(&dx, &sound);
+    files.set_mode(FAIL);
+    for play_type in [PlayType::Back, PlayType::Loop, PlayType::Normal] {
+        assert!(is_denied(dx.play_sound_mem(&sound, play_type, true)));
+        assert_eq!(output.render(1), [[0.0; 2]; BLOCK]);
+        // 同じ原因を、もう一度返さない。
+        assert_eq!(dx.check_sound_mem(&sound), Ok(false));
+        let position = dx.current_position_sound_mem(&sound);
+        assert_eq!(position, Ok(2_000_000));
+    }
+    files.set_mode(0);
+    dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+    assert_left(&output.render(20), values(0..20 * BLOCK));
+}
+
+#[test]
+fn 続きを読めなければ繰り返しを続ける() {
+    let _lock = common::lock();
+    let (dx, output, files) = long();
+    let mut stream = StreamSound::new();
+    let file = SoundDataType::File;
+    dx.add_stream_sound_mem_to_mem(&mut stream, &mono(&[7; 100]), StreamLoop::Infinite, file)
+        .unwrap();
+    dx.add_stream_sound_mem_to_file(&mut stream, "long.wav", ONCE, file)
+        .unwrap();
+    let sound = dx.setup_stream_sound_mem(stream).unwrap();
+    dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+    wait_stream_sound(&dx, &sound);
+    files.set_mode(FAIL);
+    assert!(is_denied(dx.stop_sound_mem(&sound, true)));
+    assert_left(&output.render(10), [7; 10 * BLOCK]);
+    // 読めなくても、すぐに止められる。
+    dx.stop_sound_mem(&sound, false).unwrap();
+    assert_eq!(dx.check_sound_mem(&sound), Ok(false));
+    dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+    assert_left(&output.render(10), [7; 10 * BLOCK]);
+    // 続きをそろえてから抜ける。4410 % 100 = 10
+    files.set_mode(SLOW);
+    dx.stop_sound_mem(&sound, true).unwrap();
+    let expected = std::iter::repeat_n(7, 90).chain(values(0..10 * BLOCK - 90));
+    assert_left(&output.render(10), expected);
+}
+
+#[test]
+fn 範囲を変えた直後に欠けない() {
+    let _lock = common::lock();
+    let (dx, output, files) = long();
+    dx.set_create_sound_data_type(SoundDataType::File);
+    let sound = dx.load_sound_mem("long.wav").unwrap();
+    dx.set_current_position_sound_mem(2_000_000, &sound)
+        .unwrap();
+    dx.play_sound_mem(&sound, PlayType::Back, false).unwrap();
+    wait_stream_sound(&dx, &sound);
+    files.set_mode(SLOW);
+    dx.set_loop_area_sample_pos_sound_mem(Some(1_000_000..1_000_100), &sound)
+        .unwrap();
+    let expected = (1_000_000..1_000_100).cycle().map(value);
+    assert_left(&output.render(1), expected.take(BLOCK));
+}
+
+#[test]
+fn 終わるまで待つ間に読めなくなったら戻る() {
+    let _lock = common::lock();
+    let (dx, output, files) = long();
+    dx.set_create_sound_data_type(SoundDataType::File);
+    let sound = dx.load_sound_mem("long.wav").unwrap();
+    wait_stream_sound(&dx, &sound);
+    // 前の再生で起きた失敗は、始め直した再生のものとしない。
+    dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+    files.set_mode(FAIL);
+    render(&dx, &output, &sound, 150_000);
+    files.set_mode(0);
+    dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+    assert_eq!(dx.check_sound_mem(&sound), Ok(true));
+    wait_stream_sound(&dx, &sound);
+
+    files.set_mode(FAIL);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel::<()>();
+        let output = &output;
+        scope.spawn(move || {
+            while receiver.recv_timeout(Duration::from_millis(1)) == Err(RecvTimeoutError::Timeout)
+            {
+                output.render(10);
+            }
+        });
+        let result = dx.play_sound_mem(&sound, PlayType::Normal, true);
+        drop(sender);
+        assert!(is_denied(result));
+    });
+}
+
+#[test]
+fn 標本を待つ間もほかの音が鳴る() {
+    let _lock = common::lock();
+    let (dx, output, files) = long();
+    let other = dx.load_sound_mem_by_mem_image(&mono(&[7; 10000])).unwrap();
+    dx.play_sound_mem(&other, PlayType::Loop, true).unwrap();
+    dx.set_create_sound_data_type(SoundDataType::File);
+    let sound = dx.load_sound_mem("long.wav").unwrap();
+    wait_stream_sound(&dx, &sound);
+    files.set_mode(BLOCKED);
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        let output = &output;
+        let thread = scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            assert_left(&output.render(1), [7; BLOCK]);
+            start.elapsed()
+        });
+        // 待つのは1秒までで、そろわなくても位置を変える。
+        dx.set_current_position_sound_mem(2_000_000, &sound)
+            .unwrap();
+        let waited = start.elapsed();
+        files.set_mode(0);
+        let rendered = thread.join().unwrap();
+        assert!(waited >= Duration::from_millis(900), "{waited:?}");
+        assert!(waited < Duration::from_secs(10), "{waited:?}");
+        assert!(rendered < waited, "{rendered:?} {waited:?}");
+    });
+    assert_eq!(dx.current_position_sound_mem(&sound), Ok(2_000_000));
+}
+
+#[test]
+fn 再生と状態の取得でもpanicを再開する() {
+    let _lock = common::lock();
+    let (dx, output, files) = long();
+    dx.set_create_sound_data_type(SoundDataType::File);
+    for check in [true, false] {
+        files.set_mode(0);
+        let sound = dx.load_sound_mem("long.wav").unwrap();
+        dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+        wait_stream_sound(&dx, &sound);
+        files.set_mode(PANIC);
+        // 用意してあった約2秒分を過ぎるまで進める。
+        render(&dx, &output, &sound, 150_000);
+        let run = || {
+            if check {
+                dx.check_sound_mem(&sound).map(drop)
+            } else {
+                dx.play_sound_mem(&sound, PlayType::Back, true)
+            }
+        };
+        assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+        // panicした後は、待たずに戻り、音は無音になる。
+        let start = Instant::now();
+        for _ in 0..10 {
+            dx.set_current_position_sound_mem(2_000_000, &sound)
+                .unwrap();
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        dx.play_sound_mem(&sound, PlayType::Back, false).unwrap();
+        assert_left(&output.render(1), []);
+    }
+}
+
+#[test]
+fn ファイルの範囲を音の長さに合わせ設定に従う() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    // 終わりが音の長さを超える`smpl`。
+    let image = wav(44100, 1, &values(0..100), Some((10, 500)));
+    for data_type in TYPES {
+        dx.set_create_sound_data_type(data_type);
+        let load = || {
+            let sound = dx.load_sound_mem_by_mem_image(&image).unwrap();
+            dx.loop_area_sample_pos_sound_mem(&sound).unwrap()
+        };
+        assert_eq!(load(), area(10, 100));
+        dx.set_create_sound_ignore_loop_area_info(true);
+        assert_eq!(load(), LoopArea::default());
+        dx.set_create_sound_ignore_loop_area_info(false);
+        // 前奏とループ部の音では、設定した範囲を使わない。
+        dx.set_create_sound_loop_area_sample_pos(Some(3..4))
+            .unwrap();
+        let sound = dx.load_sound_mem2_by_mem_image(&image, &image).unwrap();
+        let loop_area = dx.loop_area_sample_pos_sound_mem(&sound).unwrap();
+        assert_eq!(loop_area.start, Some(100));
+        dx.set_create_sound_loop_area_sample_pos(None).unwrap();
     }
 }

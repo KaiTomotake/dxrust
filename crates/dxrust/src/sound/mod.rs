@@ -123,10 +123,22 @@ impl SoundState {
         self.shared.mixer().set_paused(paused);
     }
 
+    /// すべての音を止め、鳴り終わるのを待っていた音を解放する。
+    fn stop_all(&self) {
+        self.file_sound.take();
+        let finished = {
+            let mut mixer = self.shared.mixer();
+            mixer.stop_all();
+            mixer.take_finished()
+        };
+        // 標本は、ミキサーのロックを手放してから解放する。
+        drop(finished);
+    }
+
     /// 終了処理。音を出力するスレッドを終える。
     pub(crate) fn shut_down(&self) {
-        self.file_sound.take();
         self.thread.take();
+        self.stop_all();
     }
 }
 

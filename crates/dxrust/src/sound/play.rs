@@ -48,6 +48,10 @@ impl Dx {
         )?;
         sound.with_mixer(inner, |mixer, id| {
             mixer.play(id, looping, top_position_flag);
+            // 混ぜる処理が割り込まないように、ミキサーのロックを持ったまま、前の再生のものだけを捨てる。
+            if let Some(prepared) = &prepared {
+                prepared.discard_error();
+            }
         })?;
         drop(prepared);
         if play_type == PlayType::Normal {
@@ -90,7 +94,8 @@ impl Dx {
     ///
     /// - 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
     /// - 再生しながら読む音([`SoundDataType`](crate::SoundDataType)を参照)で、標本を読めなかったときは、その原因の
-    ///   [`SoundDataError`](crate::SoundDataError)。1つの原因を1回だけ返します。読めなかった部分は無音になり、再生は続きます。
+    ///   [`SoundDataError`](crate::SoundDataError)。読めなかった部分は無音になり、再生は続きます。原因は、その部分が
+    ///   無音になった後に1回だけ返します。返す前に[`Dx::play_sound_mem`]で再生を始め直すと、捨てます。
     pub fn check_sound_mem(&self, sound: &Sound) -> Result<bool, Error> {
         let inner = self.enter();
         sound.check_stream(inner)?;
@@ -134,15 +139,7 @@ impl Dx {
     ///
     /// [`Dx::play_sound_file`]で再生した音は解放します。ほかの音は、[`Sound`]を破棄したときに解放します。
     pub fn init_sound_mem(&self) {
-        let sound = &self.enter().sound;
-        sound.file_sound.take();
-        let finished = {
-            let mut mixer = sound.shared.mixer();
-            mixer.stop_all();
-            mixer.take_finished()
-        };
-        // 標本は、ミキサーのロックを手放してから解放する。
-        drop(finished);
+        self.enter().sound.stop_all();
     }
 }
 

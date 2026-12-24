@@ -155,9 +155,13 @@ fn 塊の境目でも続けて再生する() {
             assert_eq!(mixer.sound(id).unwrap().total_samples(), total);
             assert!(buffer.wait_filled(TIMEOUT));
             let last = (total - 1) / BLOCK_SAMPLES;
-            if let Some(Some(samples)) = buffer.lock().blocks.get(&last) {
+            if let Some(samples) = buffer.lock().blocks.get(&last) {
                 // 最後の塊は、残りの分だけにする。
+                let samples = samples.as_ref().ok().unwrap();
                 assert_eq!(samples.len() as u64, total - last * BLOCK_SAMPLES);
+            } else {
+                // 長い音の終わりは、まだ用意しない。
+                assert!(last > 3);
             }
             play(mixer, id, false, true);
             let mut expected = ramp(1..total + 1);
@@ -447,6 +451,58 @@ fn 間に合わない標本は無音にして先へ進む() {
 }
 
 #[test]
+fn 短い繰り返しも標本がそろえば鳴り始める() {
+    // 256サンプル以下の音は、1度に全体を読む。
+    for total in [100, 256, 300] {
+        let sound = Ramp::new(1, total);
+        let log = Arc::clone(&sound.log);
+        log.blocked.store(1, Ordering::Release);
+        with_stream(parts([(sound, ONCE)]), |mixer, id, buffer| {
+            play(mixer, id, true, true);
+            let mut output = [[9.0; 2]; 441];
+            mixer.render(&mut output);
+            assert_eq!(output, [[0.0; 2]; 441]);
+            log.blocked.store(0, Ordering::Release);
+            let expected = (0..1000).map(|index| (441 + index) % total + 1);
+            assert_samples(&render(mixer, buffer, 1000), &ramp(expected));
+        });
+    }
+}
+
+#[test]
+fn 鳴らしていない部分の失敗は伝えない() {
+    let sound = Ramp::new(1, 100 * BLOCK_SAMPLES);
+    let log = Arc::clone(&sound.log);
+    let fails = |range| *log.fails.lock().unwrap() = range;
+    with_stream(parts([(sound, ONCE)]), |mixer, id, buffer| {
+        let far = 50 * BLOCK_SAMPLES;
+        let prepare = |mixer: &Mixer, at| {
+            let plan = mixer.plan(id, PlanChange::Position(at)).unwrap();
+            buffer.prepare(plan.unwrap(), TIMEOUT).map(drop)
+        };
+        play(mixer, id, false, true);
+        assert!(buffer.wait_filled(TIMEOUT));
+        // 用意に失敗した変更をやめると、元の再生は続く。
+        fails(far..far + 10 * BLOCK_SAMPLES);
+        assert_eq!(prepare(mixer, far), Err(SoundDataError::OutOfMemory));
+        assert_samples(&render(mixer, buffer, 9000), &ramp(1..9001));
+        assert_eq!(buffer.take_error(), None);
+        // 必要な部分だけがそろえば、その先を読めなくても成功する。
+        fails(far + BLOCK_SAMPLES..far + BLOCK_SAMPLES + 1);
+        assert_eq!(prepare(mixer, far), Ok(()));
+        mixer.set_position(id, far).unwrap();
+        render(mixer, buffer, 3000);
+        assert_eq!(buffer.take_error(), None);
+        // 無音になった原因は、次の変更に成功しても残る。
+        render(mixer, buffer, 2000);
+        fails(0..0);
+        assert_eq!(prepare(mixer, 0), Ok(()));
+        assert_eq!(buffer.take_error(), Some(SoundDataError::OutOfMemory));
+        assert_eq!(buffer.take_error(), None);
+    });
+}
+
+#[test]
 fn 位置を変えずに続けても前の無音を使い回さない() {
     let sound = Ramp::new(1, 10 * BLOCK_SAMPLES);
     let log = Arc::clone(&sound.log);
@@ -518,6 +574,12 @@ fn 用意するスレッドがpanicしても待ち続けない() {
     drop(buffer.prepare(plan.unwrap().unwrap(), TIMEOUT).unwrap());
     assert!(buffer.is_closed());
     assert!(thread.join().is_err());
+    // 閉じた後は、そろわない標本を待たない。
+    let start = std::time::Instant::now();
+    let plan = mixer.plan(id, PlanChange::Position(7 * BLOCK_SAMPLES));
+    drop(buffer.prepare(plan.unwrap().unwrap(), TIMEOUT).unwrap());
+    assert!(buffer.wait_filled(TIMEOUT));
+    assert!(start.elapsed() < TIMEOUT / 2);
     mixer.play(id, false, true);
     let mut output = vec![[9.0; 2]; BLOCK_SAMPLES as usize + 1];
     mixer.render(&mut output);
@@ -702,7 +764,7 @@ fn 予定の道筋が変わったときだけ選び直す() {
         (plan(95_000, RATE, true), true),
     ] {
         source.plan(&plan);
-        let dirty = std::mem::take(&mut source.0.lock().dirty);
+        let dirty = std::mem::take(&mut source.buffer.lock().dirty);
         assert_eq!(dirty, expected, "{plan:?}");
     }
 }
