@@ -89,7 +89,7 @@ impl SoundState {
     }
 
     /// 音を出力するスレッドを始める。2回目以降は何もしない。
-    fn start(&self) -> Result<(), Error> {
+    pub(crate) fn start(&self) -> Result<(), Error> {
         let mut thread = self.thread.borrow_mut();
         if thread.is_none() {
             let backend = Arc::clone(&self.backend);
