@@ -6,7 +6,8 @@ use crate::{Dx, Error};
 
 /// 光を受ける面の性質です。DxLibの`MATERIALPARAM`に当たります。
 ///
-/// [`Dx::set_material_param`]で設定します。色の成分は、1.0で元の明るさになります。
+/// 3D図形とポリゴンでは[`Dx::set_material_param`]で設定し、モデルでは[`Dx::create_simple_model`]に渡します。
+/// 色の成分は、1.0で元の明るさになります。
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[doc(alias = "MATERIALPARAM")]
 pub struct MaterialParam {
