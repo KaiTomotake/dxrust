@@ -45,7 +45,10 @@
 | `crates/dxrust/src/graphics/surfaces.rs` | 画像を、設定に従ってテクスチャの画素に変換する処理 |
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
-| `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/batch.rs` | 図形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
+| `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点の計算は`shape3d/mesh.rs` |
+| `crates/dxrust/src/graphics/billboard.rs` | カメラの方を向く画像の描画 |
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs`、周りの画素を使う種類は`spatial.rs` |
@@ -159,8 +162,11 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 `Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::device`がデバイスとコンテキストです。
 
-画像や図形は、`Graphics::draw_triangles`に三角形の頂点を渡して描きます。頂点の座標は描画先の画素で、色は`DrawSetting::diffuse_color`、
-状態は`DrawSetting::graph_state`から得ます。同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
+画像や図形は、`Graphics::draw_vertices`に頂点を渡して描きます。頂点は、`DrawState::topology`の図形(三角形、線分、点)ごとに並べます。
+頂点の座標は描画先の画素で、色は`DrawSetting::diffuse_color`、状態は`DrawSetting::graph_state`から得ます。
+単色の図形では、`DrawSetting::shape_color`、`DrawSetting::solid_state`と、白い画像の`Batch::white`を使います。
+同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
+2D描画のZ値は、`DrawState::z`です。`None`にすると、`Vertex::new_2d_with_z`で渡した頂点ごとの値を使います。
 新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。
 
 Zバッファ、カリング、テクスチャ座標、フォグの設定は、`DrawSetting::depth_fog`(`depth_fog.rs`)にあります。
@@ -170,7 +176,9 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 - `DrawState::with_texture_address`: 画像の座標が範囲の外にあるときの扱い。ポリゴンとビルボードに使います。
 - `DrawState::into_3d`: 3D描画用のZバッファの設定、射影、画像の座標の変換、フォグ。頂点は`Vertex::new_3d`で作ります。
 
-`Dx::draw_polygon_3d`が、これらを使う見本です。3D描画のシェーダーは、`base.hlsl`を`DRAW_3D`を定義してコンパイルしたものです。
+頂点を渡す描画と3D描画は、`polygon.rs`の`Painter`を使います。`Dx::polygon_painter`で作り、`LocalVertex`(ワールド行列で
+変換する前の頂点)を`Painter::draw_3d`か`Painter::draw_solid_3d`に渡します。原点から遠くても位置がずれないように、
+ビュー座標までは`f64`で計算します。3D描画のシェーダーは、`base.hlsl`を`DRAW_3D`を定義してコンパイルしたものです。
 フォグは、ビュー座標のZ座標とワールド座標のY座標から、ピクセルシェーダーで計算します。
 
 描く内容はすぐには実行されません。次の場合は、先に`Graphics::render_vertex`を呼びます。

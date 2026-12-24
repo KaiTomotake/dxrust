@@ -26,9 +26,10 @@ use dxrust::{
     MultiSample,
     Rect,
     ScreenOptions,
+    Vertex3d,
     ZBufferBitDepth,
     math::{MatrixD, VectorD},
-    testing::{draw_polygon_3d, fill_z_buffer, read_back_graph, read_back_z_buffer},
+    testing::{fill_z_buffer, read_back_graph, read_back_z_buffer},
 };
 
 const WIDTH: i32 = 48;
@@ -647,16 +648,19 @@ fn draw_plane(dx: &Dx, camera: Camera, rect: Rect, through: VectorD, normal: Vec
         let (near, far) = (camera.view(x, y, 1.0), camera.view(x, y, 2.0));
         let direction = add(far, scale(near, -1.0));
         let distance = dot(add(through, scale(near, -1.0)), normal) / dot(direction, normal);
-        let vertex = add(near, scale(direction, distance));
-        (vertex, [0.0; 2], ColorU8::new(255, 255, 255, 255))
+        Vertex3d {
+            position: add(near, scale(direction, distance)),
+            uv: (0.0, 0.0),
+            diffuse: ColorU8::new(255, 255, 255, 255),
+        }
     };
     let (a, b) = (corner(rect.left, rect.top), corner(rect.right, rect.top));
     let (c, d) = (
         corner(rect.left, rect.bottom),
         corner(rect.right, rect.bottom),
     );
-    let white = make_graph(dx, &pixels(|_, _| [255; 4]));
-    draw_polygon_3d(dx, &[a, b, c, d, c, b], &white, false).unwrap();
+    dx.draw_polygon_3d(&[a, b, c, d, c, b], None, false)
+        .unwrap();
 }
 
 /// 画面の中央の奥で直角に交わる2つの面の、左から`x`番目の画素で、半球のうち遮られない割合。

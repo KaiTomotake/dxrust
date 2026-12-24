@@ -29,7 +29,7 @@ const DEFAULT_FAR: f64 = 20000.0;
 pub(super) struct Transform {
     screen_size: (f64, f64),
     draw_3d_scale: f64,
-    world: MatrixD,
+    pub(super) world: MatrixD,
     pub(super) camera: Camera,
     pub(super) projection: Projection,
     projection_matrix: MatrixD,
