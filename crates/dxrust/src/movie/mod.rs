@@ -1,7 +1,7 @@
 //! 動画の再生。
 //!
 //! 再生位置は`timeline.rs`、映像の復号に共通の形は`decoder.rs`、Media Foundationによる復号は
-//! `media_foundation.rs`、音声は`sound.rs`にある。
+//! `media_foundation.rs`、Ogg Theoraの復号は`theora.rs`、音声は`sound.rs`にある。
 
 mod control;
 mod decoder;
@@ -10,6 +10,7 @@ mod open;
 mod play;
 mod sound;
 mod stream;
+mod theora;
 mod timeline;
 
 use std::{
@@ -19,7 +20,8 @@ use std::{
     rc::Rc,
 };
 
-use dxrust_core::{BaseImage, ColorData, ImageError};
+use dxrust_codec::theora::TheoraError;
+use dxrust_core::{BaseImage, ColorData, FileIoError, ImageError, SoundDataError};
 
 pub use self::play::MoviePlayType;
 use self::{
@@ -33,6 +35,7 @@ use crate::{
     OsError,
     app::Inner,
     handle::{Handle, HandleType, Resource, WeakHandle},
+    log::Chain,
     system::now_hi_performance_count,
 };
 
@@ -40,15 +43,15 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MovieError {
-    /// 動画を再生する、Windowsの機能(Media Foundation)がありません。
+    /// 動画を再生する、Windowsの機能(Media Foundation)がありません。Ogg Theoraの動画では起きません。
     ///
     /// Windowsの「N」エディションではMedia Feature Packを、Windows Serverでは「メディア ファンデーション」の
     /// 機能を追加すると使えます。
     #[error("Media Foundationを使えません")]
     Unavailable(#[source] OsError),
-    /// 動画ファイルではないか、壊れているか、OSが対応していない形式です。
+    /// 動画ファイルではないか、壊れているか、対応していない形式です。
     #[error("動画を開けません")]
-    Open(#[source] OsError),
+    Open(#[source] MovieDecodeError),
     /// ファイルに映像がありません。
     #[error("ファイルに映像がありません")]
     NoVideoStream,
@@ -58,7 +61,7 @@ pub enum MovieError {
         /// 動画のファイル。メモリから開いた動画では`None`です。
         path: Option<PathBuf>,
         /// 原因。
-        source: OsError,
+        source: MovieDecodeError,
     },
     /// 再生中の動画では使えない機能です。先に[`Dx::pause_movie_to_graph`](crate::Dx::pause_movie_to_graph)で止めてください。
     #[error("再生中の動画では使えません")]
@@ -68,6 +71,45 @@ pub enum MovieError {
     /// 復号の途中に呼ばれた、利用者のコールバックから操作したときのエラーです。
     #[error("動画の処理の途中です")]
     Busy,
+}
+
+/// 動画の映像か音声を復号できない原因です。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MovieDecodeError {
+    /// OSの機能のエラーです。多くは、復号の機能(Media Foundation)のものです。
+    #[error(transparent)]
+    Os(#[from] OsError),
+    /// Ogg Theoraの映像のエラーです。
+    #[error(transparent)]
+    Theora(TheoraError),
+    /// Ogg Theoraの動画に入っている、Ogg Vorbisの音声のエラーです。
+    #[error(transparent)]
+    Sound(SoundDataError),
+    /// Ogg Theoraの動画のファイルか、形式を調べているファイルを読めません。
+    #[error("動画ファイルを読み取れません")]
+    Read(#[source] FileIoError),
+    /// 復号した画像を作れません。
+    #[error(transparent)]
+    Image(#[from] ImageError),
+}
+
+impl From<TheoraError> for MovieDecodeError {
+    fn from(error: TheoraError) -> Self {
+        match error {
+            TheoraError::Read { source } => Self::Read(source),
+            error => Self::Theora(error),
+        }
+    }
+}
+
+impl From<SoundDataError> for MovieDecodeError {
+    fn from(error: SoundDataError) -> Self {
+        match error {
+            SoundDataError::Read { source } => Self::Read(source),
+            error => Self::Sound(error),
+        }
+    }
 }
 
 fn file_name(path: Option<&Path>) -> String {
@@ -341,8 +383,9 @@ impl MovieResource {
         {
             // 記録に失敗しても、映像は再生できる。
             let _ = (inner.log).add_system(format_args!(
-                "動画{}の音声を途中から使えません: {error}",
-                file_name(self.path.as_deref())
+                "動画{}の音声を途中から使えません: {}",
+                file_name(self.path.as_deref()),
+                Chain(&error)
             ));
         }
         self.with_decoder(|decoder| {
@@ -430,12 +473,12 @@ struct FakeDecoder {
 
 #[cfg(feature = "testing")]
 impl MovieDecoder for FakeDecoder {
-    fn seek(&mut self, _: u64) -> Result<(), OsError> {
+    fn seek(&mut self, _: u64) -> Result<(), MovieDecodeError> {
         self.sought = true;
         Ok(())
     }
 
-    fn read(&mut self, frame: u64) -> Result<Option<BaseImage>, OsError> {
+    fn read(&mut self, frame: u64) -> Result<Option<BaseImage>, MovieDecodeError> {
         Ok((self.read)(frame, std::mem::take(&mut self.sought)))
     }
 }
@@ -541,7 +584,7 @@ mod tests {
         let source = OsError::new("ReadSample", windows::Win32::Foundation::E_FAIL);
         let error = |path| MovieError::Decode {
             path,
-            source: source.clone(),
+            source: source.clone().into(),
         };
         assert_eq!(
             error(Some("a.mp4".into())).to_string(),

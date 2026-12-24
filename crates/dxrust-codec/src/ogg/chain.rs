@@ -18,6 +18,8 @@ pub(crate) struct ChainScanner {
     has_page: bool,
     /// ストリームの始まりのページが続いているか。
     is_starting: bool,
+    /// 今の部分の番号。始まりのページが1つもなければ0で、最初の部分は1。
+    section: u64,
 }
 
 /// 選んだページ。
@@ -25,6 +27,8 @@ pub(crate) struct ChainPage {
     pub page: OggPage,
     /// つながれた部分の、最初のページか。
     pub starts_link: bool,
+    /// つながれた部分の番号。同時に流れる、ほかの形式のストリームでも、同じ番号になる。
+    pub section: u64,
 }
 
 impl ChainScanner {
@@ -34,6 +38,7 @@ impl ChainScanner {
             serial: None,
             has_page: false,
             is_starting: false,
+            section: 0,
         }
     }
 
@@ -58,6 +63,7 @@ impl ChainScanner {
                 if !self.is_starting {
                     self.serial = None;
                     self.is_starting = true;
+                    self.section += 1;
                 }
                 if self.serial.is_none() && (self.is_wanted)(&page.body) {
                     self.serial = Some(page.serial);
@@ -67,7 +73,11 @@ impl ChainScanner {
                 self.is_starting = false;
             }
             if self.serial == Some(page.serial) {
-                return Ok(Some(ChainPage { page, starts_link }));
+                return Ok(Some(ChainPage {
+                    page,
+                    starts_link,
+                    section: self.section,
+                }));
             }
         }
     }

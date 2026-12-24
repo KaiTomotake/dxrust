@@ -52,19 +52,20 @@ impl Decoder {
         &self.images[self.previous]
     }
 
-    /// 1つのフレームを復号する。空のパケットと、復号できないパケットでは、画像が変わらない。
-    pub fn decode(&mut self, packet: &[u8]) -> Result<(), TheoraError> {
+    /// 1つのフレームを復号し、画像が変わったかを返す。
+    ///
+    /// 空のパケットと、復号できないパケットでは、画像が変わらない。
+    pub fn decode(&mut self, packet: &[u8]) -> bool {
         if packet.is_empty() {
-            return Ok(());
+            return false;
         }
         let bits = &mut BitReader::new(packet);
         let Some(header) = FrameHeader::read(bits) else {
-            return Ok(());
+            return false;
         };
         self.blocks.read(bits, &header, &self.layout, &self.setup);
         if !self.blocks.has_coded() {
-            // 前と同じ画像になる。
-            return Ok(());
+            return false;
         }
 
         let current = (0..3)
@@ -88,7 +89,7 @@ impl Decoder {
         if header.is_intra {
             self.golden = current;
         }
-        Ok(())
+        true
     }
 }
 

@@ -23,6 +23,11 @@ use crate::ogg::{ChainScanner, OggPage, PacketAssembler, PageReader};
 const BASE_BUDGET: usize = 1 << 20;
 const BUDGET_PER_BYTE: usize = 64;
 
+/// 書かれた時刻のずれが1秒のこの数分の1(5ミリ秒)以下なら、音が続いているとみなす。
+///
+/// 時刻をミリ秒で記録する形式から変換したファイルでは、データが欠けていなくても、時刻が1ミリ秒ほど前後する。
+const JITTER_DIVISOR: u32 = 200;
+
 /// Ogg Vorbisのファイルを、先頭から少しずつ、または任意の位置から読みます。
 ///
 /// 開くときに全体を1度調べて、長さと、位置の移動に使う目次を作ります。標本の復号は、読むときに行います。
@@ -59,7 +64,11 @@ struct Link {
     setup_packet: Vec<u8>,
     comments: Vec<OggComment>,
     serial: u32,
+    /// つながれた部分の番号。
+    section: u64,
     index: Vec<IndexEntry>,
+    /// 書かれた時刻と、復号した標本のずれが変わる場所。空ではない。
+    delays: Vec<Delay>,
     /// 復号した標本のうち、先頭で捨てる数。
     skip: u64,
     /// 捨てた後の長さ。
@@ -75,6 +84,23 @@ struct IndexEntry {
     position: u64,
     /// 前のブロックが長いか。最初のブロックなら`None`。
     previous: Option<bool>,
+}
+
+/// `position`以降の標本の時刻は、位置に`delay`を加えたもの。
+struct Delay {
+    position: u64,
+    delay: u64,
+}
+
+/// 書かれた時刻が続いている標本の範囲。
+pub(crate) struct Span {
+    /// つながれた部分の番号。
+    pub section: u64,
+    /// [`VorbisReader`]の位置での範囲。
+    pub start: u64,
+    pub end: u64,
+    /// `start`の標本の、書かれた時刻。単位はサンプル数。
+    pub time: u64,
 }
 
 struct Cursor {
@@ -146,6 +172,28 @@ impl<R: Read + Seek> VorbisReader<R> {
         self.position
     }
 
+    /// 音の全体を、書かれた時刻が続いている範囲に分けて、順に返す。空の範囲も含む。
+    ///
+    /// 同じ部分の中では、時刻は重ならない。失われたページがあると、その後の時刻が飛ぶ。
+    /// 5ミリ秒以下の時刻のずれは、続いているとみなす。
+    pub(crate) fn spans(&self) -> impl Iterator<Item = Span> {
+        self.links.iter().flat_map(|link| {
+            let link_start = link.end - link.len;
+            // 先頭で捨てた標本は、時刻0より前にある。
+            let position = |decoded: u64| decoded.saturating_sub(link.skip).min(link.len);
+            link.delays.iter().enumerate().map(move |(index, entry)| {
+                let start = position(entry.position);
+                let next = link.delays.get(index + 1);
+                Span {
+                    section: link.section,
+                    start: link_start + start,
+                    end: link_start + next.map_or(link.len, |next| position(next.position)),
+                    time: start.saturating_add(entry.delay),
+                }
+            })
+        })
+    }
+
     /// コメントを、書かれた順に返します。複数のストリームをつないだファイルでは、最初のストリームのものです。
     pub fn comments(&self) -> &[OggComment] {
         &self.links[0].comments
@@ -170,11 +218,17 @@ impl<R: Read + Seek> VorbisReader<R> {
                 total: self.total_samples,
             });
         }
+        self.move_to(position);
+        Ok(())
+    }
+
+    /// 次に読む位置を変える。`position`は、音の長さ以下でなければならない。
+    pub(crate) fn move_to(&mut self, position: u64) {
+        debug_assert!(position <= self.total_samples);
         if position != self.position {
             self.position = position;
             self.cursor = None;
         }
-        Ok(())
     }
 
     /// 標本を読み、読んだサンプル数(1組を1と数えた数)を返します。
@@ -353,7 +407,7 @@ fn scan<R: Read + Seek>(pages: &mut PageReader<R>) -> Result<Vec<Link>, SoundDat
             links.push(scan.finish()?);
         }
         current
-            .get_or_insert_with(|| LinkScan::new(next.page.serial))
+            .get_or_insert_with(|| LinkScan::new(next.page.serial, next.section))
             .push(&next.page, &mut budget)?;
     }
     let last = current.ok_or(SoundDataError::UnknownFileFormat)?;
@@ -370,7 +424,7 @@ pub(super) fn scan_comments<R: Read + Seek>(source: R) -> Result<Vec<OggComment>
         if next.starts_link && current.is_some() {
             return Err(INCOMPLETE_HEADERS);
         }
-        let scan = current.get_or_insert_with(|| LinkScan::new(next.page.serial));
+        let scan = current.get_or_insert_with(|| LinkScan::new(next.page.serial, next.section));
         if let Some(comments) = scan.push_until_comments(&next.page)? {
             return Ok(comments);
         }
@@ -387,11 +441,15 @@ const INCOMPLETE_HEADERS: SoundDataError = invalid("3つのヘッダーがそろ
 /// 1つのストリームを調べている途中の状態。
 struct LinkScan {
     serial: u32,
+    section: u64,
     assembler: PacketAssembler,
     header: Option<Identification>,
     comments: Option<Vec<OggComment>>,
     setup: Option<(Vec<u8>, Modes)>,
     index: Vec<IndexEntry>,
+    /// 書かれた位置から、そこまでの標本の数を引いた値と、その値になる標本の位置。値が、最後に加えたものより
+    /// `JITTER_DIVISOR`で決まる誤差を超えて増えたときだけ加える。減ったときは、時刻が重ならないように、そのまま続ける。
+    offsets: Vec<(u64, i128)>,
     /// ここまでの標本の数。
     len: u64,
     previous: Option<bool>,
@@ -410,14 +468,16 @@ struct Anchor {
 }
 
 impl LinkScan {
-    fn new(serial: u32) -> Self {
+    fn new(serial: u32, section: u64) -> Self {
         Self {
             serial,
+            section,
             assembler: PacketAssembler::default(),
             header: None,
             comments: None,
             setup: None,
             index: Vec::new(),
+            offsets: Vec::new(),
             len: 0,
             previous: None,
             first: None,
@@ -484,6 +544,15 @@ impl LinkScan {
                 len: self.len,
                 is_last_page: page.is_last,
             };
+            let offset = anchor.granule_position - i128::from(anchor.len);
+            let jitter = (self.header).map_or(0, |header| header.samples_per_sec / JITTER_DIVISOR);
+            if (self.offsets.last())
+                .is_none_or(|&(_, previous)| offset > previous + i128::from(jitter))
+            {
+                // 失われた標本は、このページの標本より前にある。
+                let position = self.last.map_or(0, |last| last.len);
+                self.offsets.push((position, offset));
+            }
             self.first.get_or_insert(anchor);
             self.before_last = self.last.replace(anchor);
         }
@@ -492,6 +561,18 @@ impl LinkScan {
 
     fn finish(self) -> Result<Link, SoundDataError> {
         let (skip, cut) = self.trims();
+        let mut delays: Vec<_> = (self.offsets.iter())
+            .map(|&(position, offset)| Delay {
+                position,
+                delay: u64::try_from((offset + i128::from(skip)).max(0)).unwrap_or(u64::MAX),
+            })
+            .collect();
+        if delays.is_empty() {
+            delays.push(Delay {
+                position: 0,
+                delay: 0,
+            });
+        }
         let (Some(header), Some(comments), Some((setup_packet, _))) =
             (self.header, self.comments, self.setup)
         else {
@@ -502,6 +583,8 @@ impl LinkScan {
             setup_packet,
             comments,
             serial: self.serial,
+            section: self.section,
+            delays,
             index: self.index,
             skip,
             len: self.len.saturating_sub(skip).saturating_sub(cut),

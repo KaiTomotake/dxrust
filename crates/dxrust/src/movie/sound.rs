@@ -1,6 +1,6 @@
 //! 動画の音声を、少しずつ復号しながらミキサーで鳴らす処理。
 //!
-//! 復号は専用のスレッドで行い、ミキサーが読む少し先まで[`Buffer`]に溜める。
+//! 復号は専用のスレッドで行い、ミキサーが読む少し先まで[`Buffer`]に溜める。復号する処理は、[`SoundInput`]で選ぶ。
 
 use std::{
     cell::Cell,
@@ -11,19 +11,25 @@ use std::{
     time::Duration,
 };
 
+use dxrust_codec::theora::TheoraTiming;
 use dxrust_core::{FileRead, SampleFormat, SampleSource, SoundFormat, SoundId};
 
 use super::{
+    MovieDecodeError,
     MovieError,
     media_foundation::{AudioChunk, AudioDecoder, AudioFormat},
+    theora,
 };
 use crate::{com::Com, error::OsError, sound::backend::Shared};
 
 /// 再生を始めるときに、標本が溜まるのを待つ最長の時間。過ぎたら、音が遅れても再生を始める。
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// 時刻のずれが1秒のこの数分の1より小さければ、前の標本の続きとみなす。時刻の丸めによる誤差に当たる。
+/// Media Foundationでは、時刻のずれが1秒のこの数分の1より小さければ、前の標本の続きとみなす。時刻の丸めによる誤差に当たる。
 const TOLERANCE_DIVISOR: u64 = 20;
+
+/// 音声の周波数の上限。1秒分の標本を溜めるので、壊れたファイルで大量のメモリを使わないようにする。
+pub(super) const MAX_SAMPLES_PER_SEC: u32 = 768_000;
 
 /// 読んだ位置より前に残す標本の組の数。ミキサーは、標本の間を補うために、少し前の位置から読み直すことがある。
 const KEPT: u64 = 256;
@@ -43,7 +49,7 @@ struct State {
     /// 復号に失敗して終わった。溜めた範囲から再生するときも、復号をやり直す。
     failed: bool,
     /// 復号の失敗の原因。`take_error`で取り出すまで残す。
-    error: Option<OsError>,
+    error: Option<MovieDecodeError>,
     /// 音の持ち主がいなくなったか、復号するスレッドが終わった。
     closed: bool,
 }
@@ -53,10 +59,12 @@ struct Buffer {
     changed: Condvar,
     channels: usize,
     samples_per_sec: u32,
+    /// これより小さい時刻のずれは、誤差とみなす。
+    tolerance: u64,
 }
 
 impl Buffer {
-    fn new(channels: usize, samples_per_sec: u32) -> Self {
+    fn new(channels: usize, samples_per_sec: u32, tolerance: u64) -> Self {
         Self {
             state: Mutex::new(State {
                 start: 0,
@@ -71,6 +79,7 @@ impl Buffer {
             changed: Condvar::new(),
             channels,
             samples_per_sec,
+            tolerance,
         }
     }
 
@@ -203,11 +212,7 @@ impl Buffer {
     /// `chunk`を続きに加える。間が空いていれば無音で埋め、長ければ、残りを次に加えるために返す。
     fn append(&self, state: &mut State, chunk: Samples, exact: bool) -> Option<Samples> {
         let end = self.end(state);
-        let tolerance = if exact {
-            0
-        } else {
-            u64::from(self.samples_per_sec) / TOLERANCE_DIVISOR
-        };
+        let tolerance = if exact { 0 } else { self.tolerance };
         if chunk.position > end && chunk.position - end >= tolerance.max(1) {
             let gap = (chunk.position - end).min(self.samples_per_sec.into()) as usize;
             let len = state.samples.len() + gap * self.channels;
@@ -225,29 +230,29 @@ impl Buffer {
 }
 
 /// 続いた標本。
-struct Samples {
-    position: u64,
-    data: Vec<f32>,
+pub(super) struct Samples {
+    pub(super) position: u64,
+    pub(super) data: Vec<f32>,
 }
 
 /// 音声の復号。位置は、標本の組を単位とする。
-trait Decode {
-    /// `position`か、それより前の位置に移る。
-    fn seek(&mut self, position: u64) -> Result<(), OsError>;
+pub(super) trait Decode {
+    /// `position`か、それより前の位置に移る。標本のない位置なら、次の標本に移ってもよい。
+    fn seek(&mut self, position: u64) -> Result<(), MovieDecodeError>;
 
     /// 続きの標本を返す。終わりに達していれば`None`を返す。
-    fn read(&mut self) -> Result<Option<Samples>, OsError>;
+    fn read(&mut self) -> Result<Option<Samples>, MovieDecodeError>;
 }
 
 impl Decode for AudioDecoder {
-    fn seek(&mut self, position: u64) -> Result<(), OsError> {
+    fn seek(&mut self, position: u64) -> Result<(), MovieDecodeError> {
         // Windowsは、AVIでは、移った位置から約2ミリ秒の音を返さない。10ミリ秒前に移り、余分な音は`append`で捨てる。
         let position = position.saturating_sub(u64::from(self.format.samples_per_sec) / 100);
         let time = u128::from(position) * 10_000_000 / u128::from(self.format.samples_per_sec);
-        Self::seek(self, u64::try_from(time).unwrap_or(u64::MAX))
+        Ok(Self::seek(self, u64::try_from(time).unwrap_or(u64::MAX))?)
     }
 
-    fn read(&mut self) -> Result<Option<Samples>, OsError> {
+    fn read(&mut self) -> Result<Option<Samples>, MovieDecodeError> {
         let samples_per_sec = self.format.samples_per_sec;
         Ok(
             Self::read(self)?.map(|AudioChunk { timestamp, samples }| Samples {
@@ -286,6 +291,61 @@ impl SampleSource for Source {
     }
 }
 
+/// 音声の復号の方法。
+pub(super) enum SoundInput {
+    /// Media Foundation。値は、形式を判定するときの手掛かりにする、ファイルの名前。
+    MediaFoundation(Option<String>),
+    /// Ogg Theoraの動画に入っている、Ogg Vorbis。
+    Theora(TheoraTiming),
+}
+
+/// 復号する処理と、溜める場所。
+struct Opened {
+    decoder: Box<dyn Decode>,
+    format: SoundFormat,
+    buffer: Arc<Buffer>,
+}
+
+impl SoundInput {
+    /// 音声がなければ`None`を返す。
+    fn open(self, file: FileRead) -> Result<Option<Opened>, MovieError> {
+        let (decoder, format, tolerance): (Box<dyn Decode>, _, _) = match self {
+            Self::MediaFoundation(name) => {
+                let Some(decoder) = AudioDecoder::open(file, name.as_deref())? else {
+                    return Ok(None);
+                };
+                let AudioFormat {
+                    samples_per_sec,
+                    channels,
+                    channel_mask,
+                } = decoder.format;
+                let format = SoundFormat {
+                    channel_mask,
+                    ..SoundFormat::new(samples_per_sec, channels, SampleFormat::F32)
+                };
+                let tolerance = u64::from(samples_per_sec) / TOLERANCE_DIVISOR;
+                (Box::new(decoder), format, tolerance)
+            }
+            Self::Theora(timing) => {
+                let sound = theora::open_sound(file, &timing).map_err(MovieError::Open)?;
+                let Some(sound) = sound else {
+                    return Ok(None);
+                };
+                let format = sound.format();
+                // 小さな時刻のずれは`TheoraSound`が取り除くので、返された位置にそのまま置く。
+                (Box::new(sound), format, 0)
+            }
+        };
+        let channels = usize::from(format.channels);
+        let buffer = Buffer::new(channels, format.samples_per_sec, tolerance);
+        Ok(Some(Opened {
+            decoder,
+            format,
+            buffer: Arc::new(buffer),
+        }))
+    }
+}
+
 /// 動画の音声。
 pub(super) struct MovieSound {
     id: SoundId,
@@ -302,7 +362,7 @@ impl MovieSound {
     pub(super) fn open(
         shared: Arc<Shared>,
         file: FileRead,
-        name: Option<String>,
+        input: SoundInput,
         duration: u64,
     ) -> Result<Option<Self>, MovieError> {
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -312,34 +372,27 @@ impl MovieSound {
                 let _com = match Com::initialize_multithreaded() {
                     Ok(com) => com,
                     Err(error) => {
-                        let _ = sender.send(Err(MovieError::Open(error)));
+                        let _ = sender.send(Err(MovieError::Open(error.into())));
                         return;
                     }
                 };
-                let mut decoder = match AudioDecoder::open(file, name.as_deref()) {
-                    Ok(Some(decoder)) => decoder,
+                let Opened {
+                    mut decoder,
+                    format,
+                    buffer,
+                } = match input.open(file) {
+                    Ok(Some(opened)) => opened,
                     Ok(None) => return,
                     Err(error) => {
                         let _ = sender.send(Err(error));
                         return;
                     }
                 };
-                let AudioFormat {
-                    samples_per_sec,
-                    channels,
-                    channel_mask,
-                } = decoder.format;
-                let format = SoundFormat {
-                    channel_mask,
-                    ..SoundFormat::new(samples_per_sec, channels, SampleFormat::F32)
-                };
-                let channels = usize::from(format.channels);
-                let buffer = Arc::new(Buffer::new(channels, format.samples_per_sec));
                 if sender.send(Ok((format, Arc::clone(&buffer)))).is_ok() {
-                    buffer.run(&mut decoder);
+                    buffer.run(&mut *decoder);
                 }
             })
-            .map_err(|error| MovieError::Open(OsError::from_io("CreateThread", &error)))?;
+            .map_err(|error| MovieError::Open(OsError::from_io("CreateThread", &error).into()))?;
         let Ok(result) = receiver.recv() else {
             // 何も送られないのは、音声がないときか、利用者の`Stream`でpanicしたとき。
             return thread
@@ -384,7 +437,7 @@ impl MovieSound {
     /// 復号に失敗していれば、その原因を1回だけ返す。
     ///
     /// 利用者の`Stream`で起きたpanicは、ここで再開する。
-    pub(super) fn take_error(&self) -> Option<OsError> {
+    pub(super) fn take_error(&self) -> Option<MovieDecodeError> {
         let (error, closed) = {
             let mut state = self.buffer.lock();
             (state.error.take(), state.closed)
@@ -465,17 +518,17 @@ mod tests {
     }
 
     impl Decode for Ramp {
-        fn seek(&mut self, position: u64) -> Result<(), OsError> {
+        fn seek(&mut self, position: u64) -> Result<(), MovieDecodeError> {
             self.position = position / self.key * self.key;
             Ok(())
         }
 
-        fn read(&mut self) -> Result<Option<Samples>, OsError> {
+        fn read(&mut self) -> Result<Option<Samples>, MovieDecodeError> {
             if self.gap.contains(&self.position) {
                 self.position = self.gap.end;
             }
             if self.fails.contains(&self.position) {
-                return Err(OsError::new("試験", E_FAIL));
+                return Err(OsError::new("試験", E_FAIL).into());
             }
             if self.position >= self.total {
                 return Ok(None);
@@ -504,7 +557,7 @@ mod tests {
                 self.0.close();
             }
         }
-        let buffer = Buffer::new(2, 1000);
+        let buffer = Buffer::new(2, 1000, 50);
         thread::scope(|scope| {
             scope.spawn(|| buffer.run(&mut decoder));
             let _close = Close(&buffer);
@@ -608,11 +661,11 @@ mod tests {
             expected.resize(100, 0.0);
             assert_eq!(read(buffer, 100, 100), expected);
             let error = buffer.lock().error.take();
-            assert_eq!(error, Some(OsError::new("試験", E_FAIL)));
+            assert_eq!(error, Some(OsError::new("試験", E_FAIL).into()));
             // 溜めた範囲から再生するときも、復号をやり直す。
             buffer.prepare(130);
             let error = buffer.lock().error.take();
-            assert_eq!(error, Some(OsError::new("試験", E_FAIL)));
+            assert_eq!(error, Some(OsError::new("試験", E_FAIL).into()));
             // 終わりに達しただけなら、エラーにならない。
             buffer.prepare(5990);
             assert_eq!(buffer.lock().error, None);
@@ -634,7 +687,7 @@ mod tests {
 
     /// `range`の標本を溜めたバッファを作る。
     fn filled(range: std::ops::Range<u64>) -> Buffer {
-        let buffer = Buffer::new(2, 1000);
+        let buffer = Buffer::new(2, 1000, 50);
         {
             let mut state = buffer.lock();
             state.start = range.start;
@@ -690,7 +743,7 @@ mod tests {
     }
 
     fn append(end: u64, position: u64, exact: bool) -> (Vec<f32>, bool) {
-        let buffer = Buffer::new(1, 1000);
+        let buffer = Buffer::new(1, 1000, 50);
         let mut state = buffer.lock();
         state.start = end;
         let data = vec![1.0, 2.0, 3.0];
@@ -701,7 +754,7 @@ mod tests {
     #[test]
     fn 小さな時刻のずれは続きとみなす() {
         let whole = vec![1.0, 2.0, 3.0];
-        // 誤差とみなすのは、1000 / 20 = 50標本より小さいずれ。
+        // 誤差とみなすのは、50標本より小さいずれ。
         assert_eq!(append(100, 149, false), (whole.clone(), false));
         assert_eq!(append(100, 51, false), (whole.clone(), false));
         assert_eq!(append(100, 150, false), (vec![0.0; 50], true));
