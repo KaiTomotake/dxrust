@@ -84,7 +84,7 @@ use windows::{
 pub(crate) use self::message::Message;
 use self::{
     basic::WindowIcon,
-    full_screen::{FullScreen, FullScreenConfig},
+    full_screen::{FullScreen, FullScreenConfig, find_monitor},
     placement::{Layout, Placement, Position},
     task_switch::TaskSwitchBlock,
 };
@@ -101,6 +101,7 @@ use crate::{
     WindowError,
     app::Inner,
     error::{OsError, OsResultExt as _},
+    graphics::monitor_info,
 };
 
 /// Direct3D 11が扱えるテクスチャの最大の大きさ(`D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION`)。
@@ -385,9 +386,9 @@ impl WindowState {
         self.layout.get().screen_size
     }
 
-    /// 描画画面のうち、表示する範囲を返す。
-    pub(crate) fn visible_area(&self) -> Result<Rect, CoreError> {
-        visible_area(&self.layout.get())
+    /// 設定した、描画画面のうち表示する範囲を返す。
+    pub(crate) fn display_area(&self) -> Option<Rect> {
+        self.layout.get().display_area
     }
 
     /// ウィンドウモードなら`true`、フルスクリーンなら`false`を返す。
@@ -550,7 +551,7 @@ impl Inner {
         // `Vec`を移動しても、`class_name_ptr`が指すヒープ上の位置は変わらない。
         self.window.class_name.set(Some(class_name));
 
-        let monitor = match config.display {
+        let mut monitor = match config.display {
             Some(display) => display.monitor()?,
             // SAFETY: 座標を調べるだけで、必ずプライマリモニターが返る。
             None => unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) },
@@ -565,8 +566,14 @@ impl Inner {
         }
         // 最小化して始めるときは、元に戻したときに画面モードを変える。
         if !config.minimized {
-            self.window
-                .with_destination(monitor, || self.settle_display_mode())?;
+            let device = monitor_info(monitor).map_err(WindowError::from)?.szDevice;
+            let changed = self
+                .window
+                .with_destination(device, || self.settle_display_mode())?;
+            // 画面モードを変えると、`HMONITOR`が変わることがある。
+            if changed && let Some(found) = find_monitor(&device).map_err(WindowError::from)? {
+                monitor = found;
+            }
         }
         let layout = self.window.layout.get();
         let origin = match self.window.position.get() {
@@ -630,6 +637,10 @@ impl Inner {
         self.window.position.set(Position::Center);
         // 原典と同じく、作成した直後はアクティブとして扱う。
         self.window.active.set(true);
+        if hwnd.is_some() && config.minimized {
+            // 使う画面モードを選ぶ。最小化しているため、まだ変えない。
+            self.settle_display_mode()?;
+        }
         self.window
             .end_post_quit_message
             .set(config.end_post_quit_message && !config.not_win);

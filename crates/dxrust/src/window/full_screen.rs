@@ -99,8 +99,12 @@ struct ModeChange {
 impl ModeChange {
     /// 元の画面モードに戻す。
     fn restore(self) -> Result<(), WindowError> {
-        // 破棄で、もう一度戻さないようにする。
-        reset_mode(&ManuallyDrop::new(self).device)
+        let result = reset_mode(&self.device);
+        // 戻せなければ、破棄でもう一度試みる。
+        if result.is_ok() {
+            let _ = ManuallyDrop::new(self);
+        }
+        result
     }
 }
 
@@ -123,7 +127,8 @@ fn reset_mode(device: &DeviceName) -> Result<(), WindowError> {
     }
 }
 
-fn set_mode(device: &DeviceName, mode: &DisplayMode) -> Result<(), WindowError> {
+/// `mode`に変えるための設定を作る。
+fn mode_settings(mode: &DisplayMode) -> DEVMODEW {
     let mut settings = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
         dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL,
@@ -137,6 +142,17 @@ fn set_mode(device: &DeviceName, mode: &DisplayMode) -> Result<(), WindowError> 
         settings.dmFields |= DM_DISPLAYFREQUENCY;
         settings.dmDisplayFrequency = mode.refresh_rate;
     }
+    settings
+}
+
+fn set_mode(device: &DeviceName, mode: &DisplayMode) -> Result<(), WindowError> {
+    #[cfg(feature = "testing")]
+    if crate::testing::take_display_mode_failure() {
+        return Err(WindowError::ChangeDisplayMode {
+            code: DISP_CHANGE_BADPARAM.0,
+        });
+    }
+    let settings = mode_settings(mode);
     // SAFETY: `device`は終端付きの名前で、`settings`は大きさと、使う項目を設定してある。
     let result = unsafe {
         ChangeDisplaySettingsExW(
@@ -160,12 +176,13 @@ pub(super) struct FullScreen {
     /// 画面モードを変えるフルスクリーンでなければ`None`。
     selection: Cell<Option<Selection>>,
     /// 選んだ画面モードを使っているか。選んだものが元と同じで、変える必要がなかったときも`true`。
+    /// `false`の間は、`change`も`None`である。
     engaged: Cell<bool>,
     change: RefCell<Option<ModeChange>>,
     /// 画面モードを変えている途中か。
     settling: Cell<bool>,
     /// ウィンドウを移す先のディスプレイ。移している間だけ設定する。
-    destination: Cell<Option<HMONITOR>>,
+    destination: Cell<Option<DeviceName>>,
 }
 
 impl FullScreen {
@@ -187,7 +204,7 @@ impl FullScreen {
 }
 
 /// `device`という名前のモニターを返す。
-fn find_monitor(device: &DeviceName) -> Result<Option<HMONITOR>, OsError> {
+pub(super) fn find_monitor(device: &DeviceName) -> Result<Option<HMONITOR>, OsError> {
     for monitor in monitors()? {
         if monitor_info(monitor)?.szDevice == *device {
             return Ok(Some(monitor));
@@ -230,11 +247,10 @@ impl WindowState {
 
     /// ウィンドウを移す先を返す。移す先がなければ、画面モードを変えているディスプレイか、今あるディスプレイを返す。
     pub(super) fn target_monitor(&self) -> Result<HMONITOR, WindowError> {
-        if let Some(monitor) = self.full_screen.destination.get() {
-            return Ok(monitor);
-        }
-        if let Some(selection) = self.full_screen.selection.get()
-            && let Some(monitor) = find_monitor(&selection.conditions.device)?
+        // 画面モードを変えると、`HMONITOR`が変わることがあるため、名前から調べる。
+        let selected = || Some(self.full_screen.selection.get()?.conditions.device);
+        if let Some(device) = self.full_screen.destination.get().or_else(selected)
+            && let Some(monitor) = find_monitor(&device)?
         {
             return Ok(monitor);
         }
@@ -242,8 +258,8 @@ impl WindowState {
     }
 
     /// 移す先を設定して、`action`を行う。
-    pub(super) fn with_destination<T>(&self, monitor: HMONITOR, action: impl FnOnce() -> T) -> T {
-        let previous = self.full_screen.destination.replace(Some(monitor));
+    pub(super) fn with_destination<T>(&self, device: DeviceName, action: impl FnOnce() -> T) -> T {
+        let previous = self.full_screen.destination.replace(Some(device));
         let result = action();
         self.full_screen.destination.set(previous);
         result
@@ -336,6 +352,8 @@ impl Inner {
         {
             return Ok(false);
         }
+        // 途中で失敗すると元の画面モードに戻るため、次に呼ばれたときに選び直すようにする。
+        state.engaged.set(false);
         // 別のディスプレイに移すときは、先に元に戻す。
         let change = match state.take_change() {
             Some(change) if change.device != device => {
@@ -476,15 +494,82 @@ impl Inner {
 
     pub(crate) fn set_use_display(&self, display: UseDisplay) -> Result<(), Error> {
         self.window.hwnd()?;
-        let monitor = display.monitor()?;
-        self.window.with_destination(monitor, || {
+        let device = monitor_info(display.monitor()?)
+            .map_err(WindowError::from)?
+            .szDevice;
+        let state = &self.window.full_screen;
+        let (selection, position) = (state.selection.get(), self.window.position.get());
+        let result = self.window.with_destination(device, || {
             self.settle_display_mode()?;
             self.window.position.set(Position::Center);
             self.window
                 .revision
                 .update(|revision| revision.wrapping_add(1));
             self.apply_placement()
-        })?;
-        Ok(())
+        });
+        if result.is_err() {
+            // 元のディスプレイで選び直す。
+            state.engaged.set(false);
+            drop(state.take_change());
+            state.selection.set(selection);
+            self.window.position.set(position);
+            self.recover_display_mode();
+        }
+        Ok(result?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 画面モードの設定を作る() {
+        let settings = |refresh_rate| {
+            mode_settings(&DisplayMode {
+                width: 640,
+                height: 480,
+                color_bit_depth: 32,
+                refresh_rate,
+            })
+        };
+        let size = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+        for (refresh_rate, fields) in [
+            (0, size),
+            (1, size),
+            (2, size | DM_DISPLAYFREQUENCY),
+            (75, size | DM_DISPLAYFREQUENCY),
+        ] {
+            let settings = settings(refresh_rate);
+            assert_eq!(settings.dmFields, fields, "{refresh_rate}");
+            assert_eq!(
+                (
+                    settings.dmPelsWidth,
+                    settings.dmPelsHeight,
+                    settings.dmBitsPerPel
+                ),
+                (640, 480, 32)
+            );
+            if fields.contains(DM_DISPLAYFREQUENCY) {
+                assert_eq!(settings.dmDisplayFrequency, refresh_rate);
+            }
+        }
+    }
+
+    #[test]
+    fn 対応していない画面モードには変えられない() {
+        let info = monitor_info(monitors().unwrap()[0]).unwrap();
+        let before = current_mode(&info.szDevice).unwrap();
+        let mode = DisplayMode {
+            width: 1,
+            height: 1,
+            ..before
+        };
+        let result = set_mode(&info.szDevice, &mode);
+        assert!(
+            matches!(result, Err(WindowError::ChangeDisplayMode { code }) if code < 0),
+            "{result:?}"
+        );
+        assert_eq!(current_mode(&info.szDevice), Ok(before));
     }
 }

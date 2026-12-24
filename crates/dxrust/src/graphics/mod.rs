@@ -67,7 +67,7 @@ pub(crate) use self::{
         query_video_memory,
         select_display_mode,
     },
-    layout::ImageView,
+    layout::{ImageView, visible_area},
     screen::Screen,
 };
 use crate::{
@@ -197,8 +197,8 @@ impl GraphicsState {
 
 /// 描画画面の表示方法。
 pub(crate) struct Composition {
-    /// 描画画面のうち、表示する範囲。空でなく、画面の内側になければならない。
-    pub(crate) area: Rect,
+    /// 描画画面のうち、表示する範囲。`None`なら全体。
+    pub(crate) display_area: Option<Rect>,
     /// `Some`なら、その大きさにして左上に合わせる。`None`なら、縦横比を保って収まる大きさにし、中央に置く。
     pub(crate) image: Option<(u32, u32)>,
     pub(crate) scaling: FullScreenScalingMode,
@@ -257,10 +257,18 @@ impl Graphics {
         view: &Composition,
         background: &[f32; 4],
     ) -> Result<(), GraphicsError> {
-        let dest = layout::image_rect(source.size(), target.size(), view.image);
+        let (width, height) = source.size();
+        // 画面の大きさを変えている途中でも、`source`からはみ出さないように、`source`の大きさから求める。
+        let area = layout::visible_area((width, height), view.display_area).unwrap_or(Rect::new(
+            0,
+            0,
+            width as i32,
+            height as i32,
+        ));
+        let dest = layout::image_rect((width, height), target.size(), view.image);
         self.presenter.draw(
             &self.device,
-            (source, view.area),
+            (source, area),
             (target, dest),
             view.scaling,
             background,
@@ -354,12 +362,12 @@ impl Inner {
     }
 
     /// 大きさが`target`の表示先に、描画画面を表示する方法を返す。
-    pub(crate) fn composition(&self, target: (u32, u32)) -> Result<Composition, Error> {
-        Ok(Composition {
-            area: self.window.visible_area()?,
+    pub(crate) fn composition(&self, target: (u32, u32)) -> Composition {
+        Composition {
+            display_area: self.window.display_area(),
             image: self.window.fixed_image_size(target),
             scaling: self.graphics.scaling.get(),
-        })
+        }
     }
 
     /// 描画画面と同じ大きさの`source`を表示する。
@@ -373,7 +381,7 @@ impl Inner {
         graphics.compose(
             source,
             &target,
-            &self.composition(target.size())?,
+            &self.composition(target.size()),
             &self.graphics.background_color(),
         )?;
         drop(target);

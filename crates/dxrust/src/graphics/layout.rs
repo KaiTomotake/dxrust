@@ -16,6 +16,15 @@ pub(super) fn image_rect(
     }
 }
 
+/// 大きさが`screen`の描画画面のうち、表示する範囲を返す。`display_area`が画面と重ならなければ`None`を返す。
+pub(crate) fn visible_area(screen: (u32, u32), display_area: Option<Rect>) -> Option<Rect> {
+    let screen = Rect::new(0, 0, screen.0 as i32, screen.1 as i32);
+    match display_area {
+        Some(area) => area.intersect(screen),
+        None => Some(screen),
+    }
+}
+
 /// 描画画面を表示している場所。描画画面の座標と、ディスプレイの座標を変換する。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImageView {

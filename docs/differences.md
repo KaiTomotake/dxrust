@@ -56,6 +56,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `SetFullScreenScalingMode`の`FitScaling` | 設けない | Direct3D 11版では使われないため |
 | `SetEmulation320x240`を設定した後は、`SetGraphMode`の大きさを無視する | 初期化前の`graph_mode`は無視し、初期化後の`set_graph_mode`は320×240以外を`Error`にする | 反映されないことに気付けるようにするため |
 | `SetEmulation320x240`は、先に呼んだ`SetFullScreenScalingMode`の設定を上書きする | ビルダーで設定した方法を優先する | 設定の順序で結果が変わらないようにするため |
+| `SetEmulation320x240`のウィンドウモードでは画面を2倍で表示するが、`GetMousePoint`と`SetMousePoint`はそれを考慮しない | 表示に合わせて座標を変換する | 見えている位置と座標を一致させるため |
 | `SetEmulation320x240`のウィンドウモードでは、`SetGraphDisplayArea`を無視する | どちらも反映する | 組み合わせによって、設定が無視されないようにするため |
 | `SetGraphDisplayArea`の範囲が空なら、設定を無効にして-1を返す。画面と重ならないと、`ScreenFlip`が失敗する | どちらも、初期化か`set_graph_mode`で`Error`にする | 表示できない設定に、早く気付けるようにするため |
 | `SetGraphDisplayArea`を設定しても、マウスの座標は画面の全体を表示しているものとして計算する | 表示している範囲に合わせて計算する | 見えている位置と座標を一致させるため |
@@ -63,10 +64,10 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `SetUserScreenImage`でメモリのアドレスと形式を設定し、`ScreenFlip`で表示する | `screen_flip_user_screen_image`に基本イメージを渡す。形式と、初期化前に設定する制限はない | 無効になったメモリを参照しないようにするため |
 | `SetUserScreenImage`の`R5G6B5`と`X8R8G8B8`では、描画の関数がそのメモリに描く | 描画の関数は、常に描画画面に描く | ソフトウェア描画を実装しないため |
 | `SetChangeScreenModeGraphicsSystemResetFlag` | 設けない | 画面を変えても、画像などのハンドルと描画の設定が常に残るため |
-| `GetScreenBitDepth`と`GetColorBitDepth`は、設定した16か32を返す | `color_bit_depth`は常に32を返す | 画面の形式が、常に32ビットのため |
+| `GetScreenBitDepth`と`GetColorBitDepth`は、`SetGraphMode`で設定した値(既定値は16)を返す | `color_bit_depth`は常に32を返す | 画面の形式が、常に32ビットのため |
 | `GetVideoMemorySize`は、`int`で表せない大きさを最大値にする | `video_memory_size`が、`u64`で`GetVideoMemorySizeEx`の値も含めて返す | 2GB以上の大きさを表すため |
 | `GetRefreshRate`は、20未満なら-1を返す | OSが値を持たないことを表す0と1だけを`None`にする | 実際の値を返すため |
-| ディスプレイの情報を、最初に使うときに1回だけ調べる | 呼ばれるたびに調べる | 実行中の接続と設定の変更を反映するため |
+| 調べたディスプレイの情報を、画面モードを変えるか終了するまで使い続ける | 呼ばれるたびに調べる | 実行中の接続と設定の変更を反映するため |
 | `GetDisplayModeNum`と`GetDisplayMode`で、画面モードを1つずつ得る | `display_modes`が一覧を返す | 数と内容を、同じ時点の情報にするため |
 | `SetFullScreenResolutionMode`は、画面モードを変えられなくても成功を返す | `set_full_screen_resolution_mode`は`WindowError::ChangeDisplayMode`を返し、元の設定に戻す | 失敗に気付けるようにするため |
 

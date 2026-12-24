@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::{cell::RefCell, rc::Rc};
+
 use common::{assert_pixels, client_size};
 use dxrust::{
     BaseImage,
@@ -22,12 +24,26 @@ use dxrust::{
     SystemError,
     UseDisplay,
     WindowError,
-    testing::{Image, compose, presentation, read_back_screen},
+    testing::{
+        Image,
+        compose,
+        fail_display_mode_changes,
+        presentation,
+        read_back_screen,
+        set_message_hook,
+    },
     windows::{
         Win32::{
-            Foundation::{LPARAM, POINT, RECT, WPARAM},
+            Foundation::{LPARAM, LUID, POINT, RECT, WPARAM},
             Graphics::{
-                Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+                Dxgi::{
+                    CreateDXGIFactory1,
+                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                    DXGI_QUERY_VIDEO_MEMORY_INFO,
+                    IDXGIAdapter3,
+                    IDXGIFactory1,
+                    IDXGIFactory4,
+                },
                 Gdi::{
                     DEVMODEW,
                     DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
@@ -56,16 +72,20 @@ use dxrust::{
                     GetSystemMetrics,
                     GetWindowRect,
                     IsIconic,
+                    PostQuitMessage,
                     SM_CMONITORS,
                     SM_CXSCREEN,
                     SM_CYSCREEN,
+                    SW_MAXIMIZE,
                     SW_RESTORE,
                     SWP_NOSIZE,
                     SWP_NOZORDER,
                     SendMessageW,
+                    SetCursorPos,
                     SetWindowPos,
                     ShowWindow,
                     WM_ACTIVATE,
+                    WM_WINDOWPOSCHANGED,
                 },
             },
         },
@@ -364,25 +384,40 @@ fn ビデオメモリの大きさを返す() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
     let luid = dx.direct3d11_adapter_luid().unwrap();
-    // SAFETY: 引数は数値だけか、なしである。番号が範囲外なら`Err`が返る。
-    let listed = unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
-        (0..)
-            .map_while(|index| factory.EnumAdapters1(index).ok())
-            .map(|adapter| adapter.GetDesc1().unwrap())
-            .find(|desc| {
-                (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart)
-                    == (luid.low_part, luid.high_part)
-            })
+    let luid = LUID {
+        LowPart: luid.low_part,
+        HighPart: luid.high_part,
     };
-    let memory = dx.video_memory_size().unwrap();
+    // SAFETY: 引数は数値だけか、なしである。
+    let (adapter, desc) = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+        let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(luid).unwrap();
+        let desc = adapter.GetDesc().unwrap();
+        (adapter, desc)
+    };
+    let usage = || {
+        let mut memory = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: `memory`は書き込み可能である。
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory) }
+            .unwrap();
+        memory.CurrentUsage
+    };
+    // 使っている大きさは、OSの都合で変わることがある。前後で変わらなかったときの値を比べる。
+    let memory = (0..100)
+        .find_map(|_| {
+            let before = usage();
+            let memory = dx.video_memory_size().unwrap();
+            (before == usage()).then(|| {
+                assert_eq!(memory.used, before);
+                memory
+            })
+        })
+        .expect("使っている大きさが変わり続けた");
     assert_eq!(
         memory.total,
         dx.pc_info().unwrap().video.unwrap().total_memory
     );
-    if let Some(desc) = listed {
-        assert_eq!(memory.total, desc.DedicatedVideoMemory as u64);
-    }
+    assert_eq!(memory.total, desc.DedicatedVideoMemory as u64);
     assert_eq!(memory.free(), memory.total.saturating_sub(memory.used));
     drop(dx);
 
@@ -438,15 +473,28 @@ fn 設定の既定値と取得() {
     );
 }
 
-/// 元と解像度が異なる、32ビットの画面モードを返す。なければ、元と同じものを返す。
-fn other_mode(device: &Device) -> DisplayMode {
+/// 元より解像度が低い、32ビットの画面モードを、解像度が異なるものから2つ返す。
+fn smaller_modes(device: &Device) -> [DisplayMode; 2] {
     let size = |mode: &DisplayMode| (mode.width, mode.height);
-    device
+    let desktop = device.current;
+    let mut modes: Vec<DisplayMode> = device
         .modes
         .iter()
         .copied()
-        .find(|mode| mode.color_bit_depth == 32 && size(mode) != size(&device.current))
-        .unwrap_or(device.current)
+        .filter(|mode| {
+            mode.color_bit_depth == 32
+                && mode.width <= desktop.width
+                && mode.height <= desktop.height
+                && size(mode) != size(&desktop)
+        })
+        .collect();
+    modes.dedup_by_key(|mode| size(mode));
+    let modes = modes.first_chunk::<2>();
+    *modes.unwrap_or_else(|| panic!("解像度の低い画面モードが足りない: {:?}", device.modes))
+}
+
+fn other_mode(device: &Device) -> DisplayMode {
+    smaller_modes(device)[0]
 }
 
 /// ウィンドウが、画面モード`mode`のプライマリディスプレイの全体を覆っていることを確かめる。
@@ -506,9 +554,7 @@ fn 画面モードを変えて元に戻す() {
     dx.set_full_screen_refresh_rate(None).unwrap();
     dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Desktop)
         .unwrap();
-    if mode.width <= desktop.width && mode.height <= desktop.height {
-        assert_covers(&dx, desktop);
-    }
+    assert_covers(&dx, desktop);
 
     dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Maximum)
         .unwrap();
@@ -527,6 +573,90 @@ fn 画面モードを変えて元に戻す() {
         .unwrap();
     assert_eq!(dx.end(), Ok(()));
     assert_eq!(primary().current, desktop);
+}
+
+#[test]
+fn 変えている間も元の画面モードを覚えている() {
+    let _lock = common::lock();
+    let device = primary();
+    let mode = other_mode(&device);
+    let dx = exclusive(mode).init().unwrap();
+    assert_covers(&dx, mode);
+    dx.set_full_screen_refresh_rate(None).unwrap();
+    dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Desktop)
+        .unwrap();
+    assert_covers(&dx, device.current);
+}
+
+#[test]
+fn 画面モードを変えられなければ元の設定に戻す() {
+    let _lock = common::lock();
+    let device = primary();
+    let desktop = device.current;
+    let [mode, other] = smaller_modes(&device);
+    // DISP_CHANGE_BADPARAM
+    let error = WindowError::ChangeDisplayMode { code: -5 };
+
+    fail_display_mode_changes(1);
+    assert_eq!(
+        exclusive(mode).init().unwrap_err(),
+        Error::Window(error.clone())
+    );
+    assert_eq!(primary().current, desktop);
+
+    let dx = exclusive(mode).init().unwrap();
+    assert_covers(&dx, mode);
+
+    // 描画画面の大きさを変えるとき。
+    fail_display_mode_changes(1);
+    assert_eq!(
+        dx.set_graph_mode(other.width, other.height),
+        Err(Error::Window(error.clone()))
+    );
+    let state = dx.screen_state();
+    assert_eq!((state.width, state.height), (mode.width, mode.height));
+    assert_covers(&dx, mode);
+
+    // ウィンドウモードから変えるとき。
+    dx.change_window_mode(true).unwrap();
+    fail_display_mode_changes(1);
+    assert_eq!(
+        dx.change_window_mode(false),
+        Err(Error::Window(error.clone()))
+    );
+    assert!(dx.window_mode_flag());
+    assert_eq!(primary().current, desktop);
+    assert_eq!(dx.full_screen_use_display_mode(), None);
+    dx.change_window_mode(false).unwrap();
+    assert_covers(&dx, mode);
+
+    // 使い方を変えるとき。
+    dx.set_full_screen_resolution_mode(FullScreenResolutionMode::BorderlessWindow)
+        .unwrap();
+    fail_display_mode_changes(1);
+    assert_eq!(
+        dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Native),
+        Err(Error::Window(error.clone()))
+    );
+    assert_eq!(
+        dx.full_screen_resolution_mode(),
+        FullScreenResolutionMode::BorderlessWindow
+    );
+    assert_eq!(primary().current, desktop);
+    assert_eq!(window_rect(&dx), device.rect);
+    dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Native)
+        .unwrap();
+    assert_covers(&dx, mode);
+
+    // 元の設定にも戻せなければ、元の画面モードにし、次のメッセージの処理で合わせ直す。
+    fail_display_mode_changes(2);
+    assert_eq!(
+        dx.set_graph_mode(other.width, other.height),
+        Err(Error::Window(error))
+    );
+    assert_eq!(primary().current, desktop);
+    assert_eq!(dx.process_message(), Ok(true));
+    assert_covers(&dx, mode);
 }
 
 #[test]
@@ -604,6 +734,18 @@ fn 非アクティブの間は元の画面モードに戻す() {
 }
 
 #[test]
+fn 終了が決まると元の画面モードに戻す() {
+    let _lock = common::lock();
+    let device = primary();
+    let dx = exclusive(other_mode(&device)).init().unwrap();
+    assert_ne!(primary().current, device.current);
+    // SAFETY: このスレッドのキューに終了を記録するだけで、前提条件はない。
+    unsafe { PostQuitMessage(0) };
+    assert_eq!(dx.process_message(), Ok(false));
+    assert_eq!(primary().current, device.current);
+}
+
+#[test]
 fn 隠れている間と最小化して始めるときは画面モードを変えない() {
     let _lock = common::lock();
     let device = primary();
@@ -618,6 +760,7 @@ fn 隠れている間と最小化して始めるときは画面モードを変�
 
     let dx = exclusive(mode).window_minimize_flag(true).init().unwrap();
     assert_eq!(primary().current, desktop);
+    assert_eq!(dx.full_screen_use_display_mode(), Some(mode));
     assert_eq!(dx.process_message(), Ok(true));
     assert_eq!(primary().current, desktop);
     assert_eq!(dx.full_screen_use_display_mode(), Some(mode));
@@ -687,12 +830,28 @@ fn 指定したディスプレイに表示する() {
         assert_eq!(dx.set_use_display_index(display), Ok(()));
         assert_eq!(window_rect(&dx), centered);
 
+        // 関数で設定した位置も、中央に変わる。
+        dx.set_window_position(area.left + 3, area.top + 5).unwrap();
+        assert_ne!(window_rect(&dx), centered);
+        assert_eq!(dx.set_use_display_index(display), Ok(()));
+        assert_eq!(window_rect(&dx), centered);
+
         // フルスクリーンのまま、ほかのディスプレイから移す。
         dx.set_use_display_index(UseDisplay::Index(0)).unwrap();
         dx.change_window_mode(false).unwrap();
         assert_eq!(dx.set_use_display_index(display), Ok(()));
         assert_eq!(window_rect(&dx), area);
     }
+
+    // 設定した位置を、ディスプレイの指定より優先する。
+    let dx = common::builder()
+        .window_init_position(13, 17)
+        .use_display_index(UseDisplay::Index(0))
+        .init()
+        .unwrap();
+    let rect = window_rect(&dx);
+    assert_eq!((rect.left, rect.top), (13, 17));
+    drop(dx);
 
     let mut cursor = POINT::default();
     // SAFETY: `cursor`は書き込み可能である。
@@ -909,9 +1068,34 @@ fn 画面を320x240にして2倍で表示する() {
     let image = shown(&dx, || dx.screen_flip().unwrap());
     assert_eq!((image.width, image.height), (640, 480));
     assert_pixels(&image, |x, y| quarter(x >= 320, y >= 240));
+    // クライアント領域の右下の端の画素は、描画画面の右下の端の画素に当たる。
+    let mut corner = POINT { x: 639, y: 479 };
+    // SAFETY: `corner`は読み書き可能である。
+    let converted = unsafe {
+        dxrust::windows::Win32::Graphics::Gdi::ClientToScreen(
+            dx.main_window_handle().unwrap(),
+            &mut corner,
+        )
+    };
+    assert!(converted.as_bool());
+    let moved = (0..10).any(|_| {
+        // SAFETY: カーソルを動かすだけで、前提条件はない。
+        unsafe { SetCursorPos(corner.x, corner.y) }.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        dx.mouse_point() == Ok((319, 239))
+    });
+    assert!(moved, "{:?}", dx.mouse_point());
+
     dx.set_window_size(320, 240).unwrap();
     assert_eq!(dx.window_size_extend_rate(), Ok((0.5, 0.5)));
     assert_eq!(client_size(&dx), (320, 240));
+
+    // 最大化したときの比率も、640×480に対する値である。
+    // SAFETY: このスレッドが作ったウィンドウである。
+    let _ = unsafe { ShowWindow(dx.main_window_handle().unwrap(), SW_MAXIMIZE) };
+    let (width, height) = client_size(&dx);
+    let rate = (f64::from(width) / 640.0).min(f64::from(height) / 480.0);
+    assert_eq!(dx.window_size_extend_rate(), Ok((rate, rate)));
 
     assert_eq!(dx.set_graph_mode(320, 240), Ok(()));
     assert_invalid_argument(dx.set_graph_mode(640, 480), "width, height");
@@ -972,6 +1156,95 @@ fn 利用者の画像を表示する() {
         dx.screen_flip_user_screen_image(&image),
         Err(Error::Graphics(GraphicsError::Disabled))
     );
+}
+
+#[test]
+fn 利用者の画像を大きさの変わった画面に表示する() {
+    let _lock = common::lock();
+    let dx = common::builder()
+        .window_size_extend_rate(1.0, 1.0)
+        .graph_mode(100, 50)
+        .use_direct3d11_swap_effect(SwapEffect::Sequential)
+        .init()
+        .unwrap();
+    for (width, height) in [(100, 50), (200, 100)] {
+        dx.set_graph_mode(width, height).unwrap();
+        let mut image = BaseImage::new(width, height, ColorData::XRGB8).unwrap();
+        image.fill(ColorU8::new(200, 100, 50, 0));
+        let shown = shown(&dx, || dx.screen_flip_user_screen_image(&image).unwrap());
+        assert_eq!((shown.width, shown.height), (width, height));
+        assert!(
+            shown
+                .pixels
+                .iter()
+                .all(|pixel| pixel[..3] == [200, 100, 50])
+        );
+    }
+}
+
+#[test]
+fn 利用者の画像にも表示方法を反映する() {
+    let _lock = common::lock();
+    let dx = common::builder()
+        .window_size_extend_rate(2.0, 2.0)
+        .graph_mode(200, 100)
+        .graph_display_area(Rect::new(80, 40, 180, 90))
+        .full_screen_scaling_mode(FullScreenScalingMode::Nearest)
+        .use_direct3d11_swap_effect(SwapEffect::Sequential)
+        .init()
+        .unwrap();
+    let mut image = BaseImage::new(200, 100, ColorData::XRGB8).unwrap();
+    for (x, y) in [(false, false), (true, false), (false, true), (true, true)] {
+        let [r, g, b, _] = quarter(x, y);
+        let (left, top) = (100 * i32::from(x), 50 * i32::from(y));
+        let rect = Rect::new(left, top, left + 100, top + 50);
+        image.fill_rect(rect, ColorU8::new(r, g, b, 0));
+    }
+    // 100×50の範囲を、4倍に拡大する。
+    let shown = shown(&dx, || dx.screen_flip_user_screen_image(&image).unwrap());
+    assert_eq!((shown.width, shown.height), (400, 200));
+    for y in 0..200 {
+        for x in 0..400 {
+            let expected = quarter(x >= 80, y >= 40);
+            assert_eq!(shown.pixel(x, y)[..3], expected[..3], "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn 画面の大きさを変えている途中でも表示できる() {
+    let _lock = common::lock();
+    let dx = common::builder()
+        .window_size_extend_rate(1.0, 1.0)
+        .graph_mode(200, 100)
+        .use_direct3d11_swap_effect(SwapEffect::Sequential)
+        .init()
+        .unwrap();
+    let dx = Rc::new(dx);
+    let [r, g, b, a] = RED;
+    dx.set_background_color(r, g, b, a);
+    dx.clear_draw_screen().unwrap();
+    let [r, g, b, a] = BACKGROUND;
+    dx.set_background_color(r, g, b, a);
+
+    let images = Rc::new(RefCell::new(Vec::new()));
+    let (target, output) = (Rc::downgrade(&dx), Rc::clone(&images));
+    set_message_hook(&dx, move |message, _| {
+        if message == WM_WINDOWPOSCHANGED {
+            let dx = target.upgrade().unwrap();
+            output
+                .borrow_mut()
+                .push(shown(&dx, || dx.screen_flip().unwrap()));
+        }
+    });
+    dx.set_graph_mode(400, 200).unwrap();
+    // ウィンドウだけが新しい大きさのときも、元の画面の全体を広げて表示する。
+    let images = images.take();
+    assert!(!images.is_empty());
+    for image in images {
+        assert_eq!((image.width, image.height), (400, 200));
+        assert_pixels(&image, |_, _| RED);
+    }
 }
 
 /// 今のプロセスのDPI対応の設定を返す。

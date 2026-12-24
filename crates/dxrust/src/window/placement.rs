@@ -28,6 +28,7 @@ use super::{MAX_SCREEN_SIZE, WindowStyleMode};
 use crate::{
     Rect,
     error::{OsError, OsResultExt as _},
+    graphics::visible_area,
 };
 
 /// 枠をつかんで変えられる最小の大きさ。原典と同じ。
@@ -72,11 +73,7 @@ impl Layout {
 
     /// 描画画面のうち、表示する範囲を返す。設定した範囲が画面と重ならなければ`None`を返す。
     pub(super) fn visible_area(&self) -> Option<Rect> {
-        let screen = Rect::new(0, 0, self.screen_size.0 as i32, self.screen_size.1 as i32);
-        match self.display_area {
-            Some(area) => area.intersect(screen),
-            None => Some(screen),
-        }
+        visible_area(self.screen_size, self.display_area)
     }
 
     /// クライアント領域を`size`にする。画面を合わせるときは、比率を変える。
@@ -697,6 +694,18 @@ mod tests {
             result(Rect::new(-220, 100, 760, 700), 7),
             Rect::new(-220, 100, 760, 870)
         );
+    }
+
+    #[test]
+    fn 画面を2倍で表示するときも縦横比を保って大きさを変える() {
+        let layout = Layout {
+            screen_size: (320, 240),
+            emulation_320x240: true,
+            ..layout()
+        };
+        // 比率は、画面の2倍の640×480に対する値である。
+        let drag = drag(layout, WMSZ_RIGHT, Rect::new(100, 100, 1080, 630));
+        assert_eq!((drag.client, drag.rate), ((960, 720), Some(1.5)));
     }
 
     #[test]

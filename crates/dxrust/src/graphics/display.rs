@@ -261,6 +261,11 @@ impl UseDisplay {
     }
 }
 
+/// OSが返した値を、リフレッシュレートにする。0と1は、ハードウェアの既定値を表すため、`None`にする。
+fn known_refresh_rate(value: u32) -> Option<u32> {
+    (value > 1).then_some(value)
+}
+
 fn device_mode(device: &DeviceName, index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DisplayMode> {
     let mut mode = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
@@ -388,16 +393,18 @@ fn to_screen_pixels<D: ImageData>(image: &BaseImage<D>) -> Result<Vec<[u8; 4]>, 
         .take(image.height() as usize);
     match image.color_data() {
         ColorData::Packed(format) if format.pixel_byte() == 2 => {
-            // 毎フレーム呼ばれるため、画素ごとに計算せずに、すべての値の表を引く。
-            let table: Vec<[u8; 4]> = (0..=u16::MAX)
-                .map(|code| {
-                    let color = format.decode(code.into());
-                    [color.r, color.g, color.b, 255]
-                })
-                .collect();
+            // 毎フレーム呼ばれるため、画素ごとに計算せずに、成分ごとの表を引く。
+            let [r, g, b] = [format.red_mask(), format.green_mask(), format.blue_mask()]
+                .map(|mask| (mask, scale_table(mask)));
+            let scale = |(mask, table): &(u32, Vec<u8>), code: u32| {
+                table[(code & mask).unbounded_shr(mask.trailing_zeros()) as usize]
+            };
             Ok(rows
                 .flat_map(|row| row.as_chunks::<2>().0.iter().take(width))
-                .map(|code| table[usize::from(u16::from_le_bytes(*code))])
+                .map(|code| {
+                    let code = u32::from(u16::from_le_bytes(*code));
+                    [scale(&r, code), scale(&g, code), scale(&b, code), 255]
+                })
                 .collect())
         }
         ColorData::Packed(format) => {
@@ -411,6 +418,19 @@ fn to_screen_pixels<D: ImageData>(image: &BaseImage<D>) -> Result<Vec<[u8; 4]>, 
         }
         ColorData::Palette8 { .. } | ColorData::Channels(_) => convert_pixels(image),
     }
+}
+
+/// `mask`の成分の値を、GPUの`UNORM`と同じく、比率を保って四捨五入した8ビットの値にする表を返す。
+///
+/// 原典は、16ビットの形式をそのままGPUに渡して、この変換を行わせる。ない成分は、最大値とみなす。
+fn scale_table(mask: u32) -> Vec<u8> {
+    if mask == 0 {
+        return vec![255];
+    }
+    let max = mask >> mask.trailing_zeros();
+    (0..=max)
+        .map(|value| ((value * 255 * 2 + max) / (max * 2)) as u8)
+        .collect()
 }
 
 /// 赤、緑、青がそれぞれ1バイトの形式で、画素の中の位置を返す。
@@ -519,7 +539,7 @@ impl DxBuilder {
 
     /// ウィンドウを表示するディスプレイを設定します。`SetUseDisplayIndex`に当たります。
     ///
-    /// 設定しなければ、プライマリディスプレイに表示します。[`DxBuilder::window_position`]で位置を設定した
+    /// 設定しなければ、プライマリディスプレイに表示します。[`DxBuilder::window_init_position`]で位置を設定した
     /// ウィンドウモードのウィンドウは、その位置に表示します。
     ///
     /// ディスプレイがなければ、[`DxBuilder::init`]が[`SystemError::MonitorNotFound`]を返します。
@@ -703,8 +723,7 @@ impl Dx {
     /// ウィンドウがないときと、取得できないときは[`Error::Window`]を返します。
     pub fn refresh_rate(&self) -> Result<Option<u32>, Error> {
         let rate = self.enter().window.display_refresh_rate()?;
-        // 0と1は、ハードウェアの既定値を表す。
-        Ok((rate > 1).then_some(rate))
+        Ok(known_refresh_rate(rate))
     }
 
     /// 描画画面の大きさと、1画素のビット数を返します。`GetScreenState`に当たります。
@@ -931,6 +950,31 @@ mod tests {
     }
 
     #[test]
+    fn リフレッシュレートの指定がなければ元と同じものを選ぶ() {
+        let desktop = mode(1920, 1080, 32, 50);
+        assert_eq!(
+            select_display_mode(Maximum, (640, 480), None, desktop, &MODES[..8]),
+            (Maximum, desktop)
+        );
+        assert_eq!(
+            select_display_mode(Native, (1920, 1080), None, desktop, &MODES),
+            (Native, desktop)
+        );
+        // 元と同じものがなければ、最も高いものを選ぶ。
+        assert_eq!(
+            select_display_mode(Native, (640, 480), None, desktop, &MODES),
+            (Native, mode(640, 480, 32, 75))
+        );
+    }
+
+    #[test]
+    fn 既定値を表すリフレッシュレートを除く() {
+        for (value, expected) in [(0, None), (1, None), (2, Some(2)), (60, Some(60))] {
+            assert_eq!(known_refresh_rate(value), expected);
+        }
+    }
+
+    #[test]
     fn 画面モードを列挙できなければ元のままにする() {
         for (resolution_mode, used) in [(Native, Desktop), (Desktop, Desktop), (Maximum, Maximum)] {
             assert_eq!(
@@ -1029,10 +1073,16 @@ mod tests {
 
     #[test]
     fn 階調を8ビットに広げる() {
-        // R=1/31、G=1/63、B=30/31。原典の`GetColor5`の式では、1*255/31=8、1*255/63=4、30*255/31=246。
+        // D3D11の`UNORM`の変換。R=1/31、G=1/63、B=30/31なので、255/31=8.2、255/63=4.05、30*255/31=246.8。
         let code: u16 = 1 << 11 | 1 << 5 | 30;
         let data = code.to_le_bytes();
         let image = BaseImage::from_raw(1, 1, ColorData::R5G6B5, 2, &data[..]).unwrap();
-        assert_eq!(to_screen_pixels(&image).unwrap(), [[8, 4, 246, 255]]);
+        assert_eq!(to_screen_pixels(&image).unwrap(), [[8, 4, 247, 255]]);
+
+        // ない成分は、`PackedFormat::decode`と同じく最大値とみなす。
+        let format = PackedFormat::new(16, 0xFF, 0xFF00, 0, 0).unwrap();
+        let image = BaseImage::from_raw(1, 1, ColorData::Packed(format), 2, &data[..]).unwrap();
+        let [green, red] = code.to_be_bytes();
+        assert_eq!(to_screen_pixels(&image).unwrap(), [[red, green, 255, 255]]);
     }
 }
