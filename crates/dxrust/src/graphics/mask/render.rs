@@ -179,13 +179,6 @@ struct MaskImage<'a> {
     channel: MaskChannel,
 }
 
-fn shader_view(screen: &Screen) -> Result<ID3D11ShaderResourceView, GraphicsError> {
-    Ok(required(
-        screen.shader_view.clone(),
-        "CreateShaderResourceView",
-    )?)
-}
-
 impl MaskState {
     /// マスクを使って描く設定か。
     fn is_valid(&self) -> bool {
@@ -308,12 +301,12 @@ impl Graphics {
         let effect = Effect {
             shader: image.shader,
             constants,
-            sub_textures: [Some(image.view), Some(&shader_view(&before)?)],
+            sub_textures: [Some(image.view), Some(before.readable_view()?)],
             draw_mode: DrawMode::Nearest,
             blend: BlendMode::NoBlend.preset().blend,
         };
         let blit = Blit {
-            texture: &shader_view(&result)?,
+            texture: result.readable_view()?,
             size: (width, height),
             source: [area.left, area.top, area.right, area.bottom].map(f64::from),
             dest: area,
