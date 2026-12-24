@@ -1666,7 +1666,7 @@ fn アルファが掛かった画像に各種の画像を合成する() {
 }
 
 #[test]
-fn アルファが0で色のある画素を画像の有無によらず加える() {
+fn 光を加える画素を画像の有無によらず加える() {
     let _lock = common::lock();
     let dx = init();
     Lights::DEFAULT.set(&dx);
@@ -1726,22 +1726,35 @@ fn アルファが0で色のある画素を画像の有無によらず加える(
     ] {
         assert_bands(&draw(material), expected, label);
     }
-    // 半透明で重ねると、割合の分だけ残る。
+    // 半透明で重ねると、割合の分だけ残る。アルファが少しだけある画素も、ほぼ同じ色になる。
     dx.set_use_lighting(false);
-    let expected = |_| {
-        let [light, sub, back] = [light, [60, 90, 120, 128], BACK].map(floats);
-        let rate = sub[3];
-        // 1枚目のアルファの0と、2枚目のアルファを、割合`rate`で混ぜたもの。
-        let alpha = rate * rate;
-        let diffuse = floats([200, 150, 100, 230]);
-        let [r, g, b] = std::array::from_fn(|i| {
-            let color = light[i] * (1.0 - rate) + sub[i] * rate * alpha;
-            color * diffuse[i] * diffuse[3] + back[i] * (1.0 - alpha * diffuse[3])
-        });
-        [r, g, b, 1.0]
-    };
-    let image = draw(&sub(LayerBlendType::Translucent));
-    assert_bands(&image, expected, "2枚目を半透明");
+    for alpha in [0, 1, 4, 80, 128, 255] {
+        let light = [200, 100, 50, alpha];
+        let expected = |_| {
+            let [light, sub, back] = [light, [60, 90, 120, 128], BACK].map(floats);
+            let rate = sub[3];
+            let alpha = lerp(light[3], rate, rate);
+            let diffuse = floats([200, 150, 100, 230]);
+            let [r, g, b] = std::array::from_fn(|i| {
+                // アルファまでの色は、アルファで割って元の色に戻せる。超える部分は、加える光。
+                let covered = light[i].min(light[3]);
+                let base = if covered > 0.0 {
+                    covered / light[3] * alpha
+                } else {
+                    0.0
+                };
+                let color = lerp(base + light[i] - covered, sub[i] * alpha, rate);
+                color * diffuse[i] * diffuse[3] + back[i] * (1.0 - alpha * diffuse[3])
+            });
+            [r, g, b, 1.0]
+        };
+        let images: [(&str, ColorData, &[Rgba]); 2] = [
+            ("a", ColorData::ARGB8, &[light; 8]),
+            ("b", ColorData::ARGB8, &[[60, 90, 120, 128]; 8]),
+        ];
+        let model = model(&dx, sub(LayerBlendType::Translucent), &images);
+        assert_bands(&render(&dx, &model), expected, &format!("半透明 {alpha}"));
+    }
     dx.end().unwrap();
 }
 

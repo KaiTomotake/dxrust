@@ -88,8 +88,10 @@ float4 blend_sub_graph(float4 graph, float2 uv, float premul)
     {
         color.a = lerp(graph.a, sub.a, sub.a);
         // 重ねるとアルファも変わるので、それぞれの色に掛かるアルファを、新しいものに直してから重ねる。
-        // アルファが0なのに色がある画素は、光を加えるものなので、その色のまま重ねる。
-        graph.rgb *= premul > 0.0f && graph.a > 0.0f ? color.a / graph.a : 1.0f;
+        // 色のうち、アルファを超える部分は、光を加えるものなので、そのまま重ねる。
+        float3 covered = min(graph.rgb, graph.a);
+        float3 scaled = graph.a > 0.0f ? covered * (color.a / graph.a) : 0.0f;
+        graph.rgb = premul > 0.0f ? scaled + (graph.rgb - covered) : graph.rgb;
         color.rgb = lerp(graph.rgb, sub.rgb * coverage_of(color, premul), sub.a);
     }
     return color;
