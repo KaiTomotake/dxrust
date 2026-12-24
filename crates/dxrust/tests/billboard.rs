@@ -31,6 +31,7 @@ use dxrust::{
     Dx,
     Error,
     Graph,
+    GraphOptions,
     GraphicsError,
     ImageError,
     MatrixD,
@@ -638,6 +639,14 @@ fn 正しくない値を拒む() {
     }
     for (_, draw) in FUNCTIONS {
         assert_invalid(draw(&dx, v(1e39, 0.0, 0.0), &graph, false), "position");
+    }
+    let options = GraphOptions {
+        cube_map: true,
+        ..Default::default()
+    };
+    let cube_map = dx.make_graph_with_options(4, 4, &options).unwrap();
+    for (_, draw) in FUNCTIONS {
+        assert_invalid(draw(&dx, position, &cube_map, false), "graph");
     }
     assert_eq!(painted_bounds(&screen(&dx), BACK), None);
 

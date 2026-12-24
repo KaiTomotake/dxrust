@@ -20,6 +20,7 @@ use dxrust::{
     Dx,
     Error,
     Graph,
+    GraphOptions,
     GraphicsError,
     MatrixD,
     PolygonVertex,
@@ -928,6 +929,17 @@ fn 使えない画像を拒む() {
     set_ortho_camera(&dx);
     let list = PrimitiveType::TriangleList;
     let points = rectangle(ALL, RED);
+    let options = GraphOptions {
+        cube_map: true,
+        ..Default::default()
+    };
+    let cube_map = dx.make_graph_with_options(4, 4, &options).unwrap();
+    for method in METHODS {
+        assert_invalid(
+            method.draw(&dx, &points, list, Some(&cube_map), false),
+            "graph",
+        );
+    }
     let target = dx.make_screen(8, 8, false).unwrap();
     dx.set_draw_screen(&target).unwrap();
     for method in METHODS {
