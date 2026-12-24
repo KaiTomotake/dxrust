@@ -1,23 +1,25 @@
 //! 利用者のシェーダーの読み込みと、シェーダーを使う描画の設定。
 
-use std::{cell::RefCell, fmt, path::Path};
+use std::{cell::RefCell, collections::HashMap, fmt, path::Path};
 
 use dxrust_core::Error as CoreError;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT,
     ID3D11GeometryShader,
+    ID3D11InputLayout,
     ID3D11PixelShader,
     ID3D11VertexShader,
 };
 
 use super::{
-    batch::{ConstantBuffers, ShaderOutput, ShaderSet, Topology, create_pixel_shader},
+    batch::{ConstantBuffers, Geometry, ShaderOutput, ShaderSet, create_pixel_shader},
     constant_buffer::ShaderConstantBuffer,
     depth_fog::STAGE_NUM,
-    device::FeatureLevel,
+    device::{Device, FeatureLevel},
     graph::Graph,
     lighting::Surface,
     shader_code::ShaderCode,
+    vertex_buffer::VertexLayout,
 };
 use crate::{
     Dx,
@@ -94,6 +96,30 @@ pub(super) struct ShaderResource<T> {
     shader_type: ShaderType,
 }
 
+/// 頂点シェーダーと、頂点のデータの並びを作るためのデータ。
+pub(super) struct VertexShaderCode {
+    shader: ID3D11VertexShader,
+    code: Box<[u8]>,
+    /// 頂点の種類ごとの入力レイアウト。最初に使うときに作る。
+    layouts: RefCell<HashMap<VertexLayout, ID3D11InputLayout>>,
+}
+
+impl VertexShaderCode {
+    /// `layout`の頂点を、このシェーダーに渡すための入力レイアウトを返す。
+    fn input_layout(
+        &self,
+        device: &Device,
+        layout: VertexLayout,
+    ) -> Result<ID3D11InputLayout, GraphicsError> {
+        if let Some(layout) = self.layouts.borrow().get(&layout) {
+            return Ok(layout.clone());
+        }
+        let created = layout.create(device, &self.code)?;
+        self.layouts.borrow_mut().insert(layout, created.clone());
+        Ok(created)
+    }
+}
+
 impl<T: 'static> Resource for ShaderResource<T> {
     const HANDLE_TYPE: Option<HandleType> = Some(HandleType::Shader);
 
@@ -127,7 +153,7 @@ macro_rules! shader_handle {
 
 shader_handle! {
     /// 頂点シェーダーです。[`Dx::load_vertex_shader`]か[`Dx::load_vertex_shader_from_mem`]で読み込みます。
-    VertexShader, ID3D11VertexShader
+    VertexShader, VertexShaderCode
 }
 
 shader_handle! {
@@ -185,23 +211,16 @@ fn check_code(
 }
 
 impl Inner {
-    /// 利用者のシェーダーで、頂点のデータを渡さずに`vertex_num`個の頂点を描く。
+    /// 利用者のシェーダーで、`geometry`の頂点を描く。`layout`は、頂点バッファの並び。頂点バッファがなければ`None`。
     ///
     /// ブレンドモード、カリング、描く範囲、テクスチャアドレスモード、画像の拡大の方法、Zバッファの設定に従う。
     /// `three_d`なら、3D描画用のZバッファの設定を使う。
     ///
     /// 原典の`Graphics_D3D11_DrawPreparationToShader`に当たる。
-    #[cfg_attr(
-        not(feature = "testing"),
-        expect(
-            dead_code,
-            reason = "描画の関数は、シェーダーを使う描画の単位で加えるため"
-        )
-    )]
     pub(crate) fn draw_with_user_shader(
         &self,
-        topology: Topology,
-        vertex_num: u32,
+        geometry: &Geometry,
+        layout: Option<VertexLayout>,
         three_d: bool,
     ) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
@@ -210,6 +229,10 @@ impl Inner {
             let reason = "頂点シェーダーとピクセルシェーダーを、両方とも設定してください";
             return Err(CoreError::invalid_argument("shader", reason).into());
         };
+        let vertex = &vertex.0.resource().shader;
+        let input_layout = layout
+            .map(|layout| vertex.input_layout(&graphics.device, layout))
+            .transpose()?;
         let mut textures = [const { None }; STAGE_NUM];
         for (view, graph) in textures.iter_mut().zip(&user.textures) {
             if let Some(graph) = graph {
@@ -232,7 +255,7 @@ impl Inner {
             let surface = Surface::default();
             state = state.into_3d(&setting, &self.graphics.transform.borrow(), surface);
         }
-        state.topology = topology;
+        state.topology = geometry.topology;
 
         let screen = graphics.screen()?;
         let output = ShaderOutput {
@@ -241,7 +264,8 @@ impl Inner {
             size: screen.size(),
         };
         let shaders = ShaderSet {
-            vertex: &vertex.0.resource().shader,
+            vertex: &vertex.shader,
+            input_layout,
             geometry: (user.geometry.as_ref()).map(|shader| &shader.0.resource().shader),
             pixel: &pixel.0.resource().shader,
             constant_buffers: ShaderType::ALL.map(buffers),
@@ -253,7 +277,7 @@ impl Inner {
             &output,
             &state,
             &shaders,
-            vertex_num,
+            geometry,
         )?)
     }
 }
@@ -356,7 +380,11 @@ impl Dx {
             VertexShader(Handle::new(
                 inner,
                 ShaderResource {
-                    shader,
+                    shader: VertexShaderCode {
+                        shader,
+                        code: code.into(),
+                        layouts: RefCell::default(),
+                    },
                     shader_type: ShaderType::Vertex,
                 },
             ))

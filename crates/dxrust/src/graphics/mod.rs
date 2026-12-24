@@ -33,6 +33,7 @@ mod screen;
 mod shader;
 mod shader_code;
 mod shader_target;
+mod shadow_map;
 mod shape2d;
 mod shape3d;
 mod sprite;
@@ -41,6 +42,7 @@ mod surfaces;
 mod swap_chain;
 mod transform;
 mod user_shader;
+mod vertex_buffer;
 
 use std::{
     cell::{Cell, RefCell},
@@ -51,15 +53,13 @@ use std::{
 use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
-#[cfg(feature = "testing")]
-pub(crate) use self::{batch::Topology, shader::compile_all_shaders};
 use self::{
-    batch::{Batch, BlendTexture, Destination, Vertex},
+    batch::{Batch, BlendTexture, BufferConstants, Destination, Vertex},
     device::Device,
     frame::FrameInfo,
     graph::GraphTexture,
     light::LightState,
-    lighting::LightingConstants,
+    lighting::Lighting,
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
@@ -69,6 +69,11 @@ use self::{
     swap_chain::SwapChain,
     transform::Transform,
     user_shader::UserShaderSetting,
+};
+#[cfg(feature = "testing")]
+pub(crate) use self::{
+    batch::{Geometry, Topology},
+    shader::compile_all_shaders,
 };
 pub use self::{
     billboard::{BillboardStyle, RotaGraph3dStyle},
@@ -105,12 +110,14 @@ pub use self::{
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
     shader_target::GraphSurface,
+    shadow_map::ShadowMap,
     shape2d::{LineData, PointData, RectData, ShapeStyle},
     shape3d::{CubeData, SurfaceColor},
     sprite::{ChipMap, CircleGaugeStyle, RotaGraphStyle},
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
     user_shader::{GeometryShader, PixelShader, ShaderModel, ShaderType, VertexShader},
+    vertex_buffer::{BufferIndex, BufferVertex, IndexBuffer, Vertex3dShader, VertexBuffer},
 };
 pub(crate) use self::{
     display::{
@@ -250,6 +257,7 @@ impl GraphicsState {
     ) -> Result<Option<Screen>, GraphicsError> {
         match self.get() {
             Ok(graphics) => {
+                graphics.check_not_shadow_map()?;
                 // 画像に描くものが、替える前の画面のZバッファを使うことがある。
                 graphics.render_vertex()?;
                 Screen::new(&graphics.device, width, height, &graphics.main_desc).map(Some)
@@ -313,6 +321,8 @@ pub(crate) struct Graphics {
     user_shader: RefCell<UserShaderSetting>,
     /// Zバッファを使う画像。`None`なら、描画先に合わせて選ぶ。
     z_buffer_graph: RefCell<Option<Graph>>,
+    /// 影を付けるために使うシャドウマップ。
+    shadow_maps: shadow_map::Slots,
     /// 画像に合成する画像。
     blend_graph: RefCell<Option<BlendGraph>>,
     /// 表画面に描いているときに、最後に表示した時刻。
@@ -332,7 +342,9 @@ impl Graphics {
     /// まだ描いていないものを描いた後の、現在の描画先を返す。
     ///
     /// マルチサンプルの描画先では、`texture`に最新の内容がない。内容を読むなら、先に`resolve_target`を呼ぶ。
+    /// シャドウマップに描いている間は、`Error`を返す。
     pub(crate) fn screen(&self) -> Result<Screen, GraphicsError> {
+        self.check_not_shadow_map()?;
         self.render_vertex()?;
         Ok(self.target.borrow().screen.clone())
     }
@@ -367,15 +379,42 @@ impl Graphics {
         blend: Option<&BlendTexture>,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
+        let state = self.target_state(state)?;
         self.with_destination(|destination| {
             self.batch
-                .push(destination, state, texture, blend, vertices)
+                .push(destination, &state, texture, blend, vertices)
+        })
+    }
+
+    /// 現在の描画先に`state`で描くときの状態。シャドウマップに描いている間の2D描画では、`Error`を返す。
+    fn target_state(&self, state: &DrawState) -> Result<DrawState, GraphicsError> {
+        if !self.draws_shadow_map() {
+            return Ok(*state);
+        }
+        // 2D描画には、光源から見た位置がない。
+        if state.three_d.is_none() {
+            return Err(GraphicsError::ShadowMapDrawing);
+        }
+        Ok(state.into_shadow_map())
+    }
+
+    /// 頂点バッファの図形を、3D描画の`state`で描画先に描く。
+    fn draw_buffer(
+        &self,
+        state: &DrawState,
+        texture: &ID3D11ShaderResourceView,
+        geometry: &batch::Geometry,
+        constants: &BufferConstants,
+    ) -> Result<(), GraphicsError> {
+        let state = self.target_state(state)?;
+        self.with_destination(|destination| {
+            (self.batch).draw_buffer(destination, &state, texture, geometry, constants)
         })
     }
 
     /// `Surface::lighting`を使う図形の、ライトの計算の値を設定する。
-    fn set_lighting(&self, constants: &LightingConstants) -> Result<(), GraphicsError> {
-        self.with_destination(|destination| self.batch.set_lighting(destination, constants))
+    fn set_lighting(&self, lighting: &Lighting) -> Result<(), GraphicsError> {
+        self.with_destination(|destination| self.batch.set_lighting(destination, lighting))
     }
 
     /// まだ描いていないものを描く。
@@ -462,6 +501,7 @@ impl Inner {
             main: RefCell::new(main),
             main_desc,
             z_buffer_graph: RefCell::default(),
+            shadow_maps: RefCell::default(),
             blend_graph: RefCell::default(),
             front_copied_at: Cell::new(Instant::now()),
             user_image: RefCell::new(None),
@@ -476,6 +516,7 @@ impl Inner {
 
     fn screen_flip(&self) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
+        graphics.check_not_shadow_map()?;
         // ログを描けなくても、描画済みの画面は表示する。
         let log_result = self.draw_log(&graphics);
         self.present_screen(&graphics.main_screen()?)?;

@@ -1,0 +1,115 @@
+//! GPUのバッファから読む頂点と、頂点バッファの図形を描く命令。
+
+use windows::Win32::Graphics::{
+    Direct3D::D3D_PRIMITIVE_TOPOLOGY,
+    Direct3D11::{ID3D11Buffer, ID3D11DeviceContext1, ID3D11ShaderResourceView},
+    Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN},
+};
+
+use super::{Batch, Destination, Output, Source, Topology};
+use crate::GraphicsError;
+
+/// 描く頂点の並び。
+pub(crate) struct Geometry {
+    /// 頂点バッファと、1つの頂点のバイト数。`None`なら、頂点シェーダーに頂点のデータを渡さない。
+    pub(in crate::graphics) vertices: Option<(ID3D11Buffer, u32)>,
+    /// 索引バッファと、番号の形式。`None`なら、頂点を順に使う。
+    pub(in crate::graphics) indices: Option<(ID3D11Buffer, DXGI_FORMAT)>,
+    pub(in crate::graphics) primitive_topology: D3D_PRIMITIVE_TOPOLOGY,
+    /// 図形の種類。
+    pub(in crate::graphics) topology: Topology,
+    /// 描く頂点の数。索引バッファがあれば、使う番号の数。
+    pub(in crate::graphics) num: u32,
+    /// 使う最初の頂点。索引バッファがあれば、使う最初の番号の位置。
+    pub(in crate::graphics) start: u32,
+    /// 番号に足す値。索引バッファがなければ使わない。
+    pub(in crate::graphics) base_vertex: i32,
+}
+
+impl Geometry {
+    /// 頂点のデータを渡さずに、`num`個の頂点を描く並び。
+    #[cfg(feature = "testing")]
+    pub(crate) fn without_vertices(topology: Topology, num: u32) -> Self {
+        Self {
+            vertices: None,
+            indices: None,
+            primitive_topology: topology.to_d3d11(),
+            topology,
+            num,
+            start: 0,
+            base_vertex: 0,
+        }
+    }
+
+    /// 並びを設定して描く。描いた後に、バッファの結び付きを外す。
+    ///
+    /// # Safety
+    ///
+    /// - バッファは、`context`と同じデバイスで、それぞれの用途のために作ったものでなければならない。
+    /// - 頂点のデータを読むシェーダーと、対応する入力レイアウトなど、ほかの状態を先に設定する。
+    pub(super) unsafe fn draw(&self, context: &ID3D11DeviceContext1) {
+        // SAFETY: 配列は、呼び出しの間有効である。バッファの条件は、呼び出し側が守る。バッファの範囲の外の読み取りは、
+        // Direct3D 11の仕様で0になる。
+        unsafe {
+            context.IASetPrimitiveTopology(self.primitive_topology);
+            if let Some((buffer, stride)) = &self.vertices {
+                let buffer = Some(buffer.clone());
+                context.IASetVertexBuffers(0, 1, Some(&buffer), Some(stride), Some(&0));
+            }
+            if let Some((buffer, format)) = &self.indices {
+                context.IASetIndexBuffer(buffer, *format, 0);
+                context.DrawIndexed(self.num, self.start, self.base_vertex);
+                context.IASetIndexBuffer(None, DXGI_FORMAT_UNKNOWN, 0);
+            } else {
+                context.Draw(self.num, self.start);
+            }
+            if self.vertices.is_some() {
+                context.IASetVertexBuffers(0, 1, Some(&None), Some(&0), Some(&0));
+            }
+        }
+    }
+}
+
+/// `base.hlsl`の`VertexBuffer`と同じ並びの値。
+///
+/// - 0から3: 頂点の座標のX、Y、Z、1に順に掛けて足し、ビュー座標と、ワールド座標のY座標にする行列
+/// - 4から6: 法線のX、Y、Zに順に掛けて足し、ビュー座標での向きにする行列
+/// - 7、8: 頂点の色に掛ける値と、その後に足す値。マテリアルの色を使うかも、この値で選ぶ
+/// - 9、10: 頂点の鏡面反射光の色に掛ける値と、その後に足す値
+pub(in crate::graphics) type BufferConstants = [[f32; 4]; 11];
+
+impl Batch {
+    /// 頂点バッファの図形を、すぐに描く。頂点は、`Vertex::append_to`の並びにする。`state`は、3D描画の状態。
+    ///
+    /// 追加された図形があれば、先に描く。
+    pub(in crate::graphics) fn draw_buffer(
+        &self,
+        destination: &Destination<'_>,
+        state: &super::DrawState,
+        texture: &ID3D11ShaderResourceView,
+        geometry: &Geometry,
+        constants: &BufferConstants,
+    ) -> Result<(), GraphicsError> {
+        self.render(destination)?;
+        if state.area_in(destination.screen.size()).is_empty() {
+            return Ok(());
+        }
+        let z_buffer = state.depth.and_then(|_| (destination.z_buffer)());
+        let output = Output {
+            z_buffer: z_buffer.as_ref(),
+            ..Output::color(destination.screen)
+        };
+        let source = Source::Buffer(geometry, constants);
+        self.draw(
+            destination.device,
+            &output,
+            state,
+            texture.clone(),
+            None,
+            source,
+        )?;
+        self.draw_call_count
+            .set(self.draw_call_count.get().saturating_add(1));
+        Ok(())
+    }
+}

@@ -14,11 +14,11 @@ use super::{
     Graphics,
     GraphicsState,
     SurfaceColor,
-    batch::{Topology, Vertex},
+    batch::{Geometry, Topology, Vertex},
     graph::{GraphArea, GraphTexture},
-    lighting::{NormalTransform, Surface},
+    lighting::{Lighting, NormalTransform, Surface},
     state::{DrawSetting, DrawState, Transparency, without_graph_color},
-    transform::to_f64,
+    transform::{Transform, to_f64},
 };
 use crate::{Dx, Error};
 
@@ -51,7 +51,7 @@ pub enum PrimitiveType {
 }
 
 impl PrimitiveType {
-    fn topology(self) -> Topology {
+    pub(super) fn topology(self) -> Topology {
         match self {
             Self::PointList => Topology::Points,
             Self::LineList | Self::LineStrip => Topology::Lines,
@@ -60,7 +60,7 @@ impl PrimitiveType {
     }
 
     /// `num`個の頂点から図形を作れるか。
-    fn accepts(self, num: usize) -> bool {
+    pub(super) fn accepts(self, num: usize) -> bool {
         num == 0
             || match self {
                 Self::PointList => true,
@@ -72,7 +72,7 @@ impl PrimitiveType {
     }
 
     /// `num`個の頂点を、[`PrimitiveType::topology`]の図形ごとに並べ直した順序。
-    fn order(self, num: usize) -> Vec<usize> {
+    pub(super) fn order(self, num: usize) -> Vec<usize> {
         match self {
             Self::PointList | Self::LineList | Self::TriangleList => (0..num).collect(),
             Self::LineStrip => (1..num).flat_map(|i| [i - 1, i]).collect(),
@@ -304,11 +304,16 @@ impl Painter<'_> {
 
     /// 頂点をそのまま使って描く。
     fn draw(&self, state: &DrawState, vertices: &[Vertex]) -> Result<(), Error> {
-        let view: &ID3D11ShaderResourceView = match self.texture {
+        Ok(self
+            .graphics
+            .draw_vertices(state, self.texture_view(), vertices)?)
+    }
+
+    fn texture_view(&self) -> &ID3D11ShaderResourceView {
+        match self.texture {
             Some((texture, _)) => &texture.view,
             None => self.graphics.batch.white(),
-        };
-        Ok(self.graphics.draw_vertices(state, view, vertices)?)
+        }
     }
 
     /// 2D描画の頂点を、`order`の順に描く。
@@ -320,7 +325,15 @@ impl Painter<'_> {
     /// 現在の設定での、面の色の決め方。原典の`VERTEX3D`を使う描画に当たる。
     fn surface(&self) -> Surface {
         let material = self.state.lights.material.get();
-        let lighting = material.lighting_mode(self.graphics.device.feature_level);
+        // シャドウマップには深度だけを描くので、ライトの計算はいらない。
+        let lighting = if self.graphics.draws_shadow_map() {
+            None
+        } else {
+            material.lighting_mode(
+                self.graphics.device.feature_level,
+                self.graphics.uses_shadow_map(),
+            )
+        };
         let specular = if lighting.is_none() {
             None
         } else if !material.use_specular {
@@ -369,7 +382,7 @@ impl Painter<'_> {
             let light = surface.lighting.map(|_| {
                 (
                     NormalTransform::new(&transform.world, &transform.camera.view),
-                    (self.state.lights).constants(transform, self.setting.bright()),
+                    self.lighting(transform),
                 )
             });
             // 原点から遠くてもずれないように、ビュー座標までは`f64`で計算する。
@@ -407,6 +420,92 @@ impl Painter<'_> {
             self.graphics.set_lighting(lighting)?;
         }
         self.draw(&state, &vertices)
+    }
+
+    /// ライトの計算に使う値。
+    fn lighting(&self, transform: &Transform) -> Lighting {
+        Lighting {
+            constants: (self.state.lights).constants(transform, self.setting.bright()),
+            shadow: self.graphics.shadow(&transform.camera.inverse_view),
+        }
+    }
+
+    /// 頂点バッファの図形を、3D描画で描く。原典の`VERTEX3D`を使う描画に当たる。
+    ///
+    /// `extent`は、頂点の座標の絶対値の上限。変換後の位置が`f32`で表せないほど遠くなりうるなら、`Error`を返す。
+    pub(super) fn draw_buffer_3d(
+        &self,
+        geometry: &Geometry,
+        extent: f32,
+        trans: bool,
+    ) -> Result<(), Error> {
+        let surface = self.surface();
+        let use_height = self.setting.depth_fog.uses_height();
+        let (state, rows, normals, lighting) = self.state.transform(|transform| {
+            let state = self
+                .graph_state(geometry.topology, trans)
+                .with_culling(&self.setting)
+                .into_3d(&self.setting, transform, surface);
+            // 原点から遠くてもずれないように、ワールド行列とビュー行列は`f64`で掛ける。
+            let (world, view) = (&transform.world, &transform.camera.view);
+            let row = |i: usize| VectorD::new(world.m[i][0], world.m[i][1], world.m[i][2]);
+            let with_height = |vector: VectorD, height: f64| {
+                let height = if use_height { height } else { 0.0 };
+                [vector.x, vector.y, vector.z, height]
+            };
+            let rows = [
+                with_height(row(0).transform_sr(view), row(0).y),
+                with_height(row(1).transform_sr(view), row(1).y),
+                with_height(row(2).transform_sr(view), row(2).y),
+                with_height(row(3).transform(view), row(3).y),
+            ];
+            let normals = NormalTransform::new(world, view).to_f32();
+            let lighting = surface.lighting.map(|_| self.lighting(transform));
+            (state, rows, normals, lighting)
+        });
+        let fits = (0..4).all(|column| {
+            let axes: f64 = rows[..3].iter().map(|row| row[column].abs()).sum();
+            ((axes * f64::from(extent).max(1.0) + rows[3][column].abs()) as f32).is_finite()
+        });
+        if !fits {
+            return Err(CoreError::invalid_argument(
+                "vertex_buffer",
+                "カメラから見た位置か、フォグに使う高さが、f32で表せる範囲を超えることがあります",
+            )
+            .into());
+        }
+        // 機能レベル9.1の命令の数の上限を超えないように、マテリアルの色を使うかの切り替えも、ここでまとめる。
+        let (diffuse_scale, diffuse_offset) = match surface.diffuse {
+            Some(color) => ([0.0; 4], color),
+            None => (self.setting).vertex_color_factors(self.texture.is_none()),
+        };
+        let (specular_scale, specular_offset) = match surface.specular {
+            Some(color) => ([0.0; 3], color),
+            None => (self.setting.bright(), [0.0; 3]),
+        };
+        let with_zero = |[r, g, b]: [f32; 3]| [r, g, b, 0.0];
+        let [row_x, row_y, row_z, origin] = rows.map(|row| row.map(|value| value as f32));
+        let [normal_x, normal_y, normal_z] = normals;
+        let constants = [
+            row_x,
+            row_y,
+            row_z,
+            origin,
+            normal_x,
+            normal_y,
+            normal_z,
+            diffuse_scale,
+            diffuse_offset,
+            with_zero(specular_scale),
+            with_zero(specular_offset),
+        ];
+        if let Some(lighting) = &lighting {
+            self.graphics.set_lighting(lighting)?;
+        }
+        let texture = self.texture_view();
+        Ok(self
+            .graphics
+            .draw_buffer(&state, texture, geometry, &constants)?)
     }
 
     /// 単色の3Dの点、線、三角形を、ライトとマテリアルの設定を使わずに描く。
