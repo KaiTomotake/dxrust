@@ -44,7 +44,7 @@ fn check_radius<T: Real>(name: &'static str, radius: T) -> Result<f64, CoreError
 /// [`BlendMode::NoBlend`](crate::BlendMode::NoBlend)(既定値)では、混ぜずに、色とアルファを書き込みます。
 ///
 /// `fill`は、塗りつぶすかです。`false`なら、頂点を結ぶ線だけを描きます。線の太さは、奥行きによらず1画素です。
-/// 線の終点の画素は描きません。
+/// 線の終点の画素は描きません。ただし、画素の中心ちょうどで終わる線では、GPUによって、描くことがあります。
 ///
 /// `div_num`は、曲面を分ける細かさです。大きいほど滑らかになります。軸の周りは、`div_num + 4`個に分けます。
 ///

@@ -202,11 +202,12 @@ fn 線を描く() {
         .init()
         .unwrap();
     set_ortho_camera(&dx);
-    // 終点の画素は描かない。
+    // 終点の画素は描かない。Direct3Dの仕様では、画素の中心から縦と横の差の和が0.5未満の範囲を出る画素を描く。
+    // 中心ちょうどで終わる線は、WARPでは終点の画素も描くことがあるため、始点の側に0.2ずらす。
     let image = render(&dx, || {
-        dx.draw_line_3d(ortho(3.5, 4.5, 1.0), ortho(10.5, 4.5, 1.0), color(RED))?;
-        dx.draw_line_3d(ortho(20.5, 30.5, 1.0), ortho(20.5, 25.5, 9.0), color(GREEN))?;
-        dx.draw_line_3d(ortho(40.5, 10.5, 1.0), ortho(45.5, 15.5, 1.0), color(WHITE))
+        dx.draw_line_3d(ortho(3.3, 4.5, 1.0), ortho(10.3, 4.5, 1.0), color(RED))?;
+        dx.draw_line_3d(ortho(20.5, 30.7, 1.0), ortho(20.5, 25.7, 9.0), color(GREEN))?;
+        dx.draw_line_3d(ortho(40.3, 10.3, 1.0), ortho(45.3, 15.3, 1.0), color(WHITE))
     });
     assert_pixels(&image, |x, y| match (x, y) {
         (3..10, 4) => RED,

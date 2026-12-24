@@ -197,8 +197,8 @@ fn 頂点の並びから図形を作る() {
             _ => BACK,
         });
 
-        // 終点の画素は描かない。
-        let lines = [(3.5, 4.5), (10.5, 4.5), (10.5, 9.5), (20.5, 9.5)];
+        // 終点の画素は描かない。中心ちょうどで終わる線は、GPUによって結果が違うため、始点の側にずらす。
+        let lines = [(3.3, 4.3), (10.3, 4.3), (10.3, 9.3), (20.3, 9.3)];
         let image = draw(&lines, PrimitiveType::LineList);
         assert_pixels(&image, |x, y| match (x, y) {
             (3..10, 4) | (10..20, 9) => RED,
@@ -569,7 +569,7 @@ fn 種類の違う図形を続けて描く() {
                 method.draw(&dx, points, primitive_type, None, false)
             };
             draw(
-                &[point(2.5, 20.5, GREEN), point(12.5, 20.5, GREEN)],
+                &[point(2.3, 20.5, GREEN), point(12.3, 20.5, GREEN)],
                 PrimitiveType::LineList,
             )?;
             draw(
