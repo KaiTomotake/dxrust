@@ -846,7 +846,9 @@ impl Inner {
         }
         self.window
             .update_layout(|layout| layout.window_mode = window_mode);
-        self.window.revision.update(|value| value.wrapping_add(1));
+        let revision = self.window.revision.get().wrapping_add(1);
+        self.window.revision.set(revision);
+        let position = self.window.position.get();
         if !window_mode {
             self.window.position.set(Position::Center);
         }
@@ -856,6 +858,10 @@ impl Inner {
         if let Err(error) = applied {
             self.window
                 .update_layout(|layout| layout.window_mode = old.window_mode);
+            // 途中で呼ばれたコールバックが変えた位置は、そのまま残す。
+            if self.window.revision.get() == revision {
+                self.window.position.set(position);
+            }
             self.recover_display_mode();
             return Err(error.into());
         }

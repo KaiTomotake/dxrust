@@ -4,7 +4,10 @@
 
 mod common;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use common::{assert_pixels, client_size};
 use dxrust::{
@@ -85,6 +88,7 @@ use dxrust::{
                     SetWindowPos,
                     ShowWindow,
                     WM_ACTIVATE,
+                    WM_DISPLAYCHANGE,
                     WM_WINDOWPOSCHANGED,
                 },
             },
@@ -657,6 +661,84 @@ fn 画面モードを変えられなければ元の設定に戻す() {
     assert_eq!(primary().current, desktop);
     assert_eq!(dx.process_message(), Ok(true));
     assert_covers(&dx, mode);
+}
+
+/// 次に画面モードを変えている途中で、1回だけ`action`を呼ぶ。呼んだかを返す。
+fn during_display_change(dx: &Rc<Dx>, action: impl Fn(&Dx) + 'static) -> Rc<Cell<bool>> {
+    let called = Rc::new(Cell::new(false));
+    let (target, flag) = (Rc::downgrade(dx), Rc::clone(&called));
+    set_message_hook(dx, move |message, _| {
+        if message == WM_DISPLAYCHANGE && !flag.replace(true) {
+            action(&target.upgrade().unwrap());
+        }
+    });
+    called
+}
+
+/// 描画画面を`mode`の大きさにし、リフレッシュレートを指定せずに始める。
+fn native(mode: DisplayMode) -> DxBuilder {
+    common::builder()
+        .graph_mode(mode.width, mode.height)
+        .full_screen_resolution_mode(FullScreenResolutionMode::Native)
+}
+
+#[test]
+fn 画面モードを変えている途中で変わった設定に合わせる() {
+    let _lock = common::lock();
+    let device = primary();
+    let [mode, other] = smaller_modes(&device);
+    let dx = Rc::new(native(mode).init().unwrap());
+    let called = during_display_change(&dx, move |dx| {
+        assert_eq!(dx.set_graph_mode(other.width, other.height), Ok(()));
+    });
+    assert_eq!(dx.change_window_mode(false), Ok(()));
+    assert!(called.get());
+    let used = dx.full_screen_use_display_mode().unwrap();
+    assert_eq!((used.width, used.height), (other.width, other.height));
+    assert_covers(&dx, used);
+}
+
+#[test]
+fn 画面モードを変えている途中で変わった設定に合わせられなければ元に戻す() {
+    let _lock = common::lock();
+    let device = primary();
+    let desktop = device.current;
+    let [mode, other] = smaller_modes(&device);
+    // DISP_CHANGE_BADPARAM
+    let error = Error::Window(WindowError::ChangeDisplayMode { code: -5 });
+    let fail = move |dx: &Dx| {
+        fail_display_mode_changes(1);
+        assert_eq!(dx.set_graph_mode(other.width, other.height), Ok(()));
+    };
+
+    let dx = Rc::new(native(mode).init().unwrap());
+    let called = during_display_change(&dx, fail);
+    assert_eq!(dx.change_window_mode(false), Err(error.clone()));
+    assert!(called.get());
+    assert!(dx.window_mode_flag());
+    assert_eq!(primary().current, desktop);
+    assert_eq!(dx.full_screen_use_display_mode(), None);
+    drop(dx);
+
+    let dx = native(mode)
+        .window_mode(false)
+        .full_screen_resolution_mode(FullScreenResolutionMode::BorderlessWindow)
+        .init()
+        .unwrap();
+    let dx = Rc::new(dx);
+    let called = during_display_change(&dx, fail);
+    assert_eq!(
+        dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Native),
+        Err(error)
+    );
+    assert!(called.get());
+    assert_eq!(
+        dx.full_screen_resolution_mode(),
+        FullScreenResolutionMode::BorderlessWindow
+    );
+    assert_eq!(primary().current, desktop);
+    assert_eq!(window_rect(&dx), device.rect);
+    assert_eq!(dx.full_screen_use_display_mode(), None);
 }
 
 #[test]
@@ -1268,7 +1350,7 @@ fn プロセスをシステムのdpiに対応させる() {
         let set = |value| unsafe { SetProcessDpiAwareness(value) }.unwrap();
         match case.to_str().unwrap() {
             "init" => {
-                assert_ne!(dpi_awareness(), PROCESS_SYSTEM_DPI_AWARE);
+                assert_eq!(dpi_awareness(), PROCESS_DPI_UNAWARE);
                 let dx = common::builder().init().unwrap();
                 assert_eq!(dpi_awareness(), PROCESS_SYSTEM_DPI_AWARE);
                 assert_scaled(&dx);

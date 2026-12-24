@@ -414,11 +414,13 @@ impl Inner {
 
     /// メッセージの処理で変わったアクティブ状態などに、画面モードを合わせる。
     pub(super) fn update_display_mode(&self) -> Result<(), WindowError> {
-        if !self.settle_display_mode()? {
+        let settled = self.settle_display_mode();
+        if settled == Ok(false) {
             return Ok(());
         }
         let window = &self.window;
         if window.can_engage() {
+            settled?;
             return self.apply_placement();
         }
         // 非アクティブになったときは、原典と同じく最小化する。覆っているほかのアプリを見えるようにするためである。
@@ -428,7 +430,8 @@ impl Inner {
                 show_window(hwnd, SW_MINIMIZE);
             }
         }
-        Ok(())
+        // 元の画面モードに戻せなくても、最小化してから失敗を伝える。
+        settled.map(|_| ())
     }
 
     /// 終了処理で、元の画面モードに戻す。
@@ -499,12 +502,11 @@ impl Inner {
             .szDevice;
         let state = &self.window.full_screen;
         let (selection, position) = (state.selection.get(), self.window.position.get());
+        let revision = self.window.revision.get().wrapping_add(1);
         let result = self.window.with_destination(device, || {
-            self.settle_display_mode()?;
+            self.window.revision.set(revision);
             self.window.position.set(Position::Center);
-            self.window
-                .revision
-                .update(|revision| revision.wrapping_add(1));
+            self.settle_display_mode()?;
             self.apply_placement()
         });
         if result.is_err() {
@@ -512,7 +514,10 @@ impl Inner {
             state.engaged.set(false);
             drop(state.take_change());
             state.selection.set(selection);
-            self.window.position.set(position);
+            // 途中で呼ばれたコールバックが変えた位置は、そのまま残す。
+            if self.window.revision.get() == revision {
+                self.window.position.set(position);
+            }
             self.recover_display_mode();
         }
         Ok(result?)
