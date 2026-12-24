@@ -170,7 +170,7 @@ struct Painter<'a> {
     draw_type: FontDrawType,
     /// 画素の境目に合わせて、等倍で描くか。
     integer: bool,
-    /// 画像を描く座標が整数か。拡大しても変わらない。
+    /// 文字の代わりの画像を、整数の座標に等倍で描くか。画像の描画の関数と同じく、変換行列は考えない。
     image_integer: bool,
 }
 
@@ -346,24 +346,21 @@ impl DrawString<'_> {
                 Placement::quad(right, *points, area)
             }
         };
-        let is_transformed = self.setting.is_transformed_2d();
+        let image_integer = self.integer
+            && matches!(
+                self.arrangement,
+                Arrangement::Extend {
+                    ex_rate: (1.0, 1.0),
+                    ..
+                }
+            );
         let painter = Painter {
             graphics: &graphics,
             setting: &self.setting,
             color: self.color,
             draw_type: self.draw_type,
-            integer: self.integer
-                && !is_transformed
-                && matches!(
-                    self.arrangement,
-                    Arrangement::Extend {
-                        ex_rate: (1.0, 1.0),
-                        ..
-                    }
-                ),
-            image_integer: self.integer
-                && !is_transformed
-                && matches!(self.arrangement, Arrangement::Extend { .. }),
+            integer: image_integer && !self.setting.is_transformed_2d(),
+            image_integer,
         };
         let draw = |draw_type| {
             font.layout(self.text, false, options, |placed| {

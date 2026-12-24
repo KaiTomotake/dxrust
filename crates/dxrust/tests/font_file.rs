@@ -14,6 +14,8 @@ use common::{
 };
 use dxrust::{
     BaseImage,
+    BlendGraph,
+    BlendGraphType,
     BlendMode,
     CharSet,
     ColorData,
@@ -39,6 +41,7 @@ use dxrust::{
     HandleType,
     Matrix,
     Rect,
+    RotaGraphStyle,
     RotaStringOptions,
     Vector,
     check_font_name,
@@ -578,6 +581,9 @@ fn 壊れたファイルを拒む() {
     assert!(edit_table(0, &[]).is_ok());
     // 文字の大きさが0。
     assert!(is_invalid_file(edit_table(256 + 2, &[0, 0])));
+    // 大きさの補正は、高さの14より小さい。
+    assert!(edit_table(256 + 6, &[12, 0]).is_ok());
+    assert!(is_invalid_file(edit_table(256 + 6, &[13, 0])));
     // 文字の高さが0。
     assert!(is_invalid_file(edit_table(256 + 4, &[0, 0])));
     // 間隔の調整の数が、表にある数より多い。
@@ -825,7 +831,7 @@ fn 文字を省略するとフォントのすべての文字を書き出す() {
     let _lock = common::lock();
     let dx = init();
     let name = "Dxrust All";
-    // このフォントには、`A`と`𠮷`だけがある。省略したときに書き出すのは、U+FFFFまで。
+    // このフォントには、U+10000以上の文字もある。省略したときに書き出すのは、U+FFFFまで。
     let _font = WideFont::new(name, (600, 700));
     let options = FontDataFileOptions {
         name: Some(name.into()),
@@ -833,7 +839,7 @@ fn 文字を省略するとフォントのすべての文字を書き出す() {
     };
     let (font, _) = DataFont::parse(&create(&dx, &options, None));
     let codes: Vec<_> = font.chars.iter().map(|ch| ch.code).collect();
-    assert_eq!(codes, [0x41]);
+    assert_eq!(codes, [0x41, 0xff21]);
     // 既定値は8ビット。
     assert_eq!(font.bit_depth, 2);
     assert!(font.chars[0].levels.contains(&255));
@@ -1065,6 +1071,12 @@ impl Canvas {
     }
 }
 
+/// 違う画素だけを示す。
+#[track_caller]
+fn check_same(actual: &Image, expected: &Image, name: &str) {
+    Canvas(expected.pixels.clone()).check(actual, name);
+}
+
 #[track_caller]
 fn draw(dx: &Dx, draw: impl FnOnce() -> Result<(), Error>) -> Image {
     clear(dx, BACKGROUND);
@@ -1266,6 +1278,128 @@ fn 画像を変形して描く() {
         dx.draw_modi_string_to_handle(corners, text, body, &font, false)
     });
     expected.check(&actual, "自由変形");
+
+    // 縦書きの自由変形。画像だけの行も、範囲に含める。2行目の画像の左端は10 - 9 - 3 = -2だが、
+    // 範囲の左端は、行の左端の-9になる。
+    let text = "a\n♪";
+    let corners = [(100, 40), (119, 40), (119, 45), (100, 45)];
+    let actual = draw(&dx, || {
+        dx.draw_modi_string_to_handle(corners, text, body, &font, true)
+    });
+    let upright = draw(&dx, || {
+        dx.draw_v_string_to_handle(109, 40, text, body, &font)
+    });
+    check_same(&actual, &upright, "縦書きの自由変形");
+}
+
+/// 文字の代わりの画像は、同じ位置と大きさの画像の描画と、同じ結果になる。
+#[test]
+fn 画像の描画の関数と同じように補間する() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = load(&dx, &small_font());
+    let white = color(WHITE);
+    const BLACK: Rgba = [0, 0, 0, 255];
+    // 左半分と右半分で、色が違う。
+    let sheet = [[BLUE, WHITE, RED, GREEN], [WHITE, BLUE, GREEN, CLEAR]].concat();
+    let sheet = alpha_graph(&dx, 4, &sheet);
+    let part = dx.derivation_graph(&sheet, Rect::new(2, 0, 4, 2)).unwrap();
+    // 黒は、透過色として扱われる。
+    let keyed = opaque_graph(&dx, 2, &[RED, BLACK, GREEN, BLUE]);
+    for (name, graph) in [("一部", &part), ("透過色", &keyed)] {
+        dx.add_font_image_to_handle(&font, '♪', graph, 0, 2, 2)
+            .unwrap();
+        let info = dx.font_char_info(&font, "♪").unwrap();
+        assert_eq!((info.size_x, info.size_y), (2, 2));
+        dx.set_draw_mode(DrawMode::Bilinear);
+        let check = |case: &str, text: Image, graph: Image| {
+            assert!(graph.pixels.iter().any(|pixel| *pixel != BACKGROUND));
+            check_same(&text, &graph, &format!("{name}: {case}"));
+        };
+        check(
+            "等倍",
+            draw(&dx, || dx.draw_string_to_handle(20, 30, "♪", white, &font)),
+            draw(&dx, || dx.draw_graph(20, 30, graph, true)),
+        );
+        let rate = (8.0, 8.0);
+        check(
+            "拡大",
+            draw(&dx, || {
+                dx.draw_extend_string_to_handle(20, 30, rate, "♪", white, &font)
+            }),
+            draw(&dx, || {
+                dx.draw_extend_graph(Rect::new(20, 30, 36, 46), graph, true)
+            }),
+        );
+        check(
+            "小数の座標",
+            draw(&dx, || {
+                dx.draw_string_f_to_handle(20.25, 30.5, "♪", white, &font)
+            }),
+            draw(&dx, || dx.draw_graph_f(20.25, 30.5, graph, true)),
+        );
+        check(
+            "小数の座標で拡大",
+            draw(&dx, || {
+                dx.draw_extend_string_f_to_handle(20.25, 30.5, rate, "♪", white, &font)
+            }),
+            draw(&dx, || {
+                dx.draw_extend_graph_f((20.25, 30.5), (36.25, 46.5), graph, true)
+            }),
+        );
+        let options = RotaStringOptions {
+            rot_center: (1.0, 0.5),
+            ex_rate: rate,
+            rot_angle: 0.5,
+            ..Default::default()
+        };
+        let style = RotaGraphStyle {
+            center: Some((1.0, 0.5)),
+            rate,
+            angle: 0.5,
+            ..Default::default()
+        };
+        check(
+            "回転",
+            draw(&dx, || {
+                dx.draw_rota_string_to_handle(100, 80, &options, "♪", white, &font)
+            }),
+            draw(&dx, || dx.draw_rota_graph(100, 80, &style, graph, true)),
+        );
+        dx.set_transform_to_2d(Matrix::scaling(Vector::new(8.0, 8.0, 1.0)))
+            .unwrap();
+        check(
+            "変換行列",
+            draw(&dx, || dx.draw_string_to_handle(3, 4, "♪", white, &font)),
+            draw(&dx, || dx.draw_graph(3, 4, graph, true)),
+        );
+        dx.reset_transform_to_2d();
+        dx.set_draw_mode(DrawMode::Nearest);
+    }
+}
+
+#[test]
+fn 画面へのログ出力でも画像を使う() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = load(&dx, &small_font());
+    let graph = alpha_graph(&dx, 3, &PICTURE);
+    dx.add_font_image_to_handle(&font, '♪', &graph, 0, 3, 7)
+        .unwrap();
+    dx.set_log_font_handle(Some(&font)).unwrap();
+    // 色が変わる所では、前の文字列の幅だけ右から描く。
+    dx.printf_dx("♪a").unwrap();
+    dx.set_print_color_dx(color(BODY));
+    dx.printf_dx("♪").unwrap();
+    clear(&dx, BACKGROUND);
+    dx.screen_flip().unwrap();
+    let actual = screen(&dx);
+    let expected = draw(&dx, || {
+        dx.draw_string_to_handle(0, 0, "♪a", color(WHITE), &font)?;
+        dx.draw_string_to_handle(7 + 6, 0, "♪", color(BODY), &font)
+    });
+    check_same(&actual, &expected, "ログ");
+    assert!(expected.pixels.contains(&tinted(BLUE)));
 }
 
 #[test]
@@ -1307,6 +1441,13 @@ fn 画像にも描画の設定を使う() {
     dx.set_draw_bright(255, 0, 255);
     expect([120, 0, 30, 255], "輝度", &at(FontDrawType::Both, BODY));
     dx.set_draw_bright(255, 255, 255);
+
+    // ブレンド画像は、文字列には使わない。
+    let blue = alpha_graph(&dx, 1, &[BLUE]);
+    let blend_graph = BlendGraph::new(&blue, BlendGraphType::Normal { ratio: 255 });
+    dx.set_blend_graph(Some(&blend_graph)).unwrap();
+    expect(BODY, "ブレンド画像", &at(FontDrawType::Both, BODY));
+    dx.set_blend_graph(None).unwrap();
 
     // 加算。
     dx.set_draw_blend_mode(BlendMode::Add, 255);
@@ -1367,7 +1508,7 @@ fn 滑らかに拡大した画像の縁() {
     });
     assert_eq!(image.pixel(20, 30), RED);
     assert_eq!(image.pixel(35, 45), GREEN);
-    assert_eq!(image.pixels, plain.pixels);
+    check_same(&image, &plain, "拡大");
 }
 
 #[test]
@@ -1672,6 +1813,30 @@ fn 代替フォントの文字を並べる() {
         }
     }
 
+    // 時計回りの90度の回転では、ずらす距離も一緒に回転する。
+    let mut expected = Canvas::new();
+    let glyphs = a.map(|position| (position, &A_ROWS[..]));
+    let glyphs = glyphs
+        .into_iter()
+        .chain(b.map(|position| (position, &B_ROWS[..])));
+    for ((left, top), rows) in glyphs {
+        for (row, y) in rows.iter().zip(0..) {
+            for (dot, x) in row.bytes().zip(0..) {
+                if dot == b'#' {
+                    expected.put(100 - (top + y) - 1, 80 + left + x, BODY);
+                }
+            }
+        }
+    }
+    let options = RotaStringOptions {
+        rot_angle: std::f64::consts::FRAC_PI_2,
+        ..Default::default()
+    };
+    let actual = draw(&dx, || {
+        dx.draw_rota_string_to_handle(100, 80, &options, text, color(BODY), &font)
+    });
+    expected.check(&actual, "回転");
+
     // 基本イメージの縦書きでは、文字を回さない。
     let mut image = BaseImage::new(60, 60, ColorData::ARGB8).unwrap();
     dx.font_base_image_blt_to_handle(30, 0, text, &mut image, None, &font, true)
@@ -1730,6 +1895,21 @@ fn 代替フォントの文字を並べる() {
             size_y: 3,
         }
     );
+
+    // 代替フォントに登録した画像でも、字間、位置の補正、最後の行の高さには、代替フォントのものを使う。
+    let graph = alpha_graph(&dx, 1, &[WHITE]);
+    dx.add_font_image_to_handle(&substitution, '♪', &graph, 2, 3, 4)
+        .unwrap();
+    let mut expected = Canvas::new();
+    for x in [0, 4 + 20] {
+        expected.put(30 + x + 2 + 3, 40 + 3 - 4 + 6, BODY);
+    }
+    let actual = draw(&dx, || {
+        dx.draw_string_to_handle(30, 40, "♪♪", color(BODY), &font)
+    });
+    expected.check(&actual, "代替フォントの画像");
+    assert_eq!((width("♪"), width("♪a")), (24, 24 + 16));
+    assert_eq!((height("♪"), height("a\n♪")), (14 - 8, 12 + 6));
 }
 
 #[test]
@@ -2047,10 +2227,13 @@ fn gdiのフォントに代替フォントを使う() {
 
     // ファイルのフォントの代わりに、GDIのフォントを使う。
     let font = load(&dx, &single('a', [0, 0, 1], &["#"], 0));
-    dx.add_substitution_font_to_handle(&font, &arial, 3, 0)
+    dx.add_substitution_font_to_handle(&font, &arial, 3, 5)
         .unwrap();
     assert_eq!(info(&font, "A").next_char_x, letter.next_char_x);
     assert_eq!(info(&font, "A").draw_x, letter.draw_x + 3);
+    // 記号にも、ずらす距離を使う。
+    assert_eq!(info(&font, "い").draw_x, hiragana.draw_x + 3);
+    assert_eq!(info(&font, "い").draw_y, hiragana.draw_y + 5);
     // 記号は、最初のGDIのフォントのものになる。
     let large = dx
         .create_font_to_handle(&FontOptions {

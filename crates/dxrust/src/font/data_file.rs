@@ -204,6 +204,10 @@ impl DataFile {
         if size == 0 || height == 0 {
             return Err(invalid("文字の大きさか高さが0です").into());
         }
+        // 大きさの補正は、高さの一部である。
+        if add_height >= height {
+            return Err(invalid("大きさの補正が、文字の高さ以上です").into());
+        }
 
         let mut entries = HashMap::new();
         for _ in 0..char_num {
@@ -527,4 +531,55 @@ fn pack(
         }
     }
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::{BaseImage, ColorData};
+
+    fn glyph(x: i32, y: i32, advance: i32, size: Option<(u32, u32)>) -> Glyph {
+        Glyph {
+            x,
+            y,
+            advance,
+            body: size
+                .map(|(width, height)| BaseImage::new(width, height, ColorData::ARGB8).unwrap()),
+            edge: None,
+            slot: Cell::new(None),
+        }
+    }
+
+    /// 位置と幅は符号付き、大きさは符号なしの16ビットで書く。
+    #[test]
+    fn 書けない値を拒む() {
+        let push = |glyph: &Glyph| DataFileBuilder::new(FontImageBitDepth::Bit1).push('a', glyph);
+        let too_large = Err(Error::Font(FontError::DataFileTooLarge));
+        for (value, is_valid) in [
+            (32767, true),
+            (32768, false),
+            (-32768, true),
+            (-32769, false),
+        ] {
+            for glyph in [
+                glyph(value, 0, 0, None),
+                glyph(0, value, 0, None),
+                glyph(0, 0, value, None),
+            ] {
+                let expected = if is_valid { Ok(()) } else { too_large.clone() };
+                assert_eq!(push(&glyph), expected, "{value}");
+            }
+        }
+        for (size, is_valid) in [
+            ((65535, 1), true),
+            ((65536, 1), false),
+            ((1, 65535), true),
+            ((1, 65536), false),
+        ] {
+            let expected = if is_valid { Ok(()) } else { too_large.clone() };
+            assert_eq!(push(&glyph(0, 0, 0, Some(size))), expected, "{size:?}");
+        }
+    }
 }
