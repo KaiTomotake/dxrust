@@ -18,6 +18,7 @@ use windows::{
             MF_E_END_OF_STREAM,
             MF_E_INVALIDMEDIATYPE,
             MF_E_INVALIDSTREAMNUMBER,
+            MF_MT_AUDIO_BITS_PER_SAMPLE,
             MF_MT_AUDIO_CHANNEL_MASK,
             MF_MT_AUDIO_NUM_CHANNELS,
             MF_MT_AUDIO_SAMPLES_PER_SECOND,
@@ -304,8 +305,20 @@ impl Reader {
         unsafe { self.reader.GetCurrentMediaType(self.stream) }.os("GetCurrentMediaType")
     }
 
-    fn set_type(&mut self, major: &GUID, subtype: &GUID) -> Result<(), OsError> {
-        self.output = Some(self.platform.media_type(major, subtype)?);
+    fn set_video_type(&mut self, subtype: &GUID) -> Result<(), OsError> {
+        let media_type = self.platform.media_type(&MFMediaType_Video, subtype)?;
+        self.output = Some(media_type);
+        self.apply_output()
+    }
+
+    /// 音声を、32ビットの浮動小数点数で受け取るようにする。
+    fn set_audio_type(&mut self) -> Result<(), OsError> {
+        let media_type = (self.platform).media_type(&MFMediaType_Audio, &MFAudioFormat_Float)?;
+        // ビット数を求めなければ、64ビットの浮動小数点数の音声は、変換されずに届く。
+        // SAFETY: 渡す参照は有効である。
+        unsafe { media_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, SAMPLE_BITS) }
+            .os("SetUINT32")?;
+        self.output = Some(media_type);
         self.apply_output()
     }
 
@@ -717,7 +730,7 @@ impl VideoDecoder {
         } else {
             MFVideoFormat_RGB32
         };
-        reader.set_type(&MFMediaType_Video, &output)?;
+        reader.set_video_type(&output)?;
         let layout = Layout::new(&reader.current_type()?)?;
         let (numerator, denominator) = pair(&native, &MF_MT_FRAME_RATE).unwrap_or_default();
         let rate = FrameRate::new(numerator, denominator);
@@ -791,6 +804,9 @@ impl MovieDecoder for VideoDecoder {
 /// 音声の周波数の上限。1秒分の標本を溜めるので、壊れたファイルで大量のメモリを使わないようにする。
 const MAX_SAMPLES_PER_SEC: u32 = 768_000;
 
+/// 受け取る標本のビット数。`f32`と同じ。
+const SAMPLE_BITS: u32 = 32;
+
 /// 音声の形式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AudioFormat {
@@ -815,7 +831,12 @@ impl AudioFormat {
         }
     }
 
+    /// 標本が32ビットの浮動小数点数でなければ失敗する。
     fn of_media_type(media_type: &IMFMediaType) -> Result<Self, OsError> {
+        let bits = number(media_type, &MF_MT_AUDIO_BITS_PER_SAMPLE).os("GetUINT32")?;
+        if subtype(media_type)? != MFAudioFormat_Float || bits != SAMPLE_BITS {
+            return Err(OsError::new("音声の形式の取得", MF_E_INVALIDMEDIATYPE));
+        }
         Self::new(
             number(media_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND).os("GetUINT32")?,
             number(media_type, &MF_MT_AUDIO_NUM_CHANNELS).os("GetUINT32")?,
@@ -851,7 +872,7 @@ impl AudioDecoder {
     }
 
     fn with_reader(mut reader: Reader) -> Result<Self, OsError> {
-        reader.set_type(&MFMediaType_Audio, &MFAudioFormat_Float)?;
+        reader.set_audio_type()?;
         // AACの拡張(SBRとPS)のように、復号して初めて、周波数とチャンネルの数が分かる形式がある。
         let first = reader.read()?;
         let format = AudioFormat::of_media_type(&reader.current_type()?)?;

@@ -45,11 +45,13 @@ use dxrust::windows::{
     core::{GUID, HSTRING, Result},
 };
 
-/// 試験用の動画の音声。16ビットの整数で記録する。
+/// 試験用の動画の音声。
 #[derive(Clone, Copy)]
 pub struct Sound {
     pub samples_per_sec: u32,
     pub channels: u16,
+    /// 標本1つのビット数。16、24、32なら整数、64なら浮動小数点数で記録する。圧縮した動画では16だけを使える。
+    pub bits: u16,
     /// チャンネルの配置。指定すると、`WAVEFORMATEXTENSIBLE`で記録する。
     pub channel_mask: Option<u32>,
     /// 長さ(標本の組の数)。`None`なら、映像の長さに合わせる。
@@ -60,7 +62,7 @@ pub struct Sound {
 
 impl Sound {
     fn block_align(&self) -> u16 {
-        self.channels * 2
+        self.channels * (self.bits / 8)
     }
 
     fn byte_rate(&self) -> u32 {
@@ -70,7 +72,16 @@ impl Sound {
     fn bytes(&self, range: std::ops::Range<u32>) -> Vec<u8> {
         range
             .flat_map(|position| (0..self.channels).map(move |channel| (position, channel)))
-            .flat_map(|(position, channel)| (self.sample)(position, channel).to_le_bytes())
+            .flat_map(|(position, channel)| {
+                let sample = (self.sample)(position, channel);
+                match self.bits {
+                    16 => sample.to_le_bytes().to_vec(),
+                    24 => (i32::from(sample) << 8).to_le_bytes()[..3].to_vec(),
+                    32 => (i32::from(sample) << 16).to_le_bytes().to_vec(),
+                    64 => (f64::from(sample) / 32768.0).to_le_bytes().to_vec(),
+                    bits => unimplemented!("{bits}"),
+                }
+            })
             .collect()
     }
 
@@ -78,16 +89,23 @@ impl Sound {
     fn format(&self) -> Vec<u8> {
         let tag = if self.channel_mask.is_some() {
             0xFFFE
+        } else if self.bits == 64 {
+            // WAVE_FORMAT_IEEE_FLOAT
+            3
         } else {
             1
         };
         let mut format = [tag, self.channels].map(u16::to_le_bytes).concat();
         format.extend(dwords(&[self.samples_per_sec, self.byte_rate()]));
-        format.extend([self.block_align(), 16].map(u16::to_le_bytes).concat());
+        format.extend(
+            [self.block_align(), self.bits]
+                .map(u16::to_le_bytes)
+                .concat(),
+        );
         match self.channel_mask {
             None => format.extend([0; 2]),
             Some(mask) => {
-                format.extend([22_u16, 16].map(u16::to_le_bytes).concat());
+                format.extend([22_u16, self.bits].map(u16::to_le_bytes).concat());
                 format.extend(mask.to_le_bytes());
                 // KSDATAFORMAT_SUBTYPE_PCM
                 format.extend([
