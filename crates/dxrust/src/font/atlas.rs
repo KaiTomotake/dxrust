@@ -17,8 +17,11 @@ const FIRST_SIZE: u32 = 256;
 /// 字形がすべて収まらなくても、これ以上は広げない幅と高さ。1つの字形が収まらないときだけ、さらに広げる。
 const NORMAL_SIZE: u32 = 2048;
 
-/// 字形の周りに置く、透明な画素の幅。線形補間で、縁を滑らかにし、隣の字形が混ざるのを防ぐ。
-const MARGIN: u32 = 1;
+/// 字形の周りに置く、透明な画素の幅。
+///
+/// 滑らかに描くときは、字形の外側の1画素までを描き、線形補間が、さらに外側の画素を読む。その範囲に、隣の字形や、
+/// 空にする前の字形が入らないようにする。
+const MARGIN: u32 = 2;
 
 /// テクスチャの画素の座標。XとYの順。
 type Position = (u32, u32);
@@ -375,10 +378,10 @@ mod tests {
         image.fill(color);
         for (premul_alpha, margin) in [(false, 255), (true, 0)] {
             let padded = with_margin(&image, premul_alpha).unwrap();
-            assert_eq!((padded.width(), padded.height()), (5, 4));
-            for y in 0..4 {
-                for x in 0..5 {
-                    let inside = (1..4).contains(&x) && (1..3).contains(&y);
+            assert_eq!((padded.width(), padded.height()), (7, 6));
+            for y in 0..6 {
+                for x in 0..7 {
+                    let inside = (2..5).contains(&x) && (2..4).contains(&y);
                     let expected = if inside {
                         color
                     } else {

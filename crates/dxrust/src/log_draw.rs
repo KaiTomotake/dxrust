@@ -381,6 +381,7 @@ impl Dx {
     /// 文字列を描くフォントを設定します。`SetLogFontHandle`に当たります。`None`(既定値)なら、専用のフォントを使います。
     ///
     /// 行の間隔は、[`Dx::font_size_to_handle`]の値になります。
+    /// 常に既定のブレンドモードで描くので、[`FontOptions::premul_alpha`]のフォントでは、文字の縁が暗くなります。
     ///
     /// # Errors
     ///

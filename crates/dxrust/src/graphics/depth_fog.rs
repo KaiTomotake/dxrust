@@ -74,8 +74,8 @@ pub enum WriteZMode {
     #[doc(alias = "DX_ZWRITE_MASK")]
     Mask,
     /// 奥に近い0.9を書き込みます。[`WriteZMode::Mask`]で覆った部分のうち、書き込んだ部分だけに描けるようになります。
-    #[doc(alias = "DX_ZWRITE_CLIP")]
-    Clip,
+    #[doc(alias = "DX_ZWRITE_CLEAR")]
+    Clear,
 }
 
 /// Zバッファの設定。
@@ -268,7 +268,7 @@ impl DepthFogSetting {
             },
             draw_z: match mode {
                 WriteZMode::Mask => 0.0,
-                WriteZMode::Clip => 0.9,
+                WriteZMode::Clear => 0.9,
             },
             ..self
         }

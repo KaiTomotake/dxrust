@@ -344,6 +344,11 @@ impl DrawSetting {
         }
     }
 
+    /// 2D描画の変換行列を使うか。
+    pub(crate) fn is_transformed_2d(&self) -> bool {
+        self.transform_2d != IDENTITY_2D
+    }
+
     /// 字形の画像に、`shape_color`の色を付けて描くときの状態。`integer`の意味は、`graph_state`と同じ。
     ///
     /// `premul`は、画像の色にアルファが掛けてあるか。掛けていなければ、画像の色は白とみなす。

@@ -4,9 +4,13 @@
 
 mod common;
 
-use common::graph::{Rgba, clear, color, screen};
+use common::{
+    font::WideFont,
+    graph::{Rgba, alpha_graph, clear, color, screen},
+};
 use dxrust::{
     BlendMode,
+    CharSet,
     CmpType,
     ColorU8,
     CoreError,
@@ -18,6 +22,7 @@ use dxrust::{
     FontOptions,
     FontType,
     GraphicsError,
+    ImageError,
     Matrix,
     Rect,
     StringColor,
@@ -245,6 +250,75 @@ fn 範囲で折り返して古い行を消す() {
 }
 
 #[test]
+fn 覚えておく行は80行まで() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(320, 480).init().unwrap();
+    // 画面には120行が入る。
+    dx.set_log_font_size(4).unwrap();
+    dx.printf_dx("■").unwrap();
+    for _ in 0..79 {
+        dx.printf_dx("\n").unwrap();
+    }
+    let is_drawn = |image: Image| image.pixels.iter().any(|pixel| *pixel != BACKGROUND);
+    assert!(is_drawn(flip(&dx)));
+    dx.printf_dx("\n").unwrap();
+    assert!(!is_drawn(flip(&dx)));
+}
+
+#[test]
+fn 文字列を描けなくても画面を表示する() {
+    const NAME: &str = "Dxrust Log Test";
+    let _lock = common::lock();
+    let _font = WideFont::new(NAME, (6000, 20));
+    let dx = common::builder()
+        .use_direct3d11_swap_effect(SwapEffect::Sequential)
+        .init()
+        .unwrap();
+    // 字形の幅が24576画素で、テクスチャの大きさの上限を超える。
+    let font = dx
+        .create_font_to_handle(&FontOptions {
+            name: Some(NAME.into()),
+            char_set: Some(CharSet::WesternEuropean),
+            size: 4096,
+            thickness: 4,
+            ..Default::default()
+        })
+        .unwrap();
+    let is_invalid_size = |result| {
+        matches!(
+            result,
+            Err(Error::Core(CoreError::Image(
+                ImageError::InvalidSize { .. }
+            )))
+        )
+    };
+    assert!(is_invalid_size(dx.draw_string_to_handle(
+        0,
+        0,
+        "A",
+        white(),
+        &font
+    )));
+    dx.set_log_font_handle(Some(&font)).unwrap();
+    dx.printf_dx("A").unwrap();
+    clear(&dx, BACKGROUND);
+    let target = dx.make_screen(8, 8, true).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    for _ in 0..2 {
+        assert!(is_invalid_size(dx.screen_flip()));
+    }
+    let shown = testing::presentation(&dx).unwrap().image;
+    assert_eq!(shown.pixel(5, 5)[..3], BACKGROUND[..3]);
+    // 描画先は、画像のままになる。
+    let graph = alpha_graph(&dx, 1, &[[1, 2, 3, 255]]);
+    dx.draw_graph(5, 5, &graph, false).unwrap();
+    let image = testing::read_back_graph(&dx, &target, 0).unwrap();
+    assert_eq!(image.pixel(5, 5), [1, 2, 3, 255]);
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    assert_eq!(screen(&dx).pixel(5, 5), BACKGROUND);
+}
+
+#[test]
 fn 専用のフォントの大きさを変える() {
     let _lock = common::lock();
     let dx = init();
@@ -296,6 +370,9 @@ fn 描画の設定によらず裏画面に描く() {
     let target = dx.make_screen(64, 64, true).unwrap();
     dx.set_draw_screen(&target).unwrap();
     dx.clear_draw_screen().unwrap();
+    // まだ描いていない描画は、画像に入る。
+    let graph = alpha_graph(&dx, 1, &[[1, 2, 3, 255]]);
+    dx.draw_graph(60, 61, &graph, false).unwrap();
     dx.set_draw_blend_mode(BlendMode::Add, 30);
     dx.set_draw_bright(10, 20, 30);
     dx.set_draw_add_color(9, 9, 9);
@@ -309,8 +386,11 @@ fn 描画の設定によらず裏画面に描く() {
     dx.screen_flip().unwrap();
     // 描画先と設定は、元のままになる。
     assert_eq!(dx.draw_blend_mode(), (BlendMode::Add, 30));
-    let pixels = testing::read_back_graph(&dx, &target, 0).unwrap().pixels;
-    assert!(pixels.iter().all(|pixel| *pixel == BACKGROUND));
+    let pixels = testing::read_back_graph(&dx, &target, 0).unwrap();
+    common::assert_pixels(&pixels, |x, y| match (x, y) {
+        (60, 61) => [1, 2, 3, 255],
+        _ => BACKGROUND,
+    });
     dx.clear_draw_screen().unwrap();
     dx.set_draw_screen(DrawScreen::Back).unwrap();
     assert_same(&screen(&dx), &image);

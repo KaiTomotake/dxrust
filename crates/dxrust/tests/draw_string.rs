@@ -4,7 +4,10 @@
 
 mod common;
 
-use common::graph::{Rgba, alpha_graph, clear, color, rgba, screen};
+use common::{
+    font::WideFont,
+    graph::{Rgba, alpha_graph, clear, color, rgba, screen},
+};
 use dxrust::{
     BaseImage,
     BaseImageRef,
@@ -36,7 +39,6 @@ use dxrust::{
     check_font_name,
     testing::{self, Image},
 };
-use windows::Win32::Graphics::Gdi::{AddFontMemResourceEx, RemoveFontMemResourceEx};
 
 /// 試験に使うフォント。GitHubの`windows-latest`にあるもの。
 const ARIAL: &str = "Arial";
@@ -171,8 +173,9 @@ impl Pixel {
         }
     }
 
-    /// `alpha`は0から1。0なら何も変わらない。
+    /// `new`のアルファを掛けた`alpha`(0から1)で混ぜる。0なら何も変わらない。
     fn blend(&mut self, new: Rgba, alpha: f64) {
+        let alpha = alpha * f64::from(new[3]) / 255.0;
         if alpha > 0.0 {
             for (old, new) in self.color.iter_mut().zip(new) {
                 *old += (f64::from(new) - *old) * alpha;
@@ -458,52 +461,178 @@ fn 回転の既定の設定は等倍の描画と同じ() {
     assert_same(&rota, &normal, "回転");
 }
 
+/// 線形補間で描いた画面を、字形を並べて求めた色と比べる。字形の画像の外は、透明とみなす。
+///
+/// 補間の重みを正確に表せるように、`to_local`の結果が1/256の倍数になる位置で使う。
+#[track_caller]
+fn check_bilinear_image(image: &Image, placed: &[Placed], to_local: impl Fn(f64, f64) -> [f64; 2]) {
+    let mut drawn = 0;
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let [local_x, local_y] = to_local(f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let mut pixel = Pixel::new(BACKGROUND);
+            for glyph in placed {
+                // 画像の画素の中心から見た位置。`f32`の計算の誤差は、1/256より十分に小さい。
+                let round = |value: f64| (value * 256.0).round() / 256.0;
+                let (u, v) = (
+                    round(local_x - 0.5 - glyph.x as f64),
+                    round(local_y - 0.5 - glyph.y as f64),
+                );
+                let sample = |image: &BaseImage| {
+                    let alpha = |dx: f64, dy: f64| {
+                        let (x, y) = (u.floor() + dx, v.floor() + dy);
+                        let color = image.get_pixel(x as i32, y as i32);
+                        color.map_or(0.0, |color| f64::from(color.a) / 255.0)
+                    };
+                    let (fx, fy) = (u - u.floor(), v - v.floor());
+                    let top = alpha(0.0, 0.0) * (1.0 - fx) + alpha(1.0, 0.0) * fx;
+                    let bottom = alpha(0.0, 1.0) * (1.0 - fx) + alpha(1.0, 1.0) * fx;
+                    top * (1.0 - fy) + bottom * fy
+                };
+                pixel.blend(EDGE, sample(&glyph.edge));
+                pixel.blend(BODY, sample(&glyph.body));
+            }
+            pixel.check(
+                image.pixel(x, y),
+                BILINEAR_ERROR,
+                format_args!("({x}, {y})"),
+            );
+            drawn += u32::from(pixel.count > 0);
+        }
+    }
+    assert!(drawn > 50, "描かれた画素が少なすぎる: {drawn}");
+}
+
 /// 小数の座標で、線形補間して描く。
 #[test]
 fn 滑らかに動かす() {
     let _lock = common::lock();
     let dx = init();
     dx.set_draw_mode(DrawMode::Bilinear);
-    for font_type in [FontType::Normal, FontType::AntiAliasing] {
+    for (font_type, edge_size) in [
+        (FontType::Normal, 0),
+        (FontType::AntiAliasing, 0),
+        (FontType::AntiAliasing4x4, 1),
+    ] {
         let font = dx
             .create_font_to_handle(&FontOptions {
                 font_type,
+                edge_size,
                 ..options(GOTHIC, 30)
             })
             .unwrap();
-        let placed = place(&dx, &font, "H8");
+        let placed = place(&dx, &font, "H8\ng");
+        let right = line_right(&dx, &font);
         let image = draw(&dx, || {
-            dx.draw_string_f_to_handle(20.5, 30.25, "H8", colors(), &font)
+            dx.draw_string_f_to_handle(20.5, 30.25, "H8\ng", colors(), &font)
         });
-        let mut drawn = 0;
-        for y in 0..image.height {
-            for x in 0..image.width {
-                let mut pixel = Pixel::new(BACKGROUND);
-                for glyph in &placed {
-                    // 画像の画素の中心から見た位置。画像の外は透明とみなす。
-                    let (u, v) = (
-                        f64::from(x) - 20.5 - glyph.x as f64,
-                        f64::from(y) - 30.25 - glyph.y as f64,
-                    );
-                    let alpha = |dx: f64, dy: f64| {
-                        let (x, y) = (u.floor() + dx, v.floor() + dy);
-                        let color = glyph.body.get_pixel(x as i32, y as i32);
-                        color.map_or(0.0, |color| f64::from(color.a) / 255.0)
-                    };
-                    let (fx, fy) = (u - u.floor(), v - v.floor());
-                    let top = alpha(0.0, 0.0) * (1.0 - fx) + alpha(1.0, 0.0) * fx;
-                    let bottom = alpha(0.0, 1.0) * (1.0 - fx) + alpha(1.0, 1.0) * fx;
-                    pixel.blend(BODY, top * (1.0 - fy) + bottom * fy);
-                }
-                pixel.check(
-                    image.pixel(x, y),
-                    BILINEAR_ERROR,
-                    format_args!("({x}, {y})"),
-                );
-                drawn += u32::from(pixel.count > 0);
-            }
+        check_bilinear_image(&image, &placed, |x, y| [x - 20.5, y - 30.25]);
+        let image = draw(&dx, || {
+            dx.draw_v_string_f_to_handle(50.5, 30.25, "H8\ng", colors(), &font)
+        });
+        check_bilinear_image(&image, &placed, |x, y| [y - 30.25, 50.5 + right - x]);
+    }
+}
+
+/// 小数の座標と、線形補間で、変形して描く。
+#[test]
+fn 滑らかに変形する() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_draw_mode(DrawMode::Bilinear);
+    let font = edge_font(&dx, 24);
+    let c = colors();
+    let text = "H8\ng";
+    let placed = place(&dx, &font, text);
+    let right = line_right(&dx, &font);
+    let (x, y) = (40.25_f32, 30.25_f32);
+    let horizontal = |px: f64, py: f64| [(px - 40.25) / 2.0, (py - 30.25) / 4.0];
+    let vertical = |px: f64, py: f64| [(py - 30.25) / 4.0, right - (px - 40.25) / 2.0];
+
+    let rate = (2.0, 4.0);
+    let image = draw(&dx, || {
+        dx.draw_extend_string_f_to_handle(x, y, rate, text, c, &font)
+    });
+    check_bilinear_image(&image, &placed, horizontal);
+    let image = draw(&dx, || {
+        dx.draw_extend_v_string_f_to_handle(x, y, rate, text, c, &font)
+    });
+    check_bilinear_image(&image, &placed, vertical);
+
+    // 半回転して、右下を起点にする。
+    let options = RotaStringOptions {
+        ex_rate: rate,
+        rot_center: (3.0, 2.0),
+        rot_angle: std::f64::consts::PI,
+        vertical: false,
+    };
+    let image = draw(&dx, || {
+        dx.draw_rota_string_f_to_handle(200.25, 220.25, &options, text, c, &font)
+    });
+    check_bilinear_image(&image, &placed, |px, py| {
+        [3.0 - (px - 200.25) / 2.0, 2.0 - (py - 220.25) / 4.0]
+    });
+
+    let (width, height) = extent(&placed);
+    let (right_x, bottom_y) = (x + width as f32 * 2.0, y + height as f32 * 4.0);
+    let points = [(x, y), (right_x, y), (right_x, bottom_y), (x, bottom_y)];
+    let image = draw(&dx, || {
+        dx.draw_modi_string_f_to_handle(points, text, c, &font, false)
+    });
+    check_bilinear_image(&image, &placed, |px, py| {
+        let [local_x, local_y] = horizontal(px, py);
+        if (0.0..width).contains(&local_x) && (0.0..height).contains(&local_y) {
+            [local_x, local_y]
+        } else {
+            [-1000.0; 2]
         }
-        assert!(drawn > 50);
+    });
+}
+
+/// 変換行列で拡大するときは、座標が整数でも、拡大の関数と同じように補間する。
+#[test]
+fn 変換行列で滑らかに拡大する() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_draw_mode(DrawMode::Bilinear);
+    for font in [plain_font(&dx, 24), edge_font(&dx, 24)] {
+        let placed = place(&dx, &font, "Ag");
+        let to_local = |x: f64, y: f64| [(x - 20.0) / 4.0, (y - 24.0) / 4.0];
+        let image = draw(&dx, || {
+            dx.draw_extend_string_to_handle(20, 24, (4.0, 4.0), "Ag", colors(), &font)
+        });
+        check_bilinear_image(&image, &placed, to_local);
+        dx.set_transform_to_2d(Matrix::scaling(Vector::new(4.0, 4.0, 1.0)))
+            .unwrap();
+        let image = draw(&dx, || {
+            dx.draw_string_to_handle(5, 6, "Ag", colors(), &font)
+        });
+        dx.reset_transform_to_2d();
+        check_bilinear_image(&image, &placed, to_local);
+    }
+}
+
+/// テクスチャを空にして使い直した後も、以前の字形の一部が、文字の周りに現れない。
+#[test]
+fn 使い直したテクスチャに以前の字形が残らない() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_draw_mode(DrawMode::Bilinear);
+    let used = plain_font(&dx, 500);
+    // テクスチャに入る数より多い、画素の多い文字で埋める。
+    for ch in "鬱驚麟鷹麗響籠龍議護露鶴魔鑑鐘驢讃鱗鷲欝".chars() {
+        let far = |x| dx.draw_string_f_to_handle(x, 0.4, ch, colors(), &used);
+        far(1000.0).unwrap();
+    }
+    for ch in ["二", "三", "伊", "H", "L", "亜", "I", "宇"] {
+        for position in [-299.4, 0.4] {
+            let [actual, expected] = [&used, &plain_font(&dx, 500)].map(|font| {
+                draw(&dx, || {
+                    dx.draw_string_f_to_handle(position, position, ch, colors(), font)
+                })
+            });
+            common::assert_pixels(&actual, |x, y| expected.pixel(x, y));
+        }
     }
 }
 
@@ -519,7 +648,8 @@ fn 平行四辺形に変形する() {
     let _lock = common::lock();
     let dx = init();
     let font = edge_font(&dx, 24);
-    let text = "Fg\nL7Q";
+    // 空白は、縦書きの幅に影響しない。
+    let text = "Fg \nL7Q";
     let placed = place(&dx, &font, text);
     let (length, depth) = extent(&placed);
     // 左上から、右上、左下への向き。
@@ -790,6 +920,25 @@ fn 文字列への変換の中で描く() {
     assert_same(&image, &expected, "入れ子");
 }
 
+#[test]
+fn 文字列への変換の中で変えた設定も使う() {
+    struct Dark<'a>(&'a Dx);
+    impl std::fmt::Display for Dark<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.set_draw_bright(100, 50, 25);
+            f.write_str("A")
+        }
+    }
+    let _lock = common::lock();
+    let dx = init();
+    let font = plain_font(&dx, 24);
+    let image = draw(&dx, || {
+        dx.draw_string_to_handle(3, 4, Dark(&dx), colors(), &font)
+    });
+    let expected = draw(&dx, || dx.draw_string_to_handle(3, 4, "A", colors(), &font));
+    assert_same(&image, &expected, "輝度");
+}
+
 type DrawFn<'a> = Box<dyn Fn() -> Result<(), Error> + 'a>;
 
 /// 描画する関数の組。名前、既定のフォントの整数版、小数版、フォントを渡す整数版、小数版の順。
@@ -921,6 +1070,54 @@ fn 色を省略すると縁は黒になる() {
         dx.draw_string_to_handle(5, 5, "A", color(BODY), &font)
     });
     assert_same(&image, &expected, "黒い縁");
+}
+
+#[test]
+fn 本体と縁の色のアルファは不透明度になる() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = edge_font(&dx, 24);
+    let placed = place(&dx, &font, "A7");
+    let with_alpha = |[r, g, b, _]: Rgba, a: u8| [r, g, b, a];
+    for (body_alpha, edge_alpha) in [(255, 102), (153, 255), (51, 0)] {
+        let (body, edge) = (with_alpha(BODY, body_alpha), with_alpha(EDGE, edge_alpha));
+        let image = draw(&dx, || {
+            dx.draw_string_to_handle(15, 25, "A7", (color(body), color(edge)), &font)
+        });
+        check_image(&image, &placed, |x, y| [x - 15.0, y - 25.0], (body, edge));
+    }
+}
+
+/// 自由変形で四角形に合わせる範囲を、空白と改行がある文字列で確かめる。
+#[test]
+fn 空白と改行を含む文字列を変形する() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = plain_font(&dx, 30);
+    let points = [(10, 10), (211, 10), (211, 203), (10, 203)];
+    let modi = |text: &str, vertical| {
+        draw(&dx, || {
+            dx.draw_modi_string_to_handle(points, text, colors(), &font, vertical)
+        })
+    };
+    // 横書きの高さは、見える文字だけで決まる。
+    assert_same(&modi("MM\n ", false), &modi("MM", false), "空白の行");
+    assert_same(&modi("MM\n", false), &modi("MM", false), "末尾の改行");
+    // 末尾の空白は、その始まりまでを幅に含める。
+    let placed = place(&dx, &font, "M");
+    let length = f64::from(dx.font_char_info(&font, "M").unwrap().next_char_x * 2);
+    let height = extent(&placed).1;
+    let to_local = |x: f64, y: f64| {
+        let (u, v) = ((x - 10.0) / 201.0, (y - 10.0) / 193.0);
+        [u * length, v * height]
+    };
+    check_image(&modi("M  ", false), &placed, to_local, (BODY, EDGE));
+    // 改行を無視する設定は、範囲の計算にも使う。
+    let expected = [false, true].map(|vertical| modi("AB", vertical));
+    dx.set_font_ignore_lf_flag(true);
+    for (vertical, expected) in [false, true].into_iter().zip(&expected) {
+        assert_same(&modi("A\nB", vertical), expected, "改行を無視");
+    }
 }
 
 #[test]
@@ -1127,9 +1324,11 @@ fn 乗算済みアルファのフォントで描く() {
         // 線形補間でも、余白の色は混ざらない。
         dx.set_draw_mode(DrawMode::Bilinear);
         let image = draw(&dx, || {
-            dx.draw_string_f_to_handle(12.0, 9.0, "g8", colors(), &premul)
+            dx.draw_extend_string_f_to_handle(12.25, 9.25, (2.0, 4.0), "g8", colors(), &premul)
         });
-        check_image(&image, &placed, to_local, (BODY, EDGE));
+        check_bilinear_image(&image, &placed, |x, y| {
+            [(x - 12.25) / 2.0, (y - 9.25) / 4.0]
+        });
         dx.set_draw_mode(DrawMode::Nearest);
         dx.set_draw_blend_mode(BlendMode::NoBlend, 0);
     }
@@ -1190,122 +1389,12 @@ fn テクスチャに入らない量の字形を描く() {
     check_image(&image, &placed, |x, y| [x + 100.0, y + 100.0], (BODY, EDGE));
 }
 
-/// 文字`A`だけを持つ、TrueTypeフォントのファイルを作る。
-///
-/// 1000を文字の大きさとして、行の高さは1000で、字形は幅3000、高さ600の長方形になる。フォント全体の情報では、
-/// 最も広い字形の幅を600とする。
-fn wide_font_file(name: &str) -> Vec<u8> {
-    fn join(values: &[i32]) -> Vec<u8> {
-        values
-            .iter()
-            .flat_map(|value| (*value as u16).to_be_bytes())
-            .collect()
-    }
-    const LEFT: i32 = 100;
-    const BOTTOM: i32 = 0;
-    const RIGHT: i32 = 3100;
-    const TOP: i32 = 600;
-    const MAX_RIGHT: i32 = 700;
-
-    let mut glyph = join(&[1, LEFT, BOTTOM, RIGHT, TOP, 3, 0]);
-    glyph.extend([1; 4]);
-    glyph.extend(join(&[LEFT, 0, RIGHT - LEFT, 0]));
-    glyph.extend(join(&[BOTTOM, TOP - BOTTOM, 0, BOTTOM - TOP]));
-    let mut os2 = join(&[1, 800, 400, 5, 0]);
-    os2.extend(join(&[600, 600, 0, 100, 600, 600, 0, 400, 50, 300, 0]));
-    // PANOSEと、文字の範囲、製造元。
-    os2.extend([0; 10]);
-    os2.extend(join(&[0, 1, 0, 0, 0, 0, 0, 0, 0x2020, 0x2020]));
-    os2.extend(join(&[0x40, 0x41, 0x41, 800, -200, 0, 800, 200]));
-    // 対応する文字セット。西欧と日本語。
-    os2.extend(join(&[2, 1, 0, 0]));
-    let names = [name, "Regular", name, name, "Version 1.0", "DxrustWide"];
-    let mut name_table = join(&[0, names.len() as i32, 6 + 12 * names.len() as i32]);
-    let mut strings = Vec::new();
-    for (id, value) in names.iter().enumerate() {
-        let value: Vec<_> = value.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        let id = [1, 2, 3, 4, 5, 6][id];
-        let (length, offset) = (value.len() as i32, strings.len() as i32);
-        name_table.extend(join(&[3, 1, 0x409, id, length, offset]));
-        strings.extend(value);
-    }
-    name_table.extend(strings);
-
-    let mut head = join(&[1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5, 0, 1000]);
-    head.extend([0; 16]);
-    head.extend(join(&[LEFT, BOTTOM, MAX_RIGHT, TOP, 0, 8, 2, 0, 0]));
-    let mut cmap = join(&[0, 1, 3, 1, 0, 12]);
-    cmap.extend(join(&[4, 32, 0, 4, 4, 1, 0, 0x41, 0xffff, 0]));
-    cmap.extend(join(&[0x41, 0xffff, 1 - 0x41, 1, 0, 0]));
-    let mut post = join(&[3]);
-    post.resize(32, 0);
-    // タグの順に並べる。
-    let tables: [(&[u8; 4], Vec<u8>); 10] = [
-        (b"OS/2", os2),
-        (b"cmap", cmap),
-        (b"glyf", glyph.clone()),
-        (b"head", head),
-        (
-            b"hhea",
-            join(&[
-                1, 0, 800, -200, 0, 800, 100, 100, 700, 1, 0, 0, 0, 0, 0, 0, 0, 2,
-            ]),
-        ),
-        (b"hmtx", join(&[800, 0, 800, LEFT])),
-        (b"loca", join(&[0, 0, glyph.len() as i32 / 2])),
-        (
-            b"maxp",
-            join(&[1, 0, 2, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
-        ),
-        (b"name", name_table),
-        (b"post", post),
-    ];
-    let sum = |data: &[u8]| {
-        data.chunks(4).fold(0_u32, |sum, chunk| {
-            let mut word = [0; 4];
-            word[..chunk.len()].copy_from_slice(chunk);
-            sum.wrapping_add(u32::from_be_bytes(word))
-        })
-    };
-    let mut file = join(&[1, 0, tables.len() as i32, 128, 3, 32]);
-    let mut offset = file.len() + 16 * tables.len();
-    for (tag, table) in &tables {
-        file.extend(*tag);
-        for value in [sum(table), offset as u32, table.len() as u32] {
-            file.extend(value.to_be_bytes());
-        }
-        offset += table.len().next_multiple_of(4);
-    }
-    let mut head_position = 0;
-    for (tag, table) in &tables {
-        if *tag == b"head" {
-            head_position = file.len();
-        }
-        file.extend(table);
-        file.resize(file.len().next_multiple_of(4), 0);
-    }
-    let adjustment = 0xb1b0_afba_u32.wrapping_sub(sum(&file));
-    file[head_position + 8..head_position + 12].copy_from_slice(&adjustment.to_be_bytes());
-    file
-}
-
 /// `font_max_width_to_handle`は、原典が字形を保存する正方形の1辺に当たる。それより大きい字形も、欠けずに描く。
 #[test]
 fn 最大幅より大きい字形を描く() {
     const NAME: &str = "Dxrust Wide Test";
     let _lock = common::lock();
-    let file = wide_font_file(NAME);
-    let num = 0;
-    // SAFETY: `file`は、渡した長さの読み取れるデータである。`num`は読み取れる。
-    let resource = unsafe {
-        AddFontMemResourceEx(
-            file.as_ptr().cast(),
-            file.len() as u32,
-            None,
-            &raw const num,
-        )
-    };
-    assert!(!resource.is_invalid());
+    let _font = WideFont::new(NAME, (3000, 600));
     let dx = init();
     for edge_size in [0, 2] {
         let font = dx
@@ -1349,9 +1438,6 @@ fn 最大幅より大きい字形を描く() {
         let clip = target.rect();
         check_base_image(&target, &placed, to_local, clip, 0.51);
     }
-    dx.end().unwrap();
-    // SAFETY: このフォントは、もう使わない。
-    unsafe { RemoveFontMemResourceEx(resource) }.unwrap();
 }
 
 /// 後から足した字形や、別のフォントや画像の描画をはさんでも、先に描いたものが変わらない。
@@ -1492,8 +1578,8 @@ fn zバッファに文字列の形を書き込む() {
         let shape = draw(dx, draw_color);
         assert!(is_drawn(&shape));
         for write in write {
-            for mode in [WriteZMode::Mask, WriteZMode::Clip] {
-                // 文字の形の外は、`Mask`なら描かれ、`Clip`なら描かれない値にしておく。
+            for mode in [WriteZMode::Mask, WriteZMode::Clear] {
+                // 文字の形の外は、`Mask`なら描かれ、`Clear`なら描かれない値にしておく。
                 let depth = if mode == WriteZMode::Mask { 1.0 } else { 0.0 };
                 testing::fill_z_buffer(dx, whole, depth).unwrap();
                 clear_color(dx);
@@ -1509,7 +1595,7 @@ fn zバッファに文字列の形を書き込む() {
                         inside += u32::from(covered);
                         // 薄すぎて、描いても色が変わらない画素がある。
                         if covered || shape_far(&shape, x, y) {
-                            let expected = covered == (mode == WriteZMode::Clip);
+                            let expected = covered == (mode == WriteZMode::Clear);
                             assert_eq!(filled, expected, "{i}: {mode:?} ({x}, {y})");
                         }
                     }
@@ -1554,7 +1640,7 @@ fn zバッファへの書き込みは設定を変えない() {
         testing::fill_z_buffer(&dx, whole, z).unwrap();
         testing::read_back_z_buffer(&dx).unwrap().unwrap()[0]
     };
-    for (mode, z) in [(WriteZMode::Mask, 0.0), (WriteZMode::Clip, 0.9)] {
+    for (mode, z) in [(WriteZMode::Mask, 0.0), (WriteZMode::Clear, 0.9)] {
         let written = expected(z);
         let old = expected(0.5);
         assert_ne!(written, old);
@@ -1842,6 +1928,39 @@ fn 基本イメージに縦書きで描く() {
         })
         .sum();
     assert_eq!(size, (line_space as u32 + right as u32, height as u32));
+}
+
+#[test]
+fn 基本イメージにはいつも本体と縁の両方を描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = edge_font(&dx, 24);
+    let placed = place(&dx, &font, "A7");
+    for draw_type in [FontDrawType::BodyOnly, FontDrawType::EdgeOnly] {
+        dx.set_font_only_draw_type(draw_type);
+        let mut image = padded_image(ColorData::ARGB8, (60, 40), color(BACKGROUND));
+        let clip = image.rect();
+        dx.font_cache_string_draw_to_handle(3, 3, "A7", colors(), &mut image, None, &font, false)
+            .unwrap();
+        let to_local = |x: i32, y: i32| [f64::from(x) - 2.5, f64::from(y) - 2.5];
+        check_base_image(&image, &placed, to_local, clip, 0.51);
+    }
+}
+
+/// 行間が負なら、縦書きの行は右に進む。返す幅は、描き始める位置からになる。
+#[test]
+fn 負の行間で縦書きにする() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = plain_font(&dx, 24);
+    dx.set_font_line_space_to_handle(&font, -10).unwrap();
+    let mut image = BaseImage::new(90, 90, ColorData::ARGB8).unwrap();
+    let mut size = |text| {
+        dx.font_cache_string_draw_to_handle(3, 3, text, colors(), &mut image, None, &font, true)
+            .unwrap()
+    };
+    let (width, height) = size("A");
+    assert_eq!(size("A\nA"), (width + 10, height));
 }
 
 #[test]
