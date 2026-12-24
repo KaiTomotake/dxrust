@@ -1017,7 +1017,7 @@ GetBufferShaderConstantBuffer,DxLib.h,3386,1,実装,u41-shader
 UpdateShaderConstantBuffer,DxLib.h,3387,1,実装,u41-shader
 SetShaderConstantBuffer,DxLib.h,3388,1,実装,u41-shader
 SetGraphFilterBltBlendMode,DxLib.h,3392,1,実装,u32-filter-color
-SetGraphBlendScalingFilterMode,DxLib.h,3393,1,実装,u32-filter-color
+SetGraphBlendScalingFilterMode,DxLib.h,3393,1,実装,u34-graph-blend
 GraphFilter,DxLib.h,3395,1,実装,u32-filter-color
 GraphFilterBlt,DxLib.h,3396,1,実装,u32-filter-color
 GraphFilterRectBlt,DxLib.h,3397,1,実装,u32-filter-color

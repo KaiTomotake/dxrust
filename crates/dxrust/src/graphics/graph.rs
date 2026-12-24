@@ -377,6 +377,21 @@ impl GraphTexture {
         .map_err(image_error)
     }
 
+    /// すべての成分が0のテクスチャを作る。
+    pub(super) fn empty(
+        graphics: &Graphics,
+        width: u32,
+        height: u32,
+        options: &GraphOptions,
+    ) -> Result<Self, Error> {
+        check_size(graphics, width, height, options).map_err(image_error)?;
+        let surfaces = Surfaces::empty(width, height, options, |color_data, mip_map| {
+            supports_format(graphics, color_data, options, mip_map)
+        })
+        .map_err(image_error)?;
+        Self::new(graphics, &surfaces, options)
+    }
+
     /// `data`の画素を入れたテクスチャを作る。
     pub(super) fn from_data(
         graphics: &Graphics,
@@ -895,12 +910,7 @@ impl Dx {
     ) -> Result<Graph, Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
-        check_size(&graphics, width, height, options).map_err(image_error)?;
-        let surfaces = Surfaces::empty(width, height, options, |color_data, mip_map| {
-            supports_format(&graphics, color_data, options, mip_map)
-        })
-        .map_err(image_error)?;
-        let texture = GraphTexture::new(&graphics, &surfaces, options)?;
+        let texture = GraphTexture::empty(&graphics, width, height, options)?;
         Ok(Graph::from_texture(inner, texture, None))
     }
 
