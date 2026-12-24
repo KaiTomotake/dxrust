@@ -122,12 +122,12 @@ pub(crate) fn smooth_normals(
     let mut sums = vec![VectorD::default(); faces.len() * 3];
     // 面積が0の面には向きがない。その角には、同じ位置を使うほかの面の法線を使う。
     let mut position_groups = HashMap::new();
-    for (index, normal) in face_normals.iter().enumerate() {
+    for (index, (face, normal)) in faces.iter().zip(&face_normals).enumerate() {
         let Some(normal) = normal else { continue };
-        for corner in 0..3 {
+        for (corner, &position) in face.iter().enumerate() {
             let group = groups.find(index * 3 + corner);
             sums[group] += *normal;
-            position_groups.entry(faces[index][corner]).or_insert(group);
+            position_groups.entry(position).or_insert(group);
         }
     }
 

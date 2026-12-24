@@ -14,9 +14,8 @@ pub use source::*;
 pub(crate) fn build_tree(frames: &mut [Frame]) -> Option<()> {
     // 直前のフレームから最上位までの経路。
     let mut path: Vec<usize> = Vec::new();
-    for index in 0..frames.len() {
-        let parent = frames[index].parent;
-        while path.last().copied() != parent {
+    for (index, frame) in frames.iter().enumerate() {
+        while path.last().copied() != frame.parent {
             // 経路にない親は、子孫が途切れた後に子が続いている。
             path.pop()?;
         }

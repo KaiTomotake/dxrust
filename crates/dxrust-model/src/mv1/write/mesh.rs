@@ -95,10 +95,22 @@ fn to_array(vector: Vector) -> [f32; 3] {
     [vector.x, vector.y, vector.z]
 }
 
+/// `MaxBoneBlendNum`に記録する値。
+///
+/// DxLibは、重みの数が`MaxBoneBlendNum`と同じ位置では重みの終わりを見つけられず、
+/// 次の位置のデータを重みとして使うことがある。必ず終わりが見つかるように、
+/// 終わりの印の分を加える。
+pub fn recorded_bone_blend_num(frame: &Frame) -> usize {
+    match frame.max_bone_blend_num() {
+        0 => 0,
+        num => num + 1,
+    }
+}
+
 /// ボーンの番号と重みを書き、フラグを返す。
 fn write_bone_weights(w: &mut Writer, frame: &Frame, is_8bit: bool) -> u16 {
     let is_wide_index = frame.use_skin_bones.len() > usize::from(u8::MAX);
-    let max_num = frame.max_bone_blend_num();
+    let has_weights = frame.max_bone_blend_num() > 0;
     for position in &frame.positions {
         let weights = frame.weights(position);
         for weight in weights {
@@ -114,7 +126,7 @@ fn write_bone_weights(w: &mut Writer, frame: &Frame, is_8bit: bool) -> u16 {
             }
         }
         // 番号の最大値で、重みの終わりを表す。
-        if weights.len() < max_num {
+        if has_weights {
             if is_wide_index {
                 w.u16(u16::MAX);
             } else {

@@ -8,7 +8,12 @@ use dxrust_core::{dxa_encode, math::RotationOrder};
 use self::{
     anim::{AnimOffsets, write_anims, write_key_sets},
     buffer::Writer,
-    mesh::{write_frame_vertices, write_mesh_vertices, write_triangle_list_data},
+    mesh::{
+        recorded_bone_blend_num,
+        write_frame_vertices,
+        write_mesh_vertices,
+        write_triangle_list_data,
+    },
     prepare::prepare,
 };
 use super::layout::*;
@@ -634,7 +639,7 @@ fn write_header(w: &mut Writer, model: &ModelData, offsets: &Offsets, sizes: &He
     let position_size: usize = model
         .frames
         .iter()
-        .map(|frame| (12 + 8 * frame.max_bone_blend_num()) * frame.positions.len())
+        .map(|frame| (12 + 8 * recorded_bone_blend_num(frame)) * frame.positions.len())
         .sum();
     let normal_num: usize = model.frames.iter().map(|frame| frame.normals.len()).sum();
     let vertex_size: usize = model
@@ -813,7 +818,7 @@ fn write_frames(
         );
         let (vertex_flag, vertex_offset) = vertices[index];
         w.u16(vertex_flag);
-        w.short(frame.max_bone_blend_num());
+        w.short(recorded_bone_blend_num(frame));
         w.f32(frame.smoothing_angle);
         w.flag(frame.auto_create_normal);
         w.size(frame.positions.len());
@@ -1044,9 +1049,8 @@ fn write_shapes(
     section(w, shape_offsets.frames);
     section(w, shape_offsets.shapes);
     section(w, shape_offsets.meshes);
-    // DxLibは、圧縮する頂点の数との区別のため、ここの個数を0にする。
-    w.u32(0);
-    w.size(shape_offsets.vertices.first);
+    // DxLibは、この個数の頂点のメモリを確保する。
+    section(w, shape_offsets.vertices);
     w.zeros(8);
     let has_mesh = shape_offsets.meshes.count > 0;
     let shape_meshes = || model.meshes.iter().filter(|mesh| mesh.shape);

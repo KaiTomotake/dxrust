@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use dxrust_core::{
+    CharCodeError,
     CharCodeFormat,
     ColorF,
     ColorU8,
@@ -136,13 +137,38 @@ impl<'a> File<'a> {
     }
 
     /// `offset`から、ヌル文字の前までの文字列を読む。
+    ///
+    /// 読めない部分は、U+FFFDにする。名前の文字コードの誤りだけでは、読み込みを失敗させない。
     pub fn string(&self, offset: usize, format: CharCodeFormat) -> Result<String, ModelError> {
         let bytes = self.data.get(offset..).ok_or(TRUNCATED)?;
         let length = bytes.iter().position(|&byte| byte == 0).ok_or(TRUNCATED)?;
         self.charge(length + 1)?;
-        format
-            .decode(&bytes[..length])
-            .map_err(|_| ModelError::corrupted("名前を文字として読めません"))
+        decode_lossy(&bytes[..length], format)
+    }
+}
+
+/// 読めない部分がある名前を、文字に直す長さの上限。
+const BROKEN_NAME_MAX_SIZE: usize = 4096;
+
+fn decode_lossy(mut bytes: &[u8], format: CharCodeFormat) -> Result<String, ModelError> {
+    let mut text = String::new();
+    loop {
+        let offset = match format.decode(bytes) {
+            Ok(rest) => {
+                text.push_str(&rest);
+                return Ok(text);
+            }
+            // 読み直しを繰り返すので、時間がかかりすぎるほど長い名前は扱わない。
+            Err(_) if bytes.len() > BROKEN_NAME_MAX_SIZE => {
+                return Err(ModelError::corrupted("名前を文字として読めません"));
+            }
+            Err(CharCodeError::InvalidSequence { offset, .. }) => offset,
+            Err(_) => return Err(ModelError::corrupted("名前を文字として読めません")),
+        };
+        // `offset`より前は読めることが分かっている。
+        text.push_str(&format.decode(&bytes[..offset]).unwrap_or_default());
+        text.push(char::REPLACEMENT_CHARACTER);
+        bytes = &bytes[offset + 1..];
     }
 }
 
