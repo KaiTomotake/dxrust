@@ -1073,6 +1073,13 @@ fn check_index_format(level: FeatureLevel, format: DXGI_FORMAT) -> Result<(), Gr
 /// [`Dx::set_use_pixel_shader`]で設定したシェーダーで描きます。座標の変換や色の計算は、シェーダーでします。
 /// ブレンドモード、カリング、描く範囲、Zバッファの設定には従います。
 ///
+/// 次の描画では、頂点シェーダーの`SV_VertexID`が、頂点バッファの中の位置になります。
+///
+/// - [`PrimitiveType::TriangleFan`]の描画
+/// - 続けて描かない種類で、`range`の中の最大の番号が、[`u16`]の65535である描画
+///
+/// ほかの描画では、Direct3D 11の決まりどおり、番号を使わなければ0から数えた順番、使えば`base_vertex`を足す前の番号になります。
+///
 /// ```no_run
 /// # fn example(
 /// #     dx: &dxrust::Dx,
@@ -1100,6 +1107,8 @@ fn check_index_format(level: FeatureLevel, format: DXGI_FORMAT) -> Result<(), Gr
 /// - 使う頂点か番号の数が、図形を作れる数でないとき: [`CoreError::InvalidArgument`]。条件は[`Dx::draw_primitive_3d`]と同じです。
 /// - 図形の数が、[`Dx::max_primitive_count`]より多いとき: [`CoreError::InvalidArgument`]
 /// - [`PrimitiveType::TriangleFan`]の図形の数が357913941を超えるとき: [`CoreError::InvalidArgument`]
+/// - 続けて描かない種類で、`range`の番号の数が1073741823を超え、その中の最大の番号が[`u16`]の65535のとき:
+///   [`CoreError::InvalidArgument`]
 /// - 番号に`base_vertex`を足した値が、負の値か、頂点バッファの頂点の数以上のとき: [`CoreError::InvalidArgument`]。
 ///   図形を切る番号は除きます。
 /// - デバイスの機能レベルが10.0未満で、番号で図形を切るときと、索引バッファで[`PrimitiveType::PointList`]を描くとき:

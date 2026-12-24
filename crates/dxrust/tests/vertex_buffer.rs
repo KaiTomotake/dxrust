@@ -8,6 +8,8 @@
 
 mod common;
 
+use std::ops::{Bound, RangeBounds};
+
 use common::{
     TempDir,
     assert_pixels,
@@ -1449,4 +1451,67 @@ fn 更新の途中で同じバッファを使える() {
     expected[0] = vertices[9];
     expected[3] = vertices[7];
     assert_eq!(vertex_data(&dx, &buffer), expected);
+}
+
+/// 範囲を調べるたびに、`action`を呼ぶ範囲。
+struct ActiveRange<F>(F);
+
+impl<F: Fn()> RangeBounds<usize> for ActiveRange<F> {
+    fn start_bound(&self) -> Bound<&usize> {
+        (self.0)();
+        Bound::Unbounded
+    }
+
+    fn end_bound(&self) -> Bound<&usize> {
+        (self.0)();
+        Bound::Unbounded
+    }
+}
+
+#[test]
+fn 範囲を調べる処理が同じバッファを使える() {
+    let _lock = common::lock();
+    let dx = init();
+    let vertices = flat(&TRIANGLE, RED);
+    let buffer = dx.create_vertex_buffer(3).unwrap();
+    let indices = dx.create_index_buffer::<u16>(3).unwrap();
+    // 範囲を調べる間に書いた内容を使う。
+    let range = || {
+        ActiveRange(|| {
+            dx.set_vertex_buffer_data(0, &vertices, &buffer).unwrap();
+            dx.set_index_buffer_data(0, &[2, 1, 0], &indices).unwrap();
+        })
+    };
+    let values = dx.update_vertex_buffer(&buffer, range(), |values| values.to_vec());
+    assert_eq!(values.unwrap(), vertices);
+    let values = dx.update_index_buffer(&indices, range(), |values| values.to_vec());
+    assert_eq!(values.unwrap(), [2, 1, 0]);
+    let list = PrimitiveType::TriangleList;
+    let draws: [&dyn Fn() -> Result<(), Error>; 2] = [
+        &|| dx.draw_primitive_3d_use_vertex_buffer(&buffer, list, range(), None, false),
+        &|| {
+            dx.draw_primitive_indexed_3d_use_vertex_buffer(
+                &buffer,
+                &indices,
+                list,
+                0,
+                range(),
+                None,
+                false,
+            )
+        },
+    ];
+    for draw in draws {
+        dx.set_vertex_buffer_data(0, &[vertices[0]; 3], &buffer)
+            .unwrap();
+        dx.set_index_buffer_data(0, &[0; 3], &indices).unwrap();
+        let image = render(&dx, draw);
+        assert_pixels(&image, |x, y| {
+            if in_polygon(&TRIANGLE, x, y) {
+                RED
+            } else {
+                BACK
+            }
+        });
+    }
 }
