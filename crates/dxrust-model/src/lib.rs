@@ -4,7 +4,7 @@
 //!
 //! - [`ModelData`][]: 全ての形式に共通する、読み込んだ後のモデルの構造
 //! - [`load_mv1`]、[`save_mv1`]: MV1ファイルの読み書き
-//! - [`SourceMesh`][]: MV1以外の形式と頂点データから、[`ModelData`]のメッシュを作るための入力
+//! - [`SourceModel`][]: MV1以外の形式と頂点データから、[`ModelData`]を作るための入力
 
 mod error;
 mod model;

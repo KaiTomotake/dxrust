@@ -11,7 +11,7 @@ use common::{
     sample::{self, set_key, vector},
     size_of,
 };
-use dxrust_core::math::{RotationOrder, Vector};
+use dxrust_core::math::{Matrix, RotationOrder, Vector};
 use dxrust_model::*;
 
 fn save(model: &ModelData, options: &SaveMv1Options) -> Image {
@@ -538,6 +538,17 @@ fn ボーンをフレームの順に記録する() {
     let bones = common_bones(i);
     assert_eq!(i.u32(bones[1], "ModelLocalMatrixIsTranslateOnly"), 1);
     assert_eq!(i.u32(bones[0], "ModelLocalMatrixIsTranslateOnly"), 0);
+    // 3行3列のどの値が違っても、印を付けない。
+    for index in [0, 1, 2, 4, 5, 6, 8, 9, 10] {
+        let mut matrix = translate;
+        matrix[index] = 2.0;
+        sample
+            .image
+            .set(sample.skin_bones[0], "ModelLocalMatrix", matrix);
+        let i = &save(&sample.load().unwrap(), &SaveMv1Options::default());
+        let bone = common_bones(i)[1];
+        assert_eq!(i.u32(bone, "ModelLocalMatrixIsTranslateOnly"), 0, "{index}");
+    }
 }
 
 fn common_bones(i: &Image) -> Vec<At> {
@@ -1043,6 +1054,173 @@ fn 番号の大きさを個数に合わせる() {
         assert_eq!(loaded.triangle_lists(), model.triangle_lists());
         assert_eq!(loaded.frames()[0].positions, model.frames()[0].positions);
     }
+}
+
+/// 1枚の三角形で、頂点の位置ごとに`edit`で内容を変えたモデル。
+fn triangle(
+    edit: impl Fn(usize, &mut SourcePosition),
+    uvs: [[f32; 2]; 3],
+    bones: usize,
+) -> ModelData {
+    let mut positions: Vec<SourcePosition> = (0..3)
+        .map(|n| Vector::new(n as f32, (n * n) as f32, 0.0).into())
+        .collect();
+    for (index, position) in positions.iter_mut().enumerate() {
+        edit(index, position);
+    }
+    let corners = (0..3)
+        .map(|index| SourceCorner {
+            position: index,
+            uvs: vec![index],
+            ..Default::default()
+        })
+        .collect();
+    SourceModel {
+        frames: vec![SourceFrame {
+            meshes: vec![SourceMesh {
+                positions,
+                uv_sets: vec![uvs.to_vec()],
+                faces: vec![SourceFace {
+                    material: 0,
+                    corners,
+                }],
+                bones: (0..bones)
+                    .map(|frame| SkinBone {
+                        frame,
+                        model_local_matrix: Matrix::IDENTITY,
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]
+        .into_iter()
+        .chain((1..bones).map(|_| SourceFrame::default()))
+        .collect(),
+        materials: sample::expected_materials()[1..].to_vec(),
+        ..Default::default()
+    }
+    .build(&LoadModelOptions::default())
+    .unwrap()
+}
+
+#[test]
+fn テクスチャ座標を値の範囲に合う形式で記録する() {
+    for (value, is_16bit) in [
+        (0.0, true),
+        (1.0, true),
+        (-0.5, false),
+        (-0.0001, false),
+        (1.0001, false),
+    ] {
+        let uvs = [[value, 0.0], [0.0, 1.0], [1.0, 0.5]];
+        let model = triangle(|_, _| (), uvs, 0);
+        let file = save_mv1(&model, None, &SaveMv1Options::default()).unwrap();
+        let i = Image::open(&file);
+        let flag = i.u32(lists(&i).meshes[0], "VertFlag");
+        assert_eq!(flag & 0x10 != 0, is_16bit, "{value}");
+        let loaded = load(&file).meshes()[0].uvs.clone();
+        for (actual, expected) in loaded.iter().flatten().zip(uvs.iter().flatten()) {
+            // 16ビットの刻みの半分までずれる。
+            let tolerance = if is_16bit { 0.5 / 65535.0 } else { 0.0 };
+            assert!((actual - expected).abs() <= tolerance * 1.01);
+        }
+    }
+}
+
+#[test]
+fn 輪郭線の倍率が0より大きければ描く() {
+    let scales = [0.5, 0.0, 1.0];
+    let model = triangle(
+        |index, position| position.toon_outline_scale = scales[index],
+        [[0.0; 2]; 3],
+        0,
+    );
+    let file = save_mv1(&model, None, &SaveMv1Options::default()).unwrap();
+    let loaded = load(&file);
+    let vertices = &loaded.meshes()[0].vertices;
+    let actual: Vec<_> = vertices.iter().map(|v| v.toon_outline_scale).collect();
+    // 記録できるのは、描くかどうかだけ。
+    assert_eq!(actual, [1.0, 0.0, 1.0]);
+}
+
+#[test]
+fn ボーンの番号の大きさを個数に合わせる() {
+    // 255番は8ビットの番号の終わりを表すので、256本からは16ビットにする。
+    for (num, flag) in [(255, 0), (256, 0x10)] {
+        let model = triangle(
+            |index, position| {
+                position.weights = (0..num)
+                    .filter(|bone| bone % 3 == index)
+                    .map(|bone| BoneWeight { bone, weight: 1.0 })
+                    .collect();
+            },
+            [[0.0; 2]; 3],
+            num,
+        );
+        let file = save_mv1(&model, None, &SaveMv1Options::default()).unwrap();
+        let i = Image::open(&file);
+        assert_eq!(i.u16(lists(&i).frames[0], "VertFlag") & 0x10, flag);
+        let bones = |model: &ModelData| -> Vec<Vec<usize>> {
+            let frame = &model.frames()[0];
+            frame
+                .positions
+                .iter()
+                .map(|position| frame.weights(position).iter().map(|w| w.bone).collect())
+                .collect()
+        };
+        assert_eq!(bones(&model).concat().len(), num);
+        assert_eq!(bones(&load(&file)), bones(&model));
+    }
+}
+
+#[test]
+fn 空の名前も1つずつ記録する() {
+    // DxLibは、名前ごとに終わりの0も含めて写し、写す先を文字列の領域の大きさから確保する。
+    let num = 100;
+    let model = SourceModel {
+        frames: vec![SourceFrame::default(); num],
+        textures: vec![Texture {
+            name: String::new(),
+            color_file_path: None,
+            alpha_file_path: Some("a".to_owned()),
+            ..sample::expected_textures()[2].clone()
+        }],
+        ..Default::default()
+    }
+    .build(&LoadModelOptions::default())
+    .unwrap();
+    let i = &save(&model, &SaveMv1Options::default());
+    let lists = lists(i);
+    let mut offsets: Vec<_> = lists.frames.iter().map(|&at| i.u32(at, "Name")).collect();
+    offsets.push(i.u32(lists.textures[0], "Name"));
+    offsets.push(i.u32(lists.textures[0], "AlphaFilePath"));
+    offsets.dedup();
+    assert_eq!(offsets.len(), num + 2);
+    assert!(offsets.is_sorted());
+    assert!(i.u32(HEADER, "StringSize") as usize >= num + 3);
+    // ないファイル名は、0で表す。
+    assert_eq!(i.u32(lists.textures[0], "ColorFilePath"), 0);
+}
+
+#[test]
+fn 深いフレームで記録できる大きさを超えればエラーにする() {
+    // 変更の管理の表は、フレームの数の2乗に比例して大きくなる。
+    let model = SourceModel {
+        frames: (0..200_000_usize)
+            .map(|index| SourceFrame {
+                parent: index.checked_sub(1),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+    .build(&LoadModelOptions::default())
+    .unwrap();
+    assert!(matches!(
+        save_mv1(&model, None, &SaveMv1Options::default()),
+        Err(ModelError::TooLarge { .. })
+    ));
 }
 
 #[test]

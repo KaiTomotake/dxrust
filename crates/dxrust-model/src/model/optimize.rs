@@ -103,6 +103,7 @@ pub(crate) fn re_make_normals(model: &mut ModelData, smoothing_angle: f32) {
 fn re_make_frame_normals(model: &mut ModelData, index: usize, smoothing_angle: f32) {
     let frame = &mut model.frames[index];
     frame.smoothing_angle = smoothing_angle;
+    frame.auto_create_normal = true;
     if frame.positions.is_empty() {
         return;
     }
@@ -244,7 +245,12 @@ fn rebuild_mesh(model: &mut ModelData, index: usize, corners: Vec<[Corner; 3]>) 
     }
 
     let lists = &mut model.triangle_lists[mesh.triangle_lists.clone()];
-    // 面は、トライアングルリストの順に並んでいる。面のないリストは、元から空である。
+    // 頂点の番号が変わるので、面のないリストにも、前の番号を残さない。
+    for list in &mut *lists {
+        list.mesh_vertices.clear();
+        list.indices.clear();
+    }
+    // 面は、トライアングルリストの順に並んでいる。
     for faces in mesh
         .faces
         .chunk_by(|left, right| left.triangle_list == right.triangle_list)

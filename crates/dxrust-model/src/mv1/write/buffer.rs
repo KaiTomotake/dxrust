@@ -9,6 +9,9 @@ use dxrust_core::{
 use super::ChangeInfo;
 use crate::ModelError;
 
+/// ファイルの大きさの上限。DxLibは、位置を符号付きの32ビットの整数として計算する。
+pub const MAX_FILE_SIZE: usize = i32::MAX as usize;
+
 pub const FILE_TOO_LARGE: ModelError = ModelError::TooLarge {
     reason: "MV1ファイルに記録できる大きさを超えています",
 };
@@ -29,8 +32,7 @@ impl Writer {
 
     /// 書いた内容を取り出す。
     pub fn finish(self) -> Result<Vec<u8>, ModelError> {
-        // DxLibは、位置を符号付きの32ビットの整数として計算する。
-        if self.is_overflowed || i32::try_from(self.data.len()).is_err() {
+        if self.is_overflowed || self.data.len() > MAX_FILE_SIZE {
             return Err(FILE_TOO_LARGE);
         }
         Ok(self.data)

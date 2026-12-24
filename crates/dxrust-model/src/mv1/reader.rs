@@ -74,7 +74,10 @@ impl<'a> File<'a> {
         let mut offset = to_usize(first);
         for index in 0..count {
             if index > 0 {
-                offset = to_usize(self.peek_u32(offset + NEXT_OFFSET).ok_or(TRUNCATED)?);
+                offset = to_usize(
+                    self.peek_u32(offset.saturating_add(NEXT_OFFSET))
+                        .ok_or(TRUNCATED)?,
+                );
             }
             offsets.push(offset);
         }
@@ -136,6 +139,24 @@ impl<'a> File<'a> {
             .ok_or(ModelError::Corrupted { reason })
     }
 
+    /// `list`の中の、`pointer`にある構造体から始まる`count`個の範囲を得る。
+    ///
+    /// 0個のとき、DxLibは一覧の終わりを指す位置を書くことがあるので、`pointer`を確かめない。
+    pub fn range_of(
+        &self,
+        pointer: u32,
+        count: usize,
+        list: &List,
+        index_offset: usize,
+        reason: &'static str,
+    ) -> Result<std::ops::Range<usize>, ModelError> {
+        if count == 0 {
+            return Ok(0..0);
+        }
+        let first = self.index_of(pointer, list, index_offset, reason)?;
+        list.range(first, count, reason)
+    }
+
     /// `offset`から、ヌル文字の前までの文字列を読む。
     ///
     /// 読めない部分は、U+FFFDにする。名前の文字コードの誤りだけでは、読み込みを失敗させない。
@@ -170,6 +191,22 @@ fn decode_lossy(mut bytes: &[u8], format: CharCodeFormat) -> Result<String, Mode
         text.push(char::REPLACEMENT_CHARACTER);
         bytes = &bytes[offset + 1..];
     }
+}
+
+/// 要素を集める。メモリが足りなければ、異常終了せずにエラーを返す。
+///
+/// 圧縮された小さなファイルでも、頂点の数は大きくなり得るため、頂点を置く配列に使う。
+pub fn try_collect<T>(
+    items: impl ExactSizeIterator<Item = Result<T, ModelError>>,
+) -> Result<Vec<T>, ModelError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(items.len())
+        .map_err(|_| ModelError::OutOfMemory)?;
+    for item in items {
+        values.push(item?);
+    }
+    Ok(values)
 }
 
 /// 番号の順に並んだ、構造体の位置。

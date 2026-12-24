@@ -316,7 +316,7 @@ struct FrameChange {
 }
 
 impl ChangeTables {
-    fn new(model: &ModelData) -> Self {
+    fn new(model: &ModelData) -> Result<Self> {
         let mut tables = Self {
             draw_material: Vec::new(),
             matrix: Vec::new(),
@@ -332,34 +332,48 @@ impl ChangeTables {
                 Some(*total)
             }))
             .collect();
+        // 表の大きさは、フレームの数と深さの積に比例することがあるので、作る前に確かめる。
+        let mut table_size = 0_usize;
         for (index, frame) in model.frames.iter().enumerate() {
             let subtree_num = frame.total_child_num + 1;
             let total_mesh_num = mesh_num_before[index + subtree_num] - mesh_num_before[index];
-            let node_num = subtree_num + total_mesh_num;
+            let draw_material = ChangeInfo::new(address, subtree_num + total_mesh_num);
+            let matrix = ChangeInfo::new(index + 1, subtree_num);
+            table_size = table_size.saturating_add((draw_material.size + matrix.size) * 4);
             tables.frames.push(FrameChange {
                 total_mesh_num,
-                draw_material: ChangeInfo::new(address, node_num),
-                draw_material_fill: tables.draw_material.len(),
-                matrix: ChangeInfo::new(index + 1, subtree_num),
-                matrix_fill: tables.matrix.len(),
+                draw_material,
+                // 位置は、表を作るときに決める。
+                draw_material_fill: 0,
+                matrix,
+                matrix_fill: 0,
             });
-            tables
-                .draw_material
-                .extend(ChangeInfo::fill(address, node_num));
-            tables
-                .matrix
-                .extend(ChangeInfo::fill(index + 1, subtree_num));
             address += 1;
             for mesh in frame.meshes.clone() {
                 tables.meshes[mesh] = ChangeInfo::new(address, 0);
                 address += 1;
             }
         }
+        if table_size > buffer::MAX_FILE_SIZE {
+            return Err(buffer::FILE_TOO_LARGE);
+        }
+        for (index, (frame, change)) in model.frames.iter().zip(&mut tables.frames).enumerate() {
+            let subtree_num = frame.total_child_num + 1;
+            change.draw_material_fill = tables.draw_material.len();
+            tables.draw_material.extend(ChangeInfo::fill(
+                index + 1 + mesh_num_before[index],
+                subtree_num + change.total_mesh_num,
+            ));
+            change.matrix_fill = tables.matrix.len();
+            tables
+                .matrix
+                .extend(ChangeInfo::fill(index + 1, subtree_num));
+        }
         // 表の大きさは、16バイトの倍数にする。
         for table in [&mut tables.draw_material, &mut tables.matrix] {
             table.resize(table.len().next_multiple_of(4), 0);
         }
-        tables
+        Ok(tables)
     }
 }
 
@@ -371,7 +385,7 @@ struct Data {
 }
 
 fn write_model(model: &ModelData, options: &SaveMv1Options) -> Result<Vec<u8>> {
-    let tables = ChangeTables::new(model);
+    let tables = ChangeTables::new(model)?;
     let offsets = Offsets::new(model, options.save_type, &tables);
 
     // 頂点とキーは構造体の後ろに置くので、先に別の場所に書いて、位置を決める。
@@ -526,30 +540,32 @@ fn write_strings(model: &ModelData) -> Strings {
     // 位置の0は「文字列がない」ことも表すので、空の文字列を置く。
     data.string("");
     let mut names = Vec::new();
-    let mut add = |text: &str| {
-        names.push(if text.is_empty() {
-            0
-        } else {
-            data.string(text)
-        });
-    };
-    model.frames.iter().for_each(|frame| add(&frame.name));
+    // DxLibは、名前ごとに、終わりを表す0も含めて別の場所へ写す。
+    // 領域の大きさが足りるように、空の名前も1つずつ書く。
+    let mut add = |text: Option<&str>| names.push(text.map_or(0, |text| data.string(text)));
+    model.frames.iter().for_each(|frame| add(Some(&frame.name)));
     model
         .materials
         .iter()
-        .for_each(|material| add(&material.name));
-    model.lights.iter().for_each(|light| add(&light.name));
+        .for_each(|material| add(Some(&material.name)));
+    model.lights.iter().for_each(|light| add(Some(&light.name)));
     for texture in &model.textures {
-        add(&texture.name);
-        add(texture.color_file_path.as_deref().unwrap_or_default());
-        add(texture.alpha_file_path.as_deref().unwrap_or_default());
+        add(Some(&texture.name));
+        add(texture.color_file_path.as_deref());
+        add(texture.alpha_file_path.as_deref());
     }
-    model.shapes.iter().for_each(|shape| add(&shape.name));
+    model.shapes.iter().for_each(|shape| add(Some(&shape.name)));
     if let Some(physics) = &model.physics {
-        physics.rigid_bodies.iter().for_each(|body| add(&body.name));
-        physics.joints.iter().for_each(|joint| add(&joint.name));
+        physics
+            .rigid_bodies
+            .iter()
+            .for_each(|body| add(Some(&body.name)));
+        physics
+            .joints
+            .iter()
+            .for_each(|joint| add(Some(&joint.name)));
     }
-    model.anim_sets.iter().for_each(|set| add(&set.name));
+    model.anim_sets.iter().for_each(|set| add(Some(&set.name)));
     data.align(16);
     Strings { data, names }
 }

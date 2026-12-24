@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use dxrust_core::{
     ColorF,
     ColorU8,
-    math::{Matrix, Quaternion, RotationOrder, Vector},
+    math::{Matrix, Quaternion, RotationOrder, Vector, VectorD},
 };
 
 use super::{
@@ -136,6 +136,10 @@ pub struct SourceMesh {
     pub uv_sets: Vec<Vec<[f32; 2]>>,
     /// 面。
     pub faces: Vec<SourceFace>,
+    /// メッシュを作る順に並べた、材質の番号。面のない材質にも、空のメッシュを作ります。
+    ///
+    /// ここにない材質の面があれば、その材質が最初に現れた順に、後ろへメッシュを加えます。
+    pub materials: Vec<usize>,
     /// スキニングに使うボーン。
     pub bones: Vec<SkinBone>,
     /// シェイプ。
@@ -152,6 +156,7 @@ impl Default for SourceMesh {
             vertex_colors: Vec::new(),
             uv_sets: Vec::new(),
             faces: Vec::new(),
+            materials: Vec::new(),
             bones: Vec::new(),
             shapes: Vec::new(),
             back_culling: true,
@@ -186,7 +191,9 @@ impl From<Vector> for SourcePosition {
 pub struct SourceFace {
     /// 材質の番号。
     pub material: usize,
-    /// 面の角。4つ以上なら、最初の角を共有する三角形に分けます。
+    /// 面の角。4つ以上なら、1つの角を共有する三角形に分けます。
+    ///
+    /// 共有するのは最初の角です。へこんだ四角形では、面の外にはみ出さないように、必要なら2番目の角を選びます。
     pub corners: Vec<SourceCorner>,
 }
 
@@ -252,6 +259,7 @@ impl SourceModel {
             physics: self.physics,
             ..Default::default()
         };
+        let mut bone_numbers = Numbers::new();
         for (index, source) in self.frames.into_iter().enumerate() {
             let mut builder = FrameBuilder {
                 index,
@@ -279,6 +287,8 @@ impl SourceModel {
                 },
                 has_uvs: source.meshes.iter().any(|mesh| !mesh.uv_sets.is_empty()),
                 model: &mut model,
+                bone_numbers: &mut bone_numbers,
+                used_bone_numbers: Numbers::new(),
                 options,
                 right_hand: self.right_hand,
             };
@@ -432,11 +442,18 @@ enum FaceType {
     SkinFreeBone,
 }
 
+/// 同じボーンかどうかを比べるための、フレームの番号と行列。
+type BoneKey = (usize, [[u32; 4]; 4]);
+
 struct FrameBuilder<'a> {
     index: usize,
     frame: Frame,
     has_uvs: bool,
     model: &'a mut ModelData,
+    /// モデルのボーンの番号。
+    bone_numbers: &'a mut Numbers<BoneKey>,
+    /// モデルのボーンの番号から得る、このフレームが使うボーンの番号。
+    used_bone_numbers: Numbers<u32>,
     options: &'a LoadModelOptions,
     right_hand: bool,
 }
@@ -488,9 +505,17 @@ impl FrameBuilder<'_> {
         }
         let weight_nums = self.push_vertices(&source);
 
-        // 材質が最初に現れた順に、メッシュを作る。
         let mut materials = Vec::new();
         let mut groups: HashMap<usize, Vec<Triangle>> = HashMap::new();
+        for &material in &source.materials {
+            if material >= self.model.materials.len() {
+                return Err(invalid("メッシュの材質がありません"));
+            }
+            groups.entry(material).or_insert_with(|| {
+                materials.push(material);
+                Vec::new()
+            });
+        }
         for triangle in triangles {
             groups
                 .entry(triangle.material)
@@ -527,7 +552,7 @@ impl FrameBuilder<'_> {
             if face.corners.len() < 3 {
                 return Err(invalid("面の角を3つ以上にしてください"));
             }
-            let corners = face
+            let mut corners = face
                 .corners
                 .iter()
                 .map(|corner| {
@@ -564,6 +589,9 @@ impl FrameBuilder<'_> {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if is_split_from_second_corner(&source.positions, &corners) {
+                corners.rotate_left(1);
+            }
             for pair in corners[1..].windows(2) {
                 let [mut second, mut third] = [pair[0].clone(), pair[1].clone()];
                 if self.right_hand {
@@ -660,21 +688,16 @@ impl FrameBuilder<'_> {
 
     /// このフレームが使うボーンの番号を得る。同じボーンは1つにまとめる。
     fn use_skin_bone(&mut self, bone: SkinBone) -> usize {
-        let bones = &mut self.model.skin_bones;
-        let global = bones
-            .iter()
-            .position(|other| *other == bone)
-            .unwrap_or_else(|| {
-                bones.push(bone);
-                bones.len() - 1
-            });
-        let used = &mut self.frame.use_skin_bones;
-        used.iter()
-            .position(|&other| other == global)
-            .unwrap_or_else(|| {
-                used.push(global);
-                used.len() - 1
-            })
+        let matrix = bone.model_local_matrix.m.map(|row| row.map(float_key));
+        let (global, is_new) = self.bone_numbers.number((bone.frame, matrix));
+        if is_new {
+            self.model.skin_bones.push(bone);
+        }
+        let (used, is_new) = self.used_bone_numbers.number(global);
+        if is_new {
+            self.frame.use_skin_bones.push(global as usize);
+        }
+        used as usize
     }
 
     /// 位置と法線をフレームに加え、位置ごとのボーンの数を返す。
@@ -735,7 +758,7 @@ impl FrameBuilder<'_> {
         // 種類ごとに並べる。同じ種類の中では、元の順を保つ。
         triangles.sort_by_cached_key(face_type);
 
-        let mut lists: Vec<ListPlan> = Vec::new();
+        let mut lists = ListPlans::new(max_bone_num);
         let list_numbers: Vec<_> = triangles
             .iter()
             .map(|triangle| {
@@ -744,7 +767,7 @@ impl FrameBuilder<'_> {
                     FaceType::Skin4Bone | FaceType::Skin8Bone => face_bones(source, triangle),
                     FaceType::Normal | FaceType::SkinFreeBone => Vec::new(),
                 };
-                choose_list(&mut lists, face_type, &bones, max_bone_num)
+                lists.choose(face_type, &bones)
             })
             .collect();
 
@@ -793,7 +816,7 @@ impl FrameBuilder<'_> {
         let list_start = self.model.triangle_lists.len();
         let faces_of_lists =
             faces.chunk_by(|left, right| left.triangle_list == right.triangle_list);
-        for (plan, faces) in lists.into_iter().zip(faces_of_lists) {
+        for (plan, faces) in lists.plans.into_iter().zip(faces_of_lists) {
             let (mesh_vertices, indices) =
                 make_list_indices(faces.iter().map(|face| face.vertices));
             self.model.triangle_lists.push(TriangleList {
@@ -878,6 +901,24 @@ impl FrameBuilder<'_> {
     }
 }
 
+/// 四角形を、最初の角ではなく2番目の角から分けるか。
+///
+/// 2番目か4番目の角がへこんでいると、最初の角から分けた三角形が、面の外にはみ出す。
+fn is_split_from_second_corner(positions: &[SourcePosition], corners: &[TriangleCorner]) -> bool {
+    let [a, b, c, d] = corners else {
+        return false;
+    };
+    let [a, b, c, d] =
+        [a, b, c, d].map(|corner| VectorD::from(positions[corner.position as usize].position));
+    // `point`が三角形の内側にあれば、3つの辺から見た向きがそろう。
+    let is_inside = |[a, b, c]: [VectorD; 3], point: VectorD| {
+        let [first, second, third] =
+            [[a, b], [b, c], [c, a]].map(|[start, end]| (start - end).cross(end - point));
+        first.dot(second) > 0.0 && first.dot(third) > 0.0
+    };
+    is_inside([a, c, d], b) || is_inside([a, b, c], d)
+}
+
 /// 面が使う全てのボーンを、重複なく返す。
 fn face_bones(source: &SourceMesh, triangle: &Triangle) -> Vec<usize> {
     let mut bones: Vec<_> = triangle
@@ -898,52 +939,76 @@ struct ListPlan {
     index_num: usize,
 }
 
-/// 面を加えるトライアングルリストを選び、その番号を返す。
-///
-/// 必要なボーンが全てあるもの、ボーンを加えられるもの、新しいものの順に選ぶ。
-fn choose_list(
-    lists: &mut Vec<ListPlan>,
-    face_type: FaceType,
-    bones: &[usize],
+/// 1つのメッシュから、これから作るトライアングルリスト。
+struct ListPlans {
+    plans: Vec<ListPlan>,
     max_bone_num: usize,
-) -> usize {
-    let missing_num = |list: &ListPlan| {
-        bones
+    /// ボーンごとの、そのボーンを使うリストの番号。
+    lists_of_bone: HashMap<usize, Vec<usize>>,
+    /// リストごとの、加える面と共通するボーンの数。[`Self::choose`]の間だけ使い、戻るときには全て0にする。
+    shared_nums: Vec<usize>,
+}
+
+impl ListPlans {
+    fn new(max_bone_num: usize) -> Self {
+        Self {
+            plans: Vec::new(),
+            max_bone_num,
+            lists_of_bone: HashMap::new(),
+            shared_nums: Vec::new(),
+        }
+    }
+
+    /// 面を加えるトライアングルリストを選び、その番号を返す。`bones`には、重複がない。
+    ///
+    /// 必要なボーンが全てあるもの、ボーンを加えられるもの、新しいものの順に選ぶ。
+    fn choose(&mut self, face_type: FaceType, bones: &[usize]) -> usize {
+        let sharing: Vec<usize> = bones
             .iter()
-            .filter(|bone| !list.bones.contains(bone))
-            .count()
-    };
-    let candidates: Vec<_> = lists
-        .iter()
-        .enumerate()
-        .filter(|(_, list)| list.face_type == face_type && list.index_num + 3 <= TRIANGLE_MAX_INDEX)
-        .map(|(index, list)| (index, missing_num(list)))
-        .collect();
-    let index = candidates
-        .iter()
-        .find(|(_, missing)| *missing == 0)
-        .or_else(|| {
-            candidates
+            .filter_map(|bone| self.lists_of_bone.get(bone))
+            .flatten()
+            .copied()
+            .collect();
+        for &list in &sharing {
+            self.shared_nums[list] += 1;
+        }
+        let find = |has_bones: &dyn Fn(&ListPlan, usize) -> bool| {
+            self.plans
                 .iter()
-                .find(|(index, missing)| lists[*index].bones.len() + missing <= max_bone_num)
-        })
-        .map(|(index, _)| *index)
-        .unwrap_or_else(|| {
-            lists.push(ListPlan {
+                .zip(&self.shared_nums)
+                .position(|(plan, &shared_num)| {
+                    plan.face_type == face_type
+                        && plan.index_num + 3 <= TRIANGLE_MAX_INDEX
+                        && has_bones(plan, shared_num)
+                })
+        };
+        let index = find(&|_, shared_num| shared_num == bones.len()).or_else(|| {
+            find(&|plan, shared_num| {
+                plan.bones.len() + bones.len() - shared_num <= self.max_bone_num
+            })
+        });
+        for list in sharing {
+            self.shared_nums[list] = 0;
+        }
+        let index = index.unwrap_or_else(|| {
+            self.plans.push(ListPlan {
                 face_type,
                 bones: Vec::new(),
                 index_num: 0,
             });
-            lists.len() - 1
+            self.shared_nums.push(0);
+            self.plans.len() - 1
         });
-    let list = &mut lists[index];
-    list.index_num += 3;
-    for bone in bones {
-        if !list.bones.contains(bone) {
-            list.bones.push(*bone);
+        let plan = &mut self.plans[index];
+        plan.index_num += 3;
+        for bone in bones {
+            if !plan.bones.contains(bone) {
+                plan.bones.push(*bone);
+                self.lists_of_bone.entry(*bone).or_default().push(index);
+            }
         }
+        index
     }
-    index
 }
 
 /// 0以下の重みを除き、同じボーンの重みをまとめ、合計を1にする。

@@ -358,8 +358,8 @@ fn 法線がなければ面から作る() {
     // uはx軸、vはy軸に沿う。
     assert_near(used.tangent.x, 1.0, 1e-6);
     assert_near(used.binormal.y, 1.0, 1e-6);
-    // 面が使わない法線は0になる。
-    assert_eq!(frame.normals[1].normal, Vector::default());
+    // 値の記録がなく、どの頂点も使わない法線は残さない。
+    assert_eq!(frame.normals.len(), 1);
     // 法線が記録されているほかのフレームは変えない。
     assert_eq!(model.frames()[1].normals, expected_frames()[1].normals);
 }
@@ -569,6 +569,9 @@ fn 壊れた番号と個数をエラーにする() {
         ("フレームの個数", |s| {
             s.image.set(HEADER, "FrameNum", 6_u32)
         }),
+        ("大きすぎるフレームの位置", |s| {
+            s.image.set(HEADER, "Frame", 0xffff_fffd_u32)
+        }),
         ("過大なフレームの個数", |s| {
             s.image.set(HEADER, "FrameNum", u32::MAX)
         }),
@@ -703,7 +706,8 @@ fn 壊れた番号と個数をエラーにする() {
             s.image.set(s.materials[0], "DiffuseLayer", 3_i32)
         }),
         ("層の合成方法", |s| {
-            s.image.set(s.materials[0], "DiffuseLayer", [0_i32, 4])
+            let layer = s.materials[0].sub("DiffuseLayer", 1, "MV1_MATERIAL_LAYER_F1");
+            s.image.set(layer, "BlendType", 4_u32)
         }),
         ("アルファテスト", |s| {
             s.image.set(s.materials[0], "AlphaFunc", 0_u32)
@@ -914,10 +918,254 @@ fn 同じデータを何度も参照させるファイルをエラーにする()
         image.set(key_set, "KeyData", keys);
     }
     assert!(is_corrupted(&load(&image)));
+}
 
-    // 法線がない形式でも、個数だけを大きくできない。
-    let image = frame_only(0x08, 0, [1, 0x7fff_ffff], &bytes![vector(1.0)]);
-    assert!(is_corrupted(&load(&image)));
+/// 値を記録しない法線を使う、三角形のメッシュ。角は、位置の番号、法線の番号、テクスチャ座標。
+struct BareMesh<'a> {
+    positions: &'a [[f32; 3]],
+    normal_num: u32,
+    corners: &'a [(u32, u32, [f32; 2])],
+}
+
+/// メッシュを1つずつ持つ、最上位のフレームを並べる。
+fn bare_meshes(contents: &[BareMesh]) -> Image {
+    let mut image = Image::new();
+    let i = &mut image;
+    let num = contents.len();
+    let frames = i.alloc_list(HEADER, ["FrameNum", "Frame"], "MV1_FRAME_F1", num);
+    let meshes = i.alloc_list(HEADER, ["MeshNum", "Mesh"], "MV1_MESH_F1", num);
+    let material = i.alloc_list(HEADER, ["MaterialNum", "Material"], "MV1_MATERIAL_F1", 1)[0];
+    let lists = i.alloc_list(
+        HEADER,
+        ["TriangleListNum", "TriangleList"],
+        "MV1_TRIANGLE_LIST_F1",
+        num,
+    );
+    for (index, content) in contents.iter().enumerate() {
+        let [frame, mesh, list] = [frames[index], meshes[index], lists[index]];
+        i.set(frame, "MeshNum", 1_u32);
+        i.point(frame, "Mesh", mesh);
+        i.set(frame, "VertFlag", 0x08_u16);
+        i.set(frame, "PositionNum", content.positions.len() as u32);
+        i.set(frame, "NormalNum", content.normal_num);
+        let data: Vec<u8> = content.positions.iter().flat_map(|p| bytes![*p]).collect();
+        let data = i.push(&data);
+        i.set(frame, "PositionAndNormalData", data);
+
+        i.point(mesh, "Container", frame);
+        i.point(mesh, "Material", material);
+        i.set(mesh, "TriangleListNum", 1_u32);
+        i.point(mesh, "TriangleList", list);
+        i.set(mesh, "UVSetUnitNum", 1_u8);
+        i.set(mesh, "UVUnitNum", 2_u8);
+        // 位置と法線の番号は32ビットで、全ての頂点の色が同じ。
+        i.set(mesh, "VertFlag", 0x2f_u32);
+        i.set(mesh, "VertexNum", content.corners.len() as u32);
+        let mut data = vec![0; 8];
+        for (position, _, _) in content.corners {
+            data.extend(bytes![*position]);
+        }
+        for (_, normal, _) in content.corners {
+            data.extend(bytes![*normal]);
+        }
+        for (_, _, uv) in content.corners {
+            data.extend(bytes![*uv]);
+        }
+        let data = i.push(&data);
+        i.set(mesh, "VertexData", data);
+
+        i.point(list, "Container", mesh);
+        i.set(list, "VertexNum", content.corners.len() as u16);
+        i.set(list, "IndexNum", content.corners.len() as u16);
+        let numbers: Vec<u8> = (0..content.corners.len() as u8).collect();
+        let data = i.push(&[&numbers[..], &numbers].concat());
+        i.set(list, "MeshVertexIndexAndIndexData", data);
+    }
+    image
+}
+
+fn assert_near_vector(actual: Vector, expected: Vector) {
+    assert!(
+        (actual - expected).size() < 1e-6,
+        "{actual:?}と{expected:?}"
+    );
+}
+
+#[test]
+fn 法線の番号を共有する面の法線と接線を平均する() {
+    // 1つ目の面は-z、2つ目の面は+xを向く。大きさの違う面も、同じ重みで平均する。
+    let positions = [
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 5.0, 0.0],
+        [0.0, 0.0, 5.0],
+    ];
+    let folded = BareMesh {
+        positions: &positions,
+        normal_num: 2,
+        corners: &[
+            // uはx軸、vはy軸に沿う。
+            (0, 0, [0.0, 0.0]),
+            (1, 0, [0.0, 1.0]),
+            (2, 0, [1.0, 0.0]),
+            // uはz軸に沿い、vは(0, 1, 1)に沿う。
+            (0, 0, [0.0, 0.0]),
+            (3, 0, [-5.0, 5.0]),
+            (4, 0, [5.0, 0.0]),
+            // テクスチャ座標の面積が0の面は、接線に影響しない。
+            (0, 0, [0.0, 0.0]),
+            (1, 0, [1.0, 0.0]),
+            (2, 0, [2.0, 0.0]),
+            // x軸を向く面だけが使い、接線の向きが決まらない法線。
+            (0, 1, [0.0, 0.0]),
+            (3, 1, [0.0, 0.0]),
+            (4, 1, [0.0, 0.0]),
+        ],
+    };
+    let flat = BareMesh {
+        positions: &positions,
+        normal_num: 1,
+        corners: &[(0, 0, [0.0, 0.0]), (2, 0, [0.0, 0.0]), (1, 0, [0.0, 0.0])],
+    };
+    let model = load(&bare_meshes(&[folded, flat])).unwrap();
+    let normals = &model.frames()[0].normals;
+    assert_eq!(normals.len(), 2);
+    // -zの面が2枚、+xの面が1枚。
+    let x = Vector::new(1.0, 0.0, 0.0);
+    let y = Vector::new(0.0, 1.0, 0.0);
+    let z = Vector::new(0.0, 0.0, 1.0);
+    let expected = (x - z * 2.0).normalize().unwrap();
+    assert_near_vector(normals[0].normal, expected);
+    // 接線は、uが1増えるときに動く向きの平均。
+    assert_near_vector(normals[0].tangent, (x + z).normalize().unwrap());
+    // 従法線は、vが1増えるときに動く向きの合計(0, 2, 1)から、接線に垂直な成分だけを残したもの。
+    let expected = (y * 4.0 + z - x).normalize().unwrap();
+    assert_near_vector(normals[0].binormal, expected);
+
+    assert_near_vector(normals[1].normal, x);
+    for tangent in [normals[1].tangent, normals[1].binormal] {
+        assert_near(tangent.size(), 1.0, 1e-6);
+        assert_near(tangent.dot(x), 0.0, 1e-6);
+    }
+    assert_near(normals[1].tangent.dot(normals[1].binormal), 0.0, 1e-6);
+    // 2つ目のフレームの法線も作る。
+    assert_near_vector(model.frames()[1].normals[0].normal, z);
+}
+
+#[test]
+fn 値のない法線の個数だけでメモリを使わない() {
+    let positions = [[0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
+    let load = |normal_num, normals: [u32; 3]| {
+        load(&bare_meshes(&[BareMesh {
+            positions: &positions,
+            normal_num,
+            corners: &[
+                (0, normals[0], [0.0; 2]),
+                (1, normals[1], [0.0; 2]),
+                (2, normals[2], [0.0; 2]),
+            ],
+        }]))
+    };
+    let max = 0x7fff_ffff_u32;
+    let model = load(max, [max - 1, 5, max - 1]).unwrap();
+    // 使う法線だけを、番号の順に詰める。
+    assert_eq!(model.frames()[0].normals.len(), 2);
+    let numbers: Vec<_> = model.meshes()[0]
+        .vertices
+        .iter()
+        .map(|v| v.normal)
+        .collect();
+    assert_eq!(numbers, [1, 0, 1]);
+    // 記録された個数の範囲は、確かめる。
+    assert!(is_corrupted(&load(max, [max, 5, 5])));
+    assert!(is_corrupted(&load(0, [0, 0, 0])));
+}
+
+#[test]
+fn 空の範囲の位置を確かめない() {
+    // DxLibは、個数が0でも、一覧の次の要素の位置を記録する。
+    // 最後の要素が空なら、一覧を1つ過ぎた位置になる。
+    let mut image = Image::new();
+    let i = &mut image;
+    let frame = i.alloc_list(HEADER, ["FrameNum", "Frame"], "MV1_FRAME_F1", 1)[0];
+    let mesh = i.alloc_list(HEADER, ["MeshNum", "Mesh"], "MV1_MESH_F1", 1)[0];
+    let material = i.alloc_list(HEADER, ["MaterialNum", "Material"], "MV1_MATERIAL_F1", 1)[0];
+    let set = i.alloc_list(HEADER, ["AnimSetNum", "AnimSet"], "MV1_ANIMSET_F1", 1)[0];
+    i.set(frame, "MeshNum", 1_u32);
+    i.point(frame, "Mesh", mesh);
+    i.point(mesh, "Container", frame);
+    i.point(mesh, "Material", material);
+    // 0ではない値が続く場所を指しても、読まない。
+    let end = i.push(&[0xff; 64]);
+    i.set(mesh, "TriangleList", end);
+    i.set(set, "Anim", end);
+    let header = i.alloc("MV1_FILEHEAD_SHAPE_F1", 1)[0];
+    i.point(HEADER, "Shape", header);
+    let shape = i.alloc_list(header, ["DataNum", "Data"], "MV1_SHAPE_F1", 1)[0];
+    i.point(shape, "Container", frame);
+    i.set(shape, "Mesh", end);
+    let frame_shape = i.alloc("MV1_FRAME_SHAPE_F1", 1)[0];
+    i.point(frame, "FrameShape", frame_shape);
+    i.set(frame_shape, "ShapeNum", 1_u32);
+    i.point(frame_shape, "Shape", shape);
+    let model = load(i).unwrap();
+    assert!(model.meshes()[0].triangle_lists.is_empty());
+    assert!(model.anim_sets()[0].anims.is_empty());
+    assert!(model.shapes()[0].meshes.is_empty());
+    // 保存しても読める。
+    let saved = save_mv1(&model, None, &SaveMv1Options::default()).unwrap();
+    let options = LoadModelOptions::default();
+    assert_eq!(load_mv1(&saved, "見本", &options), Ok(model));
+
+    // メッシュとシェイプのないフレーム。
+    let mut image = Image::new();
+    let frame = image.alloc_list(HEADER, ["FrameNum", "Frame"], "MV1_FRAME_F1", 1)[0];
+    let end = image.push(&[0xff; 64]);
+    image.set(frame, "Mesh", end);
+    let frame_shape = image.alloc("MV1_FRAME_SHAPE_F1", 1)[0];
+    image.set(frame_shape, "Shape", end);
+    image.point(frame, "FrameShape", frame_shape);
+    assert!(load(&image).unwrap().frames()[0].meshes.is_empty());
+}
+
+#[test]
+fn 面のないトライアングルリストに古い番号を残さない() {
+    for (re_make_normal, position_optimize) in [(true, false), (false, true), (true, true)] {
+        let options = LoadModelOptions {
+            re_make_normal,
+            position_optimize,
+            ..Default::default()
+        };
+        for index in 0..4 {
+            let mut sample = sample::sample();
+            // 頂点の番号は残し、面だけをなくす。
+            sample.image.set(sample.lists[index], "IndexNum", 0_u16);
+            let model = load_mv1(&sample.image.finish(), "", &options).unwrap();
+            for list in model.triangle_lists() {
+                let vertex_num = model.meshes()[list.mesh].vertices.len();
+                assert!(
+                    list.mesh_vertices
+                        .iter()
+                        .all(|&vertex| (vertex as usize) < vertex_num)
+                );
+            }
+            let saved = save_mv1(&model, None, &SaveMv1Options::default()).unwrap();
+            assert!(load_mv1(&saved, "", &LoadModelOptions::default()).is_ok());
+        }
+    }
+}
+
+#[test]
+fn 最初の層の合成方法は使わない() {
+    let mut sample = sample::sample();
+    sample
+        .image
+        .set(sample.materials[0], "DiffuseLayer", [0_i32, 99]);
+    let model = sample.load().unwrap();
+    let layer = model.materials()[0].diffuse_layers[0];
+    assert_eq!(layer.texture, Some(0));
+    assert_eq!(layer.blend_type, LayerBlendType::Translucent);
 }
 
 #[test]
@@ -930,22 +1178,47 @@ fn 圧縮した大きさを偽ったファイルをエラーにする() {
 
 #[test]
 fn 拡大率を無視する() {
-    let mut sample = sample::sample();
-    // 拡大率のキーを、1つはx軸だけ、1つは全体に設定する。
-    let data = bytes![2_u8, [0.0_f32, 1.0], [5.0_f32, 6.0]];
-    set_key(&mut sample.image, sample.key_sets[0], 5, 6, 2, &data);
     let options = LoadModelOptions {
         ignore_scaling: true,
         ..Default::default()
     };
-    let model = load_mv1(&sample.image.finish(), "", &options).unwrap();
-    for (frame, expected) in model.frames().iter().zip(expected_frames()) {
-        assert_eq!(frame.scale, Vector::new(1.0, 1.0, 1.0));
-        assert_eq!(frame.translate, expected.translate);
+    // 拡大率のキーを、軸ごとと全体に設定する。値の個数は、対象の種類で決まる。
+    let axis = bytes![2_u8, [0.0_f32, 1.0], [5.0_f32, 6.0]];
+    let all = bytes![
+        2_u8,
+        [0.0_f32, 1.0],
+        [5.0_f32, 6.0, 7.0],
+        [8.0_f32, 9.0, 10.0]
+    ];
+    for (key_type, data_type, data, target) in [
+        (1, 5, &all, AnimTarget::Scale),
+        (5, 6, &axis, AnimTarget::ScaleX),
+        (5, 7, &axis, AnimTarget::ScaleY),
+        (5, 8, &axis, AnimTarget::ScaleZ),
+    ] {
+        let mut sample = sample::sample();
+        set_key(
+            &mut sample.image,
+            sample.key_sets[0],
+            key_type,
+            data_type,
+            2,
+            data,
+        );
+        let plain = sample.load().unwrap();
+        let key_set = &plain.anim_sets()[0].anims[0].key_sets[0];
+        assert_eq!(key_set.target, target);
+        assert_eq!(key_set.keys.len(), 2);
+
+        let model = load_mv1(&sample.image.finish(), "", &options).unwrap();
+        for (frame, expected) in model.frames().iter().zip(expected_frames()) {
+            assert_eq!(frame.scale, Vector::new(1.0, 1.0, 1.0));
+            assert_eq!(frame.translate, expected.translate);
+        }
+        let key_sets = &model.anim_sets()[0].anims[0].key_sets;
+        assert_eq!(key_sets[0].target, target);
+        assert!(key_sets[0].keys.is_empty());
+        assert_eq!(key_sets[0].times, AnimTimes::Keys(Vec::new()));
+        assert_eq!(key_sets[1], expected_anim_sets()[0].anims[0].key_sets[1]);
     }
-    let key_sets = &model.anim_sets()[0].anims[0].key_sets;
-    assert_eq!(key_sets[0].target, AnimTarget::ScaleX);
-    assert!(key_sets[0].keys.is_empty());
-    assert_eq!(key_sets[0].times, AnimTimes::Keys(Vec::new()));
-    assert_eq!(key_sets[1], expected_anim_sets()[0].anims[0].key_sets[1]);
 }

@@ -194,40 +194,56 @@ fn shared_edges(faces: &[[u32; 3]]) -> Vec<Vec<Edge>> {
         .collect()
 }
 
-/// 1つの辺を共有する面から、つなぐ相手を探す数の上限。
+/// 1つの辺を共有する面を比べるときに、1度に調べる面の数。
 ///
 /// 多数の面が1つの辺を共有するデータで、時間がかかりすぎるのを防ぐ。
 const MAX_CANDIDATE_NUM: usize = 64;
 
 /// 1つの辺を共有する面のうち、表裏の向きがそろい、角度が範囲内の2つずつをつなぐ。
 ///
-/// 3つ以上の面が共有するときは、面の順に、向きが最も近い相手を選ぶ。
+/// 3つ以上の面が共有するときは、向きが最も近い組から順につなぐ。
 fn connect_faces(
     edges: &[Edge],
     face_normals: &[Option<VectorD>],
     min_cos: f64,
     groups: &mut Groups,
 ) {
-    let (ascending, mut descending): (Vec<Edge>, Vec<Edge>) =
+    let (ascending, descending): (Vec<Edge>, Vec<Edge>) =
         edges.iter().copied().partition(|edge| edge.is_ascending());
-    for edge in ascending {
-        let Some(normal) = face_normals[edge.face] else {
-            continue;
-        };
-        let nearest = descending
-            .iter()
-            .enumerate()
-            .take(MAX_CANDIDATE_NUM)
-            .filter_map(|(index, other)| {
-                let cos = normal.dot(face_normals[other.face]?);
+    let blocks = ascending
+        .chunks(MAX_CANDIDATE_NUM)
+        .zip(descending.chunks(MAX_CANDIDATE_NUM));
+    for (ascending, descending) in blocks {
+        let mut pairs = Vec::new();
+        for left in ascending {
+            for right in descending {
+                let [Some(left_normal), Some(right_normal)] =
+                    [left, right].map(|edge| face_normals[edge.face])
+                else {
+                    continue;
+                };
+                let cos = left_normal.dot(right_normal);
                 // 計算の誤差で、角度がちょうど上限の面を外さないようにする。
-                (cos >= min_cos - 1e-6).then_some((index, cos))
-            })
-            .max_by(|(_, left), (_, right)| left.total_cmp(right));
-        if let Some((index, _)) = nearest {
-            let other = descending.swap_remove(index);
-            groups.join(edge.face * 3 + edge.low, other.face * 3 + other.low);
-            groups.join(edge.face * 3 + edge.high, other.face * 3 + other.high);
+                if cos >= min_cos - 1e-6 {
+                    pairs.push((cos, *left, *right));
+                }
+            }
+        }
+        // 同じ近さなら、先に並ぶ面を選ぶ。
+        pairs.sort_by(|(left_cos, a, b), (right_cos, c, d)| {
+            let faces = |a: &Edge, b: &Edge| [a.face.min(b.face), a.face.max(b.face)];
+            right_cos
+                .total_cmp(left_cos)
+                .then_with(|| faces(a, b).cmp(&faces(c, d)))
+        });
+        let mut connected = Vec::new();
+        for (_, left, right) in pairs {
+            if connected.contains(&left.face) || connected.contains(&right.face) {
+                continue;
+            }
+            connected.extend([left.face, right.face]);
+            groups.join(left.face * 3 + left.low, right.face * 3 + right.low);
+            groups.join(left.face * 3 + left.high, right.face * 3 + right.high);
         }
     }
 }

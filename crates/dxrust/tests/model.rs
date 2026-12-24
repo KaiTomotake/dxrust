@@ -367,7 +367,20 @@ fn テクスチャをモデルのフォルダーから読み込む() {
     // フルパスは、そのまま使う。
     let path = files.path("tex/a.png");
     let color = texture(Some(path.to_str().unwrap()), None);
-    assert_eq!(files.pixels(color), (3, image));
+    assert_eq!(files.pixels(color), (3, image.clone()));
+
+    // モデルを相対パスで指定しても、モデルのフォルダーから探す。
+    let file = mv1(source("f", vec![texture(Some(r"tex\a.png"), None)]));
+    files.dir.write("relative.mv1", &file);
+    let folder = std::env::current_dir().unwrap();
+    std::env::set_current_dir(files.path("")).unwrap();
+    let model = files.dx.load_model("relative.mv1");
+    std::env::set_current_dir(folder).unwrap();
+    let graphs = model_textures(&files.dx, &model.unwrap()).unwrap();
+    assert_eq!(
+        pixels(&files.dx, graphs[0].as_ref().unwrap(), 0),
+        (3, image)
+    );
 }
 
 #[test]
@@ -1301,11 +1314,24 @@ fn モデルの情報を出力する() {
     let path = log.0.join("人.mv1");
     fs::write(&path, mv1(source("f", vec![]))).unwrap();
     let model = dx.load_model_with_options(&path, &options).unwrap();
-    let _duplicate = dx.duplicate_model(&model).unwrap();
+    let duplicate = dx.duplicate_model(&model).unwrap();
     dx.dump_handle_info(HandleType::Model).unwrap();
     let text = fs::read(log.0.join("Log.txt")).unwrap();
     let text = String::from_utf8_lossy(&text);
     let info = "名前 人、フレーム 1、メッシュ 1、共有 2、複数同時の描画";
     assert_eq!(text.matches(info).count(), 2, "{text}");
     assert_eq!(format!("{model:?}"), "Model { .. }");
+    drop(duplicate);
+
+    // 完全な複製と、頂点から作るモデルにも、設定を引き継ぐ。
+    let clone = dx.create_clone_model(&model).unwrap();
+    drop(model);
+    let simple = dx
+        .create_simple_model(&vertices(), &[0, 1, 2], &param(), None, &options)
+        .unwrap();
+    dx.dump_handle_info(HandleType::Model).unwrap();
+    let text = fs::read(log.0.join("Log.txt")).unwrap();
+    let text = String::from_utf8_lossy(&text);
+    assert_eq!(text.matches("共有 1、複数同時の描画").count(), 2, "{text}");
+    drop([clone, simple]);
 }

@@ -5,7 +5,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use dxrust_core::{
     ColorF,
     ColorU8,
-    math::{Matrix, RotationOrder, Vector},
+    math::{Matrix, Quaternion, RotationOrder, Vector},
 };
 use dxrust_model::*;
 
@@ -154,6 +154,69 @@ fn 多角形を三角形に分ける() {
     );
 }
 
+#[test]
+fn へこんだ四角形を内側で分ける() {
+    let areas = |points: [Vector; 4], right_hand| {
+        let mut source = single(mesh(&points, vec![face(0, &[0, 1, 2, 3])]), vec![white()]);
+        source.right_hand = right_hand;
+        let model = source.build(&options()).unwrap();
+        let faces = corners(&model);
+        assert_eq!(faces.len(), 2);
+        faces
+            .into_iter()
+            .map(|face| {
+                let [a, b, c] = face.map(|(position, _)| position);
+                (b - a).cross(c - a).z / 2.0
+            })
+            .collect::<Vec<_>>()
+    };
+    let [a, b, c] = [v(0.0, 0.0, 0.0), v(0.0, 4.0, 0.0), v(4.0, 0.0, 0.0)];
+    let inside = v(1.0, 1.0, 0.0);
+    // 角のどれがへこんでいても、2つの三角形は同じ向きになり、重ならない。
+    // 三角形の面積の8から、へこみの2を引いた6になる。
+    let mut points = [inside, a, b, c];
+    // 内側の点が2つ目の角の間に入る辺は、bとcを結ぶ辺ではなく、cとaを結ぶ辺。
+    for _ in 0..4 {
+        for right_hand in [false, true] {
+            let sign = if right_hand { 1.0 } else { -1.0 };
+            let areas = areas(points, right_hand);
+            assert!(areas.iter().all(|area| area * sign > 0.0), "{areas:?}");
+            assert_eq!(areas.iter().sum::<f32>() * sign, 6.0);
+        }
+        points.rotate_left(1);
+    }
+}
+
+#[test]
+fn 面のない材質にもメッシュを作る() {
+    let mut source = mesh(&QUAD, vec![face(1, &[0, 1, 2]), face(3, &[0, 2, 3])]);
+    source.materials = vec![2, 3, 2, 0];
+    let source = single(source, vec![white(); 4]);
+    let model = source.clone().build(&options()).unwrap();
+    // 指定した順の後に、指定していない材質が続く。
+    let meshes: Vec<_> = model
+        .meshes()
+        .iter()
+        .map(|mesh| (mesh.material, mesh.faces.len(), mesh.triangle_lists.len()))
+        .collect();
+    assert_eq!(meshes, [(2, 0, 0), (3, 1, 1), (0, 0, 0), (1, 1, 1)]);
+    let saved = save_mv1(&model, None, &SaveMv1Options::default()).unwrap();
+    let loaded = load_mv1(&saved, "", &options()).unwrap();
+    for (loaded, model) in loaded.meshes().iter().zip(model.meshes()) {
+        assert_eq!(loaded.material, model.material);
+        assert_eq!(loaded.vertices, model.vertices);
+        assert_eq!(loaded.faces, model.faces);
+        assert_eq!(loaded.triangle_lists.len(), model.triangle_lists.len());
+    }
+
+    let mut invalid = source;
+    invalid.frames[0].meshes[0].materials = vec![4];
+    assert!(matches!(
+        invalid.build(&options()),
+        Err(ModelError::InvalidSource { .. })
+    ));
+}
+
 /// x軸を共有し、面の成す角が`angle`の2つの三角形。
 fn hinge(angle: f32) -> (Vec<Vector>, Vec<SourceFace>) {
     let (sin, cos) = angle.sin_cos();
@@ -255,6 +318,40 @@ fn 表裏の向きが違う面と点だけで接する面はつなげない() {
 }
 
 #[test]
+fn 三つの面が共有する辺では最も近い面とつなげる() {
+    // x軸の辺を共有する面。1番は57度、2番は11度だけ、0番から折れている。
+    let direction = |angle: f32| v(0.0, -angle.cos(), angle.sin());
+    let positions = [
+        v(0.0, 0.0, 0.0),
+        v(1.0, 0.0, 0.0),
+        v(0.0, 1.0, 0.0),
+        direction(1.0),
+        direction(0.2),
+    ];
+    let normal = |angle: f32| v(0.0, -angle.sin(), -angle.cos());
+    let near = (normal(0.0) + normal(0.2)).normalize().unwrap();
+    // 比べる順序によらないように、面の順と、全ての面の表裏を変える。
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [2, 1, 0], [1, 2, 0]] {
+        for flip in [false, true] {
+            let faces = [[0, 2, 1], [0, 1, 3], [0, 1, 4]];
+            let faces = order.map(|index| {
+                let [a, b, c] = faces[index];
+                face(0, &if flip { [a, c, b] } else { [a, b, c] })
+            });
+            let model = single(mesh(&positions, faces.to_vec()), vec![white()])
+                .build(&options())
+                .unwrap();
+            let sign = if flip { -1.0 } else { 1.0 };
+            let normals = corners(&model).map_normals();
+            let expected = [near, normal(1.0), near];
+            for (face, index) in normals.iter().zip(order) {
+                assert_near(face[0], expected[index] * sign);
+            }
+        }
+    }
+}
+
+#[test]
 fn 面積のない面は隣の法線を使う() {
     let positions = [QUAD[0], QUAD[1], QUAD[2], v(5.0, 5.0, 5.0)];
     let faces = vec![
@@ -296,12 +393,14 @@ fn 法線があれば使い設定に応じて計算し直す() {
     assert_eq!(corners(&model).map_normals(), computed);
     assert_eq!(model.frames()[0].smoothing_angle, 0.5);
 
-    // 自動生成のフレームでは、フレームが持つ角度を使う。
+    // 自動生成のフレームでは、フレームが持つ角度を使う。計算し直す設定がなくても、法線を作る。
     source.frames[0].auto_create_normal = true;
     source.frames[0].smoothing_angle = 0.25;
-    let model = source.build(&re_make).unwrap();
-    assert_eq!(corners(&model).map_normals(), computed);
-    assert_eq!(model.frames()[0].smoothing_angle, 0.25);
+    for options in [re_make, options()] {
+        let model = source.clone().build(&options).unwrap();
+        assert_eq!(corners(&model).map_normals(), computed);
+        assert_eq!(model.frames()[0].smoothing_angle, 0.25);
+    }
 }
 
 #[test]
@@ -477,6 +576,19 @@ fn ボーンの数でトライアングルリストを分ける() {
         lists[3].vertex_type,
         VertexType::SkinFreeBone { max_bone_num: 9 }
     );
+    // ちょうど4本と5本を境に、種類が変わる。
+    for (num, is_four) in [(4, true), (5, false)] {
+        let weights: [&[usize]; 3] = [&nine[..num], &[0], &[0]];
+        let model = skinned(&weights, 9, vec![face(0, &[0, 1, 2])])
+            .build(&options())
+            .unwrap();
+        let vertex_type = &model.triangle_lists()[0].vertex_type;
+        assert_eq!(matches!(vertex_type, VertexType::Skin4Bone { .. }), is_four);
+        assert_eq!(
+            matches!(vertex_type, VertexType::Skin8Bone { .. }),
+            !is_four
+        );
+    }
     // 重みの合計は1になる。
     let frame = &model.frames()[0];
     let sum: f32 = frame
@@ -524,12 +636,23 @@ fn トライアングルリストのボーンの最大数に従う() {
     assert_eq!(build(11), [9, 3]);
     assert_eq!(build(8), [6, 6]);
 
-    // 1つの面だけで上限を超えるなら、ボーンの数を限らない種類にする。
-    let weights: [&[usize]; 3] = [&[0, 1, 2], &[3, 4, 5], &[6, 7, 8]];
+    // 共通するボーンは、重ねて数えない。7本に、2本が共通する3本の面を加えると8本。
+    let weights: [&[usize]; 6] = [&[0, 1, 2], &[3, 4], &[5, 6], &[5], &[6], &[7]];
     let options = LoadModelOptions {
         triangle_list_use_max_bone_num: 8,
         ..options()
     };
+    let faces = vec![face(0, &[0, 1, 2]), face(0, &[3, 4, 5])];
+    let model = skinned(&weights, 8, faces).build(&options).unwrap();
+    assert_eq!(model.triangle_lists().len(), 1);
+    // 共通するボーンがあっても、上限を超えるなら別のリストにする。
+    let weights: [&[usize]; 6] = [&[0, 1, 2], &[3, 4], &[5, 6, 7], &[7], &[8], &[9]];
+    let faces = vec![face(0, &[0, 1, 2]), face(0, &[3, 4, 5])];
+    let model = skinned(&weights, 10, faces).build(&options).unwrap();
+    assert_eq!(model.triangle_lists().len(), 2);
+
+    // 1つの面だけで上限を超えるなら、ボーンの数を限らない種類にする。
+    let weights: [&[usize]; 3] = [&[0, 1, 2], &[3, 4, 5], &[6, 7, 8]];
     let model = skinned(&weights, 9, vec![face(0, &[0, 1, 2])])
         .build(&options)
         .unwrap();
@@ -592,6 +715,18 @@ fn 重みを整理する() {
         model_local_matrix: Matrix::IDENTITY,
     };
     assert_eq!(weights[2], [(own, 1.0)]);
+
+    // 0番ではないフレームでも、そのフレーム自身に付く。
+    let mut source = skinned(&[&[0], &[0], &[]], 2, vec![face(0, &[0, 1, 2])]);
+    let mesh = source.frames[0].meshes.remove(0);
+    source.frames[1].meshes.push(mesh);
+    let model = source.build(&options()).unwrap();
+    let frame = &model.frames()[1];
+    let weight = frame.weights(&frame.positions[2])[0];
+    assert_eq!(
+        model.skin_bones()[frame.use_skin_bones[weight.bone]].frame,
+        1
+    );
 }
 
 #[test]
@@ -649,6 +784,24 @@ fn 同じ位置をまとめる() {
     assert_eq!(count(mesh.clone()), 5);
     mesh.shapes = vec![shape(&[0, 3])];
     assert_eq!(count(mesh), 4);
+
+    // 重みが違えばまとめない。
+    let mut mesh = split_quad();
+    mesh.bones = vec![bone(0)];
+    let weight = |weight| vec![BoneWeight { bone: 0, weight }];
+    mesh.positions[0].weights = weight(1.0);
+    mesh.positions[3].weights = weight(1.0);
+    assert_eq!(count(mesh.clone()), 4);
+    mesh.positions[3].weights = weight(0.5);
+    assert_eq!(count(mesh), 5);
+
+    // まとめた後も、シェイプは同じ頂点を動かす。
+    let mut mesh = split_quad();
+    mesh.shapes = vec![shape(&[5])];
+    let model = single(mesh, vec![white()]).build(&optimized()).unwrap();
+    let vertex = model.shapes()[0].meshes[0].vertices[0].vertex as usize;
+    let position = model.meshes()[0].vertices[vertex].position as usize;
+    assert_eq!(model.frames()[0].positions[position].position, QUAD[3]);
 }
 
 fn shape(positions: &[usize]) -> SourceShape {
@@ -699,6 +852,17 @@ fn シェイプを頂点に対応させる() {
     assert_eq!(vertex.position, v(1.0, 2.0, 3.0));
     assert_eq!(vertex.normal, v(4.0, 5.0, 6.0));
 
+    // 同じフレームの2つ目のメッシュのシェイプも、そのメッシュの頂点を動かす。
+    let mut two_meshes = model.clone();
+    let mesh = two_meshes.frames[1].meshes[0].clone();
+    two_meshes.frames[1].meshes.push(mesh);
+    let built = two_meshes.build(&options()).unwrap();
+    assert_eq!(targets(&built.shapes()[2]), [(3, vec![1])]);
+    assert_eq!(
+        targets(&built.shapes()[3]),
+        [(3, vec![0, 2]), (4, vec![0, 1])]
+    );
+
     // 法線を計算し直すと、法線の変化は使えない。
     let re_make = LoadModelOptions {
         re_make_normal: true,
@@ -740,6 +904,23 @@ fn 法線の違う辺を面積のない面で埋める() {
     }
     // 法線が同じ辺には加えない。
     assert_eq!(build(true, 1.0).len(), 2);
+
+    // 加えた面の材質は、先に現れた面と同じ。
+    let faces = vec![
+        SourceFace {
+            material: 1,
+            ..faces[0].clone()
+        },
+        faces[1].clone(),
+    ];
+    let source = single(mesh(&positions, faces), vec![white(); 2]);
+    let model = source.build(&options(true, 0.1)).unwrap();
+    let nums: Vec<_> = model
+        .meshes()
+        .iter()
+        .map(|mesh| (mesh.material, mesh.faces.len()))
+        .collect();
+    assert_eq!(nums, [(1, 3), (0, 1)]);
 }
 
 #[test]
@@ -750,6 +931,7 @@ fn フレームと拡大率の設定を写す() {
         scale: v(4.0, 5.0, 6.0),
         rotate: v(7.0, 8.0, 9.0),
         rotate_order: RotationOrder::Zxy,
+        quaternion: Quaternion::new(0.5, 0.25, 0.125, 0.75),
         visible: false,
         ignore_parent_transform: true,
         pre_rotate: Some(v(1.5, 0.0, 0.0)),
@@ -777,7 +959,13 @@ fn フレームと拡大率の設定を写す() {
                 frame: 1,
                 max_time: 1.0,
                 rotate_order: RotationOrder::Xyz,
-                key_sets: vec![key_set(AnimTarget::ScaleY), key_set(AnimTarget::TranslateY)],
+                key_sets: vec![
+                    key_set(AnimTarget::TranslateY),
+                    key_set(AnimTarget::Scale),
+                    key_set(AnimTarget::ScaleX),
+                    key_set(AnimTarget::ScaleY),
+                    key_set(AnimTarget::ScaleZ),
+                ],
             }],
             ..Default::default()
         }],
@@ -793,6 +981,7 @@ fn フレームと拡大率の設定を写す() {
     assert_eq!(actual.scale, frame.scale);
     assert_eq!(actual.rotate, frame.rotate);
     assert_eq!(actual.rotate_order, frame.rotate_order);
+    assert_eq!(actual.quaternion, frame.quaternion);
     assert_eq!(actual.pre_rotate, frame.pre_rotate);
     assert_eq!(actual.post_rotate, frame.post_rotate);
     assert!(!actual.visible && actual.ignore_parent_transform);
@@ -807,8 +996,8 @@ fn フレームと拡大率の設定を写す() {
     let model = source.build(&ignore).unwrap();
     assert_eq!(model.frames()[0].scale, v(1.0, 1.0, 1.0));
     let key_sets = &model.anim_sets()[0].anims[0].key_sets;
-    assert!(key_sets[0].keys.is_empty());
-    assert_eq!(key_sets[1].keys.len(), 1);
+    let nums: Vec<_> = key_sets.iter().map(|key_set| key_set.keys.len()).collect();
+    assert_eq!(nums, [1, 0, 0, 0, 0]);
 }
 
 fn light(frame: usize) -> ModelLight {

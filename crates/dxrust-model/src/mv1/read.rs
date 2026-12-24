@@ -7,7 +7,18 @@ use dxrust_core::{
 use super::{
     key16::{decode_min, decode_unit},
     layout::*,
-    reader::{Cursor, File, List, to_color, to_floats, to_matrix, to_u16s, to_usize, to_vector},
+    reader::{
+        Cursor,
+        File,
+        List,
+        to_color,
+        to_floats,
+        to_matrix,
+        to_u16s,
+        to_usize,
+        to_vector,
+        try_collect,
+    },
 };
 use crate::{
     AddressMode,
@@ -213,13 +224,10 @@ fn read_model(file: &File) -> Result<ModelData> {
         use_skin_bones,
     };
 
-    // 法線が記録されていないフレーム。
-    let mut no_normal_frames = Vec::new();
+    let mut normal_nums = Vec::with_capacity(lists.frames.len());
     let mut frames = lists.frames.read(file, FRAME_SIZE, |index, cursor| {
-        let (frame, has_normals) = read_frame(file, &strings, &lists, index, cursor)?;
-        if !has_normals {
-            no_normal_frames.push(index);
-        }
+        let (frame, normal_num) = read_frame(file, &strings, &lists, index, cursor)?;
+        normal_nums.push(normal_num);
         Ok(frame)
     })?;
     build_tree(&mut frames).ok_or(ModelError::corrupted(
@@ -242,7 +250,7 @@ fn read_model(file: &File) -> Result<ModelData> {
         })
     })?;
     let mut meshes = lists.meshes.read(file, MESH_SIZE, |_, cursor| {
-        read_mesh(file, &lists, &frames, cursor)
+        read_mesh(file, &lists, &frames, &normal_nums, cursor)
     })?;
     check_partition(
         frames.iter().map(|frame| &frame.meshes),
@@ -260,7 +268,7 @@ fn read_model(file: &File) -> Result<ModelData> {
         "メッシュとトライアングルリストの対応が一致しません",
     )?;
     for mesh in &mut meshes {
-        mesh.faces = make_faces(&triangle_lists[mesh.triangle_lists.clone()]);
+        mesh.faces = make_faces(&triangle_lists[mesh.triangle_lists.clone()])?;
     }
 
     let shapes = match shape_sections {
@@ -278,8 +286,11 @@ fn read_model(file: &File) -> Result<ModelData> {
         offset => Some(read_physics(file, &strings, &lists, offset)?),
     };
 
-    for frame in no_normal_frames {
-        make_simple_normals(&mut frames[frame], &meshes);
+    for (frame, normal_num) in frames.iter_mut().zip(normal_nums) {
+        if let NormalNum::NotRecorded(_) = normal_num {
+            add_empty_normals(frame, &mut meshes)?;
+            make_simple_normals(frame, &meshes);
+        }
     }
 
     Ok(ModelData {
@@ -297,6 +308,40 @@ fn read_model(file: &File) -> Result<ModelData> {
         anim_sets,
         physics,
     })
+}
+
+/// フレームの法線の個数。
+#[derive(Clone, Copy)]
+enum NormalNum {
+    Recorded(usize),
+    /// 法線の値が記録されていない。
+    NotRecorded(usize),
+}
+
+/// 値が記録されていない法線を、頂点が使う数だけ加える。
+///
+/// 記録された個数だけを大きくしたデータで、大量のメモリを使わないように、使われない法線を除いて番号を詰める。
+fn add_empty_normals(frame: &mut Frame, meshes: &mut [Mesh]) -> Result<()> {
+    let meshes = &mut meshes[frame.meshes.clone()];
+    let vertex_num = meshes.iter().map(|mesh| mesh.vertices.len()).sum();
+    let mut numbers = Vec::new();
+    numbers
+        .try_reserve_exact(vertex_num)
+        .map_err(|_| ModelError::OutOfMemory)?;
+    numbers.extend(
+        meshes
+            .iter()
+            .flat_map(|mesh| &mesh.vertices)
+            .map(|vertex| vertex.normal),
+    );
+    numbers.sort_unstable();
+    numbers.dedup();
+    for vertex in meshes.iter_mut().flat_map(|mesh| &mut mesh.vertices) {
+        // 全ての番号を集めたので、必ず見つかる。
+        vertex.normal = numbers.partition_point(|&number| number < vertex.normal) as u32;
+    }
+    frame.normals = try_collect(numbers.iter().map(|_| Ok(Normal::default())))?;
+    Ok(())
 }
 
 /// `num`個のうちの1つを表す番号か確かめる。
@@ -349,14 +394,14 @@ fn rotate_order(code: u32) -> Option<RotationOrder> {
 
 const INVALID_ROTATE_ORDER: &str = "回転の順序の番号が不正です";
 
-/// フレームと、法線が記録されているかを読む。
+/// フレームと、その法線の個数を読む。
 fn read_frame(
     file: &File,
     strings: &Strings,
     lists: &Lists,
     index: usize,
     cursor: &mut Cursor,
-) -> Result<(Frame, bool)> {
+) -> Result<(Frame, NormalNum)> {
     cursor.skip(8)?;
     let name = strings.read(cursor.u32()?)?;
     // 変更の管理の情報と、メッシュと子の総数は、構造から求められる。
@@ -380,15 +425,13 @@ fn read_frame(
     let flag = cursor.u32()?;
     cursor.skip(12)?;
     let mesh_num = cursor.count()?;
-    let first_mesh = file.index_of(
+    let meshes = file.range_of(
         cursor.u32()?,
+        mesh_num,
         &lists.meshes,
         UNNAMED_INDEX_OFFSET,
         "フレームのメッシュが不正です",
     )?;
-    let meshes = lists
-        .meshes
-        .range(first_mesh, mesh_num, "フレームのメッシュが不正です")?;
     // このフレームを使うボーンは、ボーンの側から求められる。
     cursor.skip(8)?;
     let use_skin_bones = read_use_skin_bones(file, lists, Section::read(cursor)?)?;
@@ -410,10 +453,14 @@ fn read_frame(
         0 => 0..0,
         offset => {
             let mut shape = file.record(to_usize(offset), FRAME_SHAPE_SIZE)?;
-            const REASON: &str = "フレームのシェイプが不正です";
             let num = shape.count()?;
-            let first = file.index_of(shape.u32()?, &lists.shapes, NAMED_INDEX_OFFSET, REASON)?;
-            lists.shapes.range(first, num, REASON)?
+            file.range_of(
+                shape.u32()?,
+                num,
+                &lists.shapes,
+                NAMED_INDEX_OFFSET,
+                "フレームのシェイプが不正です",
+            )?
         }
     };
     let pre_rotate = cursor.vector()?;
@@ -449,11 +496,14 @@ fn read_frame(
         if vertex_flag & frame_vertex_flag::WEIGHT_NONE == 0 {
             read_bone_weights(&mut data, &mut frame, vertex_flag, max_bone_blend_num)?;
         }
-        read_normals(file, &mut data, &mut frame, vertex_flag, normal_num)?;
+        let normal_type = vertex_flag & frame_vertex_flag::NORMAL_TYPE_MASK;
+        if normal_type == frame_vertex_flag::NORMAL_TYPE_NONE {
+            return Ok((frame, NormalNum::NotRecorded(normal_num)));
+        }
+        read_normals(&mut data, &mut frame, vertex_flag, normal_num)?;
     }
-    let has_normals = position_num == 0
-        || vertex_flag & frame_vertex_flag::NORMAL_TYPE_MASK != frame_vertex_flag::NORMAL_TYPE_NONE;
-    Ok((frame, has_normals))
+    let normal_num = NormalNum::Recorded(frame.normals.len());
+    Ok((frame, normal_num))
 }
 
 /// フレームが使うボーンの番号を、ファイル全体の表から読む。
@@ -494,19 +544,18 @@ fn read_positions(
     };
     frame.positions = if vertex_flag & frame_vertex_flag::POSITION_B16 != 0 {
         let bases: [f32; 6] = data.floats()?;
-        data.array::<6>(position_num)?
-            .map(|bytes| {
-                let values = to_u16s::<3>(&bytes);
-                position(std::array::from_fn(|axis| {
-                    let [min, width] = [bases[axis * 2], bases[axis * 2 + 1]];
-                    f32::from(values[axis]) * width / 60000.0 + min
-                }))
-            })
-            .collect()
+        try_collect(data.array::<6>(position_num)?.map(|bytes| {
+            let values = to_u16s::<3>(&bytes);
+            Ok(position(std::array::from_fn(|axis| {
+                let [min, width] = [bases[axis * 2], bases[axis * 2 + 1]];
+                f32::from(values[axis]) * width / 60000.0 + min
+            })))
+        }))?
     } else {
-        data.array::<12>(position_num)?
-            .map(|bytes| position(to_floats(&bytes)))
-            .collect()
+        try_collect(
+            data.array::<12>(position_num)?
+                .map(|bytes| Ok(position(to_floats(&bytes)))),
+        )?
     };
     Ok(())
 }
@@ -565,56 +614,48 @@ fn read_wide(data: &mut Cursor) -> Result<u16> {
 }
 
 fn read_normals(
-    file: &File,
     data: &mut Cursor,
     frame: &mut Frame,
     vertex_flag: u16,
     normal_num: usize,
 ) -> Result<()> {
     let has_tangent = vertex_flag & frame_vertex_flag::TANGENT_BINORMAL != 0;
-    let normal_type = vertex_flag & frame_vertex_flag::NORMAL_TYPE_MASK;
-    if normal_type == frame_vertex_flag::NORMAL_TYPE_NONE {
-        // 法線は後で作る。個数だけを大きくしたデータを防ぐため、1バイトずつ読んだものとして数える。
-        file.charge(normal_num)?;
-        frame.normals = vec![Normal::default(); normal_num];
-        return Ok(());
-    }
     let element_num = if has_tangent { 9 } else { 3 };
     let value_num = normal_num
         .checked_mul(element_num)
         .ok_or(ModelError::corrupted(
             "法線の個数が、データの大きさに合いません",
         ))?;
-    let values: Vec<f32> = match normal_type {
-        frame_vertex_flag::NORMAL_TYPE_S8 => data
-            .array(value_num)?
-            .map(|byte| f32::from(i8::from_le_bytes(byte)) / 127.0)
-            .collect(),
-        frame_vertex_flag::NORMAL_TYPE_S16 => data
-            .array(value_num)?
-            .map(|bytes| f32::from(i16::from_le_bytes(bytes)) / 32767.0)
-            .collect(),
-        _ => data.array(value_num)?.map(f32::from_le_bytes).collect(),
+    let values: Vec<f32> = match vertex_flag & frame_vertex_flag::NORMAL_TYPE_MASK {
+        frame_vertex_flag::NORMAL_TYPE_S8 => try_collect(
+            data.array(value_num)?
+                .map(|byte| Ok(f32::from(i8::from_le_bytes(byte)) / 127.0)),
+        )?,
+        frame_vertex_flag::NORMAL_TYPE_S16 => try_collect(
+            data.array(value_num)?
+                .map(|bytes| Ok(f32::from(i16::from_le_bytes(bytes)) / 32767.0)),
+        )?,
+        _ => try_collect(
+            data.array(value_num)?
+                .map(|bytes| Ok(f32::from_le_bytes(bytes))),
+        )?,
     };
     frame.has_tangent_binormal = has_tangent;
-    frame.normals = values
-        .chunks_exact(element_num)
-        .map(|values| {
-            let vector = |index: usize| {
-                values
-                    .get(index * 3..)
-                    .and_then(|rest| rest.first_chunk())
-                    .copied()
-                    .map(to_vector)
-                    .unwrap_or_default()
-            };
-            Normal {
-                normal: vector(0),
-                tangent: vector(1),
-                binormal: vector(2),
-            }
+    frame.normals = try_collect(values.chunks_exact(element_num).map(|values| {
+        let vector = |index: usize| {
+            values
+                .get(index * 3..)
+                .and_then(|rest| rest.first_chunk())
+                .copied()
+                .map(to_vector)
+                .unwrap_or_default()
+        };
+        Ok(Normal {
+            normal: vector(0),
+            tangent: vector(1),
+            binormal: vector(2),
         })
-        .collect();
+    }))?;
     Ok(())
 }
 
@@ -704,13 +745,19 @@ fn read_layers(cursor: &mut Cursor, texture_num: usize) -> Result<Vec<MaterialLa
         let blend_type = cursor.u32()?;
         cursor.skip(16)?;
         // 使わない層の値は、確かめない。
-        if index < num {
-            layers.push(MaterialLayer {
-                texture: optional_element(texture, texture_num, INVALID_TEXTURE)?,
-                blend_type: LayerBlendType::from_code(blend_type)
-                    .ok_or(ModelError::corrupted("層の合成方法の番号が不正です"))?,
-            });
+        if index >= num {
+            continue;
         }
+        let blend_type = match LayerBlendType::from_code(blend_type) {
+            Some(blend_type) => blend_type,
+            // 最初の層の合成方法は、使わない。
+            None if index == 0 => LayerBlendType::Translucent,
+            None => return Err(ModelError::corrupted("層の合成方法の番号が不正です")),
+        };
+        layers.push(MaterialLayer {
+            texture: optional_element(texture, texture_num, INVALID_TEXTURE)?,
+            blend_type,
+        });
     }
     Ok(layers)
 }
@@ -812,7 +859,13 @@ fn read_light(strings: &Strings, frame_num: usize, cursor: &mut Cursor) -> Resul
     })
 }
 
-fn read_mesh(file: &File, lists: &Lists, frames: &[Frame], cursor: &mut Cursor) -> Result<Mesh> {
+fn read_mesh(
+    file: &File,
+    lists: &Lists,
+    frames: &[Frame],
+    normal_nums: &[NormalNum],
+    cursor: &mut Cursor,
+) -> Result<Mesh> {
     cursor.skip(12)?;
     let frame = file
         .index_of(
@@ -837,17 +890,14 @@ fn read_mesh(file: &File, lists: &Lists, frames: &[Frame], cursor: &mut Cursor) 
     let not_one_diffuse_alpha = cursor.u8()? != 0;
     let shape = cursor.u8()? != 0;
     cursor.skip(2)?;
-    const INVALID_LIST: &str = "メッシュのトライアングルリストが不正です";
     let list_num = cursor.count()?;
-    let first_list = file.index_of(
+    let triangle_lists = file.range_of(
         cursor.u32()?,
+        list_num,
         &lists.triangle_lists,
         UNNAMED_INDEX_OFFSET,
-        INVALID_LIST,
+        "メッシュのトライアングルリストが不正です",
     )?;
-    let triangle_lists = lists
-        .triangle_lists
-        .range(first_list, list_num, INVALID_LIST)?;
     let visible = cursor.u8()? != 0;
     let back_culling = MeshCulling::from_code(cursor.u8()?.into())
         .ok_or(ModelError::corrupted("カリングの番号が不正です"))?;
@@ -877,7 +927,10 @@ fn read_mesh(file: &File, lists: &Lists, frames: &[Frame], cursor: &mut Cursor) 
     };
     if vertex_num > 0 {
         let data = &mut file.cursor(to_usize(vertex_data))?;
-        read_mesh_vertices(data, &frames[frame], &mut mesh, vertex_flag, vertex_num)?;
+        let (NormalNum::Recorded(normal_num) | NormalNum::NotRecorded(normal_num)) =
+            normal_nums[frame];
+        let nums = [frames[frame].positions.len(), normal_num];
+        read_mesh_vertices(data, nums, &mut mesh, vertex_flag, vertex_num)?;
     }
     Ok(mesh)
 }
@@ -890,19 +943,24 @@ fn read_vertex_indices(
 ) -> Result<Option<Vec<u32>>> {
     Ok(match index_type {
         mesh_vertex_flag::INDEX_NONE => None,
-        mesh_vertex_flag::INDEX_U8 => Some(data.array(count)?.map(|[byte]| byte.into()).collect()),
-        mesh_vertex_flag::INDEX_U16 => Some(
+        mesh_vertex_flag::INDEX_U8 => Some(try_collect(
+            data.array(count)?.map(|[byte]| Ok(byte.into())),
+        )?),
+        mesh_vertex_flag::INDEX_U16 => Some(try_collect(
             data.array(count)?
-                .map(|bytes| u16::from_le_bytes(bytes).into())
-                .collect(),
-        ),
-        _ => Some(data.array(count)?.map(u32::from_le_bytes).collect()),
+                .map(|bytes| Ok(u16::from_le_bytes(bytes).into())),
+        )?),
+        _ => Some(try_collect(
+            data.array(count)?
+                .map(|bytes| Ok(u32::from_le_bytes(bytes))),
+        )?),
     })
 }
 
+/// `position_num`と`normal_num`は、フレームの位置と法線の個数。
 fn read_mesh_vertices(
     data: &mut Cursor,
-    frame: &Frame,
+    [position_num, normal_num]: [usize; 2],
     mesh: &mut Mesh,
     vertex_flag: u32,
     vertex_num: usize,
@@ -930,26 +988,28 @@ fn read_mesh_vertices(
         )?;
     let normal_type =
         vertex_flag >> mesh_vertex_flag::NORMAL_INDEX_SHIFT & mesh_vertex_flag::INDEX_MASK;
-    // 番号がなければ、最初の法線を使う。
-    let normals =
-        read_vertex_indices(data, normal_type, vertex_num)?.unwrap_or_else(|| vec![0; vertex_num]);
-    let vertex_colors: Vec<_> = match common_color {
-        Some(color) => vec![color; vertex_num],
-        None => data.array(vertex_num)?.map(colors).collect(),
+    let normals = read_vertex_indices(data, normal_type, vertex_num)?;
+    let vertex_colors = match common_color {
+        Some(_) => None,
+        None => Some(data.array(vertex_num)?),
     };
+    // 全ての頂点に共通の色か、頂点ごとの色。
+    let mut vertex_colors = common_color
+        .into_iter()
+        .cycle()
+        .chain(vertex_colors.into_iter().flatten().map(colors));
     let uv_num = vertex_num
         .checked_mul(mesh.uv_set_num)
         .ok_or(ModelError::corrupted(
             "テクスチャ座標の個数が、データの大きさに合いません",
         ))?;
     mesh.uvs = if vertex_flag & mesh_vertex_flag::UV_U16 != 0 {
-        data.array::<4>(uv_num)?
-            .map(|bytes| to_u16s::<2>(&bytes).map(|value| f32::from(value) / 65535.0))
-            .collect()
+        try_collect(
+            data.array::<4>(uv_num)?
+                .map(|bytes| Ok(to_u16s::<2>(&bytes).map(|value| f32::from(value) / 65535.0))),
+        )?
     } else {
-        data.array::<8>(uv_num)?
-            .map(|bytes| to_floats(&bytes))
-            .collect()
+        try_collect(data.array::<8>(uv_num)?.map(|bytes| Ok(to_floats(&bytes))))?
     };
     // 1ビットずつ、輪郭線を描かない頂点を表す。記録がなければ、どの頂点にも描かない。
     let non_outline = if vertex_flag & mesh_vertex_flag::NON_TOON_OUTLINE != 0 {
@@ -958,25 +1018,23 @@ fn read_mesh_vertices(
         None
     };
 
-    mesh.vertices = positions
-        .into_iter()
-        .zip(normals)
-        .zip(vertex_colors)
-        .enumerate()
-        .map(|(index, ((position, normal), (diffuse, specular)))| {
-            element(position, frame.positions.len(), "頂点の位置がありません")?;
-            element(normal, frame.normals.len(), "頂点の法線がありません")?;
-            let has_outline =
-                non_outline.is_some_and(|bits| bits[index / 8] >> (index % 8) & 1 == 0);
-            Ok(MeshVertex {
-                position,
-                normal,
-                diffuse,
-                specular,
-                toon_outline_scale: if has_outline { 1.0 } else { 0.0 },
-            })
+    let vertices = positions.into_iter().enumerate().map(|(index, position)| {
+        // 番号がなければ、最初の法線を使う。
+        let normal = normals.as_ref().map_or(0, |normals| normals[index]);
+        element(position, position_num, "頂点の位置がありません")?;
+        element(normal, normal_num, "頂点の法線がありません")?;
+        // 色は頂点の数だけあるので、必ず得られる。
+        let (diffuse, specular) = vertex_colors.next().unwrap_or_default();
+        let has_outline = non_outline.is_some_and(|bits| bits[index / 8] >> (index % 8) & 1 == 0);
+        Ok(MeshVertex {
+            position,
+            normal,
+            diffuse,
+            specular,
+            toon_outline_scale: if has_outline { 1.0 } else { 0.0 },
         })
-        .collect::<Result<_>>()?;
+    });
+    mesh.vertices = try_collect(vertices)?;
     Ok(())
 }
 
@@ -1101,18 +1159,20 @@ fn check_list_bones(list: &TriangleList, mesh: &Mesh, frame: &Frame) -> Result<(
 }
 
 /// トライアングルリストの順に、メッシュの面を作る。
-fn make_faces(lists: &[TriangleList]) -> Vec<MeshFace> {
-    lists
-        .iter()
-        .enumerate()
-        .flat_map(|(index, list)| {
-            let (faces, _) = list.indices.as_chunks::<3>();
-            faces.iter().map(move |face| MeshFace {
-                triangle_list: index,
-                vertices: face.map(|vertex| list.mesh_vertices[usize::from(vertex)]),
-            })
-        })
-        .collect()
+fn make_faces(lists: &[TriangleList]) -> Result<Vec<MeshFace>> {
+    let mut faces = Vec::new();
+    let face_num = lists.iter().map(|list| list.indices.len() / 3).sum();
+    faces
+        .try_reserve_exact(face_num)
+        .map_err(|_| ModelError::OutOfMemory)?;
+    for (index, list) in lists.iter().enumerate() {
+        let (chunks, _) = list.indices.as_chunks::<3>();
+        faces.extend(chunks.iter().map(|face| MeshFace {
+            triangle_list: index,
+            vertices: face.map(|vertex| list.mesh_vertices[usize::from(vertex)]),
+        }));
+    }
+    Ok(faces)
 }
 
 /// シェイプの情報の位置。
@@ -1200,13 +1260,14 @@ fn read_shapes(
             )?
             .ok_or(ModelError::corrupted(INVALID_FRAME))?;
         let num = cursor.count()?;
-        let first = file.index_of(
+        let range = file.range_of(
             cursor.u32()?,
+            num,
             &shape_mesh_list,
             UNNAMED_INDEX_OFFSET,
             INVALID_MESH,
         )?;
-        let meshes = shape_meshes[shape_mesh_list.range(first, num, INVALID_MESH)?]
+        let meshes = shape_meshes[range]
             .iter_mut()
             // 2つのシェイプが同じメッシュの情報を指すと、2回目は取り出せない。
             .map(Option::take)
@@ -1308,8 +1369,7 @@ fn read_anim_sets(
         let max_time = cursor.f32()?;
         let num = cursor.count()?;
         // アニメーションの番号は、構造体の先頭にある。
-        let first = file.index_of(cursor.u32()?, &anim_list, 0, REASON)?;
-        ranges.push(anim_list.range(first, num, REASON)?);
+        ranges.push(file.range_of(cursor.u32()?, num, &anim_list, 0, REASON)?);
         cursor.skip(16)?;
         let flag = cursor.u32()?;
         Ok(AnimSet {
