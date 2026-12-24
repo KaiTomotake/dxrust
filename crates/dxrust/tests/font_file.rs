@@ -581,7 +581,7 @@ fn 壊れたファイルを拒む() {
     assert!(edit_table(0, &[]).is_ok());
     // 文字の大きさが0。
     assert!(is_invalid_file(edit_table(256 + 2, &[0, 0])));
-    // 大きさの補正は、高さの14より小さい。
+    // 大きさの補正は、高さの13より小さい。
     assert!(edit_table(256 + 6, &[12, 0]).is_ok());
     assert!(is_invalid_file(edit_table(256 + 6, &[13, 0])));
     // 文字の高さが0。
@@ -1292,7 +1292,46 @@ fn 画像を変形して描く() {
     check_same(&actual, &upright, "縦書きの自由変形");
 }
 
-/// 文字の代わりの画像は、同じ位置と大きさの画像の描画と、同じ結果になる。
+#[test]
+fn 画像を台形に変形する() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = load(&dx, &small_font());
+    let picture = [RED, GREEN, WHITE, WHITE, BLUE, RED];
+    let graph = alpha_graph(&dx, 3, &picture);
+    // 範囲は、文字の位置から画像の右下までの3×2になる。
+    dx.add_font_image_to_handle(&font, '♪', &graph, 0, 2, 3)
+        .unwrap();
+    let image = draw(&dx, || {
+        let points = [(110, 20), (210, 20), (300, 220), (20, 220)];
+        dx.draw_modi_string_to_handle(points, "♪", color(WHITE), &font, false)
+    });
+    let mut count = [0; 6];
+    for y in 20..220 {
+        for x in 0..320 {
+            let v = (f64::from(y) + 0.5 - 20.0) / 200.0;
+            let (left, right) = (110.0 - 90.0 * v, 210.0 + 90.0 * v);
+            let u = (f64::from(x) + 0.5 - left) / (right - left);
+            let (local_x, local_y) = (u * 3.0, v * 2.0);
+            // 三角形に分けて近似するため、画素の境目の近くは比べない。
+            let is_near = |value: f64| (value - value.round()).abs() < 0.1;
+            if is_near(local_x) || is_near(local_y) {
+                continue;
+            }
+            let expected = if (0.0..3.0).contains(&local_x) {
+                let index = local_y as usize * 3 + local_x as usize;
+                count[index] += 1;
+                picture[index]
+            } else {
+                BACKGROUND
+            };
+            assert_eq!(image.pixel(x, y), expected, "({x}, {y})");
+        }
+    }
+    assert!(count.iter().all(|count| *count > 1000), "{count:?}");
+}
+
+/// 文字の代わりの画像は、同じ位置と大きさで画像を描く関数と、同じ結果になる。
 #[test]
 fn 画像の描画の関数と同じように補間する() {
     let _lock = common::lock();
@@ -1321,6 +1360,20 @@ fn 画像の描画の関数と同じように補間する() {
             draw(&dx, || dx.draw_string_to_handle(20, 30, "♪", white, &font)),
             draw(&dx, || dx.draw_graph(20, 30, graph, true)),
         );
+        for mode in [
+            BlendMode::Alpha,
+            BlendMode::Sub,
+            BlendMode::Mul,
+            BlendMode::InvSrc,
+        ] {
+            dx.set_draw_blend_mode(mode, 200);
+            check(
+                &format!("{mode:?}"),
+                draw(&dx, || dx.draw_string_to_handle(20, 30, "♪", white, &font)),
+                draw(&dx, || dx.draw_graph(20, 30, graph, true)),
+            );
+        }
+        dx.set_draw_blend_mode(BlendMode::NoBlend, 0);
         let rate = (8.0, 8.0);
         check(
             "拡大",
@@ -1562,7 +1615,7 @@ fn インストールされたフォントに画像を登録する() {
         })
         .unwrap();
     let info = |text: &str| dx.font_char_info(&font, text).unwrap();
-    let (letter, other) = (info("A"), info("B"));
+    let (letter, other, missing) = (info("A"), info("B"), info("い"));
     let graph = alpha_graph(&dx, 1, &[RED]);
     // 16ビットに収まらない値も、そのまま使う。
     dx.add_font_image_to_handle(&font, 'A', &graph, 40_000, -50_000, 70_000)
@@ -1578,6 +1631,8 @@ fn インストールされたフォントに画像を登録する() {
         }
     );
     assert_eq!(info("B"), other);
+    // フォントにも画像にもない文字は、記号のまま。
+    assert_eq!(info("い"), missing);
     let width = dx.draw_string_width_to_handle("AA", &font).unwrap();
     assert_eq!(width, 140_000);
 
@@ -1964,6 +2019,15 @@ fn 代替フォントを探す順() {
         .unwrap();
     let info = dx.font_char_info(&main, "f").unwrap();
     assert_eq!((info.draw_x, info.draw_y, info.next_char_x), (8, 8, 51));
+
+    // `i32`を超える位置は、端の値にする。
+    let far = make(&[('a', 1)]);
+    dx.add_substitution_font_to_handle(&far, &second, i32::MAX, i32::MIN)
+        .unwrap();
+    dx.add_font_image_to_handle(&second, 'g', &graph, 5, -5, 1)
+        .unwrap();
+    let info = dx.font_char_info(&far, "g").unwrap();
+    assert_eq!((info.draw_x, info.draw_y), (i32::MAX, i32::MIN));
 
     // 2回登録したものは、最初のものから取り消す。
     dx.add_substitution_font_to_handle(&main, &first, 1, 1)
