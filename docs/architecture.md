@@ -14,8 +14,9 @@
 | `crates/dxrust-core/src/archive/` | DXアーカイブの解析と展開。`stream_function.rs`の`ArchiveStreamFunction`が、書庫をフォルダーに見立てる |
 | `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
-| `crates/dxrust-codec/src/ogg/` | Oggコンテナのページとパケットの読み取り。中身の形式には依存しない |
+| `crates/dxrust-codec/src/ogg/` | Oggコンテナのページとパケットの読み取り。つながれたストリームから目的の形式を選ぶ処理は`chain.rs`にある。中身の形式には依存しない |
 | `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
+| `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す |
 | `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |

@@ -4,4 +4,5 @@
 
 pub mod image;
 mod ogg;
+pub mod theora;
 pub mod vorbis;
