@@ -297,7 +297,7 @@ impl Graphics {
         .find(|z_buffer| target.screen.accepts(z_buffer))
     }
 
-    /// 描画先の`rect`を`color`で塗り、Zバッファの同じ範囲を`depth`にする。`color`が`None`なら、色は変えない。
+    /// 描画先の`rect`を`color`で塗り、Zバッファの同じ範囲のZ値を`depth`(手前が0、奥が1)にする。`color`が`None`なら、色は変えない。
     pub(crate) fn fill_target(
         &self,
         rect: Rect,
