@@ -1,6 +1,9 @@
 //! 描画先の設定と、描画先にする画像、Zバッファ。
 
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use dxrust_core::{
     AlphaSource,
@@ -12,32 +15,17 @@ use dxrust_core::{
     ColorU8,
     Error as CoreError,
     ImageError,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX,
-    D3D11_CPU_ACCESS_READ,
-    D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING,
+    TextureFormat,
 };
 
 use super::{
     Graphics,
-    graph::{Graph, GraphResource, image_error},
+    graph::{Graph, GraphResource, GraphTexture, image_error},
     graph_options::{GraphColorBitDepth, GraphOptions},
     screen::{CLEAR_DEPTH, Screen, ZBuffer, quality_levels},
     surfaces,
 };
-use crate::{
-    Dx,
-    Error,
-    FeatureLevel,
-    GraphicsError,
-    Rect,
-    app::Inner,
-    error::{OsResultExt as _, required},
-};
+use crate::{Dx, Error, FeatureLevel, GraphicsError, Rect, app::Inner};
 
 /// 表画面に描いているときに、表示を更新する間隔。原典と同じ。
 const FRONT_COPY_INTERVAL: Duration = Duration::from_millis(32);
@@ -276,12 +264,14 @@ impl Graphics {
         Ok(())
     }
 
-    /// `graph`が現在の描画先なら`Error`を返す。画像を入力に使う前に呼ぶ。
+    /// `texture`が現在の描画先なら`Error`を返す。画像を入力に使う前に呼ぶ。
     ///
     /// Direct3D 11は、描画先のテクスチャを同時に入力に使うと、入力を黙って外す。
-    pub(super) fn check_not_draw_screen(&self, graph: &GraphResource) -> Result<(), GraphicsError> {
-        // 同じテクスチャを共有する別の画像も、入力に使えない。
-        match &graph.screen {
+    pub(super) fn check_not_draw_screen(
+        &self,
+        texture: &GraphTexture,
+    ) -> Result<(), GraphicsError> {
+        match &texture.screen {
             Some(screen) if screen.texture == self.target.borrow().screen.texture => {
                 Err(GraphicsError::DrawScreenInUse)
             }
@@ -296,7 +286,7 @@ impl Graphics {
             .z_buffer_graph
             .borrow()
             .as_ref()
-            .and_then(|graph| graph.resource().screen.as_ref()?.z_buffer());
+            .and_then(|graph| graph.resource().texture.screen.as_ref()?.z_buffer());
         [
             selected,
             target.screen.z_buffer(),
@@ -329,81 +319,12 @@ impl Graphics {
         }
     }
 
-    /// 圧縮していない`graph`の`rect`の画素を読む。`rect`は空でなく、画像の内側になければならない。
-    fn read(&self, graph: &GraphResource, rect: Rect) -> Result<BaseImage, Error> {
-        assert!(graph.rect().contains_rect(rect));
-        let color_data = graph.color_data()?;
-        let (width, height) = (rect.width(), rect.height());
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        let device = &self.device;
-        // SAFETY: `desc`は書き込み可能である。
-        unsafe { graph.texture.GetDesc(&mut desc) };
-        desc.Width = width;
-        desc.Height = height;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        desc.MiscFlags = 0;
-        let mut staging = None;
-        // SAFETY: `desc`は有効で、`staging`は書き込み可能である。
-        unsafe {
-            device
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-        }
-        .os("CreateTexture2D")
-        .map_err(GraphicsError::from)?;
-        let staging = required(staging, "CreateTexture2D").map_err(GraphicsError::from)?;
-
-        let region = D3D11_BOX {
-            left: rect.left as u32,
-            top: rect.top as u32,
-            front: 0,
-            right: rect.right as u32,
-            bottom: rect.bottom as u32,
-            back: 1,
-        };
-        let row_byte = width as usize * color_data.pixel_byte();
-        let mut data = Vec::new();
-        let bytes = row_byte * height as usize;
-        data.try_reserve_exact(bytes)
-            .map_err(|_| image_error(ImageError::OutOfMemory { bytes }))?;
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: 2つのテクスチャは、同じデバイスで作った、同じ形式の別のものである。`region`は、複製元の内側にあり、
-        // 複製先と同じ大きさである。`Map`が成功してから`Unmap`まで、`pData`から`RowPitch`ごとに各行を読める。
-        unsafe {
-            device.context.CopySubresourceRegion(
-                &staging,
-                0,
-                0,
-                0,
-                0,
-                &graph.texture,
-                0,
-                Some(&region),
-            );
-            device
-                .context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .os("Map")
-                .map_err(GraphicsError::from)?;
-            for y in 0..height as usize {
-                let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
-                data.extend_from_slice(std::slice::from_raw_parts(row, row_byte));
-            }
-            device.context.Unmap(&staging, 0);
-        }
-        BaseImage::from_raw(width, height, color_data, row_byte, data).map_err(image_error)
-    }
-
-    /// `source`の`rect`を、`dest`の`(x, y)`に写す。範囲は、どちらの画像にも収まっていなければならない。
+    /// `source`の`rect`を、`dest`の`(x, y)`に写す。範囲は、どちらのテクスチャにも収まっていなければならない。
     fn blt(
         &self,
-        source: &GraphResource,
+        source: &GraphTexture,
         rect: Rect,
-        dest: &GraphResource,
+        dest: &GraphTexture,
         (x, y): (i32, i32),
     ) -> Result<(), Error> {
         // 描画先なら、GPUだけで写せる。
@@ -415,9 +336,10 @@ impl Graphics {
             screen.resolve(&self.device);
             return Ok(());
         }
-        let color_data = dest.color_data()?;
-        self.render_vertex()?;
-        let mut image = self.read(source, rect)?;
+        let TextureFormat::Normal(color_data) = dest.format else {
+            return Err(image_error(ImageError::UnsupportedFormat));
+        };
+        let mut image = source.read(self, rect)?;
         if let ColorData::Channels(format) = image.color_data()
             && format.channel_num() < 3
         {
@@ -435,8 +357,8 @@ impl Graphics {
         image
             .color_match_blt(image.rect(), &mut converted, 0, 0, &options)
             .map_err(image_error)?;
-        dest.write(self, (x, y), &converted);
-        Ok(())
+        let rect = Rect::new(x, y, x + rect.width() as i32, y + rect.height() as i32);
+        dest.write(self, 1, rect, &converted)
     }
 }
 
@@ -507,6 +429,8 @@ impl Dx {
     /// 描画先の内容は変わりません。
     ///
     /// 描画先にしている画像は、[`Dx::draw_graph`]などで描けません。先に描画先を替えてください。
+    /// [`Dx::derivation_graph`]などで作った、テクスチャの一部だけを使う画像は、描画先にできません。
+    ///
     /// 描画先にしている画像の[`Graph`]をすべて破棄しても、描画先を替えるまで画像は残ります。
     ///
     /// 表画面から替えるときは、先に画面を表示します。
@@ -614,7 +538,7 @@ impl Dx {
     /// # Errors
     ///
     /// - `source`が現在の描画先のとき: [`GraphicsError::DrawScreenInUse`]
-    /// - `source`と`dest`が同じ画像のときと、どちらかがキューブマップのとき: [`CoreError::InvalidArgument`]
+    /// - `source`と`dest`が同じテクスチャを使うときと、どちらかがキューブマップのとき: [`CoreError::InvalidArgument`]
     /// - `rect`が空か、`source`からはみ出すとき: 値が`rect`の[`ImageError::InvalidRect`]
     /// - 写す先が`dest`からはみ出すとき: 値が写す先の範囲の[`ImageError::InvalidRect`]
     /// - `dest`が圧縮形式のときと、`dest`が描画先にできない画像で`source`が圧縮形式のとき:
@@ -634,17 +558,21 @@ impl Dx {
         let (source, dest) = (source.get(inner)?, dest.get(inner)?);
         let graphics = inner.graphics.get()?;
         for (name, graph) in [("source", source), ("dest", dest)] {
-            if graph.cube_map {
+            if graph.texture.cube_map {
                 let reason = "キューブマップは使えません";
                 return Err(CoreError::invalid_argument(name, reason).into());
             }
         }
-        if source.texture == dest.texture {
-            let reason = "同じ画像には写せません";
+        if Rc::ptr_eq(&source.texture, &dest.texture) {
+            let reason = "同じテクスチャの画像には写せません";
             return Err(CoreError::invalid_argument("dest", reason).into());
         }
-        graphics.check_not_draw_screen(source)?;
-        if !source.rect().contains_rect(rect) {
+        graphics.check_not_draw_screen(&source.texture)?;
+        let bounds = |graph: &GraphResource| {
+            let (width, height) = graph.size();
+            Rect::new(0, 0, width as i32, height as i32)
+        };
+        if !bounds(source).contains_rect(rect) {
             return Err(image_error(ImageError::InvalidRect(rect)));
         }
         // 大きさは画像の上限以下なので、あふれるのは位置が極端なときだけである。
@@ -654,10 +582,19 @@ impl Dx {
             dest_x.saturating_add(rect.width() as i32),
             dest_y.saturating_add(rect.height() as i32),
         );
-        if !dest.rect().contains_rect(dest_rect) {
+        if !bounds(dest).contains_rect(dest_rect) {
             return Err(image_error(ImageError::InvalidRect(dest_rect)));
         }
-        graphics.blt(source, rect, dest, (dest_x, dest_y))
+        // それぞれのテクスチャの座標に直す。
+        let (source_area, dest_area) = (source.area.pixels, dest.area.pixels);
+        let rect = Rect::new(
+            source_area.left + rect.left,
+            source_area.top + rect.top,
+            source_area.left + rect.right,
+            source_area.top + rect.bottom,
+        );
+        let position = (dest_area.left + dest_x, dest_area.top + dest_y);
+        graphics.blt(&source.texture, rect, &dest.texture, position)
     }
 
     /// 現在の描画先のZバッファを、最も遠い値(1.0)にします。`ClearDrawScreenZBuffer`に当たります。

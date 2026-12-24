@@ -14,6 +14,8 @@
 | `crates/dxrust-core/src/archive/` | DXアーカイブの解析と展開。`stream_function.rs`の`ArchiveStreamFunction`が、書庫をフォルダーに見立てる |
 | `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
+| `crates/dxrust-codec/src/ogg/` | Oggコンテナのページとパケットの読み取り。中身の形式には依存しない |
+| `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
 | `crates/dxrust/src/com.rs` | COMの寿命 |
@@ -33,7 +35,11 @@
 | `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
 | `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
-| `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`、画像の読み込みと塗りつぶし、変形しない描画 |
+| `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`とテクスチャ`GraphTexture`、画像の読み込みと塗りつぶし、変形しない描画 |
+| `crates/dxrust/src/graphics/graph_source.rs` | 画像の作成元のトレイト`GraphSource`と、その実装 |
+| `crates/dxrust/src/graphics/graph_create.rs` | 作成元からの画像の作成、作り直し、転送 |
+| `crates/dxrust/src/graphics/graph_div.rs` | 画像の一部を使う画像の作成と、画像の分割 |
+| `crates/dxrust/src/graphics/graph_lock.rs` | 画像の画素の直接の読み書き |
 | `crates/dxrust/src/graphics/graph_options.rs` | 画像の作成の設定`GraphOptions` |
 | `crates/dxrust/src/graphics/surfaces.rs` | 画像を、設定に従ってテクスチャの画素に変換する処理 |
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
@@ -171,11 +177,16 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 描いた内容が反映されません。`set_draw_screen`が、描画先を替えるときに呼びます。
 
 - 現在の描画先を読むときは、先に`Graphics::resolve_target`を呼びます。
+- `GraphTexture::read`は、描いた内容を反映してから読みます。`GraphTexture::write`は、マルチサンプルの描画先にも書き込みます。
 - `Batch::copy`と`Batch::fill`で画像に描いたら、`Screen::resolve`を呼びます。描く前には`render_vertex`が必要です。
 
 画像を入力に使う処理は、先に`Graphics::check_not_draw_screen`を呼び、現在の描画先なら`Error`にします。
 Zバッファを使う処理は、`Graphics::z_buffer`で、現在の描画先と一緒に使えるものを得ます。
 画素をそのまま写すときは`Batch::copy`、矩形を塗るときは`Batch::fill`を使います。描画の設定に影響されません。
+
+`Graph`は、1つ以上の画像で共有する`GraphTexture`と、その中で使う範囲`GraphArea`を持ちます。描くときは小数の範囲から
+テクスチャの座標を求め、画素を読み書きするときは`GraphArea::pixels`の整数の範囲だけに触れます。
+新しい画像の作成元は、`GraphSource`を実装するだけで、作成、分割、作り直し、転送のすべてに使えます。
 
 `Batch`は、描くたびに必要な状態をすべて設定し、ほかの処理が設定した状態に頼りません。
 `screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。コンテキストを直接使う側も、必要な状態をすべて設定します。
@@ -209,6 +220,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 
 - 新しい音声形式: 標本をすべて展開するなら、`PcmSound`を作る関数を`Dx::read_sound`に加え、`ReadSoundFunction`に
   列挙子を加えます。少しずつ展開するなら、`SampleSource`を実装した型を`Mixer::add`に渡します。
+  Ogg Vorbisを少しずつ復号するには、`dxrust_codec::vorbis::VorbisReader`を使います。
   `SampleSource`は、音を出力するスレッドから、`Mixer`のロックを持ったまま呼ばれます。時間のかかる処理は
   別のスレッドで済ませておきます。
 - 標本を追加しながら鳴らす音: `Mixer::add_player`で作る`SamplePlayer`を使います。位置の移動やループがある音には、

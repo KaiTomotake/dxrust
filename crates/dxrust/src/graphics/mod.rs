@@ -11,7 +11,11 @@ mod device;
 mod display;
 mod frame;
 mod graph;
+mod graph_create;
+mod graph_div;
+mod graph_lock;
 mod graph_options;
+mod graph_source;
 mod layout;
 mod presenter;
 mod render_target;
@@ -60,7 +64,10 @@ pub use self::{
         VideoMemorySize,
     },
     graph::Graph,
+    graph_div::GraphDivision,
+    graph_lock::GraphLock,
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
+    graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
     shape2d::{LineData, PointData, RectData, ShapeStyle},
     state::{CmpType, DrawMode},

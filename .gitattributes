@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.dxa binary
+*.f32 binary
+*.ogg binary

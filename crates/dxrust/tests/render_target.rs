@@ -28,6 +28,7 @@ use dxrust::{
     Error,
     Graph,
     GraphColorBitDepth,
+    GraphDivision,
     GraphOptions,
     GraphicsError,
     ImageError,
@@ -38,6 +39,7 @@ use dxrust::{
     SwapEffect,
     TextureFormat,
     TextureImage,
+    TransColor,
     Vector,
     ZBufferBitDepth,
     testing::{
@@ -1775,4 +1777,524 @@ fn 描画を使わない設定では描画先を変えられない() {
     dx.set_draw_area(Rect::new(1, 2, 1000, 1000));
     assert_eq!(dx.draw_area(), Rect::new(1, 2, 320, 240));
     assert_eq!(dx.process_message(), Ok(true));
+}
+
+/// 内容を直接書き換えた後も、同じ画像に続けて描けるかを確かめるための設定。
+fn writable_screens() -> Vec<ScreenOptions> {
+    let mut screens = Vec::new();
+    for multi_sample in [MultiSample::default(), MSAA] {
+        for mip_levels in [1, 2] {
+            screens.push(ScreenOptions {
+                alpha_channel: true,
+                multi_sample,
+                mip_levels,
+                ..Default::default()
+            });
+        }
+    }
+    screens
+}
+
+/// `width`×`height`の画像の内容と、小さいミップマップの内容が`expected`で、描いた後にも残るかを調べる。
+///
+/// `expected`は、2×2画素ごとに同じ色でなければならない。
+#[track_caller]
+fn assert_drawable(
+    dx: &Dx,
+    graph: &Graph,
+    screen_options: ScreenOptions,
+    expected: impl Fn(u32, u32) -> Rgba,
+) {
+    let assert_all = |expected: &dyn Fn(u32, u32) -> Rgba| {
+        assert_graph(dx, graph, expected);
+        if screen_options.mip_levels > 1 {
+            let (width, height) = dx.graph_size(graph).unwrap();
+            let small: Vec<_> = (0..width * height / 4)
+                .map(|i| expected(i % (width / 2) * 2, i / (width / 2) * 2))
+                .collect();
+            assert_eq!(surface_pixels(dx, graph, 0, 1), small, "{screen_options:?}");
+        }
+    };
+    assert_all(&expected);
+    // 描くためのテクスチャにも、同じ内容が入っている。
+    dx.set_draw_screen(graph).unwrap();
+    dx.draw_graph(2, 0, &solid(dx, 2, 2, RED), false).unwrap();
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    let rect = Rect::new(2, 0, 4, 2);
+    assert_all(&|x, y| {
+        if inside(rect, x, y) {
+            RED
+        } else {
+            expected(x, y)
+        }
+    });
+}
+
+/// 2×2画素ごとに違う色。
+fn blocks(x: u32, y: u32) -> Rgba {
+    let [r, g, b, _] = pattern(x / 2, y / 2);
+    [r, g, b, (100 + x / 2 * 20 + y / 2 * 7) as u8]
+}
+
+fn other_blocks(x: u32, y: u32) -> Rgba {
+    let [r, g, b, a] = blocks(x, y);
+    [b, r, g, a / 2]
+}
+
+fn image_of(width: u32, height: u32, pixel: impl Fn(u32, u32) -> Rgba) -> BaseImage {
+    let pixels: Vec<_> = (0..width * height)
+        .map(|i| pixel(i % width, i / width))
+        .collect();
+    base_image(ColorData::ARGB8, width, &pixels)
+}
+
+#[test]
+fn 描画先にできる画像の内容を置き換える() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    let rect = Rect::new(4, 2, 8, 4);
+    // 転送では使わない設定。
+    let ignored = draw_valid(ScreenOptions {
+        channel_format: channels(1, ChannelType::F32),
+        mip_levels: 9,
+        ..Default::default()
+    });
+    for screen_options in writable_screens() {
+        let options = draw_valid(screen_options);
+        let create = || dx.create_graph(&image_of(8, 6, blocks), &options).unwrap();
+        assert_drawable(&dx, &create(), screen_options, blocks);
+
+        for current in [false, true] {
+            // 現在の描画先でも、描いたものの上に書き込める。
+            let start = || {
+                let graph = create();
+                if current {
+                    dx.set_draw_screen(&graph).unwrap();
+                    dx.draw_graph(0, 0, &solid(&dx, 8, 6, BLUE), false).unwrap();
+                }
+                graph
+            };
+            let before = |x, y| if current { BLUE } else { blocks(x, y) };
+            let partial = |x, y| {
+                if inside(rect, x, y) {
+                    other_blocks(x - 4, y - 2)
+                } else {
+                    before(x, y)
+                }
+            };
+            let finish = |graph: &Graph, expected: &dyn Fn(u32, u32) -> Rgba| {
+                dx.set_draw_screen(DrawScreen::Back).unwrap();
+                assert_drawable(&dx, graph, screen_options, expected);
+            };
+
+            let graph = start();
+            let source = image_of(8, 6, other_blocks);
+            dx.re_create_graph(&graph, &source, &ignored).unwrap();
+            finish(&graph, &other_blocks);
+
+            let graph = start();
+            let source = image_of(4, 2, other_blocks);
+            dx.blt_to_graph(&source, rect.left, rect.top, &graph, &ignored)
+                .unwrap();
+            finish(&graph, &partial);
+
+            let graph = start();
+            let part = dx.derivation_graph(&graph, rect).unwrap();
+            dx.re_create_graph(&part, &source, &ignored).unwrap();
+            finish(&graph, &partial);
+
+            let graph = start();
+            let part = dx.derivation_graph(&graph, rect).unwrap();
+            let mut lock = dx.graph_lock(&part, true).unwrap();
+            for y in 0..2 {
+                for x in 0..4 {
+                    lock.set_pixel(x, y, color(other_blocks(x as u32, y as u32)))
+                        .unwrap();
+                }
+            }
+            lock.unlock().unwrap();
+            finish(&graph, &partial);
+
+            let graph = start();
+            let part = dx.derivation_graph(&graph, rect).unwrap();
+            dx.fill_graph(&part, color(BACK)).unwrap();
+            finish(&graph, &|x, y| {
+                if inside(rect, x, y) {
+                    BACK
+                } else {
+                    before(x, y)
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn ミップマップを持つ画像から描画先の内容を置き換える() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    // 小さい方だけ色が違うミップマップ。描画先にできる画像では使わず、最も大きい画像から作る。
+    let data = [(48, BACK), (12, RED)]
+        .iter()
+        .flat_map(|&(count, [r, g, b, a])| [b, g, r, a].repeat(count))
+        .collect();
+    let source = TextureImage::new(ColorData::ARGB8.into(), 8, 6, 2, false, data).unwrap();
+    for screen_options in writable_screens() {
+        let graph = make(&dx, 8, 6, screen_options);
+        dx.re_create_graph(&graph, &source, &GraphOptions::default())
+            .unwrap();
+        assert_drawable(&dx, &graph, screen_options, |_, _| BACK);
+    }
+}
+
+#[test]
+fn 描画先にできる画像を分割する() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    let division = GraphDivision::new(4, 2, 2, 4, 2);
+    for screen_options in writable_screens() {
+        let options = draw_valid(screen_options);
+        let graphs = dx
+            .create_div_graph(&image_of(8, 4, blocks), &division, &options)
+            .unwrap();
+        assert_eq!(graphs.len(), 4);
+        for (i, graph) in graphs.iter().enumerate() {
+            let (left, top) = (i as i32 % 2 * 4, i as i32 / 2 * 2);
+            let lock = dx.graph_lock(graph, false).unwrap();
+            for y in 0..2 {
+                for x in 0..4 {
+                    let expected = blocks((left + x) as u32, (top + y) as u32);
+                    assert_eq!(lock.get_pixel(x, y), Ok(color(expected)));
+                }
+            }
+            // テクスチャの一部だけを使うため、描画先にはできない。
+            assert_eq!(dx.check_draw_valid_graph(graph), Ok(false));
+        }
+
+        // すべての範囲を1つに戻した画像は、テクスチャの全体を使うので描画先にできる。
+        let whole = GraphDivision::new(1, 1, 1, 8, 4);
+        let graphs = dx
+            .create_div_graph(&image_of(8, 4, blocks), &whole, &options)
+            .unwrap();
+        assert_drawable(&dx, &graphs[0], screen_options, blocks);
+        let root = &graphs[0];
+        let ignored = draw_valid(ScreenOptions {
+            channel_format: channels(1, ChannelType::F32),
+            ..Default::default()
+        });
+        for (count, width, height) in [(1, 8, 4), (4, 4, 2)] {
+            let division = GraphDivision::new(count, 2, 2, width, height);
+            let graphs: Vec<_> = (0..count as i32)
+                .map(|i| {
+                    let (width, height) = (width as i32, height as i32);
+                    let (left, top) = (i % 2 * width, i / 2 * height);
+                    let rect = Rect::new(left, top, left + width, top + height);
+                    dx.derivation_graph(root, rect).unwrap()
+                })
+                .collect();
+            dx.fill_graph(root, color(BACK)).unwrap();
+            dx.re_create_div_graph(&graphs, &image_of(8, 4, other_blocks), &division, &ignored)
+                .unwrap();
+            assert_drawable(&dx, root, screen_options, other_blocks);
+        }
+    }
+}
+
+#[test]
+fn 描いた直後の画素を取り出す() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    for screen_options in writable_screens() {
+        let graph = make(&dx, 8, 6, screen_options);
+        dx.set_draw_screen(&graph).unwrap();
+        let part = dx.derivation_graph(&graph, Rect::new(3, 2, 7, 5)).unwrap();
+        for pixel in [BLUE, RED] {
+            clear(&dx, BACK);
+            dx.draw_graph(4, 3, &solid(&dx, 2, 2, pixel), false)
+                .unwrap();
+            for (graph, left, top) in [(&graph, 4, 3), (&part, 1, 1)] {
+                let lock = dx.graph_lock(graph, false).unwrap();
+                let rect = Rect::new(left, top, left + 2, top + 2);
+                for y in 0..lock.height() as i32 {
+                    for x in 0..lock.width() as i32 {
+                        let drawn = rect.contains_point((x, y));
+                        let expected = if drawn { pixel } else { BACK };
+                        assert_eq!(lock.get_pixel(x, y), Ok(color(expected)), "({x}, {y})");
+                    }
+                }
+            }
+        }
+        dx.set_draw_screen(DrawScreen::Back).unwrap();
+    }
+}
+
+#[test]
+fn 描画先にできる画像の一部は描画先にできない() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(4, 4).init().unwrap();
+    let screen_options = ScreenOptions {
+        alpha_channel: true,
+        ..Default::default()
+    };
+    let graph = dx
+        .create_graph(&image_of(4, 4, blocks), &draw_valid(screen_options))
+        .unwrap();
+    let whole = dx.derivation_graph(&graph, Rect::new(0, 0, 4, 4)).unwrap();
+    assert_eq!(dx.check_draw_valid_graph(&whole), Ok(true));
+    dx.set_draw_screen(&whole).unwrap();
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    // 左上から始まる一部と、画素の境界にない一部も含む。
+    let parts = [
+        dx.derivation_graph(&graph, Rect::new(0, 0, 2, 2)).unwrap(),
+        dx.derivation_graph(&graph, Rect::new(2, 2, 4, 4)).unwrap(),
+        dx.derivation_graph_f(&graph, 0.5, 0.0, 3.5, 4.0).unwrap(),
+    ];
+    for part in &parts {
+        assert_eq!(dx.check_draw_valid_graph(part), Ok(false));
+        assert_invalid(dx.set_draw_screen(part), "draw_screen");
+        assert_invalid(dx.set_draw_z_buffer(Some(part)), "graph");
+        assert!(matches!(dx.draw_screen(), DrawScreen::Back));
+    }
+    // 元の画像を描画先にしている間は、一部も入力に使えない。
+    dx.set_draw_screen(&graph).unwrap();
+    for part in parts.iter().chain([&whole]) {
+        assert_eq!(dx.draw_graph(0, 0, part, false), in_use());
+        assert_eq!(dx.draw_graph_f(0.0, 0.0, part, true), in_use());
+    }
+    let dest = make(&dx, 4, 4, screen_options);
+    let rect = Rect::new(0, 0, 1, 1);
+    assert_eq!(
+        dx.blt_draw_valid_graph(&parts[1], rect, 0, 0, &dest),
+        in_use()
+    );
+    // 描画先を戻せば使える。
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    clear(&dx, BACK);
+    dx.draw_graph(1, 1, &parts[1], false).unwrap();
+    assert_pixels(&screen(&dx), |x, y| {
+        if inside(Rect::new(1, 1, 3, 3), x, y) {
+            // アルファを混ぜないで描くと、アルファは255になる。
+            let [r, g, b, _] = blocks(x + 1, y + 1);
+            [r, g, b, 255]
+        } else {
+            BACK
+        }
+    });
+}
+
+#[test]
+fn 派生した画像の間で写す() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    for multi_sample in [MultiSample::default(), MSAA] {
+        let options = draw_valid(ScreenOptions {
+            alpha_channel: true,
+            multi_sample,
+            ..Default::default()
+        });
+        let plain = GraphOptions {
+            alpha_channel: true,
+            ..Default::default()
+        };
+        for (source_options, dest_options) in [
+            (&options, &options),
+            (&options, &plain),
+            (&plain, &options),
+            (&plain, &plain),
+        ] {
+            let source = dx
+                .create_graph(&image_of(8, 6, pattern), source_options)
+                .unwrap();
+            let source = dx.derivation_graph(&source, Rect::new(2, 1, 7, 5)).unwrap();
+            let dest = dx
+                .create_graph(&image_of(7, 7, |_, _| BACK), dest_options)
+                .unwrap();
+            let part = dx.derivation_graph(&dest, Rect::new(1, 2, 6, 7)).unwrap();
+            // 元の画像の(3, 3)から、写す先の画像の(3, 3)へ、3×2画素を写す。
+            dx.blt_draw_valid_graph(&source, Rect::new(1, 2, 4, 4), 2, 1, &part)
+                .unwrap();
+            assert_graph(&dx, &dest, |x, y| {
+                if inside(Rect::new(3, 3, 6, 5), x, y) {
+                    pattern(x, y)
+                } else {
+                    BACK
+                }
+            });
+            // 派生した範囲の外は、テクスチャの内側でも使えない。
+            let outside = Rect::new(4, 0, 6, 1);
+            assert_eq!(
+                dx.blt_draw_valid_graph(&source, outside, 0, 0, &part),
+                image_error(ImageError::InvalidRect(outside))
+            );
+            let row = Rect::new(0, 0, 2, 1);
+            assert_eq!(
+                dx.blt_draw_valid_graph(&source, row, 4, 0, &part),
+                image_error(ImageError::InvalidRect(Rect::new(4, 0, 6, 1)))
+            );
+            // 同じテクスチャの別の部分にも写せない。
+            let other = dx.derivation_graph(&dest, Rect::new(0, 0, 3, 2)).unwrap();
+            assert_invalid(dx.blt_draw_valid_graph(&part, row, 0, 0, &other), "dest");
+        }
+    }
+}
+
+#[test]
+fn 描画先にできる画像の作成と置き換えで同じようにアルファを掛ける() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    let source = [200, 100, 50, 128];
+    // 255で割って切り捨てても四捨五入しても同じになる。
+    let multiplied = [100, 50, 25];
+    let color_key = TransColor::Color(color([200, 100, 50, 255]));
+    // 元の形式、透過色、`premul_alpha`、`blend_graph`、期待する色とアルファ。
+    for (color_data, trans_color, premul_alpha, blend_graph, [r, g, b], alpha) in [
+        (
+            ColorData::ARGB8,
+            TransColor::None,
+            true,
+            false,
+            multiplied,
+            128,
+        ),
+        // 赤の200をアルファにする。200 * 200 / 255 = 156.9、100 * 200 / 255 = 78.4、50 * 200 / 255 = 39.2
+        (
+            ColorData::XRGB8,
+            TransColor::None,
+            true,
+            true,
+            [156, 78, 39],
+            200,
+        ),
+        (
+            ColorData::ARGB8,
+            TransColor::None,
+            false,
+            false,
+            [200, 100, 50],
+            128,
+        ),
+        (ColorData::XRGB8, color_key, true, false, [0, 0, 0], 0),
+        // アルファも透過色もない画像は変えない。
+        (
+            ColorData::XRGB8,
+            TransColor::None,
+            true,
+            false,
+            [200, 100, 50],
+            255,
+        ),
+    ] {
+        let image = base_image(color_data, 2, &[source; 4]);
+        for alpha_channel in [false, true] {
+            let create_options = GraphOptions {
+                trans_color,
+                premul_alpha,
+                blend_graph,
+                ..draw_valid(ScreenOptions {
+                    alpha_channel,
+                    ..Default::default()
+                })
+            };
+            let expected = [r, g, b, if alpha_channel { alpha } else { 255 }];
+            let graph = dx.create_graph(&image, &create_options).unwrap();
+            assert_graph(&dx, &graph, |_, _| expected);
+
+            // 置き換えでは、`draw_valid`の値は影響しない。
+            for screen_options in [None, Some(false), Some(true)] {
+                let options = GraphOptions {
+                    draw_valid: screen_options.map(|alpha_channel| ScreenOptions {
+                        alpha_channel,
+                        ..Default::default()
+                    }),
+                    ..create_options.clone()
+                };
+                let division = GraphDivision::new(1, 1, 1, 2, 2);
+                let graphs = [graph.clone()];
+                let replace: [&dyn Fn() -> Result<(), Error>; 3] = [
+                    &|| dx.re_create_graph(&graph, &image, &options),
+                    &|| dx.blt_to_graph(&image, 0, 0, &graph, &options),
+                    &|| dx.re_create_div_graph(&graphs, &image, &division, &options),
+                ];
+                for replace in replace {
+                    dx.fill_graph(&graph, color(BACK)).unwrap();
+                    replace().unwrap();
+                    assert_graph(&dx, &graph, |_, _| expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn アルファを持たない描画先はアルファを掛けた後も不透明に描く() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    let image = base_image(ColorData::ARGB8, 1, &[[200, 100, 50, 128]]);
+    // 4成分の形式では、テクスチャにアルファの値が残る。
+    for channel_type in [ChannelType::U8, ChannelType::F16] {
+        let options = GraphOptions {
+            premul_alpha: true,
+            ..draw_valid(ScreenOptions {
+                channel_format: channels(4, channel_type),
+                ..Default::default()
+            })
+        };
+        let graph = dx.create_graph(&image, &options).unwrap();
+        clear(&dx, BACK);
+        dx.draw_graph(0, 0, &graph, true).unwrap();
+        assert_pixels(&screen(&dx), |_, _| [100, 50, 25, 255]);
+    }
+}
+
+#[test]
+fn 描画先にできない画像の置き換えでは描画先の設定を使わない() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    let options = draw_valid(ScreenOptions {
+        mip_levels: 2,
+        ..Default::default()
+    });
+    let data = [BACK; 60]
+        .iter()
+        .flat_map(|&[r, g, b, a]| [b, g, r, a])
+        .collect();
+    let source = TextureImage::new(ColorData::ARGB8.into(), 8, 6, 2, false, data).unwrap();
+    let graph = dx.create_graph(&source, &GraphOptions::default()).unwrap();
+    let assert_mip_maps = |pixel: &dyn Fn(u32, u32) -> Rgba| {
+        assert_graph(&dx, &graph, pixel);
+        let small: Vec<_> = (0..12).map(|i| pixel(i % 4 * 2, i / 4 * 2)).collect();
+        assert_eq!(surface_pixels(&dx, &graph, 0, 1), small);
+    };
+    assert_mip_maps(&|_, _| BACK);
+    dx.re_create_graph(&graph, &image_of(8, 6, blocks), &options)
+        .unwrap();
+    assert_mip_maps(&blocks);
+    let whole = [graph.clone()];
+    let division = GraphDivision::new(1, 1, 1, 8, 6);
+    dx.re_create_div_graph(&whole, &image_of(8, 6, other_blocks), &division, &options)
+        .unwrap();
+    assert_mip_maps(&other_blocks);
+}
+
+#[test]
+fn 描画先にできる画像の分割を並べ替えて置き換える() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    let division = GraphDivision::new(2, 2, 1, 4, 4);
+    for screen_options in writable_screens() {
+        let graph = dx
+            .create_graph(&image_of(8, 4, blocks), &draw_valid(screen_options))
+            .unwrap();
+        // 左右を入れ替えて、1つずつ置き換えさせる。
+        let graphs = [4, 0].map(|left| {
+            let rect = Rect::new(left, 0, left + 4, 4);
+            dx.derivation_graph(&graph, rect).unwrap()
+        });
+        let source = image_of(8, 4, other_blocks);
+        dx.re_create_div_graph(&graphs, &source, &division, &GraphOptions::default())
+            .unwrap();
+        assert_drawable(&dx, &graph, screen_options, |x, y| {
+            other_blocks((x + 4) % 8, y)
+        });
+    }
 }

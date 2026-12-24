@@ -20,6 +20,10 @@ pub fn color([r, g, b, a]: Rgba) -> ColorU8 {
     ColorU8::new(r, g, b, a)
 }
 
+pub fn rgba(ColorU8 { b, g, r, a }: ColorU8) -> Rgba {
+    [r, g, b, a]
+}
+
 /// `pixels`を並べた、`color_data`のイメージを作る。
 pub fn base_image(color_data: ColorData, width: u32, pixels: &[Rgba]) -> BaseImage {
     let height = pixels.len() as u32 / width;
