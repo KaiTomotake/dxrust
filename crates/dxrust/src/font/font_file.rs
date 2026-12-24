@@ -14,6 +14,7 @@ use crate::{CoreError, Dx, Error, FontError};
 ///
 /// 破棄すると、登録を解除します。`RemoveFontFile`に当たります。
 /// このファイルのフォントを使う[`Font`](crate::Font)は、先に破棄してください。
+/// 後に破棄しても安全ですが、まだ使っていない文字の字形が変わるか、エラーになることがあります。
 #[doc(alias = "RemoveFontFile")]
 #[must_use = "破棄すると、フォントの登録が解除されます"]
 pub struct FontFile(HANDLE);

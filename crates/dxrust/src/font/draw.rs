@@ -528,6 +528,7 @@ impl Dx {
     /// - 字形が、デバイスの扱えるテクスチャより大きいとき: [`ImageError::InvalidSize`](crate::ImageError::InvalidSize)
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`](crate::ImageError::OutOfMemory)
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったフォントのとき: [`Error::HandleOwnerMismatch`]
+    /// - 文字の代わりに登録した画像が、現在の描画先のとき: [`GraphicsError::DrawScreenInUse`](crate::GraphicsError::DrawScreenInUse)
     /// - 描画を使わない設定のときと、描画の資源を作れないとき: [`Error::Graphics`]
     ///
     /// 描画はまとめて行うため、先に呼んだ描画の失敗を返すことがあります。

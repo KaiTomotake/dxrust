@@ -34,6 +34,7 @@ use dxrust::{
     FontOptions,
     FontType,
     GraphColorBitDepth,
+    GraphOptions,
     GraphicsError,
     HandleType,
     Matrix,
@@ -575,6 +576,8 @@ fn 壊れたファイルを拒む() {
         load(&font.join(&table, &images, 0))
     };
     assert!(edit_table(0, &[]).is_ok());
+    // 文字の大きさが0。
+    assert!(is_invalid_file(edit_table(256 + 2, &[0, 0])));
     // 文字の高さが0。
     assert!(is_invalid_file(edit_table(256 + 4, &[0, 0])));
     // 間隔の調整の数が、表にある数より多い。
@@ -822,7 +825,7 @@ fn 文字を省略するとフォントのすべての文字を書き出す() {
     let _lock = common::lock();
     let dx = init();
     let name = "Dxrust All";
-    // このフォントには、`A`だけがある。
+    // このフォントには、`A`と`𠮷`だけがある。省略したときに書き出すのは、U+FFFFまで。
     let _font = WideFont::new(name, (600, 700));
     let options = FontDataFileOptions {
         name: Some(name.into()),
@@ -837,6 +840,92 @@ fn 文字を省略するとフォントのすべての文字を書き出す() {
 
     let (font, places) = DataFont::parse(&create(&dx, &options, Some("")));
     assert_eq!((font.chars.len(), places.len()), (0, 0));
+
+    let arial = FontDataFileOptions {
+        name: Some("Arial".into()),
+        size: 8,
+        bit_depth: FontImageBitDepth::Bit1,
+        ..Default::default()
+    };
+    let (font, _) = DataFont::parse(&create(&dx, &arial, None));
+    let codes: Vec<_> = font.chars.iter().map(|ch| ch.code).collect();
+    assert!(codes.is_sorted());
+    for ch in [' ', 'A', 'é', 'Α', 'Я', '€'] {
+        assert!(codes.contains(&ch.into()), "{ch}");
+    }
+    assert!(!codes.contains(&'あ'.into()));
+}
+
+#[test]
+fn 基本多言語面の外の文字を書き出す() {
+    let _lock = common::lock();
+    let dx = init();
+    let name = "Dxrust Wide";
+    let _font = WideFont::new(name, (600, 700));
+    let options = FontDataFileOptions {
+        name: Some(name.into()),
+        size: 100,
+        thickness: 4,
+        adjust_size: false,
+        ..Default::default()
+    };
+    // U+20BB8は、このフォントにない。
+    let file = create(&dx, &options, Some("𠮷A\u{20bb8}"));
+    let (font, places) = DataFont::parse(&file);
+    let codes: Vec<_> = font.chars.iter().map(|ch| ch.code).collect();
+    assert_eq!(codes, [0x2_0bb7, 0x41]);
+    // 見出しの、U+FFFFを超える文字の数。
+    assert_eq!(font_data::u32_at(&file, 20), 1);
+    assert_eq!(places[0], places[1]);
+    for ch in &font.chars {
+        assert_eq!((ch.width, ch.height), (60, 70));
+        assert_eq!((ch.x, ch.advance), (10, 80));
+        assert!(ch.levels.iter().all(|level| *level == 255));
+    }
+
+    // 元のフォントにあれば、代替フォントは使わない。
+    let main = dx
+        .create_font_to_handle(&FontOptions {
+            name: Some(name.into()),
+            size: 100,
+            thickness: 4,
+            adjust_size: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut data = single('𠮷', [0, 0, 101], &["#"], 0);
+    data.chars.push(dots('\u{20bb8}', [0, 0, 102], &["#"]));
+    dx.add_substitution_font_to_handle(&main, &load(&dx, &data), 0, 0)
+        .unwrap();
+    let advance = |text| dx.font_char_info(&main, text).unwrap().next_char_x;
+    assert_eq!(advance("𠮷"), 80);
+    assert_eq!(advance("\u{20bb8}"), 102);
+}
+
+#[test]
+fn 文字セットごとの番号を書き出す() {
+    let _lock = common::lock();
+    let dx = init();
+    for (char_set, number, format) in [
+        (CharSet::Default, 0, 0xffff),
+        (CharSet::ShiftJis, 1, 932),
+        (CharSet::Hangeul, 2, 949),
+        (CharSet::Big5, 3, 950),
+        (CharSet::Gb2312, 4, 936),
+        (CharSet::WesternEuropean, 5, 1252),
+    ] {
+        // 名前を指定しなければ、文字セットを持つフォントが使われる。
+        let options = FontDataFileOptions {
+            char_set: Some(char_set),
+            ..Default::default()
+        };
+        let (font, _) = DataFont::parse(&create(&dx, &options, Some("A")));
+        assert_eq!(
+            (font.char_set, font.char_code_format),
+            (number, format),
+            "{char_set:?}"
+        );
+    }
 }
 
 #[test]
@@ -1321,6 +1410,51 @@ fn 画像を登録し直す() {
 }
 
 #[test]
+fn インストールされたフォントに画像を登録する() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = dx
+        .create_font_to_handle(&FontOptions {
+            name: Some("Arial".into()),
+            adjust_size: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let info = |text: &str| dx.font_char_info(&font, text).unwrap();
+    let (letter, other) = (info("A"), info("B"));
+    let graph = alpha_graph(&dx, 1, &[RED]);
+    // 16ビットに収まらない値も、そのまま使う。
+    dx.add_font_image_to_handle(&font, 'A', &graph, 40_000, -50_000, 70_000)
+        .unwrap();
+    assert_eq!(
+        info("A"),
+        FontCharInfo {
+            draw_x: 40_000,
+            draw_y: -50_000,
+            next_char_x: 70_000,
+            size_x: 1,
+            size_y: 1,
+        }
+    );
+    assert_eq!(info("B"), other);
+    let width = dx.draw_string_width_to_handle("AA", &font).unwrap();
+    assert_eq!(width, 140_000);
+
+    dx.add_font_image_to_handle(&font, 'A', &graph, 2, 3, 4)
+        .unwrap();
+    let mut expected = Canvas::new();
+    for x in [12, 16] {
+        expected.put(x, 23, tinted(RED));
+    }
+    let actual = draw(&dx, || {
+        dx.draw_string_to_handle(10, 20, "AA", color(BODY), &font)
+    });
+    expected.check(&actual, "描画");
+    dx.sub_font_image_to_handle(&font, 'A').unwrap();
+    assert_eq!(info("A"), letter);
+}
+
+#[test]
 fn 画像の後では間隔を調整しない() {
     let _lock = common::lock();
     let dx = init();
@@ -1364,10 +1498,13 @@ fn 基本イメージとマスク画面では画像を使わない() {
                 false,
             )
             .unwrap();
+        // 前の結果が残らないように、作り直す。
+        dx.delete_mask_screen().unwrap();
         dx.create_mask_screen().unwrap();
         dx.draw_string_mask_to_handle(0, 0, true, "aa", font)
             .unwrap();
         let mask = dx.mask_screen_data(Rect::new(0, 0, 12, 6)).unwrap();
+        assert!(mask.data().contains(&0) && mask.data().contains(&255));
         let pixels = |image: &BaseImage| -> Vec<ColorU8> {
             (0..72)
                 .map(|i| image.get_pixel(i % 12, i / 12).unwrap())
@@ -1424,6 +1561,15 @@ fn 描けない画像と別のdxの画像() {
     ] {
         assert_eq!(result, Err(Error::HandleOwnerMismatch));
     }
+    let options = GraphOptions {
+        cube_map: true,
+        ..Default::default()
+    };
+    let cube = dx.make_graph_with_options(4, 4, &options).unwrap();
+    assert!(is_invalid_argument(
+        dx.add_font_image_to_handle(&new_font, 'a', &cube, 0, 0, 1),
+        "graph"
+    ));
     // 失敗したときは、登録しない。
     assert_eq!(dx.font_char_info(&new_font, "a").unwrap().next_char_x, 6);
 }
@@ -1677,6 +1823,14 @@ fn 代替フォントの循環を拒む() {
     dx.sub_substitution_font_to_handle(&a, &b).unwrap();
     add(&b, &a).unwrap();
 
+    // 登録したフォントを破棄しても、代替フォントの登録は変わらない。
+    let e = load(&dx, &single('e', [0, 0, 1], &["#"], 0));
+    add(&e, &b).unwrap();
+    drop(e);
+    for text in ["a", "c", "d"] {
+        assert_eq!(dx.font_char_info(&b, text).unwrap().next_char_x, 1);
+    }
+
     let count = || dx.handle_num(HandleType::Font);
     let before = count();
     drop((a, c, d));
@@ -1800,6 +1954,57 @@ fn 代替フォントの種類と縁を使う() {
 }
 
 #[test]
+fn 代替フォントの濃さとアルファの種類を使う() {
+    let _lock = common::lock();
+    let dx = init();
+    let data = |ch, bit_depth: u8, level: u8| DataFont {
+        bit_depth,
+        add_height: 0,
+        chars: vec![DataChar {
+            levels: vec![level],
+            ..dots(ch, [4, 4, 9], &["#"])
+        }],
+        ..Default::default()
+    };
+    // 元のフォントとは、種類も、乗算済みアルファの使用も違うものにする。
+    for premul_alpha in [false, true] {
+        let load = |font: DataFont, premul_alpha| {
+            let options = FontDataOptions {
+                premul_alpha,
+                ..Default::default()
+            };
+            dx.load_font_data_from_mem_to_handle(&font.build(), &options)
+                .unwrap()
+        };
+        let main = load(data('a', 0, 1), !premul_alpha);
+        // 濃さ51は、アルファが0.2になる。
+        let substitution = load(data('b', 2, 51), premul_alpha);
+        dx.add_substitution_font_to_handle(&main, &substitution, 0, 0)
+            .unwrap();
+        // 乗算済みでない滑らかな文字は、ブレンドの方法を設定しなくても混ぜて描かれる。
+        if premul_alpha {
+            dx.set_draw_blend_mode(BlendMode::PmaAlpha, 255);
+        }
+        let actual = draw(&dx, || {
+            dx.draw_string_to_handle(20, 20, "b", color([140, 40, 100, 255]), &main)
+        });
+        let mut expected = Canvas::new();
+        // 背景の(40, 90, 200)との差の0.2倍だけ、文字の色に近づく。描画先のアルファは、乗算済みでなければ、
+        // 色と同じ式で混ぜる(51 × 0.2 + 255 × 0.8)。
+        let alpha = if premul_alpha { 255 } else { 214 };
+        expected.put(24, 24, [40 + 20, 90 - 10, 200 - 20, alpha]);
+        expected.check(
+            &actual,
+            if premul_alpha {
+                "乗算済み"
+            } else {
+                "通常"
+            },
+        );
+    }
+}
+
+#[test]
 fn gdiのフォントに代替フォントを使う() {
     let _lock = common::lock();
     let dx = init();
@@ -1828,7 +2033,10 @@ fn gdiのフォントに代替フォントを使う() {
     assert_eq!(info(&arial, "あ\u{e0100}").next_char_x, 101);
     // 全角の空白も、Arialにはない。
     assert_eq!(info(&arial, "\u{3000}").next_char_x, 104);
-    assert_eq!(info(&arial, "A"), letter);
+    // 1回目は調べ、2回目は覚えた結果を使う。
+    for _ in 0..2 {
+        assert_eq!(info(&arial, "A"), letter);
+    }
     assert_ne!(info(&arial, " ").next_char_x, 105);
     // どちらにもなければ、元の記号になる。
     assert_eq!(info(&arial, "い"), hiragana);
@@ -1843,6 +2051,18 @@ fn gdiのフォントに代替フォントを使う() {
         .unwrap();
     assert_eq!(info(&font, "A").next_char_x, letter.next_char_x);
     assert_eq!(info(&font, "A").draw_x, letter.draw_x + 3);
+    // 記号は、最初のGDIのフォントのものになる。
+    let large = dx
+        .create_font_to_handle(&FontOptions {
+            name: Some("Arial".into()),
+            size: 60,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(info(&large, "い").size_y, hiragana.size_y);
+    dx.add_substitution_font_to_handle(&font, &large, 0, 0)
+        .unwrap();
+    assert_eq!(info(&font, "い").size_y, hiragana.size_y);
     assert_eq!(info(&font, "い").next_char_x, hiragana.next_char_x);
     // 後の代替フォントにあれば、記号より優先する。
     dx.add_substitution_font_to_handle(&font, &substitution, 0, 0)

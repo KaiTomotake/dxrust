@@ -208,7 +208,8 @@ impl Dx {
     /// 続きに異体字の番号を表す文字がある場合も、字形を描きます。
     ///
     /// 画像は、文字列と一緒に拡大や回転をし、文字の本体の色を掛けて描きます。元の色のまま描くには、白を指定してください。
-    /// 縁は付きません。フォントの大きさや縁の太さによる位置の調整もしません。
+    /// 縁は付かず、縁の太さによって位置が変わることもありません。
+    /// [`FontOptions::adjust_size`](crate::FontOptions::adjust_size)による行の位置のずれは、字形と同じように加わります。
     ///
     /// ```no_run
     /// # fn example(dx: &dxrust::Dx, font: &dxrust::Font) -> Result<(), dxrust::Error> {
@@ -225,7 +226,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 終了した[`Dx`]か別の[`Dx`]で作ったフォントか画像のとき、[`Error::HandleOwnerMismatch`]を返します。
+    /// - `graph`がキューブマップのとき: [`CoreError::InvalidArgument`]
+    /// - 終了した[`Dx`]か別の[`Dx`]で作ったフォントか画像のとき: [`Error::HandleOwnerMismatch`]
     #[doc(alias = "AddFontImageToHandleWithStrLen")]
     pub fn add_font_image_to_handle(
         &self,
@@ -236,9 +238,10 @@ impl Dx {
         draw_y: i32,
         add_x: i32,
     ) -> Result<(), Error> {
-        let resource = font.get(self.enter())?;
+        let inner = self.enter();
+        let resource = font.get(inner)?;
         let image = FontImage {
-            size: self.graph_size(graph)?,
+            size: graph.drawable_size(inner)?,
             graph: graph.clone(),
             x: draw_x,
             y: draw_y,
@@ -270,7 +273,12 @@ impl Dx {
     ///
     /// `font`にない文字には、`substitution_font`の文字を使います。登録した順に探し、
     /// 代替フォントに代替フォントがあれば、それも探します。文字の代わりの画像も探します。
-    /// どのフォントにもなければ、`font`の、文字がないことを表す記号を描きます。
+    ///
+    /// どのフォントにもない文字では、次のようになります。
+    ///
+    /// - `font`がインストールされたフォントなら、`font`の、文字がないことを表す記号を描きます。
+    /// - `font`がフォントデータファイルから作ったものなら、最初に見つかるインストールされたフォントの記号を描きます。
+    /// - すべてがフォントデータファイルから作ったものなら、[`FontError::GlyphNotFound`]になります。
     ///
     /// `draw_x`と`draw_y`は、代替フォントの文字を描く位置をずらす距離です。
     /// 縦書きでも、横書きの位置で指定します。横書きで文字の高さをそろえると、縦書きでもそろいます。

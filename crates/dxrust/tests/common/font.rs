@@ -5,7 +5,7 @@ use windows::Win32::{
     Graphics::Gdi::{AddFontMemResourceEx, RemoveFontMemResourceEx},
 };
 
-/// 文字`A`だけを持つ、TrueTypeフォントのファイルを作る。
+/// 文字`A`と`𠮷`だけを持つ、TrueTypeフォントのファイルを作る。字形は、どちらも同じ。
 ///
 /// 1000を文字の大きさとして、行の高さは1000で、字形は、大きさが`width`×`height`の長方形になる。次の文字までの幅は800で、
 /// 字形は、それらを越えてはみ出してよい。
@@ -30,7 +30,7 @@ pub fn wide_font_file(name: &str, (width, height): (i32, i32)) -> Vec<u8> {
     os2.extend(join(&[600, 600, 0, 100, 600, 600, 0, 400, 50, 300, 0]));
     // PANOSEと、文字の範囲、製造元。
     os2.extend([0; 10]);
-    os2.extend(join(&[0, 1, 0, 0, 0, 0, 0, 0, 0x2020, 0x2020]));
+    os2.extend(join(&[0, 1, 0x200, 0, 0, 0, 0, 0, 0x2020, 0x2020]));
     os2.extend(join(&[0x40, 0x41, 0x41, 800, -200, 0, 800, 200]));
     // 対応する文字セット。西欧と日本語。
     os2.extend(join(&[2, 1, 0, 0]));
@@ -49,9 +49,13 @@ pub fn wide_font_file(name: &str, (width, height): (i32, i32)) -> Vec<u8> {
     let mut head = join(&[1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5, 0, 1000]);
     head.extend([0; 16]);
     head.extend(join(&[LEFT, BOTTOM, right, top, 0, 8, 2, 0, 0]));
-    let mut cmap = join(&[0, 1, 3, 1, 0, 12]);
+    // U+FFFFまでの文字の表(形式4)と、すべての文字の表(形式12)。
+    let mut cmap = join(&[0, 2, 3, 1, 0, 20, 3, 10, 0, 52]);
     cmap.extend(join(&[4, 32, 0, 4, 4, 1, 0, 0x41, 0xffff, 0]));
     cmap.extend(join(&[0x41, 0xffff, 1 - 0x41, 1, 0, 0]));
+    cmap.extend(join(&[12, 0, 0, 40, 0, 0, 0, 2]));
+    cmap.extend(join(&[0, 0x41, 0, 0x41, 0, 1]));
+    cmap.extend(join(&[2, 0x0bb7, 2, 0x0bb7, 0, 1]));
     let mut post = join(&[3]);
     post.resize(32, 0);
     // タグの順に並べる。

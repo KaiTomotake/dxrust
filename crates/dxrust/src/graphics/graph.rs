@@ -818,6 +818,13 @@ impl GraphResource {
 }
 
 impl Graph {
+    /// 2Dの描画に使う画像の大きさ。キューブマップなら`Error`を返す。
+    pub(crate) fn drawable_size(&self, inner: &Inner) -> Result<(u32, u32), Error> {
+        let graph = self.get(inner)?;
+        graph.texture.check_not_cube_map()?;
+        Ok(graph.size())
+    }
+
     /// `texture`の`area`の部分を使う画像を作る。
     pub(super) fn new(
         inner: &Inner,

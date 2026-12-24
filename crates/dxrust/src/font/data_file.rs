@@ -201,8 +201,8 @@ impl DataFile {
         take::<64>(&mut rest)?;
         let bit_depth = FontImageBitDepth::from_file(bit_depth)
             .ok_or(invalid("字形の画像のビット数が正しくありません"))?;
-        if height == 0 {
-            return Err(invalid("文字の高さが0です").into());
+        if size == 0 || height == 0 {
+            return Err(invalid("文字の大きさか高さが0です").into());
         }
 
         let mut entries = HashMap::new();
@@ -239,7 +239,7 @@ impl DataFile {
                     return Err(TRUNCATED.into());
                 }
             }
-            // 同じ文字が2つ以上あれば、原典と同じく、後のものを使う。
+            // 同じ文字が2つ以上あれば、後のものを使う。原典も、U+FFFFまでの文字ではそうする。
             entries.insert(ch, entry);
         }
 
