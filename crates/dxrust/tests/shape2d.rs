@@ -33,12 +33,15 @@ use dxrust::{
     DrawScreen,
     Dx,
     Error,
+    GraphOptions,
     GraphicsError,
     LineData,
     MatrixD,
+    MultiSample,
     PointData,
     Rect,
     RectData,
+    ScreenOptions,
     ShapeStyle::{self, Fill, Line},
     VectorD,
     testing::{Image, read_back_graph},
@@ -197,6 +200,39 @@ fn 線は始点から終点の手前まで描く() {
     );
     assert_nothing(&dx, || dx.draw_line((-1, -5), (-1, 40), ink(), 1));
     assert_nothing(&dx, || dx.draw_line((-5, 24), (40, 24), ink(), 1));
+}
+
+/// サンプルが4つの描画先でも、線は1画素を単位に描き、縁に中間の色ができない。
+#[test]
+fn マルチサンプルの描画先でも線の画素は変わらない() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(32, 24).init().unwrap();
+    let options = GraphOptions {
+        draw_valid: Some(ScreenOptions {
+            alpha_channel: true,
+            multi_sample: MultiSample {
+                samples: 4,
+                quality: 0,
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let graph = dx.make_graph_with_options(32, 24, &options).unwrap();
+    dx.set_draw_screen(&graph).unwrap();
+    let start = (12, 10);
+    for end in [(19, 10), (12, 3), (18, 16), (5, 13), (15, 1), (9, 19)] {
+        let expected = line(start, end);
+        clear(&dx, BACK);
+        dx.draw_line(start, end, ink(), 1).unwrap();
+        assert_pixels(&read_back_graph(&dx, &graph, 0).unwrap(), |x, y| {
+            if expected.contains(&(x as i32, y as i32)) {
+                INK
+            } else {
+                BACK
+            }
+        });
+    }
 }
 
 #[test]
@@ -1191,13 +1227,27 @@ fn convex_distance<const N: usize>(points: [(f32, f32); N], x: f64, y: f64) -> f
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
+/// [`convex_distance`]と同じ。画素の中心が、縁のぼかしの端に近すぎないことを確かめる。
+///
+/// Direct3Dは頂点を1/256画素に丸めるため、端から約0.003画素までは、縁がかかるかが決まらない。
+/// 太さが奇数の線と塗りつぶしでは、端は、縁からの距離が整数に0.5を足した値の位置にある。
+fn clear_distance<const N: usize>(points: [(f32, f32); N], x: f64, y: f64) -> f64 {
+    let distance = convex_distance(points, x, y);
+    let from_end = (distance + 0.5 - (distance + 0.5).round()).abs();
+    assert!(
+        !(-3.0..=2.0).contains(&distance) || from_end > 0.005,
+        "({x}, {y})がぼかしの端にある"
+    );
+    distance
+}
+
 #[test]
 fn 縁の滑らかな三角形と四角形() {
     let _lock = common::lock();
     let dx = common::builder().graph_mode(48, 40).init().unwrap();
-    let triangle = [(20.0, 3.5), (40.25, 31.0), (4.5, 26.75)];
+    let triangle = [(21.0, 4.25), (40.5, 30.25), (3.5, 27.5)];
     let [a, b, c] = triangle;
-    let quadrangle = [(6.0, 5.5), (38.5, 9.0), (43.0, 30.25), (12.25, 34.0)];
+    let quadrangle = [(5.5, 6.25), (38.0, 9.5), (42.5, 29.5), (12.5, 33.75)];
     let [p, q, r, s] = quadrangle;
     for style in [Fill, Line(0.0), Line(1.0), Line(3.0)] {
         for points in [[a, b, c], [c, b, a], [b, c, a]] {
@@ -1205,7 +1255,7 @@ fn 縁の滑らかな三角形と四角形() {
                 &dx,
                 || dx.draw_triangle_aa(points, ink(), style),
                 |x, y| {
-                    let distance = convex_distance(triangle, x, y);
+                    let distance = clear_distance(triangle, x, y);
                     styled(style, |offset| ramp(distance, offset))
                 },
             );
@@ -1215,7 +1265,7 @@ fn 縁の滑らかな三角形と四角形() {
                 &dx,
                 || dx.draw_quadrangle_aa(points, ink(), style),
                 |x, y| {
-                    let distance = convex_distance(quadrangle, x, y);
+                    let distance = clear_distance(quadrangle, x, y);
                     styled(style, |offset| ramp(distance, offset))
                 },
             );

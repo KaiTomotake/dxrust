@@ -94,7 +94,7 @@ pub(super) struct DepthKey {
     pub(super) write: bool,
 }
 
-/// 三角形を塗る方法。
+/// 図形を画素に分ける方法。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(super) struct RasterizerKey {
     pub(super) culling: Culling,

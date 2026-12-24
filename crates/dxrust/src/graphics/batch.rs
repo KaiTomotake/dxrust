@@ -105,7 +105,7 @@ pub(super) const SHADER_3D: &str =
 const VERTEX_NUM: usize = 2048 * 6;
 
 /// 並べた頂点から作る図形。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Topology {
     /// 3つずつの頂点で、三角形を作る。
     Triangles,
@@ -343,7 +343,7 @@ pub(super) struct Batch {
     samplers: RefCell<HashMap<SamplerKey, ID3D11SamplerState>>,
     /// 最初に使うときに作る。
     effect_shaders: RefCell<HashMap<EffectShader, ID3D11PixelShader>>,
-    rasterizers: RefCell<HashMap<RasterizerKey, ID3D11RasterizerState>>,
+    rasterizers: RefCell<HashMap<(RasterizerKey, Topology), ID3D11RasterizerState>>,
     depth_states: RefCell<HashMap<DepthKey, ID3D11DepthStencilState>>,
     pending: RefCell<Pending>,
     draw_call_count: Cell<u32>,
@@ -616,7 +616,8 @@ impl Batch {
         let sampler = cached(device, &self.samplers, state.sampler, |key| {
             create_sampler(device, key)
         })?;
-        let rasterizer = cached(device, &self.rasterizers, state.rasterizer, |key| {
+        let rasterizer_key = (state.rasterizer, state.topology);
+        let rasterizer = cached(device, &self.rasterizers, rasterizer_key, |key| {
             create_rasterizer(device, key)
         })?;
         let (z_view, z_state) = match (output.z_buffer, state.depth) {
@@ -844,7 +845,7 @@ fn create_blend_state(device: &Device, key: BlendKey) -> Result<ID3D11BlendState
 
 fn create_rasterizer(
     device: &Device,
-    key: RasterizerKey,
+    (key, topology): (RasterizerKey, Topology),
 ) -> Result<ID3D11RasterizerState, GraphicsError> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
@@ -861,8 +862,9 @@ fn create_rasterizer(
         },
         DepthClipEnable: true.into(),
         ScissorEnable: true.into(),
-        // 機能レベル10.0では、これがないとサンプルごとに判定しない。
-        MultisampleEnable: true.into(),
+        // 線では、真にすると、幅が1.4画素の四角形になる。サンプルが1つの描画先でも同じ。
+        // 線のほかでは、機能レベル10.0以下で偽にすると、サンプルごとに判定しない。
+        MultisampleEnable: (topology != Topology::Lines).into(),
         ..Default::default()
     };
     let mut state = None;
