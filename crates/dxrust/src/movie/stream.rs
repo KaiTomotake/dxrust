@@ -136,8 +136,18 @@ impl Drop for SharedFile {
 #[implement(IStream)]
 struct ReadStream {
     file: Arc<SharedFile>,
-    /// 複製したストリームが互いに影響しないように、別々に持つ位置。
-    position: Mutex<u64>,
+    /// 複製したストリームが互いに影響しないように、別々に持つ。
+    state: Mutex<State>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct State {
+    position: u64,
+    /// 読み込みの失敗。1度失敗したら、その後の読み込みも、すべて同じ値で失敗させる。
+    ///
+    /// Windowsは、読めない部分があると、ほかの部分を読み直しながら限りなく繰り返し、`ReadSample`から戻らないことがある。
+    /// どこも読めなくなれば、失敗として戻る。
+    failed: Option<HRESULT>,
 }
 
 // `#[implement]`は確かめないので、ここで確かめる。
@@ -151,20 +161,24 @@ pub(super) fn create_stream(file: FileRead, failure: StreamFailure) -> IStream {
     let file = Mutex::new(Some(file));
     ReadStream {
         file: Arc::new(SharedFile { file, failure }),
-        position: Mutex::new(0),
+        state: Mutex::default(),
     }
     .into()
 }
 
 impl ReadStream {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn with_file<T>(&self, action: impl FnOnce(&mut FileRead) -> Result<T>) -> Result<T> {
         self.file.failure.catch(|| {
-            let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state();
             let mut file = (self.file.file.lock()).unwrap_or_else(PoisonError::into_inner);
             let file = file.as_mut().ok_or(E_FAIL)?;
-            file.seek(SeekFrom::Start(*position));
+            file.seek(SeekFrom::Start(state.position));
             let result = action(file);
-            *position = file.tell();
+            state.position = file.tell();
             result
         })
     }
@@ -182,9 +196,16 @@ impl ISequentialStream_Impl for ReadStream_Impl {
             buffer.write_bytes(0, len);
             std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len)
         };
-        let result = self.with_file(|file| {
-            io::Read::read(file, bytes).map_err(|error| self.file.failure.record(&error))
-        });
+        let failed = self.state().failed;
+        let result = match failed {
+            Some(code) => Err(code.into()),
+            None => self.with_file(|file| {
+                io::Read::read(file, bytes).map_err(|error| self.file.failure.record(&error))
+            }),
+        };
+        if let Err(error) = &result {
+            self.state().failed = Some(error.code());
+        }
         if !read.is_null() {
             let count = result.as_ref().map_or(0, |count| *count);
             // SAFETY: 約束により、ヌルでない`read`は書き込み可能である。`count`は`len`以下である。
@@ -262,10 +283,9 @@ impl IStream_Impl for ReadStream_Impl {
     }
 
     fn Clone(&self) -> Result<IStream> {
-        let position = self.with_file(|file| Ok(file.tell()))?;
         Ok(ReadStream {
             file: Arc::clone(&self.file),
-            position: Mutex::new(position),
+            state: Mutex::new(*self.state()),
         }
         .into())
     }
@@ -374,7 +394,7 @@ mod tests {
             fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
                 self.seeks += 1;
                 // 大きさを調べた後の移動で、panicする。
-                assert!(self.seeks <= 3, "移動でのpanic");
+                assert!(self.seeks <= 1, "移動でのpanic");
                 Ok(5)
             }
         }
@@ -389,14 +409,8 @@ mod tests {
         let stream = create_stream(file, failure.clone());
         let resume = || catch_unwind(AssertUnwindSafe(|| failure.resume_panic()));
         resume().unwrap();
-        let mut results = (0..5).map(|_| {
-            let mut byte = 0_u8;
-            // SAFETY: `byte`は1バイトの書き込み可能な領域である。
-            let _ = unsafe { stream.Read((&raw mut byte).cast(), 1, None) };
-            let _ = seek(&stream, 1, STREAM_SEEK_SET);
-            resume()
-        });
-        let payload = results.find_map(std::result::Result::err).unwrap();
+        assert_eq!(read(&stream, 1), (E_FAIL, vec![]));
+        let payload = resume().unwrap_err();
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"移動でのpanic"));
         drop(stream);
         let payload = resume().unwrap_err();
@@ -467,13 +481,22 @@ mod tests {
             let failure = StreamFailure::default();
             let file = FileRead::new(Failing(error)).unwrap();
             let stream = create_stream(file, failure.clone());
+            // SAFETY: 前提条件はない。
+            let clone = unsafe { stream.Clone() }.unwrap();
             assert_eq!(read(&stream, 4), (code.unwrap_or(E_FAIL), vec![]));
             let resumed = catch_unwind(AssertUnwindSafe(|| failure.resume_panic()));
             assert_eq!(resumed.is_err(), code.is_none());
             let error = |code| OsError::new("動画ファイルの読み込み", code);
             assert_eq!(failure.error(), code.map(error));
-            // 2回目の読み込みはpanicするが、記録したエラーは変わらない。
-            assert_eq!(read(&stream, 4), (E_FAIL, vec![]));
+            // 失敗したストリームは、利用者の`Stream`を読まずに、同じ失敗を返し続ける。
+            assert_eq!(seek(&stream, 0, STREAM_SEEK_SET), Ok(0));
+            assert_eq!(read(&stream, 4), (code.unwrap_or(E_FAIL), vec![]));
+            // SAFETY: 前提条件はない。
+            let failed = unsafe { stream.Clone() }.unwrap();
+            assert_eq!(read(&failed, 4), (code.unwrap_or(E_FAIL), vec![]));
+            failure.resume_panic();
+            // 失敗する前に複製したストリームは、再び読む。2回目の読み込みはpanicするが、記録したエラーは変わらない。
+            assert_eq!(read(&clone, 4), (E_FAIL, vec![]));
             assert_eq!(failure.error(), code.map(error));
             catch_unwind(AssertUnwindSafe(|| failure.resume_panic())).unwrap_err();
             failure.resume_panic();
