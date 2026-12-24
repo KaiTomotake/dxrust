@@ -999,6 +999,12 @@ fn 時間を全体とフレームに設定する() {
     assert_eq!(xs(&model, &playback), [40.0, 20.0, 40.0, 40.0]);
     playback.set_frame_time(&model, 1, Some(3.0), true);
     assert_eq!(xs(&model, &playback), [40.0, 30.0, 30.0, 40.0]);
+    // 1つだけの姿勢も、フレームの時間を使う。
+    for (index, x) in [(0, 40.0), (1, 30.0), (2, 30.0)] {
+        let frame = &model.frames()[index];
+        let pose = playback.pose(&model, index, frame).unwrap();
+        assert_eq!(pose.local_matrix().m[3][0], x);
+    }
     // 全体の時間を変えても、フレームの時間は変わらない。
     playback.set_time(5.0);
     assert_eq!(xs(&model, &playback), [50.0, 30.0, 30.0, 50.0]);
@@ -1556,10 +1562,12 @@ fn 同じ動きに多くのフレームが対応しても姿勢を計算でき�
     // 初期状態、時間、合成率は、フレームごとに違う。
     playback.set_frame_time(&model, 1, Some(0.5), false);
     playback.set_frame_blend_rate(&model, 2, 0.5, false);
+    playback.set_frame_time(&model, 3, Some(0.25), false);
     let locals = model.anim_local_matrices(&[(&playback, &model)]);
     let sum = KEYS as f64 / 2.0;
     let added = |index| match index {
         1 | 2 => sum / 2.0,
+        3 => sum / 4.0,
         _ => sum,
     };
     for (index, local) in locals.iter().enumerate() {
@@ -1583,6 +1591,103 @@ fn まとめたキーが軸ごとのキーに代わる() {
     let order = [0, 1, 2];
     let expected = orthonormalize(mix(rotate(order, now), rotate(order, next), 0.25));
     assert_matrix(&actual, &expected);
+}
+
+#[test]
+fn 回転の補間の方法はほかの値のキーで変わらない() {
+    let order = [0, 1, 2];
+    let (now, next) = ([0.0, 0.5, 0.0], [2.0, 1.0, 0.0]);
+    let move_x = key_set(AnimTarget::TranslateX, AnimKeys::Linear(vec![3.0]));
+    let moved = key_set(
+        AnimTarget::Translate,
+        AnimKeys::Vector(vec![f(3.0, 0.0, 0.0)]),
+    );
+    let vector = AnimKeys::Vector(vec![f(0.0, 0.5, 0.0), f(2.0, 1.0, 0.0)]);
+    let at = |sets| local_matrix(frame("", None), anim_set(vec![anim(0, sets)]), 0.25);
+    let translation = MatrixD::translation(v(3.0, 0.0, 0.0));
+    let blended = orthonormalize(mix(rotate(order, now), rotate(order, next), 0.25));
+    assert_matrix(
+        &at(vec![key_set(AnimTarget::Rotate, vector), move_x]),
+        &(blended * translation),
+    );
+    let axis = |index: usize| {
+        let only = |angles: [f64; 3]| {
+            let mut one = [0.0; 3];
+            one[index] = angles[index];
+            rotate(order, one)
+        };
+        mix(only(now), only(next), 0.25)
+    };
+    assert_matrix(
+        &at(vec![
+            key_set(AnimTarget::RotateX, AnimKeys::Linear(vec![0.0, 2.0])),
+            key_set(AnimTarget::RotateY, AnimKeys::Linear(vec![0.5, 1.0])),
+            moved,
+        ]),
+        &(orthonormalize(axis(0) * axis(1)) * translation),
+    );
+}
+
+#[test]
+fn 足す角度があってもちょうど90度までは角度を補間する() {
+    let first = [0.21, 0.21 + 1.235];
+    let quarter = std::f32::consts::FRAC_PI_2;
+    let sets = [first, [0.0, quarter]].map(|keys| {
+        let keys = AnimKeys::Linear(keys.to_vec());
+        key_set(AnimTarget::RotateX, keys)
+    });
+    let set = AnimSet {
+        is_add: true,
+        ..anim_set(vec![anim(0, sets.to_vec())])
+    };
+    let [now, next] = first.map(f64::from);
+    for time in [0.1_f32, 0.2, 0.3, 0.4, 0.7] {
+        let rate = f64::from(time);
+        let angle = now + (next - now) * rate + f64::from(quarter) * rate;
+        assert_matrix(
+            &local_matrix(frame("", None), set.clone(), time),
+            &MatrixD::rotation_x(angle),
+        );
+    }
+}
+
+#[test]
+fn 合成率が0のものは行列のゆがみも変えない() {
+    let mut matrix = Matrix::IDENTITY;
+    matrix.m[1] = [0.5, 1.0, 0.0, 0.0];
+    let actual = blend(
+        frame("", None),
+        &[
+            (
+                1.0,
+                vec![(AnimTarget::Matrix, AnimKeys::Matrix4x4(vec![matrix]))],
+            ),
+            (
+                0.0,
+                vec![(AnimTarget::TranslateX, AnimKeys::Linear(vec![9.0]))],
+            ),
+        ],
+    );
+    assert_matrix(&actual, &matrix.into());
+}
+
+#[test]
+fn 長い名前のシェイプを多くのキーが動かしても取り付けられる() {
+    // キーごとに名前を調べると、キーの数と名前の長さを掛けた時間がかかる。
+    const KEYS: usize = 100_000;
+    let name = "a".repeat(5_000_000);
+    // 同じ名前のシェイプは、どちらを動かすキーでも、最後のものを使う。
+    for last in [0, 1] {
+        let rates: Vec<_> = (0..KEYS)
+            .map(|index| ((index + last + 1) % 2, index as f32))
+            .collect();
+        let frames = vec![with_shapes(frame("", None), &[&name, &name])];
+        let model = build(frames, vec![anim_set(vec![shape_anim(0, &rates)])]);
+        let mut playback = AnimPlayback::new(&model, &model, 0, true);
+        playback.set_time(1.0);
+        let rates = model.shape_apply_rates(&[ShapeRate::default(); 2], &[(&playback, &model)]);
+        assert_eq!(rates, [(KEYS - 1) as f64, 0.0]);
+    }
 }
 
 #[test]

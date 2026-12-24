@@ -30,6 +30,8 @@ struct Span {
     now: f64,
     next: f64,
     rate: f64,
+    /// 補間した値に足す値。キーの差を丸めないように、前後の値には足さない。
+    base: f64,
 }
 
 impl Span {
@@ -38,24 +40,38 @@ impl Span {
             now: value,
             next: value,
             rate: 0.0,
+            base: 0.0,
         }
     }
 
     fn value(self) -> f64 {
-        lerp(self.now, self.next, self.rate)
+        self.base + lerp(self.now, self.next, self.rate)
     }
 
-    /// 時刻が近い方のキーの値。
+    /// 前のキーでの値。
+    fn now(self) -> f64 {
+        self.base + self.now
+    }
+
+    /// 次のキーでの値。
+    fn next(self) -> f64 {
+        self.base + self.next
+    }
+
+    /// 時刻が近い方のキーでの値。
     fn nearest(self) -> f64 {
-        if self.rate < 0.5 { self.now } else { self.next }
+        if self.rate < 0.5 {
+            self.now()
+        } else {
+            self.next()
+        }
     }
 
-    /// 前後の値に`base`を足す。
+    /// 値に`base`を足す。
     fn offset(self, base: f64) -> Self {
         Self {
-            now: self.now + base,
-            next: self.next + base,
-            rate: self.rate,
+            base: self.base + base,
+            ..self
         }
     }
 }
@@ -147,7 +163,12 @@ impl AnimValues {
     /// `key_set`の値を加える。同じ値を動かすキーが前にあれば、足す設定なら足し、そうでなければ置き換える。
     fn apply(&mut self, key_set: &AnimKeySet, KeySpan { now, next, rate }: KeySpan) {
         let mut set_axis = |part, axis: usize, [now, next]: [f64; 2]| {
-            let span = Span { now, next, rate };
+            let span = Span {
+                now,
+                next,
+                rate,
+                base: 0.0,
+            };
             let target = match part {
                 Part::Translate => &mut self.translation[axis],
                 Part::Scale => &mut self.scale[axis],
@@ -337,19 +358,19 @@ impl EulerSpan {
         }
         let blended = if self.is_vector {
             lerp_matrix(
-                &to_matrix(|span| span.now),
-                &to_matrix(|span| span.next),
+                &to_matrix(Span::now),
+                &to_matrix(Span::next),
                 self.axes[0].rate,
             )
         } else {
             let axis_matrix = |axis: usize| {
-                let Span { now, next, rate } = self.axes[axis];
+                let span = self.axes[axis];
                 let rotation = [
                     MatrixD::rotation_x,
                     MatrixD::rotation_y,
                     MatrixD::rotation_z,
                 ][axis];
-                lerp_matrix(&rotation(now), &rotation(next), rate)
+                lerp_matrix(&rotation(span.now()), &rotation(span.next()), span.rate)
             };
             let [first, second, third] = order.axes().map(axis_matrix);
             first * second * third

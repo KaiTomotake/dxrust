@@ -210,7 +210,8 @@ impl AnimPlayback {
     /// `index`番目のフレームがないとき。
     pub fn pose(&self, source: &ModelData, index: usize, frame: &Frame) -> Option<FramePose> {
         let anim = self.frames[index].anim?;
-        Some((self.values(source, anim, self.frame_time(index))).pose(frame))
+        let values = self.values(source, anim, self.frame_time(index));
+        Some(values.pose(frame))
     }
 
     /// `time`のときの、`anim`番目に動かすフレームのキーの値。
@@ -335,20 +336,23 @@ struct ShapeKeySets<'a>(HashMap<MatchKey<'a>, usize>);
 impl<'a> ShapeKeySets<'a> {
     fn new(source: &'a ModelData, anim: &Anim, name_check: bool) -> Self {
         let shapes = &source.shapes[source.frames[anim.frame].shapes.clone()];
-        let key_sets = anim.key_sets.iter().enumerate();
         // 同じシェイプを動かすキーが複数あれば、最後のものを使う。
-        Self(
-            key_sets
-                .filter_map(|(index, key_set)| {
-                    let AnimTarget::Shape(shape) = key_set.target else {
-                        return None;
-                    };
-                    shape_keys(key_set).filter(|keys| !keys.is_empty())?;
-                    let key = MatchKey::new(name_check, &shapes[shape].name, shape);
-                    Some((key, index))
-                })
-                .collect(),
-        )
+        let mut last_key_sets = HashMap::new();
+        for (index, key_set) in anim.key_sets.iter().enumerate() {
+            if let AnimTarget::Shape(shape) = key_set.target
+                && shape_keys(key_set).is_some_and(|keys| !keys.is_empty())
+            {
+                last_key_sets.insert(shape, index);
+            }
+        }
+        // 長い名前でも時間がかからないように、名前はシェイプごとに1回だけ調べる。
+        let mut key_sets = HashMap::new();
+        for (shape, index) in last_key_sets {
+            let key = MatchKey::new(name_check, &shapes[shape].name, shape);
+            let last = key_sets.entry(key).or_insert(index);
+            *last = index.max(*last);
+        }
+        Self(key_sets)
     }
 
     /// `shapes`を動かすキーの番号と、`shapes`の中での番号の組を返す。同じ名前のシェイプは、最初のものだけを動かす。
