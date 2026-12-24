@@ -413,11 +413,13 @@ fn アルファマスクを付ける() {
     let path = dir.0.join("image.dds");
     let image = base_image(ColorData::RGB8, 2, &pixels_of(2, 3, pattern));
     dx.save_base_image_to_dds(&path, &image).unwrap();
-    // 名前から探すと、大きさが違うため失敗する。
+    // 名前から探すと、大きさが違うか壊れているため失敗する。
     let wrong = image_of(ColorData::RGB8, 1, 1, pattern);
-    dx.save_base_image_to_dds(dir.0.join("image_a.dds"), &wrong)
-        .unwrap();
+    let found_path = dir.0.join("image_a.dds");
+    dx.save_base_image_to_dds(&found_path, &wrong).unwrap();
     assert!(is_invalid_argument(dx.load_graph(&path), "alpha_mask"));
+    std::fs::write(&found_path, b"broken").unwrap();
+    assert!(dx.load_graph(&path).is_err());
     let mask_path = dir.0.join("mask.dds");
     dx.save_base_image_to_dds(&mask_path, &masks[0]).unwrap();
     let mask_file = std::fs::read(&mask_path).unwrap();
@@ -1105,6 +1107,30 @@ fn 置き換えてもテクスチャの形式は変わらない() {
     let actual = read_back_graph_surface(&dx, &graph, 0, 0).unwrap();
     assert_eq!(actual.data()[..4], [0x1f, 0, 0xab, 0]);
 
+    // 1成分と2成分の、16ビットと小数の形式からの変換。ない色は0に、アルファは最大になる。
+    for (channel_type, unit) in [
+        (ChannelType::U16, 0xFFFF_u16.to_le_bytes().to_vec()),
+        (ChannelType::F16, 0x3C00_u16.to_le_bytes().to_vec()),
+        (ChannelType::F32, 1.0_f32.to_le_bytes().to_vec()),
+    ] {
+        let four = BaseImage::new(1, 1, channels(4, channel_type)).unwrap();
+        let graph = dx.create_graph(&four, &default_options()).unwrap();
+        for num in [1, 2] {
+            let mut image = BaseImage::new(1, 1, channels(num, channel_type)).unwrap();
+            let row = image.rows_mut().next().unwrap();
+            row.copy_from_slice(&unit.repeat(num.into()));
+            dx.re_create_graph(&graph, &image, &default_options())
+                .unwrap();
+            let actual = read_back_graph_surface(&dx, &graph, 0, 0).unwrap();
+            let zero = vec![0; unit.len()];
+            let expected: Vec<_> = (0..4)
+                .flat_map(|i| if i < num || i == 3 { &unit } else { &zero })
+                .copied()
+                .collect();
+            assert_eq!(actual.data(), expected, "{channel_type:?} {num}");
+        }
+    }
+
     // 小数の形式への変換。0と255は、正確に0と1になる。
     let float = channels(4, ChannelType::F32);
     let base = BaseImage::new(1, 1, float).unwrap();
@@ -1160,6 +1186,14 @@ fn ミップマップを置き換えるか作り直す() {
     let small = read_back_graph(&dx, &graph, 1).unwrap().pixels;
     assert_eq!(small, [[60, 20, 30, 255], [100, 20, 30, 255]]);
 
+    // 大きい画像の左上を転送したときも、転送元のミップマップを使わない。
+    dx.re_create_graph(&graph, &flat(60), &options).unwrap();
+    let data = [[70, 20, 30, 255].repeat(32), [99, 20, 30, 255].repeat(8)];
+    let large = [data.concat(), [98, 20, 30, 255].repeat(2)].concat();
+    let large = TextureImage::new(format, 8, 4, 3, false, large).unwrap();
+    dx.blt_to_graph(&large, 0, 0, &graph, &options).unwrap();
+    assert_eq!(values(&graph), [70; 3]);
+
     // ミップマップを持たない画像には、最も大きい画像だけを使う。
     let graph = dx.create_graph(&flat(1), &options).unwrap();
     dx.re_create_graph(&graph, &mip_mapped([10, 20, 30]), &options)
@@ -1201,6 +1235,15 @@ fn キューブマップの面を置き換える() {
         dx.re_create_graph(&graph, &cube_map(100, 1), &options)
             .unwrap();
         assert_eq!(pixels(&dx, &graph), [[100, 20, 30, 255]; 4]);
+    }
+
+    // ミップマップの数が違っても、面ごとに対応する画像を使う。
+    let graph = dx.create_graph(&cube_map(10, 1), &cube).unwrap();
+    dx.re_create_graph(&graph, &cube_map(100, 2), &cube)
+        .unwrap();
+    for face in 0..6 {
+        let expected = [[100 + face as u8, 20, 30, 255]; 4];
+        assert_eq!(surface_pixels(&dx, &graph, face, 0), expected);
     }
 
     // 一部の転送は、面ごとに対応する部分を使う。
@@ -1258,8 +1301,21 @@ fn 圧縮形式の画像は同じ形式の全体だけを置き換えられる()
         dx.blt_to_graph(&small, 0, 0, &graph, &options),
         unsupported()
     );
-    let part = dx.derivation_graph(&graph, Rect::new(4, 4, 8, 8)).unwrap();
-    assert_eq!(dx.re_create_graph(&part, &small, &options), unsupported());
+    let large = dxt1(16, 8, 2, 0);
+    assert_eq!(
+        dx.blt_to_graph(&large, 0, 0, &graph, &options),
+        unsupported()
+    );
+    for rect in [Rect::new(4, 4, 8, 8), Rect::new(0, 0, 4, 4)] {
+        let part = dx.derivation_graph(&graph, rect).unwrap();
+        assert_eq!(dx.re_create_graph(&part, &small, &options), unsupported());
+    }
+    // 読み込めても転送できなければ、パスも変えない。
+    let dir = TempDir::new();
+    let path = dir.0.join("normal.dds");
+    dx.save_base_image_to_dds(&path, &normal).unwrap();
+    assert_eq!(dx.re_create_graph(&graph, &path, &options), unsupported());
+    assert_eq!(dx.graph_file_path(&graph), Ok(None));
     assert_eq!(data(&graph), surfaces(&new));
 
     // 圧縮していない画像には、展開して転送する。
@@ -1378,6 +1434,25 @@ fn 一部を使う画像への転送は範囲の内側だけを変える() {
     assert_eq!(pixels(&dx, &atlas), expected);
     dx.re_create_graph(&part, &flat(3, 3), &options).unwrap();
     assert_eq!(pixels(&dx, &atlas), replaced(2, 1, 5, 4));
+
+    // 左上から始まる一部だけを、同じ大きさの画像で置き換える。
+    let atlas = dx
+        .create_graph(
+            &image_of(ColorData::ARGB8, 4, 3, pattern),
+            &default_options(),
+        )
+        .unwrap();
+    let part = dx.derivation_graph(&atlas, Rect::new(0, 0, 2, 2)).unwrap();
+    let new = image_of(ColorData::ARGB8, 2, 2, pattern2);
+    dx.re_create_graph(&part, &new, &default_options()).unwrap();
+    let expected = pixels_of(4, 3, |x, y| {
+        if x < 2 && y < 2 {
+            pattern2(x, y)
+        } else {
+            pattern(x, y)
+        }
+    });
+    assert_eq!(pixels(&dx, &atlas), expected);
 }
 
 // 画素の直接の読み書き
@@ -1504,14 +1579,15 @@ fn いろいろな形式の画素を読み書きする() {
     let dx = init(320, 240);
     let options = default_options();
     // 行の幅が4の倍数にならない、1成分の画像。
-    let image = base_image(channels(1, ChannelType::U8), 3, &[[5; 4], [6; 4], [7; 4]]);
+    let source = [5, 6, 7, 8, 9, 10].map(|value| [value; 4]);
+    let image = base_image(channels(1, ChannelType::U8), 3, &source);
     let graph = dx.create_graph(&image, &options).unwrap();
     let mut lock = dx.graph_lock(&graph, false).unwrap();
-    assert_eq!(lock.rows().collect::<Vec<_>>(), [[5, 6, 7]]);
-    lock.rows_mut().next().unwrap()[1] = 60;
+    assert_eq!(lock.rows().collect::<Vec<_>>(), [[5, 6, 7], [8, 9, 10]]);
+    lock.rows_mut().nth(1).unwrap()[1] = 60;
     lock.unlock().unwrap();
     let actual = read_back_graph_surface(&dx, &graph, 0, 0).unwrap();
-    assert_eq!(actual.rows().collect::<Vec<_>>(), [[5, 60, 7]]);
+    assert_eq!(actual.rows().collect::<Vec<_>>(), [[5, 6, 7], [8, 60, 10]]);
 
     // ミップマップは作り直す。
     let graph = dx.create_graph(&mip_mapped([1, 2, 3]), &options).unwrap();

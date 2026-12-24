@@ -134,6 +134,14 @@ impl GraphDivision {
                 .ok_or_else(|| ImageError::InvalidRect(outer_rect(position, size)))?;
             if reverse {
                 area.x = (parent.0 - f64::from(area.x) - f64::from(area.width)).max(0.0) as f32;
+                let pixels = area.pixels;
+                let right = width as i32 - pixels.left;
+                area.pixels = Rect::new(
+                    right - pixels.width() as i32,
+                    pixels.top,
+                    right,
+                    pixels.bottom,
+                );
             }
             if areas.len() == areas.capacity() {
                 areas.try_reserve(1).map_err(|_| ImageError::OutOfMemory {
@@ -152,11 +160,19 @@ fn area_in(parent: (f64, f64), position: (f64, f64), size: (f64, f64)) -> Option
         let inside = position >= 0.0 && size >= 1.0 && position + size <= parent + EPSILON;
         inside.then(|| size.min(parent - position) as f32)
     };
+    let (width, height) = (
+        clip(parent.0, position.0, size.0)?,
+        clip(parent.1, position.1, size.1)?,
+    );
+    let (x, y) = (position.0 as f32, position.1 as f32);
+    // はみ出す長さは1より小さいので、切り捨てた範囲は、整数の大きさの画像からはみ出さない。
+    let (left, top) = (x as i32, y as i32);
     Some(GraphArea {
-        width: clip(parent.0, position.0, size.0)?,
-        height: clip(parent.1, position.1, size.1)?,
-        x: position.0 as f32,
-        y: position.1 as f32,
+        x,
+        y,
+        width,
+        height,
+        pixels: Rect::new(left, top, left + size.0 as i32, top + size.1 as i32),
     })
 }
 
@@ -250,9 +266,17 @@ impl Dx {
         let parent = resource.area;
         let area = area_in((parent.width.into(), parent.height.into()), position, size)
             .ok_or_else(error)?;
+        let (x, y) = (parent.x + area.x, parent.y + area.y);
+        let (left, top) = (x as i32, y as i32);
         let area = GraphArea {
-            x: parent.x + area.x,
-            y: parent.y + area.y,
+            x,
+            y,
+            pixels: Rect::new(
+                left,
+                top,
+                left + area.pixels.width() as i32,
+                top + area.pixels.height() as i32,
+            ),
             ..area
         };
         let file_path = resource.file_path.borrow().clone();
@@ -298,6 +322,7 @@ impl Dx {
     ///
     /// 返す画像の順序は、[`GraphDivision`]の番号の順です。すべての画像が、1つのテクスチャの一部を使います。
     /// [`GraphOptions::reverse`]が`true`なら、それぞれの画像の左右を反転します。番号と絵柄の対応は変わりません。
+    /// 小数の範囲で分割したときは、反転する前に切り捨てた範囲を反転したものが、画素を読み書きする範囲になります。
     ///
     /// # Errors
     ///
@@ -331,11 +356,19 @@ impl Dx {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
         let file_path: Option<Rc<Path>> = data.file_path.take().map(Rc::from);
+        let mut graphs = Vec::new();
+        graphs.try_reserve_exact(areas.len()).map_err(|_| {
+            image_error(ImageError::OutOfMemory {
+                bytes: areas.len().saturating_mul(size_of::<Graph>()),
+            })
+        })?;
         let texture = Rc::new(GraphTexture::from_data(&graphics, data, options)?);
-        Ok(areas
-            .into_iter()
-            .map(|area| Graph::new(inner, Rc::clone(&texture), area, file_path.clone()))
-            .collect())
+        graphs.extend(
+            areas
+                .into_iter()
+                .map(|area| Graph::new(inner, Rc::clone(&texture), area, file_path.clone())),
+        );
+        Ok(graphs)
     }
 
     /// 分割した画像の内容を、`source`の画像に置き換えます。`ReloadDivGraph`や`ReCreateDivGraphFromMem`などに当たります。
@@ -344,6 +377,7 @@ impl Dx {
     /// `graphs`は、[`Dx::create_div_graph`]で作った画像でも、別々に作った画像でもかまいません。
     /// 1つのテクスチャを`division`のとおりに分けた画像で、`source`がそのテクスチャと同じ大きさなら、
     /// 分割した範囲の間のすき間も含めて、テクスチャの全体を置き換えます。
+    /// ほかの場合に小数の範囲で分割すると、それぞれの範囲の位置と大きさの小数を切り捨てて転送します。
     ///
     /// `options`の使い方、ミップマップ、[`Dx::graph_file_path`]の扱いは、[`Dx::re_create_graph`]と同じです。
     ///
@@ -398,7 +432,7 @@ impl Dx {
         if !resources
             .iter()
             .zip(&areas)
-            .all(|(resource, area)| resource.size() == size(area.rect()))
+            .all(|(resource, area)| resource.size() == size(area.pixels))
         {
             return error("分割の大きさと同じ大きさの画像が必要です");
         }
@@ -472,9 +506,9 @@ impl Dx {
         for ((resource, area), index) in resources.iter().zip(areas).zip(indices) {
             let texture = &resource.texture;
             let (_, surfaces) = &converted[index];
-            let src = area.rect();
+            let src = area.pixels;
             let src = (src.left as u32, src.top as u32);
-            if texture.transfer(&graphics, surfaces, src, resource.area.rect())?
+            if texture.transfer(&graphics, surfaces, src, resource.area.pixels)?
                 && !old_mips.iter().any(|other| Rc::ptr_eq(other, texture))
             {
                 old_mips.push(texture);

@@ -286,6 +286,32 @@ fn 小数の範囲を使う() {
     assert_eq!(dx.graph_size_f(&part), Ok((8.0, 5.0)));
     assert!(dx.derivation_graph_f(&graph, 0.0, 0.0, 8.02, 5.0).is_err());
     assert!(dx.derivation_graph_f(&graph, 0.0, 0.0, 8.0, 5.02).is_err());
+    // 端に合わせても、画素の範囲の大きさは変わらない。
+    let wide = dx
+        .create_graph(&image_of(8, 5, pattern), &options())
+        .unwrap();
+    let part = dx
+        .derivation_graph_f(&wide, 4.00001, 2.00001, 4.0, 3.0)
+        .unwrap();
+    assert_eq!(dx.graph_size(&part), Ok((4, 3)));
+    let rect = Rect::new(4, 2, 8, 5);
+    assert_eq!(dx.graph_use_base_graph_area(&part), Ok(rect));
+    let new = image_of(4, 3, |x, y| pattern2(x + 4, y + 2));
+    dx.re_create_graph(&part, &new, &options()).unwrap();
+    let expected = pixels_of(8, 5, |x, y| {
+        if x >= 4 && y >= 2 {
+            pattern2(x, y)
+        } else {
+            pattern(x, y)
+        }
+    });
+    assert_eq!(texture(&dx, &wide), expected);
+    // さらに分けても同じ。
+    let nested = dx
+        .derivation_graph_f(&part, 2.00001, 1.00001, 2.0, 2.0)
+        .unwrap();
+    let rect = Rect::new(6, 3, 8, 5);
+    assert_eq!(dx.graph_use_base_graph_area(&nested), Ok(rect));
     // 端に合わせて1より小さくなっても、1画素を使う。
     let part = dx
         .derivation_graph_f(&graph, 7.005, 4.005, 1.0, 1.0)
@@ -513,6 +539,23 @@ fn 小数の大きさで分割する() {
         dx.graph_use_base_graph_area(&graphs[2]),
         Ok(Rect::new(5, 0, 7, 7))
     );
+    // `f32`の19.2は、19.2より少し大きい。最後の画像も、同じ大きさになる。
+    assert!(f64::from(19.2_f32) * 5.0 + 16.0 > 112.0);
+    let wide = image_of(112, 4, |x, y| [x as u8, y as u8, 7, 255]);
+    let division = GraphDivision::new_f(6, 6, 1, 16.0, 4.0).stride_f(19.2, 0.0);
+    // 左端は0、19.2、38.4、57.6、76.8、96。
+    let lefts = [0, 19, 38, 57, 76, 96];
+    let graphs = dx.create_div_graph(&wide, &division, &options()).unwrap();
+    for (graph, left) in graphs.iter().zip(lefts) {
+        let rect = Rect::new(left, 0, left + 16, 4);
+        assert_eq!(dx.graph_use_base_graph_area(graph), Ok(rect));
+    }
+    // 反転すると、同じ画素の、反対側の範囲になる。
+    let graphs = dx.create_div_graph(&wide, &division, &reverse()).unwrap();
+    for (graph, left) in graphs.iter().zip(lefts) {
+        let rect = Rect::new(96 - left, 0, 112 - left, 4);
+        assert_eq!(dx.graph_use_base_graph_area(graph), Ok(rect));
+    }
     // 間隔だけを小数にする。
     let division = GraphDivision::new(3, 3, 1, 2, 2).stride_f(3.25, 0.0);
     let graphs = dx.create_div_graph(&image, &division, &options()).unwrap();
@@ -550,14 +593,15 @@ fn 反転して分割しても番号と絵柄の対応は変わらない() {
             assert_eq!(draw(&dx, graph, 3, 2), expected, "{width}、{i}番目");
         }
     }
-    // 小数の大きさ。反転した画像の5から7.5が、元の2.5から5に当たる。
+    // 小数の大きさ。元の2.5から5は、画素では2から4で、反転した画像の6から8に当たる。
     let image = image_of(10, 1, pattern);
     let division = GraphDivision::new_f(4, 4, 1, 2.5, 1.0);
     let graphs = dx.create_div_graph(&image, &division, &reverse()).unwrap();
     assert_eq!(
         dx.graph_use_base_graph_area(&graphs[1]),
-        Ok(Rect::new(5, 0, 7, 1))
+        Ok(Rect::new(6, 0, 8, 1))
     );
+    assert_eq!(dx.graph_size_f(&graphs[1]), Ok((2.5, 1.0)));
 }
 
 #[test]
@@ -763,13 +807,14 @@ fn 分割した範囲を対応する画像に転送する() {
 fn 小数で分割した画像を置き換える() {
     let _lock = common::lock();
     let dx = init(12, 9);
-    // 端に合わせて縮めた画像も、同じ分割で置き換えられる。
+    // 端に合わせた画像も、同じ分割で置き換えられる。
     let division = GraphDivision::new_f(4, 4, 1, 2.002, 1.0);
     let graphs = dx
         .create_div_graph(&image_of(8, 1, pattern), &division, &options())
         .unwrap();
-    assert_eq!(dx.graph_size(&graphs[2]), Ok((2, 1)));
-    assert_eq!(dx.graph_size(&graphs[3]), Ok((1, 1)));
+    for graph in &graphs {
+        assert_eq!(dx.graph_size(graph), Ok((2, 1)));
+    }
     dx.re_create_div_graph(&graphs, &image_of(8, 1, pattern2), &division, &options())
         .unwrap();
     assert_eq!(texture(&dx, &graphs[0]), pixels_of(8, 1, pattern2));
@@ -790,6 +835,140 @@ fn 小数で分割した画像を置き換える() {
         },
     );
     assert_eq!(texture(&dx, &graphs[0]), expected);
+
+    // 切り捨てると同じ範囲になる別の分割では、すき間を変えない。左端は0と2.25、0と2.5。
+    let quarter = GraphDivision::new_f(2, 2, 1, 1.0, 1.0).stride_f(2.25, 0.0);
+    let half = GraphDivision::new_f(2, 2, 1, 1.0, 1.0).stride_f(2.5, 0.0);
+    let graphs = dx
+        .create_div_graph(&image_of(4, 1, pattern), &quarter, &options())
+        .unwrap();
+    dx.re_create_div_graph(&graphs, &image_of(4, 1, pattern2), &half, &options())
+        .unwrap();
+    let expected = [pattern2(0, 0), pattern(1, 0), pattern2(2, 0), pattern(3, 0)];
+    assert_eq!(texture(&dx, &graphs[0]), expected);
+    // 反転した小数の範囲は、元の画像の同じ番号の範囲を反転したものになる。
+    let graphs = dx
+        .create_div_graph(&image_of(5, 1, pattern), &division, &options())
+        .unwrap();
+    dx.re_create_div_graph(&graphs, &image_of(5, 1, pattern2), &division, &reverse())
+        .unwrap();
+    let expected = [1, 0, 3, 2].map(|x| pattern2(x, 0));
+    let actual = texture(&dx, &graphs[0]);
+    assert_eq!(actual[..4], expected);
+    assert_eq!(actual[4], pattern(4, 0));
+}
+
+#[test]
+fn 分割した画像の置き換えにもマスクと設定を適用する() {
+    let _lock = common::lock();
+    let dx = init(12, 9);
+    let division = GraphDivision::new(2, 2, 1, 2, 2);
+    let alpha = |x: u32, y: u32| (x * 50 + y * 9 + 3) as u8;
+    let mask = image_of(4, 2, |x, y| [alpha(x, y), 0, 0, 255]);
+    let new = image_of(4, 2, |x, y| if x == 2 { KEY } else { pattern2(x, y) });
+    // 透過色は、アルファを持たないイメージだけで使う。
+    let pixel = |x, y| if x == 2 { KEY } else { pattern2(x, y) };
+    let opaque_image = base_image(ColorData::RGB8, 4, &pixels_of(4, 2, pixel));
+    let trans_color = GraphOptions {
+        trans_color: TransColor::Color(color(KEY)),
+        ..Default::default()
+    };
+    let masked = pixels_of(4, 2, |x, y| {
+        let [r, g, b, _] = if x == 2 { KEY } else { pattern2(x, y) };
+        [r, g, b, alpha(x, y)]
+    });
+    // 順序を入れ替えると、範囲ごとに転送する。
+    for swap in [false, true] {
+        let make = || {
+            let mut graphs = dx
+                .create_div_graph(&image_of(4, 2, pattern), &division, &options())
+                .unwrap();
+            if swap {
+                graphs.swap(0, 1);
+            }
+            graphs
+        };
+        let source_x = |x: u32| if swap { (x + 2) % 4 } else { x };
+        let graphs = make();
+        let source = AlphaMasked {
+            image: &new,
+            alpha_mask: &mask,
+        };
+        dx.re_create_div_graph(&graphs, &source, &division, &options())
+            .unwrap();
+        let expected = pixels_of(4, 2, |x, y| masked[(y * 4 + source_x(x)) as usize]);
+        assert_eq!(texture(&dx, &graphs[0]), expected);
+
+        let graphs = make();
+        dx.re_create_div_graph(&graphs, &opaque_image, &division, &trans_color)
+            .unwrap();
+        // 透過色の画素だけが、透明になる。
+        let expected = pixels_of(4, 2, |x, _| [u8::from(source_x(x) != 2) * 255; 4]);
+        let actual = texture(&dx, &graphs[0]);
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual[3], expected[3]);
+        }
+        let opaque = |x: u32, y: u32| (source_x(x) != 2).then(|| pattern2(source_x(x), y));
+        for (i, actual) in (0..).zip(&actual) {
+            if let Some(expected) = opaque(i % 4, i / 4) {
+                assert_eq!(*actual, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn 複数のテクスチャの画像を置き換える() {
+    let _lock = common::lock();
+    let dx = init(12, 9);
+    let division = GraphDivision::new(2, 2, 1, 2, 2);
+    let old = image_of(4, 2, pattern);
+    let make = || dx.create_div_graph(&old, &division, &options()).unwrap();
+    let (first, second) = (make(), make());
+    let dir = TempDir::new();
+    let path = dir.0.join("sheet.dds");
+    dx.save_base_image_to_dds(&path, &image_of(4, 2, pattern2))
+        .unwrap();
+    clear(&dx, BACK);
+    dx.draw_graph(0, 0, &first[0], false).unwrap();
+    dx.draw_graph(2, 0, &second[1], false).unwrap();
+    let mixed = [first[0].clone(), second[1].clone()];
+    dx.re_create_div_graph(&mixed, &path, &division, &options())
+        .unwrap();
+    // 渡した画像の範囲だけが変わる。
+    let expected = |new_left: bool| {
+        pixels_of(4, 2, |x, y| {
+            if (x < 2) == new_left {
+                pattern2(x, y)
+            } else {
+                pattern(x, y)
+            }
+        })
+    };
+    assert_eq!(texture(&dx, &first[0]), expected(true));
+    assert_eq!(texture(&dx, &second[0]), expected(false));
+    // 先に呼んだ描画は、置き換える前の内容になる。
+    let image = screen(&dx);
+    for (x, y) in (0..8).map(|i| (i % 4, i / 4)) {
+        assert_eq!(image.pixel(x, y)[..3], pattern(x, y)[..3], "({x}, {y})");
+    }
+    let full_path = dx.convert_full_path(&path, None).unwrap();
+    for graph in &mixed {
+        assert_eq!(dx.graph_file_path(graph), Ok(Some(full_path.clone())));
+    }
+    assert_eq!(dx.graph_file_path(&first[1]), Ok(None));
+
+    // ミップマップは、すべてのテクスチャで作り直す。
+    let make = || dx.create_graph(&mip_mapped(1, 2), &options()).unwrap();
+    let graphs = [make(), make()];
+    let new = image_of(4, 4, |_, y| if y < 2 { [50, 60, 70, 255] } else { KEY });
+    let rows = GraphDivision::new(2, 1, 2, 4, 2);
+    dx.re_create_div_graph(&graphs, &new, &rows, &options())
+        .unwrap();
+    for (graph, expected) in graphs.iter().zip([[50, 60, 70, 255], KEY]) {
+        let small = read_back_graph(&dx, graph, 1).unwrap().pixels;
+        assert_eq!(small, [expected; 2]);
+    }
 }
 
 /// ミップマップごとに色が違う、4×2の画像。
@@ -855,6 +1034,15 @@ fn 圧縮形式の分割した画像は全体だけを置き換えられる() {
     let normal = image_of(8, 4, pattern);
     let result = dx.re_create_div_graph(&graphs, &normal, &division, &options());
     assert_eq!(result, unsupported());
+    // 読み込めても転送できなければ、パスも変えない。
+    let dir = TempDir::new();
+    let path = dir.0.join("normal.dds");
+    dx.save_base_image_to_dds(&path, &normal).unwrap();
+    let result = dx.re_create_div_graph(&graphs, &path, &division, &options());
+    assert_eq!(result, unsupported());
+    for graph in &graphs {
+        assert_eq!(dx.graph_file_path(graph), Ok(None));
+    }
     let mut swapped = graphs.clone();
     swapped.swap(0, 1);
     let result = dx.re_create_div_graph(&swapped, &old, &division, &options());

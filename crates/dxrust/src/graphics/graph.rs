@@ -139,16 +139,8 @@ pub(super) struct GraphArea {
     pub(super) y: f32,
     pub(super) width: f32,
     pub(super) height: f32,
-}
-
-impl GraphArea {
-    /// 画素を読み書きする範囲。原典と同じく、位置と大きさの小数を切り捨てる。
-    pub(super) fn rect(self) -> Rect {
-        let (left, top) = (self.x as i32, self.y as i32);
-        // 端に合わせて縮めた誤差で、1より小さくなることがある。
-        let (width, height) = (self.width.max(1.0) as i32, self.height.max(1.0) as i32);
-        Rect::new(left, top, left + width, top + height)
-    }
+    /// 画素を読み書きする範囲。原典と同じく、位置と、端に合わせて縮める前の大きさの、小数を切り捨てたもの。
+    pub(super) pixels: Rect,
 }
 
 impl Resource for GraphResource {
@@ -547,7 +539,7 @@ fn d3d11_box(rect: Rect) -> D3D11_BOX {
 impl GraphResource {
     /// 画像の大きさ。小数は切り捨てる。
     pub(super) fn size(&self) -> (u32, u32) {
-        let rect = self.area.rect();
+        let rect = self.area.pixels;
         (rect.width(), rect.height())
     }
 }
@@ -581,6 +573,7 @@ impl Graph {
             y: 0.0,
             width: texture.width as f32,
             height: texture.height as f32,
+            pixels: texture.rect(),
         };
         Self::new(inner, Rc::new(texture), area, file_path)
     }
@@ -802,7 +795,7 @@ impl Dx {
     ///
     /// [`Dx::graph_size`]と同じです。
     pub fn graph_use_base_graph_area(&self, graph: &Graph) -> Result<Rect, Error> {
-        Ok(graph.get(self.enter())?.area.rect())
+        Ok(graph.get(self.enter())?.area.pixels)
     }
 
     /// ミップマップの数を返します。`GetGraphMipmapCount`に当たります。最も大きい画像も数えるため、1以上です。
@@ -816,7 +809,7 @@ impl Dx {
 
     /// 画像を読み込んだファイルのフルパスを返します。`GetGraphFilePath`に当たります。
     ///
-    /// ファイルから読み込んだ画像でなければ、`None`を返します。別の画像の一部を使う画像では、元の画像のファイルです。
+    /// ファイルから読み込んだ画像でなければ、`None`を返します。別の画像の一部を使う画像では、作ったときの、元の画像のファイルです。
     /// [`Dx::re_create_graph`]などで作り直した画像では、そのとき読み込んだファイルです。
     /// フルパスに変換できない名前で読み込んだ画像では、その名前を返します。
     ///
@@ -914,7 +907,7 @@ impl Dx {
         let inner = self.enter();
         let resource = graph.get(inner)?;
         let graphics = inner.graphics.get()?;
-        let area = resource.area.rect();
+        let area = resource.area.pixels;
         if !Rect::new(0, 0, area.width() as i32, area.height() as i32).contains_rect(rect) {
             return Err(image_error(ImageError::InvalidRect(rect)));
         }

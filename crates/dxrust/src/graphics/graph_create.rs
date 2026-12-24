@@ -199,7 +199,7 @@ impl Dx {
         };
         let surfaces = Surfaces::for_texture(data.image, data.alpha_mask, &options, texture.format)
             .map_err(image_error)?;
-        let area = resource.area.rect();
+        let area = resource.area.pixels;
         let columns = clip(position.0, surfaces.width, area.width());
         let rows = clip(position.1, surfaces.height, area.height());
         let (Some((src_x, x, width)), Some((src_y, y, height))) = (columns, rows) else {

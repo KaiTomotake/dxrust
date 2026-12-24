@@ -69,7 +69,7 @@ impl GraphLock<'_> {
         }
         resource
             .texture
-            .write(&graphics, 1, resource.area.rect(), image)
+            .write(&graphics, 1, resource.area.pixels, image)
     }
 }
 
@@ -115,7 +115,7 @@ impl Dx {
         } else {
             // この画像に書き込む、先に呼ばれた描画を済ませる。
             graphics.render_vertex()?;
-            resource.texture.read(&graphics, resource.area.rect())?
+            resource.texture.read(&graphics, resource.area.pixels)?
         };
         Ok(GraphLock {
             dx: self,
