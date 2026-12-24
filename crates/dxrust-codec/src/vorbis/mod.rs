@@ -15,6 +15,7 @@ use std::io::{Cursor, Read, Seek};
 
 use dxrust_core::{LoopArea, PcmSound, SampleFormat, SoundDataError, SoundFormat};
 
+pub(crate) use self::reader::Span;
 pub use self::reader::VorbisReader;
 
 /// Ogg Vorbisのファイルに書かれたコメントの1つです。曲名などを表します。
