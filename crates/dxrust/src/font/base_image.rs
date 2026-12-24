@@ -256,9 +256,9 @@ impl Dx {
         // `u32`に収まらない大きさは、上限にする。
         let size = |value: i64| value.clamp(0, u32::MAX.into()) as u32;
         Ok(if vertical {
-            (size(end.line.max(0) + edge_position), size(end.position))
+            (size(end.line.max(0) + edge_position), size(end.length))
         } else {
-            (size(end.position), size(end.line.max(edge_position)))
+            (size(end.length), size(end.line.max(edge_position)))
         })
     }
 }
