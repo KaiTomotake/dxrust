@@ -322,7 +322,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `GetDrawScreenBaseImage`と`GetDrawScreenSoftImage`に、大きさの合うイメージを用意して渡す | `get_draw_screen_base_image`が、`rect`の大きさで、描画先と同じ形式の`BaseImage`を返す。用意したイメージには、`get_draw_screen_base_image_dest_pos`で写す | 形式の変換で精度を失わないようにし、用意する手間をなくすため |
 | `GetDrawScreenBaseImageDestPos`は、写す先の座標が負なら、はみ出した部分を除いて写す。右と下にはみ出すと-1を返す | どちらも`ImageError::InvalidRect`を返す | 向きによって動作が変わらないようにするため |
 | `GetDrawScreenGraph`に、描画先にできる画像から派生した画像を渡すと、元の画像の左上に写す | 派生した範囲に写す | ほかの関数と座標の意味をそろえるため |
-| `GetDrawScreenGraph`にキューブマップを渡すと、最初の面に写す | `CoreError::InvalidArgument`を返す | `blt_draw_valid_graph`とそろえるため |
+| `GetDrawScreenGraph`に、描画先にできるキューブマップを渡すと最初の面に写し、できないものを渡すと何もせずに成功を返す | `CoreError::InvalidArgument`を返す | `blt_draw_valid_graph`とそろえるため |
 | `GetDrawScreenGraph`の`UseClientFlag`は使われない | 引数を設けない | 効果がないため |
 | `GetDrawScreenGraph`に、描画先にしている画像を渡せる | `CoreError::InvalidArgument`を返す | Direct3D 11では、同じテクスチャを同時に読み書きできないため |
 | キューブマップと、ミップマップを持つ画像からは、`GetPixel`などと`SaveDrawValidGraph`が正しい内容を読めない。マルチサンプルの画像からは、描画先を替える前の古い内容を読む | どの画像からも、最新の内容を読む | 描いたとおりの内容を読めるようにするため |
