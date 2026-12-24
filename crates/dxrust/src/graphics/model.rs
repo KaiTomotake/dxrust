@@ -200,7 +200,33 @@ struct MeshDraw {
     /// 利用者のシェーダーに渡す、アルファテストの設定。
     alpha_test: Option<AlphaTest>,
     /// 輪郭線でなければ`None`。
-    outline_width: Option<f32>,
+    outline: Option<Outline>,
+}
+
+/// 輪郭線の太さ。
+#[derive(Debug, Clone, Copy)]
+struct Outline {
+    /// 頂点の座標での太さ。
+    width: f32,
+    /// ビュー座標での太さの下限。
+    min_width: f32,
+    /// 頂点の座標の各軸に沿った長さ1を、フレームの行列でビュー座標に変換した長さのうち、最も大きいもの。
+    scale: f64,
+}
+
+impl Outline {
+    /// 利用者のシェーダーに渡す太さ。1つの値しか渡せないので、どの向きにも同じ拡大率で計算する。
+    ///
+    /// `is_moved`なら、ビュー座標に変換した頂点での長さで返す。
+    fn user_width(self, is_moved: bool) -> f32 {
+        let (width, min_width) = (f64::from(self.width), f64::from(self.min_width));
+        let width = if is_moved {
+            (width * self.scale).max(min_width)
+        } else {
+            width.max(min_width / self.scale)
+        } as f32;
+        if width.is_finite() { width } else { self.width }
+    }
 }
 
 fn far_error() -> CoreError {
@@ -238,7 +264,9 @@ impl<'a> ModelPainter<'a> {
     }
 
     fn draws_normal_depth(&self) -> bool {
-        self.global.draw_mode == ModelDrawMode::NormalDepth && !self.graphics.draws_shadow_map()
+        self.global.draw_mode == ModelDrawMode::NormalDepth
+            && !self.global.use_orig_shader
+            && !self.graphics.draws_shadow_map()
     }
 
     pub(crate) fn semi_trans_draw_mode(&self) -> SemiTransDrawMode {
@@ -389,7 +417,7 @@ impl<'a> ModelPainter<'a> {
             factor_alpha: factor_alpha(material, draw_material),
             lighting,
             alpha_test: material.alpha_test,
-            outline_width: None,
+            outline: None,
         })
     }
 
@@ -428,22 +456,19 @@ impl<'a> ModelPainter<'a> {
             factor_alpha: factor_alpha(material, draw_material),
             lighting: None,
             alpha_test: material.alpha_test,
-            outline_width: Some(self.outline_width(mesh, material)),
+            outline: Some(self.outline(mesh, material)),
         }
     }
 
-    /// 頂点の座標での、輪郭線の太さ。
+    /// 輪郭線の太さを求める。
     ///
     /// 遠くでも細くなりすぎないように、画面での太さが、材質の設定か、`DEFAULT_OUTLINE_DOT_WIDTH`以上になるようにする。
     /// 画面での太さは、フレームの原点の位置で考える。
-    fn outline_width(&self, mesh: &Mesh, material: &Material) -> f32 {
+    fn outline(&self, mesh: &Mesh, material: &Material) -> Outline {
         let toon = &material.toon;
-        let frame = &self.source.frames[mesh.frame];
-        let [x, y, z] =
-            [0, 1, 2].map(|i| VectorD::new(frame.m[i][0], frame.m[i][1], frame.m[i][2]));
-        let scale = x.dot(y.cross(z)).abs().cbrt();
-        let origin = VectorD::new(frame.m[3][0], frame.m[3][1], frame.m[3][2])
-            .transform(&self.transform.camera.view);
+        let view = &self.transform.camera.view;
+        let local_view = self.source.frames[mesh.frame] * *view;
+        let [x, y, z, origin] = (local_view.m).map(|row| VectorD::new(row[0], row[1], row[2]));
         let screen_x = |position: VectorD| {
             let position = position
                 .with_w(1.0)
@@ -451,23 +476,26 @@ impl<'a> ModelPainter<'a> {
             position.x / position.w
         };
         let right = origin + VectorD::new(1.0, 0.0, 0.0);
-        let dots = (screen_x(right) - screen_x(origin)).abs() * scale;
+        let dots = (screen_x(right) - screen_x(origin)).abs();
         let dot_width = if toon.outline_dot_width < MIN_OUTLINE_DOT_WIDTH {
             DEFAULT_OUTLINE_DOT_WIDTH
         } else {
             f64::from(toon.outline_dot_width)
         };
         let min_width = (dot_width / dots) as f32;
-        let width = if toon.outline_width.is_finite() {
-            toon.outline_width
-        } else {
-            0.0
-        };
-        if min_width.is_finite() {
-            width.max(min_width)
-        } else {
-            // 画面のどこにも映らず、太さを決められない。
-            width.max(0.0)
+        Outline {
+            width: if toon.outline_width.is_finite() {
+                toon.outline_width.max(0.0)
+            } else {
+                0.0
+            },
+            // 有限でなければ、画面のどこにも映らず、太さを決められない。
+            min_width: if min_width.is_finite() {
+                min_width
+            } else {
+                0.0
+            },
+            scale: x.size().max(y.size()).max(z.size()),
         }
     }
 
@@ -540,7 +568,20 @@ impl<'a> ModelPainter<'a> {
         let use_height = self.setting.depth_fog.uses_height();
         let view = &self.transform.camera.view;
         let user = self.global.use_orig_shader;
-        let extent = buffers.extent + draw.outline_width.unwrap_or_default();
+        let gpu_skin = user || self.graphics.device.feature_level >= FeatureLevel::Level10_0;
+        let is_moved = match list.movement() {
+            Movement::Rigid => false,
+            Movement::Skin { .. } => !gpu_skin,
+            Movement::FreeSkin => true,
+        };
+        let outline_width = draw.outline.map(|outline| {
+            if user {
+                outline.user_width(is_moved)
+            } else {
+                outline.width
+            }
+        });
+        let extent = buffers.extent + outline_width.unwrap_or_default();
         let to_rows = |matrix: &MatrixD| -> Result<BoneRows, CoreError> {
             let rows = view_rows(matrix, view, use_height);
             if !rows_fit(&rows, extent) {
@@ -548,7 +589,6 @@ impl<'a> ModelPainter<'a> {
             }
             Ok(rows.map(|row| row.map(|value| value as f32)))
         };
-        let gpu_skin = user || self.graphics.device.feature_level >= FeatureLevel::Level10_0;
 
         let mut normals = [[0.0; 4]; 3];
         let mut palette = None;
@@ -560,7 +600,7 @@ impl<'a> ModelPainter<'a> {
                 rows = to_rows(matrix)?;
                 normals = NormalTransform::new(matrix, view).to_f32();
             }
-            Movement::Skin { bones: used, .. } if gpu_skin => {
+            Movement::Skin { bones: used, .. } if !is_moved => {
                 palette = Some(
                     used.iter()
                         .map(|&bone| to_rows(&bones[bone]))
@@ -568,9 +608,9 @@ impl<'a> ModelPainter<'a> {
                 );
             }
             Movement::Skin { .. } | Movement::FreeSkin => {
-                // 輪郭線は、頂点を動かす前に広げる。利用者のシェーダーでは、シェーダーが広げる。
-                let width = draw.outline_width.filter(|_| !user).unwrap_or_default();
-                points = Some(moved_points(list, &bones, view, use_height, width)?);
+                // 利用者のシェーダーでは、輪郭線の分は、シェーダーが広げる。
+                let outline = draw.outline.filter(|_| !user);
+                points = Some(moved_points(list, &bones, view, use_height, outline)?);
                 normals = IDENTITY_NORMALS;
             }
         }
@@ -592,15 +632,21 @@ impl<'a> ModelPainter<'a> {
                 .check_user_shader(VertexLayout::Model(layout))?;
             (
                 geometry,
-                self.user_shader(draw, layout, rows, palette.as_deref()),
+                self.user_shader(
+                    draw,
+                    layout,
+                    outline_width.unwrap_or_default(),
+                    rows,
+                    palette.as_deref(),
+                ),
             )
         } else {
             // CPUで動かした頂点は、もう広げてある。
-            let width = draw.outline_width.filter(|_| points.is_none());
-            let constants = draw.constants(&rows, normals, width.unwrap_or_default());
+            let outline = draw.outline.filter(|_| !is_moved);
+            let constants = draw.constants(&rows, normals, outline);
             let geometry = match points {
                 Some(points) => {
-                    let moved = ListGeometry::library(device, list, points.into_iter())?;
+                    let moved = buffers.library.moved(device, list, points.into_iter())?;
                     SharedGeometry::Moved(moved)
                 }
                 None => SharedGeometry::List(buffers),
@@ -614,7 +660,7 @@ impl<'a> ModelPainter<'a> {
         };
         self.commands.push(Command {
             geometry,
-            outline: draw.outline_width.is_some(),
+            outline: draw.outline.is_some(),
             state: draw.state,
             texture: draw.texture.clone(),
             shader,
@@ -626,6 +672,7 @@ impl<'a> ModelPainter<'a> {
         &self,
         draw: &MeshDraw,
         layout: ModelVertexLayout,
+        outline_width: f32,
         local_view: BoneRows,
         bones: Option<&[BoneRows]>,
     ) -> Shader {
@@ -648,7 +695,7 @@ impl<'a> ModelPainter<'a> {
             factor_alpha: draw.factor_alpha,
             mul_alpha: draw.state.shader.mul_alpha,
             alpha_test: draw.alpha_test,
-            outline_width: draw.outline_width.unwrap_or_default(),
+            outline_width,
             texture_scale: draw.texture_scale,
             local_view,
             bones,
@@ -718,13 +765,12 @@ impl<'a> ModelPainter<'a> {
     /// 準備した順に描く。
     pub(crate) fn draw(self) -> Result<(), Error> {
         let graphics = &self.graphics;
-        let second_target: Option<ID3D11RenderTargetView> =
-            if self.draws_normal_depth() && !self.global.use_orig_shader {
-                let views = graphics.shader_target_views(&graphics.screen()?)?;
-                views.into_iter().nth(1).flatten()
-            } else {
-                None
-            };
+        let second_target: Option<ID3D11RenderTargetView> = if self.draws_normal_depth() {
+            let views = graphics.shader_target_views(&graphics.screen()?)?;
+            views.into_iter().nth(1).flatten()
+        } else {
+            None
+        };
         for command in &self.commands {
             let Some(geometry) = command.geometry() else {
                 continue;
@@ -809,7 +855,7 @@ impl MeshDraw {
         &self,
         rows: &BoneRows,
         normals: [[f32; 4]; 3],
-        outline_width: f32,
+        outline: Option<Outline>,
     ) -> [[f32; 4]; 11] {
         let ColorF { r, g, b, a } = self.material.diffuse;
         let (diffuse_scale, diffuse_offset) = if self.use_vertex_diffuse {
@@ -824,13 +870,17 @@ impl MeshDraw {
             ([0.0; 4], [r, g, b, 0.0])
         };
         let [row_x, row_y, row_z, origin] = *rows;
-        let [[x, y, z, _], normal_y, normal_z] = normals;
+        let [mut normal_x, mut normal_y, normal_z] = normals;
+        if let Some(outline) = outline {
+            normal_x[3] = outline.width;
+            normal_y[3] = outline.min_width;
+        }
         [
             row_x,
             row_y,
             row_z,
             origin,
-            [x, y, z, outline_width],
+            normal_x,
             normal_y,
             normal_z,
             diffuse_scale,
@@ -841,20 +891,30 @@ impl MeshDraw {
     }
 }
 
-/// CPUで動かした、すべての頂点のビュー座標での値を返す。輪郭線では、動かす前に`width`だけ広げる。
+/// CPUで動かした、すべての頂点のビュー座標での値を返す。輪郭線では、`outline`の太さだけ広げる。
 fn moved_points(
     list: ListData<'_>,
     bones: &[MatrixD],
     view: &MatrixD,
     use_height: bool,
-    width: f32,
+    outline: Option<Outline>,
 ) -> Result<Vec<Point>, CoreError> {
     list.vertices()
         .map(|vertex| {
             let matrix = vertex.blend_bones(bones);
             let [normal, tangent, binormal] = vertex.directions();
-            let position = VectorD::from(vertex.position()) + normal * f64::from(width);
-            let world = position.transform(&matrix);
+            let mut world = VectorD::from(vertex.position()).transform(&matrix);
+            if let Some(Outline {
+                width, min_width, ..
+            }) = outline
+            {
+                let direction = normal.transform_sr(&matrix);
+                let size = direction.transform_sr(view).size();
+                if size > 0.0 {
+                    let width = f64::from(width).max(f64::from(min_width) / size);
+                    world += direction * width;
+                }
+            }
             let position = to_floats(world.transform(view));
             let height = if use_height { world.y as f32 } else { 0.0 };
             if !(position.iter().all(|value| value.is_finite()) && height.is_finite()) {

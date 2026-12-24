@@ -113,6 +113,16 @@ float4 main(Input input) : SV_Target
     return result;
 }";
 
+/// `PS_ROWS`のうち、値のビット列の16ビットずつを書き込むもの。
+const PS_BITS: &str = "
+struct Input { float4 pos : SV_Position; nointerpolation uint4 rows[8] : TEXCOORD0; };
+float4 main(Input input) : SV_Target
+{
+    uint4 result = 0;
+    [unroll] for (int i = 0; i < 8; i++) { if (i == int(input.pos.x)) result = input.rows[i]; }
+    return float4(result);
+}";
+
 fn init() -> Dx {
     let dx = builder().init().unwrap();
     set_ortho_camera(&dx);
@@ -184,15 +194,33 @@ fn read_rows(dx: &Dx, target: &Graph, num: usize) -> Vec<[f32; 4]> {
         .collect()
 }
 
+/// `read_half`で、値のビット列の下位と上位の16ビットを読み、元の値に戻す。
+///
+/// 整数を同じビット列の小数として扱うと、ごく小さい値になり、GPUが0に変えることがある。
+fn read_bits(read_half: impl Fn(u32) -> Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+    let (low, high) = (read_half(0), read_half(16));
+    low.iter()
+        .zip(&high)
+        .map(|(low, high)| {
+            std::array::from_fn(|i| f32::from_bits(low[i] as u32 | (high[i] as u32) << 16))
+        })
+        .collect()
+}
+
 #[track_caller]
 fn assert_rows(actual: &[[f32; 4]], expected: &[[f64; 4]], label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}");
     for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
         for (a, e) in actual.iter().zip(expected) {
             let error = (f64::from(*a) - e).abs();
-            // `f32`の計算の誤差。
+            // 整数の値は、同じビット列でなければならない。ほかの値では、`f32`の計算の誤差だけを許す。
+            let is_int = a.is_subnormal() || (*e as f32).is_subnormal();
             assert!(
-                error <= 1e-6 * e.abs().max(1.0) * 4.0,
+                if is_int {
+                    error == 0.0
+                } else {
+                    error <= 1e-6 * e.abs().max(1.0) * 4.0
+                },
                 "{label} {index}: {actual:?} {expected:?}"
             );
         }
@@ -215,44 +243,47 @@ fn vertex_constants(
     let vertex = format!(
         "cbuffer Data : register(b{slot}) {{ float4 Rows[{num}]; }}
         cbuffer Offset : register(b4) {{ float4 Offset; }}
-        struct Output {{ float4 pos : SV_Position; nointerpolation float4 rows[8] : TEXCOORD0; }};
+        struct Output {{ float4 pos : SV_Position; nointerpolation uint4 rows[8] : TEXCOORD0; }};
         Output main(float3 position : POSITION)
         {{
             Output output;
             output.pos = float4(position.xy, 0.5, 1.0);
             [unroll] for (int i = 0; i < 8; i++) {{
                 int row = i + int(Offset.x);
-                output.rows[i] = row < {num} ? Rows[min(row, {num} - 1)] : float4(0.0, 0.0, 0.0, 0.0);
+                output.rows[i] = (asuint(Rows[min(row, {num} - 1)]) >> uint(Offset.y)) & 0xffff;
             }}
             return output;
         }}"
     );
-    use_shaders(dx, &vertex, PS_ROWS);
-    let mut rows = Vec::new();
-    while rows.len() < num {
-        common::shader::set_constant(
-            dx,
-            ShaderType::Vertex,
-            4,
-            [rows.len() as f32, 0.0, 0.0, 0.0],
-        );
-        dx.draw_model(model).unwrap();
-        rows.extend(read_rows(dx, target, 8));
-    }
-    rows.truncate(num);
-    rows
+    use_shaders(dx, &vertex, PS_BITS);
+    read_bits(|shift| {
+        let mut rows = Vec::new();
+        while rows.len() < num {
+            let offset = [rows.len() as f32, shift as f32, 0.0, 0.0];
+            common::shader::set_constant(dx, ShaderType::Vertex, 4, offset);
+            dx.draw_model(model).unwrap();
+            rows.extend(read_rows(dx, target, 8));
+        }
+        rows.truncate(num);
+        rows
+    })
 }
 
 /// 利用者のピクセルシェーダーが読む`slot`番の定数を、`num`行返す。
 fn pixel_constants(dx: &Dx, target: &Graph, model: &Model, slot: u32, num: usize) -> Vec<[f32; 4]> {
     assert!(num <= WIDTH as usize);
-    let pixel = format!(
-        "cbuffer Data : register(b{slot}) {{ float4 Rows[{num}]; }}
-        float4 main(float4 pos : SV_Position) : SV_Target {{ return Rows[min(int(pos.x), {num} - 1)]; }}"
-    );
-    use_shaders(dx, VS_RAW, &pixel);
-    dx.draw_model(model).unwrap();
-    read_rows(dx, target, num)
+    read_bits(|shift| {
+        let pixel = format!(
+            "cbuffer Data : register(b{slot}) {{ float4 Rows[{num}]; }}
+            float4 main(float4 pos : SV_Position) : SV_Target
+            {{
+                return float4((asuint(Rows[min(int(pos.x), {num} - 1)]) >> {shift}) & 0xffff);
+            }}"
+        );
+        use_shaders(dx, VS_RAW, &pixel);
+        dx.draw_model(model).unwrap();
+        read_rows(dx, target, num)
+    })
 }
 
 /// 行列の、`column`番目の列。
@@ -512,6 +543,61 @@ fn 頂点のすべての値を渡す() {
 }
 
 #[test]
+fn cpuで動かした頂点の向きを渡す() {
+    let _lock = common::lock();
+    let dx = init();
+    let target = float_target(&dx);
+    dx.set_draw_screen(&target).unwrap();
+    set_ortho_camera(&dx);
+    tilt(&dx);
+    let mut mesh = full();
+    mesh.normals = vec![f(v(0.48, 0.64, -0.6))];
+    mesh.bones = vec![bone(0, Matrix::IDENTITY); 9];
+    let weights: Vec<_> = (0..9).map(|bone| (bone, 1.0)).collect();
+    set_weights(&mut mesh, &[&weights[..]; 3]);
+    let mut bumpy = material([255; 4]);
+    bumpy.diffuse_layers = vec![layer(0)];
+    bumpy.normal_layers = vec![layer(0)];
+    let mut source = source(vec![mesh], vec![bumpy]);
+    source.textures = vec![texture("a")];
+    let images: &[(&str, ColorData, u32, &[Rgba])] =
+        &[("a", ColorData::XRGB8, 1, &[[128, 128, 255, 255]])];
+    let model = load_with_images(&dx, source, images);
+    let world = MatrixD::scaling(v(2.0, 1.0, 1.0)) * MatrixD::rotation_z(0.5);
+    dx.set_model_matrix(&model, Some(world)).unwrap();
+    // 頂点の座標は動いているので、テクスチャの座標から、画面の全体に描く。
+    let vertex = "
+        struct Output { float4 pos : SV_Position; nointerpolation float4 rows[8] : TEXCOORD0; };
+        Output main(float3 n : NORMAL, float3 t : TANGENT, float3 b : BINORMAL, float4 uv : TEXCOORD0)
+        {
+            Output output;
+            output.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
+            [unroll] for (int i = 0; i < 8; i++) output.rows[i] = 0.0;
+            output.rows[0].xyz = n;
+            output.rows[1].xyz = t;
+            output.rows[2].xyz = b;
+            return output;
+        }";
+    use_shaders(&dx, vertex, PS_ROWS);
+    dx.draw_model(&model).unwrap();
+    let actual = read_rows(&dx, &target, 3);
+    // 法線は、面に垂直なままになるように、拡大率の逆数を掛ける。接線と従法線は、面に沿って動く。
+    let turned = MatrixD::rotation_z(0.5);
+    let view = dx.transform_to_view_matrix();
+    let expected = [v(0.24, 0.64, -0.6), v(1.0, 0.0, 0.0), v(0.0, -1.0, 0.0)]
+        .map(|vector| vector.normalize().unwrap())
+        .map(|vector| vector.transform_sr(&turned).transform_sr(&view));
+    for (actual, expected) in actual.iter().zip(expected) {
+        for (a, e) in actual.iter().zip([expected.x, expected.y, expected.z]) {
+            // 16ビットで保存した法線の丸め。
+            assert!((f64::from(*a) - e).abs() < 1e-4, "{actual:?} {expected:?}");
+        }
+    }
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    dx.end().unwrap();
+}
+
+#[test]
 fn 共通の定数を渡す() {
     let _lock = common::lock();
     let dx = init();
@@ -525,6 +611,8 @@ fn 共通の定数を渡す() {
     shiny.ambient = ColorF::new(0.5, 0.6, 0.7, 0.8);
     shiny.emissive = ColorF::new(0.01, 0.02, 0.03, 0.04);
     shiny.power = 7.0;
+    let mut flat = shiny.clone();
+    flat.power = 0.0;
     let model = load(&dx, source(vec![full()], vec![shiny]));
     dx.set_model_diffuse_color_scale(&model, ColorF::new(0.5, 1.0, 1.0, 1.0))
         .unwrap();
@@ -560,6 +648,10 @@ fn 共通の定数を渡す() {
     ]);
     let rows = pixel_constants(&dx, &target, &model, 0, 54);
     assert_rows(&rows, &expected, "光なし");
+    // 光沢の強さが0でも、原典と同じように、0にはしない。
+    let flat = load(&dx, source(vec![full()], vec![flat]));
+    let rows = pixel_constants(&dx, &target, &flat, 0, 54);
+    assert_eq!(rows[45], [1e-11, 0.0, 0.0, 0.0]);
 
     // 平行光、点光源、スポットライトと、2種類の霧。
     dx.set_light_enable(true);
@@ -989,6 +1081,10 @@ fn 材質の合成とモデルの設定に従う() {
         .zip(added(0, 0))
         .all(|(a, b)| a.abs_diff(b) <= 1);
     assert!(near, "{:?}", image.pixel(3, 4));
+    // 法線と位置を出力する設定でも、材質の設定のとおりに合成する。
+    dx.set_model_draw_mode(ModelDrawMode::NormalDepth);
+    assert!(render(&dx, || dx.draw_model(&model)).pixels == image.pixels);
+    dx.set_model_draw_mode(ModelDrawMode::Normal);
     // Zバッファの値は1なので、遠い面だけを描く設定では描かない。
     dx.set_model_z_buffer_cmp_type(&model, CmpType::Greater)
         .unwrap();
@@ -1087,6 +1183,33 @@ fn 輪郭線を利用者のシェーダーで描く() {
             &render(&dx, || dx.draw_model(&model)),
             expected(false, true),
         );
+
+        // 太さは、モデルの拡大率に比例する。画面での太さの下限は、拡大率によらない。CPUで動かした頂点でも同じ。
+        let mut dotted = toon.clone();
+        dotted.toon.outline_width = 0.5;
+        dotted.toon.outline_dot_width = 6.0;
+        let dotted = load(&dx, source(meshes.to_vec(), vec![dotted]));
+        for (model, width) in [(&model, 8.0), (&dotted, 6.0)] {
+            for (category, visible) in [
+                (MeshCategory::OutlineOrigShader, true),
+                (MeshCategory::Normal, false),
+            ] {
+                dx.set_model_mesh_category_visible(model, category, visible)
+                    .unwrap();
+            }
+            dx.set_model_scale(model, Vector::new(2.0, 1.0, 0.5))
+                .unwrap();
+            dx.set_model_position(model, v(-40.0, 0.0, 0.0)).unwrap();
+            let start = right * 2.0 - 40.0 + width;
+            assert_pixels(&render(&dx, || dx.draw_model(model)), |x, y| {
+                let (x, y) = (f64::from(x) + 0.5 - 32.0, f64::from(y) + 0.5 - 24.0);
+                if y.abs() < 8.0 && start < x && x < start + 20.0 {
+                    [0, 0, 255, 255]
+                } else {
+                    BACK
+                }
+            });
+        }
     }
     dx.end().unwrap();
 }

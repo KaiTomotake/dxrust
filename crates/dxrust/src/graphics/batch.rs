@@ -1169,7 +1169,7 @@ impl Batch {
         };
         let context = &device.context;
         // SAFETY: 資源はすべて同じデバイスで作った。配列と定数は、呼び出しの間有効である。
-        // `constants`と`effect.constants`は、それぞれの定数バッファと同じ大きさである。頂点バッファの内容は、`Shaders`の入力レイアウトと同じ並びである。
+        // `constants`、`effect.constants`、`draw.constants`、`bones`の行は、それぞれの定数バッファと同じ大きさである。頂点バッファの内容は、`Shaders`の入力レイアウトと同じ並びである。
         unsafe {
             context.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
             if let Some(effect) = effect {

@@ -99,7 +99,8 @@ cbuffer VertexBuffer : register(b3)
     // 輪郭線の太さ。変換前の座標での長さ。
     float OutlineWidth;
     float3 NormalY;
-    float BufferReserved1;
+    // 輪郭線の太さの下限。ビュー座標での長さ。
+    float OutlineMinWidth;
     float3 NormalZ;
     float BufferReserved2;
     // 頂点の色に掛ける値と、その後に足す値。マテリアルの色を使うなら、掛ける値は0。
@@ -232,22 +233,39 @@ float3 transform_normal(Transform transform, float3 normal)
 }
 #endif
 
+#ifdef OUTLINE
+// 輪郭線にするために頂点を動かす量。`direction`は、長さが1の法線を、座標と同じ行列で変換したもの。`model.rs`の`moved_points`と同じ計算。
+float4 outline_offset(float4 direction)
+{
+    // 2乗が0にならないように、先に大きさをそろえる。
+    float largest = max(max(abs(direction.x), abs(direction.y)), max(abs(direction.z), 1e-30f));
+    float size = length(direction.xyz / largest) * largest;
+    return size > 0.0f ? direction * max(OutlineWidth, OutlineMinWidth / size) : 0.0f;
+}
+#endif
+
 Pixel vs_main(Vertex input)
 {
     Pixel output;
-#ifdef OUTLINE
-    input.position.xyz += input.normal * OutlineWidth;
-#endif
 #ifdef SKINNING
     Transform transform = blend_bones(input);
     input.position = input.position.x * transform.rows[0] + input.position.y * transform.rows[1]
         + input.position.z * transform.rows[2] + transform.rows[3];
+#ifdef OUTLINE
+    input.position += outline_offset(
+        input.normal.x * transform.rows[0] + input.normal.y * transform.rows[1]
+        + input.normal.z * transform.rows[2]);
+#endif
 #ifdef LIGHTING
     input.normal = transform_normal(transform, input.normal);
 #endif
 #elif defined(VERTEX_BUFFER)
     input.position = input.position.x * LocalX + input.position.y * LocalY
         + input.position.z * LocalZ + input.position.w * LocalOrigin;
+#ifdef OUTLINE
+    input.position += outline_offset(
+        input.normal.x * LocalX + input.normal.y * LocalY + input.normal.z * LocalZ);
+#endif
 #ifdef LIGHTING
     input.normal = input.normal.x * NormalX + input.normal.y * NormalY + input.normal.z * NormalZ;
 #endif

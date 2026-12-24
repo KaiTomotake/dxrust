@@ -665,7 +665,7 @@ impl Dx {
 
     /// モデルの描画で出力する値を設定します。`MV1SetDrawMode`に当たります。既定値は[`ModelDrawMode::Normal`]です。
     ///
-    /// シャドウマップへの描画と、利用者のシェーダーで描くときには影響しません。
+    /// シャドウマップに描くときと、利用者のシェーダーで描くとき([`Dx::set_use_model_orig_shader`])には使いません。
     #[doc(alias = "MV1SetDrawMode")]
     pub fn set_model_draw_mode(&self, mode: ModelDrawMode) {
         self.enter()

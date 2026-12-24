@@ -53,6 +53,9 @@ fn check_index(name: &'static str, index: usize, len: usize) -> Result<(), CoreE
 /// [`Dx::set_draw_bright`]、[`Dx::set_draw_blend_mode`]、[`Dx::set_material_param`]などの設定は使いません。
 /// フォグ、描く範囲、シャドウマップ、[`Dx::set_write_alpha_channel_flag`]の設定は使います。
 ///
+/// 材質の画像は、1枚目の拡散光の画像だけを使います。法線マップ、スペキュラマップ、スフィアマップ、トゥーンレンダリングの陰は、
+/// まだ描けません。これらは、利用者のシェーダーには渡します。
+///
 /// [`Dx::shadow_map_draw`]に渡した関数の中で描くと、シャドウマップに影を描きます。
 ///
 /// 使えない値があれば、何も描かずに`Error`を返します。
@@ -65,6 +68,10 @@ fn check_index(name: &'static str, index: usize, len: usize) -> Result<(), CoreE
 /// - モデルの画像が、現在の描画先のとき: [`GraphicsError::DrawScreenInUse`](crate::GraphicsError::DrawScreenInUse)
 /// - [`ModelDrawMode::NormalDepth`](crate::ModelDrawMode::NormalDepth)に設定していて、デバイスの機能レベルが10.0より低いとき:
 ///   [`GraphicsError::UnsupportedFeatureLevel`](crate::GraphicsError::UnsupportedFeatureLevel)
+/// - [`ModelDrawMode::NormalDepth`](crate::ModelDrawMode::NormalDepth)に設定していて、2つ目の描画先の大きさか
+///   マルチサンプルの設定が、描画先と違うとき:
+///   [`GraphicsError::RenderTargetMismatch`](crate::GraphicsError::RenderTargetMismatch)
+/// - [`Dx::create_simple_model`]に、キューブマップの画像を渡したモデルのとき: [`CoreError::InvalidArgument`]
 /// - 利用者のシェーダーで描く設定のとき: [`Dx::draw_primitive_3d_to_shader_use_vertex_buffer`]と同じエラー
 impl Dx {
     /// モデルを描きます。`MV1DrawModel`に当たります。

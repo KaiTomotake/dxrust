@@ -35,7 +35,7 @@ use dxrust::{
     get_color,
     testing::Image,
 };
-use dxrust_model::{DrawBlendMode, Material, SourceFrame, SourceModel};
+use dxrust_model::{DrawBlendMode, Material, MaterialType, SourceFrame, SourceModel};
 
 const BACK: Rgba = [9, 8, 7, 255];
 const RED: Rgba = [255, 0, 0, 255];
@@ -294,6 +294,97 @@ fn ボーンの行列を影響の強さで混ぜる() {
         let moves = mean([highest / 2.0, highest, last]);
         let points = [0, 1, 2].map(|i| SHAPE[i] + moves[i] + v(-15.0, -5.0, 0.0));
         assert_polygons(&render(&dx, &model), &[(&points, RED)]);
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn フレームごとに別のボーンで動かす() {
+    let _lock = common::lock();
+    let dx = init();
+    // GPUで動かす頂点と、CPUで動かす頂点。
+    for bone_num in [2, 9] {
+        let frame = |x: f32| {
+            let mut mesh = polygon(0, &square(6.0, 50.0));
+            // 同じボーンは1つにまとまるので、行列を少し変える。
+            mesh.bones = (0..bone_num)
+                .map(|i| {
+                    let translation = Vector::new(x, i as f32 / 1024.0, 0.0);
+                    bone(0, Matrix::translation(translation))
+                })
+                .collect();
+            let weights: Vec<_> = (0..bone_num).map(|bone| (bone, 1.0)).collect();
+            set_weights(&mut mesh, &[&weights[..]; 4]);
+            SourceFrame {
+                meshes: vec![mesh],
+                ..Default::default()
+            }
+        };
+        let model = load(
+            &dx,
+            SourceModel {
+                frames: vec![frame(-12.0), frame(15.0)],
+                materials: vec![material(RED)],
+                ..Default::default()
+            },
+        );
+        let [left, right] =
+            [-12.0, 15.0].map(|x| square(6.0, 50.0).map(|point| point + v(x, 0.0, 0.0)));
+        assert_polygons(&render(&dx, &model), &[(&left, RED), (&right, RED)]);
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 多くのボーンを使うメッシュを分けて描く() {
+    let _lock = common::lock();
+    let dx = init();
+    // 1つの三角形のリストで使えるボーンは54個まで。
+    for num in [20_usize, 54, 55, 60, 120] {
+        let place = |i: usize| {
+            v(
+                (i % 12) as f64 * 5.0 - 28.0,
+                (i / 12) as f64 * 4.0 - 20.0,
+                0.0,
+            )
+        };
+        let shape = square(3.8, 50.0);
+        let mut mesh = polygon(0, &shape);
+        mesh.positions = Vec::new();
+        mesh.faces = Vec::new();
+        // それぞれのボーンが、同じ場所にある四角形を、別の場所に動かす。
+        for i in 0..num {
+            let mut part = polygon(0, &shape);
+            set_weights(&mut part, &[&[(i, 1.0)][..]; 4]);
+            for corner in &mut part.faces[0].corners {
+                corner.position += i * 4;
+            }
+            mesh.positions.append(&mut part.positions);
+            mesh.faces.append(&mut part.faces);
+            mesh.bones.push(bone(0, Matrix::translation(f(place(i)))));
+        }
+        let model = load(&dx, source(vec![mesh], vec![material(RED)]));
+        let squares: Vec<_> = (0..num)
+            .map(|i| shape.map(|point| point + place(i)))
+            .collect();
+        let expected: Vec<_> = squares.iter().map(|square| (&square[..], RED)).collect();
+        assert_polygons(&render(&dx, &model), &expected);
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 材質のアルファがほとんど0なら描かない() {
+    let _lock = common::lock();
+    let dx = init();
+    for (alpha, is_drawn) in [(1e-7, false), (2e-7, true)] {
+        let mut clear = material(RED);
+        clear.diffuse.a = alpha;
+        clear.draw_blend_mode = DrawBlendMode::NoBlend;
+        let model = load(&dx, source(vec![polygon(0, &SHAPE)], vec![clear]));
+        let image = render(&dx, &model);
+        let is_same = image.pixels.iter().all(|&pixel| pixel == BACK);
+        assert_eq!(!is_same, is_drawn, "{alpha}");
     }
     dx.end().unwrap();
 }
@@ -678,6 +769,23 @@ fn 描けないときは何も描かずにエラーを返す() {
     });
     assert_pixels(&image, |_, _| BACK);
     dx.draw_model_frame(&far, 0).unwrap();
+    // 負の側と、輪郭線の分だけが超える場合。
+    let one = |translate: f32, x: f64, outline_width: f32| {
+        let mut toon = material(RED);
+        toon.toon.material_type = MaterialType::Toon;
+        toon.toon.outline_width = outline_width;
+        let mut source = source(vec![polygon(0, &[v(x, 0.0, 0.0); 3])], vec![toon]);
+        source.frames[0].translate = Vector::new(translate, 0.0, 0.0);
+        source.frames[0].scale = Vector::new(2.0, 2.0, 2.0);
+        load(&dx, source)
+    };
+    assert!(is_invalid(dx.draw_model(&one(
+        -f32::MAX,
+        -f64::from(f32::MAX),
+        0.0
+    ))));
+    dx.draw_model(&one(0.0, 1.0, 1.0)).unwrap();
+    assert!(is_invalid(dx.draw_model(&one(0.0, 1.0, f32::MAX))));
     // `f64`の範囲も超える。
     dx.set_model_matrix(&model, Some(MatrixD::scaling(v(1e308, 1e308, 1e308))))
         .unwrap();

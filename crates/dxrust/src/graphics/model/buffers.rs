@@ -140,6 +140,30 @@ impl ListGeometry {
         Self::new(device, list, &bytes, size_of::<Vertex>())
     }
 
+    /// 頂点の座標と向きだけを`points`に替えた並びを作る。索引バッファは共有する。
+    pub(super) fn moved(
+        &self,
+        device: &Device,
+        list: ListData<'_>,
+        points: impl Iterator<Item = Point>,
+    ) -> Result<Self, GraphicsError> {
+        let mut bytes = Vec::new();
+        for (vertex, point) in list.vertices().zip(points) {
+            vertex.append_library(&point, &mut bytes);
+        }
+        let vertices = create_buffer_with_data(device, &bytes, D3D11_BIND_VERTEX_BUFFER)?;
+        let replace = |geometry: &Geometry| Geometry {
+            vertices: Some((vertices.clone(), size_of::<Vertex>() as u32)),
+            skin: None,
+            indices: geometry.indices.clone(),
+            ..*geometry
+        };
+        Ok(Self {
+            surface: replace(&self.surface),
+            outline: self.outline.as_ref().map(replace),
+        })
+    }
+
     fn new(
         device: &Device,
         list: ListData<'_>,

@@ -377,15 +377,56 @@ fn 図形と同じようにライトを当てる() {
     assert_eq!(images.len(), 3 * 4 * 2 + 2);
 
     // 頂点のスペキュラカラーは、材質の色から作られる。倍率は掛からない。
-    let (_, model) = &models[0][0];
-    dx.set_model_use_vertex_specular_color(model, true).unwrap();
-    let actual = render(&dx, || dx.draw_model(model));
-    set_material(&dx, &shiny, scales);
-    dx.set_material_use_vert_dif_color(false);
-    dx.set_material_use_vert_spc_color(true);
-    dx.set_transform_to_world(placement()).unwrap();
-    let expected = render(&dx, || polygon.draw(&dx, None));
-    assert_same(&actual, &expected, "頂点のスペキュラカラー");
+    lights[1].1();
+    for models in &models {
+        let (num, model) = &models[0];
+        dx.set_transform_to_world(MatrixD::IDENTITY).unwrap();
+        let [plain, actual] = [false, true].map(|use_vertex_color| {
+            dx.set_model_use_vertex_specular_color(model, use_vertex_color)
+                .unwrap();
+            render(&dx, || dx.draw_model(model))
+        });
+        let largest = (plain.pixels.iter().flatten())
+            .zip(actual.pixels.iter().flatten())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(largest >= Some(10), "{num} {largest:?}");
+        set_material(&dx, &shiny, scales);
+        dx.set_material_use_vert_dif_color(false);
+        dx.set_material_use_vert_spc_color(true);
+        dx.set_transform_to_world(placement()).unwrap();
+        let expected = render(&dx, || polygon.draw(&dx, None));
+        assert_same(&actual, &expected, &format!("頂点のスペキュラカラー {num}"));
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 鏡像にしても法線の向きが正しい() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_lighting(true);
+    dx.set_light_direction(v(0.6, 0.0, 0.8)).unwrap();
+    for num in [0, 2, 6, 9] {
+        let mut mesh = with_bones(polygon(0, &whole(50.0)), num);
+        mesh.back_culling = false;
+        mesh.normals = vec![f(v(-0.6, 0.0, -0.8))];
+        let model = load(
+            &dx,
+            source(vec![mesh], vec![material([250, 200, 100, 255])]),
+        );
+        // 法線は(0.6, 0, -0.8)になり、光の逆の向き(-0.6, 0, -0.8)との内積は0.28。
+        for (scale, rate) in [(1.0, 1.0), (-1.0, 0.28)] {
+            dx.set_model_scale(&model, Vector::new(scale, 1.0, 1.0))
+                .unwrap();
+            let image = render(&dx, || dx.draw_model(&model));
+            let pixel = image.pixel(WIDTH / 2, HEIGHT / 2);
+            for (actual, color) in pixel.into_iter().zip([250.0, 200.0, 100.0]) {
+                let error = f64::from(actual) - color * rate;
+                assert!(error.abs() <= 1.0, "{num} {scale} {pixel:?}");
+            }
+        }
+    }
     dx.end().unwrap();
 }
 
@@ -483,6 +524,13 @@ fn 図形と同じように影を落として影を受ける() {
     let plain = load(&dx, source(vec![polygon(0, &near)], vec![material(WHITE)]));
     let plain = read_back_shadow_map(&dx, &map(&|| dx.draw_model(&plain))).unwrap();
     assert!(depths() == plain && plain != cleared);
+    // 裏返しの面だけでも、同じ影を落とす。
+    for num in [0, 2, 9] {
+        let mesh = with_bones(polygon(0, &back), num);
+        let model = load(&dx, source(vec![mesh], vec![material(WHITE)]));
+        let depths = read_back_shadow_map(&dx, &map(&|| dx.draw_model(&model))).unwrap();
+        assert!(depths == plain, "{num}");
+    }
     for (rate, is_drawn) in [(0.49, false), (0.51, true)] {
         dx.set_model_opacity_rate(&model, rate).unwrap();
         assert!(
@@ -710,6 +758,22 @@ fn フォグを掛ける() {
             assert_same(&actual, &expected, &format!("{vertical} {num}"));
         }
     }
+
+    // アルファを掛けて描いても、フォグを掛けた色は変わらない。描画先のアルファは、計算の方法が違うので比べない。
+    dx.set_vertical_fog_enable(false);
+    let mesh = self::polygon(0, &quad);
+    let model = load(&dx, source(vec![mesh], vec![material([200, 120, 80, 100])]));
+    dx.set_model_matrix(&model, Some(placement())).unwrap();
+    let [plain, multiplied] = [false, true].map(|use_mul_alpha| {
+        dx.set_model_use_draw_mul_alpha_color(&model, use_mul_alpha)
+            .unwrap();
+        let mut image = render(&dx, || dx.draw_model(&model));
+        for pixel in &mut image.pixels {
+            pixel[3] = 255;
+        }
+        image
+    });
+    assert_near(&multiplied, &plain, "アルファを掛ける");
     dx.end().unwrap();
 }
 
@@ -1123,19 +1187,26 @@ fn toon(width: f32, dot_width: f32) -> Material {
 /// 画面の中央に、1辺が`inner`の`face`の正方形と、その周りの、1辺が`outer`までの`LINE`の枠だけがあることを確かめる。
 #[track_caller]
 fn assert_frame(image: &Image, inner: f64, outer: f64, face: Rgba) {
-    let square = |size: f64| {
-        let (x, y, half) = (f64::from(WIDTH) / 2.0, f64::from(HEIGHT) / 2.0, size / 2.0);
+    assert_rect_frame(image, [inner; 2], [outer; 2], face);
+}
+
+/// `assert_frame`を、横と縦の長さが違う長方形で確かめる。
+#[track_caller]
+fn assert_rect_frame(image: &Image, inner: [f64; 2], outer: [f64; 2], face: Rgba) {
+    let rect = |[width, height]: [f64; 2]| {
+        let (x, y) = (f64::from(WIDTH) / 2.0, f64::from(HEIGHT) / 2.0);
+        let (w, h) = (width / 2.0, height / 2.0);
         [
-            (x - half, y - half),
-            (x + half, y - half),
-            (x + half, y + half),
-            (x - half, y + half),
+            (x - w, y - h),
+            (x + w, y - h),
+            (x + w, y + h),
+            (x - w, y + h),
         ]
     };
     assert_pixels(image, |x, y| {
-        if in_polygon(&square(inner), x, y) {
+        if in_polygon(&rect(inner), x, y) {
             face
-        } else if in_polygon(&square(outer), x, y) {
+        } else if in_polygon(&rect(outer), x, y) {
             LINE
         } else {
             BACK
@@ -1177,6 +1248,27 @@ fn 輪郭線を材質の太さで描く() {
         check(&model, 1.5, 6.0);
         check(&make(0.0, 6.0), 1.0, 6.0);
         check(&make(7.0, 6.0), 1.0, 7.0);
+        // 軸ごとに拡大率が違うと、法線(s, s, s)は(2s, s, s)に伸び、長さは√2倍になる。
+        let scale = Vector::new(2.0, 1.0, 1.0);
+        for (width, dot_width, offset) in [
+            (5.0, 0.0, 5.0 * slope),
+            (1.0, 7.0, 7.0 * slope / 2.0_f64.sqrt()),
+        ] {
+            let model = make(width, dot_width);
+            dx.set_model_scale(&model, scale).unwrap();
+            let image = render(&dx, || dx.draw_model(&model));
+            let outer = [25.2 + offset * 4.0, 12.6 + offset * 2.0];
+            assert_rect_frame(&image, [25.2, 12.6], outer, FACE);
+        }
+        // フレームの拡大率でも同じ。
+        let mut scaled = source(vec![with_bones(cube(0, 6.3), num)], vec![toon(1.0, 6.0)]);
+        scaled.frames[0].scale = Vector::new(2.0, 2.0, 2.0);
+        for bone in &mut scaled.frames[0].meshes[0].bones {
+            bone.model_local_matrix = Matrix::IDENTITY;
+        }
+        let model = load(&dx, scaled);
+        dx.set_model_position(&model, position).unwrap();
+        check(&model, 1.0, 6.0);
     }
 
     let mesh = || vec![cube(0, 12.6)];
@@ -1221,11 +1313,19 @@ fn 輪郭線を材質の太さで描く() {
     // 輪郭線を描かない材質。
     let mut normal = toon(5.0, 0.0);
     normal.toon.material_type = MaterialType::Normal;
-    for material in [normal, toon(0.0, 0.0), toon(1e-6, 1e-6)] {
+    for material in [normal, toon(0.0, 0.0), toon(1e-6, 0.0), toon(1e-6, 1e-6)] {
         let model = load(&dx, source(mesh(), vec![material]));
         dx.set_model_position(&model, position).unwrap();
         assert_frame(&render(&dx, || dx.draw_model(&model)), 12.6, 12.6, FACE);
     }
+    // 色を反転する合成でも、輪郭線の色は変わらない。
+    let mut inverted = toon(5.0, 0.0);
+    inverted.draw_blend_mode = DrawBlendMode::InvSrc;
+    let model = load(&dx, source(mesh(), vec![inverted]));
+    dx.set_model_position(&model, position).unwrap();
+    dx.set_model_mesh_category_visible(&model, MeshCategory::Normal, false)
+        .unwrap();
+    assert_frame(&render(&dx, || dx.draw_model(&model)), 12.6, outer, LINE);
     // もう1つの種類と、画面での太さがない、ごく細い線。線の太さは1.125画素になる。
     let mut toon2 = toon(5.0, 0.0);
     toon2.toon.material_type = MaterialType::Toon2;
@@ -1313,6 +1413,8 @@ fn 法線と位置を出力する() {
     let normal = v(0.6, 0.0, -0.8);
     let world = MatrixD::translation(v(23.0, 0.0, 40.0));
     dx.set_model_draw_mode(ModelDrawMode::NormalDepth);
+    // 画面のアルファを変えない設定でも、アルファを書き込む。
+    dx.set_write_alpha_channel_flag(false);
     for num in [0, 2, 9] {
         // 半透明でも、合成しない。輪郭線も描かない。
         let mut glass = toon(5.0, 0.0);
