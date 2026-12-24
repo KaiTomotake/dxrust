@@ -100,9 +100,12 @@ pub use self::{
         BrightClipType,
         DownScaleDiv,
         GaussPixelWidth,
+        GraphBlend,
+        GraphBlendScalingFilterMode,
         GraphFilter,
         GraphFilterBltBlendMode,
         HueType,
+        RgbaSelect,
     },
     graph::Graph,
     graph_div::GraphDivision,
@@ -220,6 +223,7 @@ pub(crate) struct GraphicsState {
     transform: RefCell<Transform>,
     lights: LightState,
     filter_blend_mode: Cell<GraphFilterBltBlendMode>,
+    graph_blend_scaling: Cell<GraphBlendScalingFilterMode>,
     frame: Cell<FrameInfo>,
 }
 
@@ -234,6 +238,7 @@ impl GraphicsState {
             transform: RefCell::new(Transform::new(screen_size)?),
             lights: LightState::default(),
             filter_blend_mode: Cell::default(),
+            graph_blend_scaling: Cell::default(),
             frame: Cell::default(),
         })
     }

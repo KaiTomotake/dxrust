@@ -473,7 +473,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 
 - 対象機能: `SetGraphBlendScalingFilterMode`、`GraphBlend`、`GraphBlendBlt`、`GraphBlendRectBlt`、`GraphBlendRectBlt2`。全体は割り当て表の`u34-graph-blend`を参照
 - 原典: `DxGraphicsFilter.cpp`、`Windows/DxGraphicsFilterD3D11.cpp`
-- 主なファイル: `crates/dxrust/src/graphics/graph_blend.rs`、`crates/dxrust/shaders/graph_blend.hlsl`
+- 主なファイル: `crates/dxrust/src/graphics/filter/graph_blend.rs`、`crates/dxrust/shaders/graph_blend.hlsl`
 - 完了条件: `DX_GRAPH_BLEND_*`の全種類と乗算済みα版、位置と拡大率の指定を、合成式から計算した画素値で試験する。
 
 ### u35-camera
