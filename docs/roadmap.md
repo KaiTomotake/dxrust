@@ -119,11 +119,11 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u17-input](#u17-input) | キーボード・マウス・タッチ | 39 | `u13-window` |
 | [u18-joypad](#u18-joypad) | ジョイパッド | 23 | `u17-input` |
 | [u19-draw2d](#u19-draw2d) | 2D描画の基礎 | 37 | `u04-base-image`、`u10-image-basic` |
-| [u20-graph-settings](#u20-graph-settings) | 画像の作成設定と情報取得 | 51 | `u19-draw2d` |
+| [u20-graph-settings](#u20-graph-settings) | 画像の作成設定と情報取得 | 48 | `u19-draw2d` |
 | [u21-graph-create](#u21-graph-create) | 画像の作成・分割・再読み込み | 99 | `u06-system`、`u11-image-codec`、`u12-soft-image`、`u20-graph-settings` |
 | [u22-sprite](#u22-sprite) | 画像の変形描画 | 71 | `u19-draw2d`、`u23-shape2d`、`u36-render-state` |
 | [u23-shape2d](#u23-shape2d) | 2D図形 | 23 | `u19-draw2d` |
-| [u24-render-target](#u24-render-target) | 描画先と画面操作 | 37 | `u19-draw2d` |
+| [u24-render-target](#u24-render-target) | 描画先と画面操作 | 39 | `u19-draw2d` |
 | [u25-screen-readback](#u25-screen-readback) | 画面の読み戻し・保存と領域の塗りつぶし | 31 | `u11-image-codec`、`u12-soft-image`、`u24-render-target` |
 | [u26-font](#u26-font) | フォントハンドルと字形 | 69 | `u05-charcode`、`u19-draw2d` |
 | [u27-font-file](#u27-font-file) | フォントファイルと画像の追加 | 15 | `u26-font` |
@@ -151,7 +151,7 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u49-os-audio](#u49-os-audio) | MP3などOSのコーデック | 2 | `u21-graph-create`、`u44-sound` |
 | [u50-soft-sound](#u50-soft-sound) | ソフトウェア制御サウンド | 51 | `u44-sound` |
 | [u51-music](#u51-music) | MIDI再生 | 23 | `u44-sound` |
-| [u52-movie](#u52-movie) | 動画の再生 | 29 | `u17-input`、`u21-graph-create`、`u22-sprite`、`u32-filter-color`、`u44-sound` |
+| [u52-movie](#u52-movie) | 動画の再生 | 30 | `u17-input`、`u21-graph-create`、`u22-sprite`、`u32-filter-color`、`u44-sound` |
 | [u53-theora](#u53-theora) | Theoraデコーダー | 0 | `u48-vorbis` |
 | [u54-theora-movie](#u54-theora-movie) | Ogg Theora動画の再生 | 0 | `u52-movie`、`u53-theora` |
 | [u55-network](#u55-network) | 通信 | 42 | `u05-charcode` |

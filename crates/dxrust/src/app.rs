@@ -6,6 +6,7 @@ use crate::{
     com::Com,
     file::{FileConfig, FileState},
     graphics::{GraphicsConfig, GraphicsState},
+    handle::HandleList,
     image::ImageState,
     input::{InputConfig, InputState},
     instance::{self, InstanceId, InstanceSlot},
@@ -63,6 +64,7 @@ impl DxBuilder {
                 image: ImageState::default(),
                 input: InputState::new(&self.input),
                 system: SystemState::new(),
+                handles: Rc::default(),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
                 com,
@@ -162,6 +164,7 @@ pub(crate) struct Inner {
     pub(crate) image: ImageState,
     pub(crate) input: InputState,
     pub(crate) system: SystemState,
+    pub(crate) handles: Rc<HandleList>,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
     // フィールドは宣言順に破棄される。COM、初期化の権利の順に最後まで残す。

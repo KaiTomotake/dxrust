@@ -2,9 +2,97 @@
 //!
 //! 公開する型は、資源ごとに`pub struct Graph(Handle<GraphResource>);`のように包む。
 
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    fmt,
+    rc::{Rc, Weak},
+};
 
-use crate::{Error, app::Inner, com::Com, instance::InstanceId};
+use crate::{Dx, Error, app::Inner, com::Com, instance::InstanceId};
+
+/// ハンドルの種類です。[`Dx::handle_num`]と[`Dx::dump_handle_info`]に渡します。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HandleType {
+    /// 画像([`Graph`](crate::Graph))。
+    #[doc(alias = "DX_HANDLETYPE_GRAPH")]
+    Graph,
+    /// 音([`Sound`](crate::Sound))。
+    #[doc(alias = "DX_HANDLETYPE_SOUND")]
+    Sound,
+    /// 標本を追加しながら再生するプレイヤー([`SoftSoundPlayer`](crate::SoftSoundPlayer))。
+    ///
+    /// 原典では、標本を操作できる音も同じ種類として数えます。[`SoftSound`](crate::SoftSound)は
+    /// ハンドルではないため、数えません。
+    #[doc(alias = "DX_HANDLETYPE_SOFTSOUND")]
+    SoftSoundPlayer,
+}
+
+/// ハンドルが持つ資源。
+pub(crate) trait Resource: 'static {
+    /// ハンドルの種類。`None`なら、数えない。
+    const HANDLE_TYPE: Option<HandleType>;
+
+    /// ログに出す情報を書く。
+    fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+}
+
+/// 作られているハンドルの一覧。ハンドルは`Dx`より後に破棄されることがあるため、共有する。
+#[derive(Default)]
+pub(crate) struct HandleList {
+    next_id: Cell<u64>,
+    /// キーは、作った順に増える番号。
+    entries: RefCell<BTreeMap<u64, HandleInfo>>,
+}
+
+struct HandleInfo {
+    handle_type: HandleType,
+    resource: Weak<dyn DumpInfo>,
+}
+
+/// `HandleList`の1つの項目。破棄すると、一覧から取り除く。
+struct HandleEntry {
+    list: Rc<HandleList>,
+    id: u64,
+}
+
+impl HandleEntry {
+    fn new(list: &Rc<HandleList>, info: HandleInfo) -> Self {
+        let id = list.next_id.get();
+        list.next_id.set(id + 1);
+        list.entries.borrow_mut().insert(id, info);
+        Self {
+            list: Rc::clone(list),
+            id,
+        }
+    }
+}
+
+impl Drop for HandleEntry {
+    fn drop(&mut self) {
+        self.list.entries.borrow_mut().remove(&self.id);
+    }
+}
+
+/// 資源の型によらずに、ログに出す情報を得る。
+trait DumpInfo {
+    fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+}
+
+impl<T: Resource> DumpInfo for Shared<T> {
+    fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.resource.dump_info(f)
+    }
+}
+
+struct Dump<'a>(&'a dyn DumpInfo);
+
+impl fmt::Display for Dump<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.dump_info(f)
+    }
+}
 
 /// 参照カウント式のハンドル。最後の値が破棄されると、資源を解放する。
 ///
@@ -16,16 +104,27 @@ pub(crate) struct Handle<T> {
 struct Shared<T> {
     // フィールドは宣言順に破棄される。COMオブジェクトを、COMの終了より先に解放する。
     resource: T,
+    _entry: Option<HandleEntry>,
     _com: Rc<Com>,
     owner: InstanceId,
 }
 
-impl<T> Handle<T> {
+impl<T: Resource> Handle<T> {
     /// `inner`が所有者となるハンドルを作る。
     pub(crate) fn new(inner: &Inner, resource: T) -> Self {
         Self {
-            shared: Rc::new(Shared {
+            shared: Rc::new_cyclic(|shared: &Weak<Shared<T>>| Shared {
                 resource,
+                _entry: T::HANDLE_TYPE.map(|handle_type| {
+                    let resource = shared.clone();
+                    HandleEntry::new(
+                        &inner.handles,
+                        HandleInfo {
+                            handle_type,
+                            resource,
+                        },
+                    )
+                }),
                 _com: inner.com(),
                 owner: inner.id(),
             }),
@@ -47,5 +146,51 @@ impl<T> Clone for Handle<T> {
         Self {
             shared: Rc::clone(&self.shared),
         }
+    }
+}
+
+/// ハンドルを調べる関数です。
+impl Dx {
+    /// 作られているハンドルの数を返します。`GetHandleNum`に当たります。
+    ///
+    /// 複製したハンドルは、合わせて1つと数えます。
+    pub fn handle_num(&self, handle_type: HandleType) -> usize {
+        let entries = self.enter().handles.entries.borrow();
+        entries
+            .values()
+            .filter(|info| info.handle_type == handle_type)
+            .count()
+    }
+
+    /// 作られているハンドルの情報と数を、作った順にログに出力します。`DumpHandleInfo`に当たります。
+    ///
+    /// ハンドルが残り続けていないかを調べるときに使います。
+    /// ライブラリ自身のログとして出力するため、[`Dx::set_out_application_system_log_valid_flag`]で
+    /// 止めているときは出力しません。
+    ///
+    /// # Errors
+    ///
+    /// ログに出力できないとき、[`Error::Log`]を返します。
+    pub fn dump_handle_info(&self, handle_type: HandleType) -> Result<(), Error> {
+        let inner = self.enter();
+        // 出力する間は、一覧の借用を残さない。
+        let resources: Vec<_> = inner
+            .handles
+            .entries
+            .borrow()
+            .iter()
+            .filter(|(_, info)| info.handle_type == handle_type)
+            .filter_map(|(id, info)| Some((*id, info.resource.upgrade()?)))
+            .collect();
+        for (id, resource) in &resources {
+            inner
+                .log
+                .add_system(format_args!("{handle_type:?} {id}: {}", Dump(&**resource)))?;
+        }
+        let count = resources.len();
+        inner
+            .log
+            .add_system(format_args!("{handle_type:?}の合計: {count}"))?;
+        Ok(())
     }
 }

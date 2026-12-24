@@ -167,8 +167,12 @@ pub use graphics::{
     DrawMode,
     FeatureLevel,
     Graph,
+    GraphColorBitDepth,
+    GraphOptions,
     SwapEffect,
+    TransColor,
 };
+pub use handle::HandleType;
 pub use input::{
     CheckInput,
     DirectInputMouseMode,

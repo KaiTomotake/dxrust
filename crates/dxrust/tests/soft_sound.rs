@@ -10,6 +10,7 @@ use dxrust::{
     Dx,
     Error,
     FileError,
+    HandleType,
     PlayType,
     ReadSoundFunction,
     SampleFormat,
@@ -408,11 +409,39 @@ fn 最後の値を破棄すると止まる() {
         .unwrap();
     let copy = player.clone();
     assert_eq!(player_count(&dx), 1);
+    assert_eq!(dx.handle_num(HandleType::SoftSoundPlayer), 1);
     drop(player);
     assert_eq!(next(&output), [[1.0; 2]]);
     drop(copy);
     assert_eq!(next(&output), [[0.0; 2]]);
     assert_eq!(player_count(&dx), 0);
+    assert_eq!(dx.handle_num(HandleType::SoftSoundPlayer), 0);
+}
+
+#[test]
+fn プレイヤーの情報をログに出力する() {
+    let _lock = common::lock();
+    let dir = common::TempDir::new();
+    let output = ManualSoundOutput::default();
+    let builder = common::builder()
+        .not_win(true)
+        .out_application_log_valid_flag(true)
+        .application_log_save_directory(&dir.0);
+    let dx = output.apply(builder).init().unwrap();
+    let format = SoundFormat::new(22050, 1, SampleFormat::I16);
+    let _player = dx.make_soft_sound_player(format).unwrap();
+    // 標本を操作できる音と、再生する音は数えない。
+    let sound = SoftSound::new(STEREO, 1).unwrap();
+    let _sound = dx.load_sound_mem_from_soft_sound(&sound, 1).unwrap();
+    dx.dump_handle_info(HandleType::SoftSoundPlayer).unwrap();
+    let log = std::fs::read(dir.0.join("Log.txt")).unwrap();
+    let log = String::from_utf8_lossy(&log).into_owned();
+    let lines: Vec<_> = log.lines().rev().take(2).collect();
+    assert!(
+        lines[1].ends_with("SoftSoundPlayer 0: 周波数 22050Hz、チャンネル数 1"),
+        "{log}"
+    );
+    assert!(lines[0].ends_with("SoftSoundPlayerの合計: 1"), "{log}");
 }
 
 #[test]

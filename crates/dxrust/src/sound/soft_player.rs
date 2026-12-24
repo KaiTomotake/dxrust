@@ -12,7 +12,13 @@ use dxrust_core::{
 };
 
 use super::backend::Shared;
-use crate::{CoreError, Dx, Error, app::Inner, handle::Handle};
+use crate::{
+    CoreError,
+    Dx,
+    Error,
+    app::Inner,
+    handle::{Handle, HandleType, Resource},
+};
 
 /// 標本を追加しながら再生するプレイヤーのハンドルです。DxLibのソフトサウンドプレイヤーハンドルに当たります。
 ///
@@ -28,6 +34,19 @@ struct PlayerResource {
     id: SoundId,
     format: SoundFormat,
     shared: Arc<Shared>,
+}
+
+impl Resource for PlayerResource {
+    const HANDLE_TYPE: Option<HandleType> = Some(HandleType::SoftSoundPlayer);
+
+    fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let SoundFormat {
+            samples_per_sec,
+            channels,
+            ..
+        } = self.format;
+        write!(f, "周波数 {samples_per_sec}Hz、チャンネル数 {channels}")
+    }
 }
 
 impl Drop for PlayerResource {
