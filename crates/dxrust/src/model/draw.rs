@@ -86,7 +86,7 @@ impl Dx {
     ///
     /// let player = dx.load_model("player.mv1")?;
     /// dx.set_model_position(&player, Vector::new(320.0, 0.0, 300.0))?;
-    /// while dx.process_message() {
+    /// while dx.process_message()? {
     ///     dx.clear_draw_screen()?;
     ///     dx.draw_model(&player)?;
     ///     dx.screen_flip()?;
