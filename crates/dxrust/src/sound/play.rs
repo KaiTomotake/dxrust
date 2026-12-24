@@ -2,7 +2,7 @@
 
 use std::{path::Path, time::Duration};
 
-use dxrust_core::PlayType;
+use dxrust_core::{PlanChange, PlayType};
 
 use super::Sound;
 use crate::{Dx, Error};
@@ -26,6 +26,8 @@ impl Dx {
     ///
     /// - 音を出力できないときは[`SoundError::OutputUnavailable`](crate::SoundError::OutputUnavailable)。
     ///   [`PlayType::Normal`]では、待つ間に出力できなくなったときも返します。
+    /// - 再生しながら読む音([`SoundDataType`](crate::SoundDataType)を参照)で、始めの標本を読めないときは、その原因の
+    ///   [`SoundDataError`](crate::SoundDataError)。再生は始めません。[`PlayType::Normal`]では、待つ間に読めなくなったときも返します。
     /// - 待つ間に`process_message`が失敗したときは、その原因。
     pub fn play_sound_mem(
         &self,
@@ -37,9 +39,17 @@ impl Dx {
         sound.0.get(inner)?;
         inner.sound.shared.check_output()?;
         let looping = play_type == PlayType::Loop;
+        let prepared = sound.prepare(
+            inner,
+            PlanChange::Play {
+                looping,
+                top_position: top_position_flag,
+            },
+        )?;
         sound.with_mixer(inner, |mixer, id| {
             mixer.play(id, looping, top_position_flag);
         })?;
+        drop(prepared);
         if play_type == PlayType::Normal {
             while self.check_sound_mem(sound)? {
                 self.enter().sound.shared.check_output()?;
@@ -55,12 +65,21 @@ impl Dx {
     /// 音の再生を止めます。`StopSoundMem`に当たります。
     ///
     /// `is_next_loop_end`を`true`にすると、すぐには止めず、今の周回をループの終わりまで再生してから止めます。
+    /// [`StreamSound`](crate::StreamSound)で後に音を加えていれば、残りの繰り返しを飛ばし、後の音を1回ずつ再生してから止めます。
     ///
     /// # Errors
     ///
-    /// 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
+    /// - 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
+    /// - `is_next_loop_end`が`true`で、続きの標本を読めないときは、その原因の
+    ///   [`SoundDataError`](crate::SoundDataError)。繰り返しを続けます。
     pub fn stop_sound_mem(&self, sound: &Sound, is_next_loop_end: bool) -> Result<(), Error> {
-        sound.with_mixer(self.enter(), |mixer, id| mixer.stop(id, is_next_loop_end))
+        let inner = self.enter();
+        let _prepared = if is_next_loop_end {
+            sound.prepare(inner, PlanChange::StopAtLoopEnd)?
+        } else {
+            None
+        };
+        sound.with_mixer(inner, |mixer, id| mixer.stop(id, is_next_loop_end))
     }
 
     /// 音が再生中かを返します。`CheckSoundMem`に当たります。
@@ -69,9 +88,12 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
+    /// - 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
+    /// - 再生しながら読む音([`SoundDataType`](crate::SoundDataType)を参照)で、標本を読めなかったときは、その原因の
+    ///   [`SoundDataError`](crate::SoundDataError)。1つの原因を1回だけ返します。読めなかった部分は無音になり、再生は続きます。
     pub fn check_sound_mem(&self, sound: &Sound) -> Result<bool, Error> {
         let inner = self.enter();
+        sound.check_stream(inner)?;
         sound.with_mixer(inner, |mixer, id| {
             mixer.is_audible(id, inner.sound.shared.played(mixer))
         })
@@ -114,7 +136,13 @@ impl Dx {
     pub fn init_sound_mem(&self) {
         let sound = &self.enter().sound;
         sound.file_sound.take();
-        sound.shared.mixer().stop_all();
+        let finished = {
+            let mut mixer = sound.shared.mixer();
+            mixer.stop_all();
+            mixer.take_finished()
+        };
+        // 標本は、ミキサーのロックを手放してから解放する。
+        drop(finished);
     }
 }
 

@@ -10,18 +10,37 @@ mod play;
 mod position;
 mod soft_player;
 mod soft_sound;
+mod stream;
 
 use std::{
     cell::{Cell, RefCell},
     fmt,
     ops::Range,
     sync::Arc,
+    time::Duration,
 };
 
-use dxrust_core::{Mixer, MixerSound, PcmSound, SoundCurrentTimeType, SoundId, VolumeCurve};
+use dxrust_core::{
+    Mixer,
+    MixerSound,
+    PcmSound,
+    PlanChange,
+    PreparedStream,
+    SoundCurrentTimeType,
+    SoundFormat,
+    SoundId,
+    VolumeCurve,
+};
 
-use self::backend::{Backend, OutputThread, Shared, XAudio2};
-pub use self::{load::ReadSoundFunction, soft_player::SoftSoundPlayer};
+use self::{
+    backend::{Backend, OutputThread, Shared, XAudio2},
+    stream::StreamThread,
+};
+pub use self::{
+    load::ReadSoundFunction,
+    soft_player::SoftSoundPlayer,
+    stream::{SoundDataType, StreamSound},
+};
 use crate::{
     Error,
     app::Inner,
@@ -61,6 +80,7 @@ struct CreateSettings {
     loop_area: RefCell<Option<CreateLoopArea>>,
     ignore_loop_area: Cell<bool>,
     disabled_functions: RefCell<Vec<ReadSoundFunction>>,
+    data_type: Cell<SoundDataType>,
 }
 
 /// 読み込む音に設定するループ範囲。
@@ -122,21 +142,29 @@ pub struct Sound(Handle<SoundResource>);
 
 struct SoundResource {
     id: SoundId,
-    data: PcmSound,
+    format: SoundFormat,
+    total_samples: u64,
+    data: SoundData,
     shared: Arc<Shared>,
+}
+
+/// 音の標本を用意する方法。
+enum SoundData {
+    /// すべてメモリに置いている。
+    Memory(PcmSound),
+    /// 再生しながら、別のスレッドで用意する。
+    Stream(StreamThread),
 }
 
 impl Resource for SoundResource {
     const HANDLE_TYPE: Option<HandleType> = Some(HandleType::Sound);
 
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let format = self.data.format();
+        let format = self.format;
         write!(
             f,
             "周波数 {}Hz、チャンネル数 {}、長さ {}サンプル",
-            format.samples_per_sec,
-            format.channels,
-            self.data.total_samples(),
+            format.samples_per_sec, format.channels, self.total_samples,
         )
     }
 }
@@ -145,7 +173,14 @@ impl Drop for SoundResource {
     fn drop(&mut self) {
         // 音のデータは、ミキサーのロックを手放してから解放する。
         let released = self.shared.mixer().release(self.id);
+        let is_released = released.is_some();
         drop(released);
+        // 鳴り終わるまで残す音のスレッドは、鳴り終わると自分で終わる。
+        if let SoundData::Stream(stream) = &self.data
+            && is_released
+        {
+            stream.join();
+        }
     }
 }
 
@@ -171,5 +206,33 @@ impl Sound {
         self.with_mixer(inner, |mixer, id| mixer.sound_mut(id).map(f))?
             // ハンドルがある間は、必ず登録されている。
             .ok_or(Error::HandleOwnerMismatch)
+    }
+
+    /// `change`の後に鳴らす標本をそろえる。返した値は、ミキサーで`change`を行うまで残す。
+    ///
+    /// すべてメモリに置いている音では、何もしない。
+    fn prepare(&self, inner: &Inner, change: PlanChange) -> Result<Option<PreparedStream>, Error> {
+        let resource = self.0.get(inner)?;
+        let SoundData::Stream(stream) = &resource.data else {
+            return Ok(None);
+        };
+        let plan = resource.shared.mixer().plan(resource.id, change)?;
+        plan.map(|plan| stream.prepare(plan)).transpose()
+    }
+
+    /// 再生しながら用意する標本を読めなかったときに、その原因を1回だけ返す。
+    fn check_stream(&self, inner: &Inner) -> Result<(), Error> {
+        match &self.0.get(inner)?.data {
+            SoundData::Memory(_) => Ok(()),
+            SoundData::Stream(stream) => stream.check(),
+        }
+    }
+
+    /// 試験のために、予定した標本がすべてそろうのを待つ。時間を過ぎると`false`を返す。
+    pub(crate) fn wait_stream(&self, inner: &Inner, timeout: Duration) -> bool {
+        match self.0.get(inner).map(|resource| &resource.data) {
+            Ok(SoundData::Stream(stream)) => stream.buffer().wait_filled(timeout),
+            _ => true,
+        }
     }
 }

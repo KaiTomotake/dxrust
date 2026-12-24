@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use super::route::{PlayPlan, StreamSection};
 use crate::SoundFormat;
 
 /// 1つの音が持てるチャンネルの最大の数です。
@@ -21,4 +24,15 @@ pub trait SampleSource: Send {
     ///
     /// 音を出力するスレッドから呼びます。長い時間止まると、音が途切れます。
     fn read(&mut self, position: u64, samples: &mut [f32]);
+
+    /// 途中を繰り返す音で、つなげた音のそれぞれの範囲を返します。空なら、全体を1つの音として扱います。
+    fn sections(&self) -> Arc<[StreamSection]> {
+        Arc::default()
+    }
+
+    /// これから再生する位置を伝えます。標本を先に用意する供給元が使います。
+    ///
+    /// 再生を始めたとき、止めたとき、設定が変わったときと、標本を混ぜるたびに呼びます。[`Self::read`]と同じく、
+    /// 音を出力するスレッドから呼ぶことがあります。
+    fn plan(&mut self, _plan: &PlayPlan) {}
 }

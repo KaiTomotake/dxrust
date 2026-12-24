@@ -4,6 +4,7 @@ use super::{
     level::{milli_seconds_to_samples, samples_to_milli_seconds},
     loop_area::LoopArea,
     player::SamplePlayer,
+    route::PlayPlan,
     source::SampleSource,
     voice::{Params, SoundCurrentTimeType, Voice},
 };
@@ -24,6 +25,26 @@ pub struct Mixer {
     /// これまでに混ぜたフレームの数。
     mixed: u64,
     paused: bool,
+    /// 取り除いた後、まだ破棄していない音。
+    finished: Vec<MixerSound>,
+}
+
+/// 音の再生の仕方の変更です。[`Mixer::plan`]に渡します。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanChange {
+    /// [`Mixer::play`]。
+    Play {
+        /// 全体を繰り返すか。
+        looping: bool,
+        /// 先頭から始めるか。
+        top_position: bool,
+    },
+    /// [`Mixer::stop`]で、今の周回の終わりで止める。
+    StopAtLoopEnd,
+    /// [`Mixer::set_position`]。
+    Position(u64),
+    /// [`Mixer::set_loop_area`]。
+    LoopArea(LoopArea),
 }
 
 impl Mixer {
@@ -36,6 +57,7 @@ impl Mixer {
             next_id: 0,
             mixed: 0,
             paused: false,
+            finished: Vec::new(),
         }
     }
 
@@ -63,24 +85,23 @@ impl Mixer {
             .chain(others)
             .map(|source| Voice::new(Box::new(source), params.clone()))
             .collect();
-        let id = self.new_id();
-        self.sounds.insert(
-            id,
-            MixerSound {
-                samples_per_sec: format.samples_per_sec,
-                total_samples,
-                voices,
-                current: 0,
-                next: NextPlay {
-                    volumes: vec![None; params.volumes.len()],
-                    ..NextPlay::default()
-                },
-                params,
-                loop_area: LoopArea::default(),
-                delete_on_finish: false,
-                released: false,
+        let mut sound = MixerSound {
+            samples_per_sec: format.samples_per_sec,
+            total_samples,
+            voices,
+            current: 0,
+            next: NextPlay {
+                volumes: vec![None; params.volumes.len()],
+                ..NextPlay::default()
             },
-        );
+            params,
+            loop_area: LoopArea::default(),
+            delete_on_finish: false,
+            released: false,
+        };
+        sound.announce();
+        let id = self.new_id();
+        self.sounds.insert(id, sound);
         id
     }
 
@@ -158,16 +179,32 @@ impl Mixer {
     }
 
     /// すべての音の再生を止めます。プレイヤーは止めません。
+    ///
+    /// 鳴り終わるのを待っていた音は取り除きます。[`Self::take_finished`]で受け取ってください。
     pub fn stop_all(&mut self) {
         for sound in self.sounds.values_mut() {
             sound.stop(self.mixed);
         }
-        self.sounds.retain(|_, sound| !sound.released);
+        self.remove_finished();
+    }
+
+    fn remove_finished(&mut self) {
+        let finished = self
+            .sounds
+            .extract_if(.., |_, sound| sound.released && !sound.is_playing());
+        self.finished.extend(finished.map(|(_, sound)| sound));
+    }
+
+    /// 持ち主がいなくなり、鳴り終わったために取り除いた音を返します。
+    #[must_use = "ミキサーのロックを手放してから破棄してください"]
+    pub fn take_finished(&mut self) -> Vec<MixerSound> {
+        std::mem::take(&mut self.finished)
     }
 
     /// 続きの音を作り、`output`に書き込みます。値は-1から1までを超えることがあります。
     ///
-    /// 計算できる範囲を超えた値は、0にします。
+    /// 計算できる範囲を超えた値は、0にします。鳴り終わるのを待っていた音は、鳴り終わると取り除きます。
+    /// [`Self::take_finished`]で受け取ってください。
     pub fn render(&mut self, output: &mut [[f32; 2]]) {
         output.fill([0.0; 2]);
         for sound in self.sounds.values_mut() {
@@ -191,8 +228,7 @@ impl Mixer {
                 *value = 0.0;
             }
         }
-        self.sounds
-            .retain(|_, sound| !sound.released || sound.is_playing());
+        self.remove_finished();
         self.mixed += output.len() as u64;
     }
 
@@ -218,6 +254,7 @@ impl Mixer {
         };
         if next_loop_end {
             sound.voices.iter_mut().for_each(Voice::stop_at_loop_end);
+            sound.announce();
         } else {
             sound.stop(frame);
         }
@@ -253,13 +290,11 @@ impl Mixer {
         let Some(sound) = self.sounds.get_mut(&id) else {
             return Ok(());
         };
-        let total = sound.total_samples;
-        if position >= total {
-            return Err(SoundDataError::PositionOutOfRange { position, total });
-        }
+        check_position(position, sound.total_samples)?;
         if let Some(voice) = sound.voices.get_mut(sound.current) {
             voice.move_to(position, frame);
         }
+        sound.announce();
         Ok(())
     }
 
@@ -285,7 +320,70 @@ impl Mixer {
                 }
             }
         }
+        sound.announce();
         Ok(())
+    }
+
+    /// `change`の後に、最後に始めた再生か、次に始める再生で鳴らす位置と順路を返します。まだ何も変えません。
+    ///
+    /// 標本を先に用意する供給元では、変える前に、これを使って標本をそろえておきます。登録していない音と、
+    /// 変更しても何も起きないときは`None`です。
+    ///
+    /// # Errors
+    ///
+    /// 変更が失敗するときは、それと同じエラー。
+    pub fn plan(
+        &self,
+        id: SoundId,
+        change: PlanChange,
+    ) -> Result<Option<PlayPlan>, SoundDataError> {
+        let Some(sound) = self.sounds.get(&id) else {
+            return Ok(None);
+        };
+        let Some(voice) = sound.current() else {
+            return Ok(None);
+        };
+        let mut plan = voice.plan(sound.loop_area);
+        match change {
+            PlanChange::Play {
+                looping,
+                top_position,
+            } => {
+                if !top_position && sound.voices[sound.next_index()].is_playing() {
+                    return Ok(None);
+                }
+                let position = if top_position {
+                    0
+                } else {
+                    voice.resume_position()
+                };
+                plan = voice.plan_from(position, sound.loop_area, looping);
+                plan.frequency = sound.next.frequency.unwrap_or(sound.params.frequency);
+            }
+            PlanChange::StopAtLoopEnd => {
+                if !sound.is_playing() {
+                    return Ok(None);
+                }
+                plan.route.leaving = true;
+            }
+            PlanChange::Position(position) => {
+                check_position(position, sound.total_samples)?;
+                plan.position = position;
+            }
+            PlanChange::LoopArea(area) => {
+                area.validate(sound.total_samples)?;
+                plan.route.area = area;
+            }
+        }
+        Ok(Some(plan))
+    }
+}
+
+fn check_position(position: u64, total: u64) -> Result<(), SoundDataError> {
+    if position < total {
+        Ok(())
+    } else {
+        Err(SoundDataError::PositionOutOfRange { position, total })
     }
 }
 
@@ -326,13 +424,18 @@ impl MixerSound {
         self.loop_area != LoopArea::default()
     }
 
-    fn play(&mut self, looping: bool, top_position: bool, frame: u64) {
-        let previous = self.current().map_or(0, Voice::resume_position);
-        let index = if self.is_single() {
+    /// 次に再生を始める`voices`の番号。
+    fn next_index(&self) -> usize {
+        if self.is_single() {
             self.current
         } else {
             (self.current + 1) % self.voices.len()
-        };
+        }
+    }
+
+    fn play(&mut self, looping: bool, top_position: bool, frame: u64) {
+        let previous = self.current().map_or(0, Voice::resume_position);
+        let index = self.next_index();
         let voice = &mut self.voices[index];
         if !top_position && voice.is_playing() {
             return;
@@ -348,11 +451,20 @@ impl MixerSound {
 
         let position = if top_position { 0 } else { previous };
         voice.play(position, looping, frame);
+        self.announce();
     }
 
     fn stop(&mut self, frame: u64) {
         for voice in &mut self.voices {
             voice.stop(frame);
+        }
+        self.announce();
+    }
+
+    /// これから再生する位置を、供給元に伝える。
+    fn announce(&mut self) {
+        for voice in &mut self.voices {
+            voice.announce(self.loop_area);
         }
     }
 

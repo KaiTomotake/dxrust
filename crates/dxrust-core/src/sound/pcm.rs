@@ -1,4 +1,4 @@
-use std::{fmt, ops::Range, sync::Arc};
+use std::{fmt, io::Cursor, ops::Range, sync::Arc};
 
 use super::{SampleSource, loop_area::LoopArea, wav};
 use crate::{SoundDataError, SoundFormat};
@@ -35,7 +35,9 @@ impl PcmSound {
 
     /// WAVファイル(RIFFとRF64)の内容かどうかを、先頭の識別子で調べます。
     pub fn is_wav(bytes: &[u8]) -> bool {
-        wav::is_rf64(bytes).is_some()
+        bytes
+            .first_chunk()
+            .is_some_and(|header| wav::is_rf64(header).is_some())
     }
 
     /// WAVファイルの内容から作ります。
@@ -46,8 +48,10 @@ impl PcmSound {
     /// - 内容が壊れているときは[`SoundDataError::InvalidWav`]。
     /// - 形式を扱えないときは[`SoundDataError::UnsupportedSampleFormat`]か[`SoundDataError::UnsupportedFormat`]。
     pub fn from_wav(bytes: Vec<u8>) -> Result<Self, SoundDataError> {
-        let wav = wav::parse(&bytes)?;
-        Self::from_range(wav.format, bytes, wav.data, wav.loop_area)
+        let wav = wav::read(&mut Cursor::new(&bytes))?;
+        // 範囲は`bytes`に収まるので、変換しても変わらない。
+        let range = wav.data.start as usize..wav.data.end as usize;
+        Self::from_range(wav.format, bytes, range, wav.loop_area)
     }
 
     fn from_range(
@@ -119,12 +123,7 @@ impl PcmSound {
     /// 範囲の終わりが音の長さを超えるときは、音の終わりまでとします。始まりが範囲の終わりより前に
     /// なければ、`None`を返します。
     pub fn loop_area(&self) -> Option<LoopArea> {
-        self.loop_area
-            .map(|area| LoopArea {
-                end: area.end.map(|end| end.min(self.total_samples)),
-                ..area
-            })
-            .filter(|area| area.validate(self.total_samples).is_ok())
+        self.loop_area.and_then(|area| area.fit(self.total_samples))
     }
 }
 

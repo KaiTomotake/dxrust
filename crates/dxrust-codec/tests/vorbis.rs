@@ -8,6 +8,10 @@ use std::{
     cell::Cell,
     io::{self, Cursor, Read, Seek, SeekFrom},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use common::{
@@ -31,8 +35,15 @@ use common::{
     },
     random_vorbis::random_stream,
 };
-use dxrust_codec::vorbis::{OggComment, VorbisReader, read_comments, read_sound};
-use dxrust_core::{LoopArea, SampleFormat, SampleSource, SoundDataError, SoundFormat};
+use dxrust_codec::vorbis::{OggComment, VorbisReader, VorbisStream, read_comments, read_sound};
+use dxrust_core::{
+    LoopArea,
+    SampleDecoder,
+    SampleFormat,
+    SampleSource,
+    SoundDataError,
+    SoundFormat,
+};
 
 macro_rules! files {
     ($($name:literal),* $(,)?) => {
@@ -1098,6 +1109,94 @@ fn すべてを16ビットの音にする() {
 }
 
 #[test]
+fn 任意の部分を16ビットの音と同じ値で読む() {
+    for (name, bytes, _) in ENCODED {
+        let mut sound = read_sound(bytes).unwrap();
+        let mut stream = VorbisStream::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(stream.format(), sound.format());
+        assert_eq!(stream.total_samples(), sound.total_samples());
+        assert_eq!(stream.loop_area(), sound.loop_area(), "{name}");
+        let channels = usize::from(sound.format().channels);
+        let total = sound.total_samples();
+        // 続き、離れた位置、終わりの直前、先頭に戻る順に読む。
+        for (position, count) in [
+            (0, 700),
+            (700, 700),
+            (total / 2, 1),
+            (total - 9, 9),
+            (0, 50),
+        ] {
+            let mut actual = vec![9.0; count * channels];
+            stream.decode(position, &mut actual).unwrap();
+            let mut expected = vec![0.0; count * channels];
+            sound.read(position, &mut expected);
+            assert_eq!(actual, expected, "{name} {position}");
+        }
+        // 終わりを超えて読むことはできない。
+        let mut samples = vec![0.0; 10 * channels];
+        invalid(stream.decode(total - 9, &mut samples));
+        assert_eq!(
+            stream.decode(total + 1, &mut samples),
+            Err(SoundDataError::PositionOutOfRange {
+                position: total + 1,
+                total
+            })
+        );
+        stream.decode(total - 10, &mut samples).unwrap();
+    }
+}
+
+#[test]
+fn 少しずつ読む途中で短くなったファイルをエラーにする() {
+    let len = Arc::new(AtomicUsize::new(usize::MAX));
+    let source = Shrinking {
+        source: Cursor::new(MONO),
+        len: len.clone(),
+    };
+    let mut stream = VorbisStream::new(source).unwrap();
+    let mut first = [0.0; 100];
+    stream.decode(0, &mut first).unwrap();
+    len.store(MONO.len() / 2, Ordering::SeqCst);
+    invalid(stream.decode(8900, &mut [0.0; 100]));
+    // 残っている部分は、続けて読める。
+    let mut again = [0.0; 100];
+    stream.decode(0, &mut again).unwrap();
+    assert_eq!(again, first);
+}
+
+#[test]
+fn 少しずつ読む音のループ範囲を長さに合わせる() {
+    // 長さは256サンプル。
+    for (comments, expected) in [
+        (["LOOPSTART=10", "LOOPLENGTH=246"], Some(10..256)),
+        (["LOOPSTART=10", "LOOPLENGTH=247"], Some(10..256)),
+        (["LOOPSTART=255", "LOOPLENGTH=9"], Some(255..256)),
+        (["LOOPSTART=256", "LOOPLENGTH=9"], None),
+    ] {
+        let mut config = small_config();
+        config.comments = comments.map(|text| text.as_bytes().to_vec()).to_vec();
+        let bytes = Page::join(&config.pages(1, &small_packets(&[1, 1, 1])));
+        let stream = VorbisStream::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(stream.total_samples(), 256);
+        assert_eq!(stream.loop_area(), expected.map(LoopArea::from));
+    }
+}
+
+#[test]
+fn 少しずつ読む音を開けない原因を返す() {
+    let error = VorbisStream::new(Failing {
+        source: Cursor::new(MONO),
+        rest: 0,
+        chunk: 100,
+    });
+    assert!(matches!(error.err(), Some(SoundDataError::Read { .. })));
+    assert!(matches!(
+        VorbisStream::new(Cursor::new(b"none")).err(),
+        Some(SoundDataError::UnknownFileFormat)
+    ));
+}
+
+#[test]
 fn 範囲を超える標本を端に収める() {
     let mut config = small_config();
     let book = config.books[1].lookup.as_mut().unwrap();
@@ -1768,15 +1867,13 @@ fn 必要な部分だけを読む() {
 /// 開いた後に内容が短くなる読み込み元。
 struct Shrinking<'a> {
     source: Cursor<&'a [u8]>,
-    len: Rc<Cell<usize>>,
+    len: Arc<AtomicUsize>,
 }
 
 impl Read for Shrinking<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let rest = self
-            .len
-            .get()
-            .saturating_sub(self.source.position() as usize);
+        let len = self.len.load(Ordering::SeqCst);
+        let rest = len.saturating_sub(self.source.position() as usize);
         let len = buffer.len().min(rest);
         self.source.read(&mut buffer[..len])
     }
@@ -1790,16 +1887,16 @@ impl Seek for Shrinking<'_> {
 
 #[test]
 fn 読んでいる間に内容が変わったらエラーを返す() {
-    let len = Rc::new(Cell::new(usize::MAX));
+    let len = Arc::new(AtomicUsize::new(usize::MAX));
     let mut reader = VorbisReader::new(Shrinking {
         source: Cursor::new(MONO),
         len: len.clone(),
     })
     .unwrap();
-    len.set(MONO.len() - 100);
+    len.store(MONO.len() - 100, Ordering::SeqCst);
     let mut samples = vec![0.0; 10000];
     invalid(reader.read(&mut samples));
-    len.set(usize::MAX);
+    len.store(usize::MAX, Ordering::SeqCst);
     // 続けて読むと、失敗した位置から読み直す。
     let position = reader.position() as usize;
     assert!(position > 0);

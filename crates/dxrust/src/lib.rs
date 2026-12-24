@@ -137,6 +137,7 @@ pub use dxrust_core::{
     SoundFormat,
     Stream,
     StreamFunction,
+    StreamLoop,
     TextureFormat,
     TextureImage,
     convert_string_char_code_format,
@@ -310,7 +311,7 @@ pub use network::{
     my_ip_address_ipv6,
 };
 pub use soft_image::SoftImage;
-pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
+pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound, SoundDataType, StreamSound};
 pub use system::{
     PcInfo,
     ResourceId,

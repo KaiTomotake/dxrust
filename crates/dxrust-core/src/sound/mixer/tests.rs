@@ -1,5 +1,18 @@
+use std::sync::{
+    Arc,
+    Mutex,
+    atomic::{AtomicU32, Ordering},
+};
+
 use super::*;
-use crate::{PcmSound, SampleFormat, SoundFormat, clamp_volume};
+use crate::{
+    PcmSound,
+    SampleFormat,
+    SampleSource,
+    SoundFormat,
+    clamp_volume,
+    sound::route::PlayPlan,
+};
 
 const RATE: u32 = 1000;
 
@@ -942,4 +955,196 @@ fn 範囲が手前に変わって戻るときに端数を捨てる() {
     render(&mut mixer, 5);
     mixer.set_loop_area(id, (0..2).into()).unwrap();
     assert_mono(&mut mixer, &[0.0, 5.0, 10.0]);
+}
+
+/// 伝えられた予定を残す、長さが100の無音。
+struct Planned(Arc<Mutex<Vec<PlayPlan>>>);
+
+impl SampleSource for Planned {
+    fn format(&self) -> SoundFormat {
+        SoundFormat::new(RATE, 1, SampleFormat::I16)
+    }
+
+    fn total_samples(&self) -> u64 {
+        100
+    }
+
+    fn read(&mut self, _position: u64, samples: &mut [f32]) {
+        samples.fill(0.0);
+    }
+
+    fn plan(&mut self, plan: &PlayPlan) {
+        self.0.lock().unwrap().push(plan.clone());
+    }
+}
+
+#[test]
+fn 変更する前に求めた予定のとおりに再生する() {
+    const PLAY: PlanChange = PlanChange::Play {
+        looping: false,
+        top_position: true,
+    };
+    const LOOP: PlanChange = PlanChange::Play {
+        looping: true,
+        top_position: true,
+    };
+    const RESUME: PlanChange = PlanChange::Play {
+        looping: true,
+        top_position: false,
+    };
+    let area = |start, end| PlanChange::LoopArea(LoopArea { start, end });
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut mixer = Mixer::new(RATE);
+    let id = mixer.add(Planned(Arc::clone(&log)), []);
+    // 変更、その後に混ぜる長さ、予定の範囲(150サンプル先まで)。
+    for (change, count, expected) in [
+        (PLAY, 30, Some(vec![(0, 100)])),
+        (LOOP, 30, Some(vec![(0, 100), (0, 50)])),
+        // 続きからの再生は、鳴っていれば何もしない。
+        (RESUME, 0, None),
+        (area(Some(20), Some(60)), 15, Some(vec![(30, 60), (20, 60)])),
+        (PlanChange::StopAtLoopEnd, 1, Some(vec![(45, 60)])),
+        (PlanChange::Position(10), 0, Some(vec![(10, 60)])),
+        // 再生し直すと、周回の終わりで止める指定はなくなる。
+        (LOOP, 90, Some(vec![(0, 60), (20, 60)])),
+        // 90サンプル進むと、60で1回戻って、50にいる。
+        (area(None, Some(70)), 40, Some(vec![(50, 70), (0, 70)])),
+        (area(None, None), 0, Some(vec![(20, 100), (0, 70)])),
+        (PLAY, 100, Some(vec![(0, 100)])),
+        // 終わった後は、周回の終わりで止めても何も起きず、続きは先頭からになる。
+        (PlanChange::StopAtLoopEnd, 0, None),
+        (RESUME, 7, Some(vec![(0, 100), (0, 50)])),
+    ] {
+        let plan = mixer.plan(id, change).unwrap();
+        let ranges = plan.as_ref().map(|plan| {
+            let ranges = plan.ranges(150);
+            ranges
+                .into_iter()
+                .map(|range| (range.start, range.end))
+                .collect()
+        });
+        assert_eq!(ranges, expected, "{change:?}");
+        log.lock().unwrap().clear();
+        match change {
+            PlanChange::Play {
+                looping,
+                top_position,
+            } => mixer.play(id, looping, top_position),
+            PlanChange::StopAtLoopEnd => mixer.stop(id, true),
+            PlanChange::Position(position) => mixer.set_position(id, position).unwrap(),
+            PlanChange::LoopArea(area) => mixer.set_loop_area(id, area).unwrap(),
+        }
+        if plan.is_some() {
+            assert_eq!(log.lock().unwrap().last(), plan.as_ref(), "{change:?}");
+        }
+        log.lock().unwrap().clear();
+        render(&mut mixer, count);
+        // 混ぜた後の位置も伝える。終わった後は、続きからの再生が始まる先頭になる。
+        if let Some(plan) = log.lock().unwrap().last() {
+            let position = mixer.position(id, SoundCurrentTimeType::Soft, 0);
+            assert_eq!(plan.position, position % 100);
+        }
+    }
+    // 止めた後は、続きからの予定になる。
+    mixer.stop(id, false);
+    let plan = log.lock().unwrap().last().unwrap().clone();
+    assert_eq!(plan.position, 7);
+    assert_eq!(mixer.plan(id, RESUME), Ok(Some(plan)));
+
+    // 次の再生だけに使う周波数も、予定に含める。
+    mixer.sound_mut(id).unwrap().set_frequency(3);
+    mixer.sound_mut(id).unwrap().set_next_frequency(5);
+    let frequency = |mixer: &Mixer, change| mixer.plan(id, change).unwrap().unwrap().frequency;
+    assert_eq!(frequency(&mixer, PLAY), 5);
+    assert_eq!(frequency(&mixer, PlanChange::Position(0)), 3);
+    mixer.play(id, false, true);
+    assert_eq!(log.lock().unwrap().last().unwrap().frequency, 5);
+    assert_eq!(frequency(&mixer, PLAY), 3);
+}
+
+#[test]
+fn 失敗する変更は予定でも同じエラーになる() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1; 10]), 1);
+    for area in [
+        LoopArea::from(5..5),
+        LoopArea::from(5..11),
+        LoopArea::from(10..11),
+    ] {
+        let error = mixer.plan(id, PlanChange::LoopArea(area)).unwrap_err();
+        assert_eq!(mixer.set_loop_area(id, area), Err(error));
+    }
+    let error = mixer.plan(id, PlanChange::Position(10)).unwrap_err();
+    assert_eq!(mixer.set_position(id, 10), Err(error));
+    mixer.plan(id, PlanChange::Position(9)).unwrap().unwrap();
+    // 重ねて鳴らせる音は、次に使う分が空いていれば、続きから始める。
+    let resume = PlanChange::Play {
+        looping: false,
+        top_position: false,
+    };
+    let (mut mixer, id) = self::mixer(sound(1, RATE, &[1; 10]), 2);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0; 4]);
+    assert_eq!(mixer.plan(id, resume).unwrap().unwrap().position, 4);
+    mixer.play(id, false, false);
+    assert_eq!(mixer.plan(id, resume), Ok(None));
+    mixer.release(id).unwrap();
+    assert_eq!(mixer.plan(id, resume), Ok(None));
+}
+
+#[test]
+fn 鳴り終わって取り除いた音を1回だけ返す() {
+    let (mut mixer, id) = mixer(sound(1, RATE, &[1; 10]), 1);
+    let other = mixer.add(sound(1, RATE, &[1; 30]), []);
+    for id in [id, other] {
+        mixer.sound_mut(id).unwrap().set_delete_on_finish(true);
+        mixer.play(id, false, true);
+        assert!(mixer.release(id).is_none());
+    }
+    render(&mut mixer, 9);
+    assert!(mixer.take_finished().is_empty());
+    render(&mut mixer, 1);
+    let finished = mixer.take_finished();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].total_samples(), 10);
+    assert!(mixer.take_finished().is_empty());
+    mixer.stop_all();
+    assert_eq!(mixer.take_finished()[0].total_samples(), 30);
+}
+
+/// すべての標本が、`Arc`の値になる音。
+struct Changing(Arc<AtomicU32>);
+
+impl SampleSource for Changing {
+    fn format(&self) -> SoundFormat {
+        SoundFormat::new(RATE, 1, SampleFormat::I16)
+    }
+
+    fn total_samples(&self) -> u64 {
+        1000
+    }
+
+    fn read(&mut self, _position: u64, samples: &mut [f32]) {
+        samples.fill(self.0.load(Ordering::Relaxed) as f32 / 32768.0);
+    }
+}
+
+#[test]
+fn 順路が変わったら標本を読み直す() {
+    let value = Arc::new(AtomicU32::new(1));
+    let mut mixer = Mixer::new(RATE);
+    let id = mixer.add(Changing(Arc::clone(&value)), []);
+    mixer.play(id, false, true);
+    assert_mono(&mut mixer, &[1.0]);
+    value.store(2, Ordering::Relaxed);
+    // 256サンプルずつ読むので、変わらなければ、読んだものを使う。
+    assert_mono(&mut mixer, &[1.0]);
+    mixer.set_loop_area(id, (0..900).into()).unwrap();
+    assert_mono(&mut mixer, &[2.0]);
+    value.store(3, Ordering::Relaxed);
+    assert_mono(&mut mixer, &[2.0]);
+    mixer.stop(id, true);
+    assert_mono(&mut mixer, &[3.0]);
+    value.store(4, Ordering::Relaxed);
+    mixer.set_position(id, 4).unwrap();
+    assert_mono(&mut mixer, &[4.0]);
 }
