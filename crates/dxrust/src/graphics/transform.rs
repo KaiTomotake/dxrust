@@ -390,6 +390,9 @@ impl GraphicsState {
 /// [`VectorD`]のどちらも受け取り、同じ型で返します。行列は[`MatrixD`]で返すので、`f32`が必要なら
 /// [`to_f32`](MatrixD::to_f32)で変換します。
 ///
+/// シャドウマップに描いている間([`Dx::shadow_map_draw`])に設定できるのは、ワールド行列と、2D描画の変換行列だけです。
+/// ほかを設定すると、[`GraphicsError::ShadowMapDrawing`](crate::GraphicsError::ShadowMapDrawing)を返します。
+///
 /// ```no_run
 /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
 /// use dxrust::Vector;

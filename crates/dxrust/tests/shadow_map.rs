@@ -44,6 +44,7 @@ use dxrust::{
     VectorD,
     Vertex2d,
     Vertex3d,
+    WriteZMode,
     testing::{Image, holds_shadow_map, read_back_graph, read_back_shadow_map, read_back_z_buffer},
 };
 
@@ -2032,5 +2033,65 @@ fn 描いていないシャドウマップはライトの計算の方法を変�
     // 描くと、画素ごとの計算になる。
     dx.shadow_map_draw(&map, || Ok(())).unwrap();
     assert!(floor().pixel(32, 24)[0] > by_vertex.pixel(32, 24)[0] + 50);
+    dx.end().unwrap();
+}
+
+#[test]
+fn ほかの描画の設定と組み合わせても深度だけを記録する() {
+    let _lock = common::lock();
+    let dx = init();
+    let map = make_map(&dx);
+    let quad = tilted_quad();
+    // 2つ目の描画先は設定でき、シャドウマップにも、設定した画像にも影響しない。
+    let graph = dx.make_screen(SIZE, SIZE, true).unwrap();
+    dx.shadow_map_draw(&map, || {
+        dx.set_render_target_to_shader(1, Some((&graph).into()))?;
+        draw_quad(&dx, quad)
+    })
+    .unwrap();
+    assert_depths(&dx, &map, plane_depth(LightView::standard(), quad));
+    dx.set_render_target_to_shader(1, None).unwrap();
+    assert_pixels(&read_back_graph(&dx, &graph, 0).unwrap(), |_, _| [0; 4]);
+
+    // Zバッファに書き込む2D描画も、シャドウマップには使えない。
+    dx.shadow_map_draw(&map, || {
+        let result = dx.draw_to_z_buffer(WriteZMode::Clear, || {
+            draw_quad(&dx, quad)?;
+            dx.draw_pixel((1, 1), color(WHITE))
+        });
+        assert_eq!(
+            result,
+            Err(Error::Graphics(GraphicsError::ShadowMapDrawing))
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_depths(&dx, &map, plane_depth(LightView::standard(), quad));
+    dx.end().unwrap();
+}
+
+#[test]
+fn 記録した範囲から極端に遠いカメラでは影が付かない() {
+    let _lock = common::lock();
+    let dx = init();
+    let _light = use_flat_light(&dx);
+    let map = make_map(&dx);
+    dx.set_shadow_map_adjust_depth(&map, -3.0).unwrap();
+    // 範囲が小さく、カメラが遠いので、カメラから見たシャドウマップの座標は、`f32`で表せない大きさになる。
+    dx.set_shadow_map_draw_area(&map, ZERO, v(2e-8, 2e-8, 2e-8))
+        .unwrap();
+    dx.shadow_map_draw(&map, || Ok(())).unwrap();
+    dx.set_use_shadow_map(0, Some(&map)).unwrap();
+    // 遠い位置では、座標の間隔が約1e15になる。それより十分に大きいものを描く。
+    let (offset, size) = (v(1e31, -1e31, 1e31), 1e18);
+    dx.set_transform_to_view(MatrixD::translation(-offset))
+        .unwrap();
+    dx.setup_camera_ortho(size).unwrap();
+    dx.set_camera_near_far(0.0, size).unwrap();
+    clear(&dx, BACK);
+    let corners = [(-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)]
+        .map(|(x, y)| offset + v(x, y, 0.5) * size);
+    draw_quad_with(&dx, corners, FLOOR_COLOR, None, false).unwrap();
+    assert_color(screen(&dx).pixel(9, 9), flat_color(1.0), (9, 9));
     dx.end().unwrap();
 }
