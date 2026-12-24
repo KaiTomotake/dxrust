@@ -102,6 +102,9 @@ pub(crate) fn re_make_normals(model: &mut ModelData, smoothing_angle: f32) {
 
 fn re_make_frame_normals(model: &mut ModelData, index: usize, smoothing_angle: f32) {
     let frame = &mut model.frames[index];
+    if frame.meshes.is_empty() {
+        return;
+    }
     frame.smoothing_angle = smoothing_angle;
     frame.auto_create_normal = true;
     if frame.positions.is_empty() {

@@ -612,9 +612,11 @@ impl FrameBuilder<'_> {
         if !source.normals.is_empty() && !is_auto && !self.options.re_make_normal {
             return;
         }
-        if !is_auto {
+        // 計算し直す設定があれば、自動生成のフレームでも、設定の角度を優先する。
+        if !is_auto || self.options.re_make_normal {
             self.frame.smoothing_angle = self.options.re_make_normal_smoothing_angle;
         }
+        self.frame.auto_create_normal |= self.options.re_make_normal;
         let positions: Vec<_> = source
             .positions
             .iter()

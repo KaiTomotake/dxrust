@@ -116,7 +116,7 @@ pub(crate) fn smooth_normals(
     // 角の番号は、面の番号 * 3 + 面の中での番号。
     let mut groups = Groups::new(faces.len() * 3);
     for edges in shared_edges(faces) {
-        connect_faces(&edges, &face_normals, min_cos, &mut groups);
+        connect_faces(&edges, faces, &face_normals, min_cos, &mut groups);
     }
 
     let mut sums = vec![VectorD::default(); faces.len() * 3];
@@ -202,12 +202,16 @@ const MAX_CANDIDATE_NUM: usize = 64;
 /// 1つの辺を共有する面のうち、表裏の向きがそろい、角度が範囲内の2つずつをつなぐ。
 ///
 /// 3つ以上の面が共有するときは、向きが最も近い組から順につなぐ。
+/// 同じ3つの位置を使う裏表の面は、平均すると法線がなくなるので、つながない。
 fn connect_faces(
     edges: &[Edge],
+    faces: &[[u32; 3]],
     face_normals: &[Option<VectorD>],
     min_cos: f64,
     groups: &mut Groups,
 ) {
+    // 辺の上にない角の位置。
+    let apex = |edge: &Edge| faces[edge.face][3 - edge.low - edge.high];
     let (ascending, descending): (Vec<Edge>, Vec<Edge>) =
         edges.iter().copied().partition(|edge| edge.is_ascending());
     let blocks = ascending
@@ -224,7 +228,7 @@ fn connect_faces(
                 };
                 let cos = left_normal.dot(right_normal);
                 // 計算の誤差で、角度がちょうど上限の面を外さないようにする。
-                if cos >= min_cos - 1e-6 {
+                if cos >= min_cos - 1e-6 && apex(left) != apex(right) {
                     pairs.push((cos, *left, *right));
                 }
             }

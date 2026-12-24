@@ -1129,6 +1129,29 @@ fn テクスチャ座標を値の範囲に合う形式で記録する() {
 }
 
 #[test]
+fn 頂点のないメッシュを記録する() {
+    let model = SourceModel {
+        frames: vec![SourceFrame {
+            meshes: vec![SourceMesh {
+                materials: vec![0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        materials: sample::expected_materials()[1..].to_vec(),
+        ..Default::default()
+    }
+    .build(&LoadModelOptions::default())
+    .unwrap();
+    let i = save(&model, &SaveMv1Options::default());
+    let mesh = lists(&i).meshes[0];
+    assert_eq!(i.u32(mesh, "VertexNum"), 0);
+    assert_eq!(i.u32(mesh, "TriangleListNum"), 0);
+    // 全ての頂点に共通の色の印があると、DxLibは、頂点がなくても色を読む。
+    assert_eq!(i.u32(mesh, "VertFlag") & 0x20, 0);
+}
+
+#[test]
 fn 輪郭線の倍率が0より大きければ描く() {
     let scales = [0.5, 0.0, 1.0];
     let model = triangle(
@@ -1400,6 +1423,22 @@ fn 別のモデルのアニメーションを保存する() {
         save(&ordered, true),
         Err(ModelError::AnimTargetNotFound {
             name: "a".to_owned()
+        })
+    );
+    // 同じ親を持つ同じ名前のフレームは、最初の1つだけが、最初の1つと対応する。
+    let frames = [("root", None), ("hand", Some(0)), ("hand", Some(0))];
+    let twins = |target| {
+        save_mv1(
+            &skeleton(&frames, &[]),
+            Some(&skeleton(&frames, &[target])),
+            &SaveMv1Options::default(),
+        )
+    };
+    assert_eq!(anim_frames(&load(&twins(1).unwrap())), [1]);
+    assert_eq!(
+        twins(2),
+        Err(ModelError::AnimTargetNotFound {
+            name: "hand".to_owned()
         })
     );
     // 対象のないフレームでも、アニメーションがなければ問題にしない。

@@ -201,9 +201,11 @@ pub fn write_mesh_vertices(w: &mut Writer, mesh: &Mesh) -> (u32, usize) {
         | normal_type << mesh_vertex_flag::NORMAL_INDEX_SHIFT
         | mesh_vertex_flag::NON_TOON_OUTLINE;
 
-    let is_common_color = vertices
-        .windows(2)
-        .all(|pair| (pair[0].diffuse, pair[0].specular) == (pair[1].diffuse, pair[1].specular));
+    // DxLibは、共通の色の印があれば、頂点がなくても色を読む。
+    let is_common_color = !vertices.is_empty()
+        && vertices
+            .windows(2)
+            .all(|pair| (pair[0].diffuse, pair[0].specular) == (pair[1].diffuse, pair[1].specular));
     let write_colors = |w: &mut Writer, vertices: &[crate::MeshVertex]| {
         for vertex in vertices {
             w.color_u8(vertex.diffuse);
@@ -212,7 +214,7 @@ pub fn write_mesh_vertices(w: &mut Writer, mesh: &Mesh) -> (u32, usize) {
     };
     if is_common_color {
         flag |= mesh_vertex_flag::COMMON_COLOR;
-        write_colors(w, vertices.get(..1).unwrap_or_default());
+        write_colors(w, &vertices[..1]);
     }
     write_indices(w, position_type, vertices.iter().map(|v| v.position));
     write_indices(w, normal_type, vertices.iter().map(|v| v.normal));

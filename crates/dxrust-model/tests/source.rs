@@ -352,6 +352,53 @@ fn 三つの面が共有する辺では最も近い面とつなげる() {
 }
 
 #[test]
+fn 裏表に重ねた面はつなげない() {
+    // 角度の上限が最も大きくても、同じ3つの位置を逆順に使う面とは平均しない。
+    let options = LoadModelOptions {
+        re_make_normal_smoothing_angle: std::f32::consts::PI,
+        ..options()
+    };
+    let faces = vec![face(0, &[0, 1, 2]), face(0, &[1, 0, 2])];
+    let model = single(mesh(&QUAD, faces), vec![white()])
+        .build(&options)
+        .unwrap();
+    let front = v(0.0, 0.0, -1.0);
+    assert_eq!(
+        corners(&model).map_normals(),
+        [[front; 3], [front * -1.0; 3]]
+    );
+}
+
+#[test]
+fn 多数の面が共有する辺でも残りの面をつなげる() {
+    // 同じ辺を、同じ向きの面が100枚ずつ共有する。0.01ずつ折れた面を、2枚ずつ組にする。
+    let mut positions = vec![v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0)];
+    let mut faces = Vec::new();
+    for index in 0..100 {
+        let number = positions.len();
+        let angle = index as f32 * 0.01;
+        positions.push(v(0.0, angle.cos(), -angle.sin()));
+        positions.push(v(0.0, -angle.cos(), angle.sin()));
+        faces.push(face(0, &[0, number, 1]));
+        faces.push(face(0, &[0, 1, number + 1]));
+    }
+    let model = single(mesh(&positions, faces), vec![white()])
+        .build(&options())
+        .unwrap();
+    // 全ての面が、もう1枚の面と、辺の2つの法線を共有する。
+    let mesh = &model.meshes()[0];
+    let mut numbers = vec![0; model.frames()[0].normals.len()];
+    for face in &mesh.faces {
+        let shared = face.vertices.map(|vertex| mesh.vertices[vertex as usize]);
+        for vertex in shared.iter().filter(|vertex| vertex.position < 2) {
+            numbers[vertex.normal as usize] += 1;
+        }
+    }
+    numbers.retain(|&num| num > 0);
+    assert_eq!(numbers, [2; 200]);
+}
+
+#[test]
 fn 面積のない面は隣の法線を使う() {
     let positions = [QUAD[0], QUAD[1], QUAD[2], v(5.0, 5.0, 5.0)];
     let faces = vec![
@@ -393,13 +440,39 @@ fn 法線があれば使い設定に応じて計算し直す() {
     assert_eq!(corners(&model).map_normals(), computed);
     assert_eq!(model.frames()[0].smoothing_angle, 0.5);
 
-    // 自動生成のフレームでは、フレームが持つ角度を使う。計算し直す設定がなくても、法線を作る。
+    assert!(model.frames()[0].auto_create_normal);
+
+    // 自動生成のフレームでは、計算し直す設定がなくても、フレームが持つ角度で法線を作る。
     source.frames[0].auto_create_normal = true;
     source.frames[0].smoothing_angle = 0.25;
-    for options in [re_make, options()] {
-        let model = source.clone().build(&options).unwrap();
-        assert_eq!(corners(&model).map_normals(), computed);
-        assert_eq!(model.frames()[0].smoothing_angle, 0.25);
+    let model = source.clone().build(&options()).unwrap();
+    assert_eq!(corners(&model).map_normals(), computed);
+    assert_eq!(model.frames()[0].smoothing_angle, 0.25);
+
+    // 45度折れた面を、フレームと設定の角度を変えて計算する。設定があれば、設定の角度を優先する。
+    let (positions, faces) = hinge(FRAC_PI_4);
+    let first = v(0.0, 0.0, -1.0);
+    for (re_make_normal, frame_angle, limit, angle) in [
+        (false, 0.25, 1.2, 0.25),
+        (false, 1.2, 0.25, 1.2),
+        (true, 0.25, 1.2, 1.2),
+        (true, 1.2, 0.25, 0.25),
+    ] {
+        let mut source = single(mesh(&positions, faces.clone()), vec![white()]);
+        source.frames[0].auto_create_normal = true;
+        source.frames[0].smoothing_angle = frame_angle;
+        let options = LoadModelOptions {
+            re_make_normal,
+            re_make_normal_smoothing_angle: limit,
+            ..options()
+        };
+        let model = source.build(&options).unwrap();
+        let frame = &model.frames()[0];
+        assert_eq!(frame.smoothing_angle, angle);
+        assert!(frame.auto_create_normal);
+        let normal = corners(&model).map_normals()[0][0];
+        let is_smooth = (normal - first).size() > 0.1;
+        assert_eq!(is_smooth, angle > FRAC_PI_4);
     }
 }
 
@@ -743,6 +816,31 @@ fn 違うメッシュの同じボーンをまとめる() {
     assert_eq!(model.frames()[0].positions.len(), 6);
     assert_eq!(model.meshes()[1].vertices[0].position, 3);
     assert_eq!(model.meshes()[1].vertices[0].normal, 3);
+}
+
+#[test]
+fn フレームごとに使うボーンの番号を付ける() {
+    // 0番のフレームは0番、1番のフレームは2番と0番のボーンを使う。
+    let mut source = skinned(&[&[0], &[0], &[0]], 3, vec![face(0, &[0, 1, 2])]);
+    let mut second = source.frames[0].meshes[0].clone();
+    second.positions[0].weights[0].bone = 2;
+    source.frames[1].meshes.push(second);
+    let model = source.build(&options()).unwrap();
+    let file = save_mv1(&model, None, &SaveMv1Options::default()).unwrap();
+    let loaded = load_mv1(&file, "", &options()).unwrap();
+    for model in [model, loaded] {
+        let bone_frames = |index: usize| -> Vec<usize> {
+            let frame = &model.frames()[index];
+            frame
+                .positions
+                .iter()
+                .flat_map(|position| frame.weights(position))
+                .map(|weight| model.skin_bones()[frame.use_skin_bones[weight.bone]].frame)
+                .collect()
+        };
+        assert_eq!(bone_frames(0), [0, 0, 0]);
+        assert_eq!(bone_frames(1), [2, 0, 0]);
+    }
 }
 
 /// 1番と3番の位置が同じで、面が別々に使う四角形。

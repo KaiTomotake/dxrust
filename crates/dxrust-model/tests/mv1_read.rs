@@ -699,6 +699,20 @@ fn 壊れた番号と個数をエラーにする() {
                 .push(&bytes![[55_u16], [0_u16; 55], [0_u8, 1, 2], [0_u8; 6]]);
             s.image.set(s.lists[0], "MeshVertexIndexAndIndexData", data);
         }),
+        ("テクスチャ座標の組の個数", |s| {
+            // データが足りていても、材質の層の最大数の8を超えられない。
+            s.image.push(&[0; 1000]);
+            s.image.set(s.meshes[2], "UVSetUnitNum", 9_u8)
+        }),
+        ("面が使わない頂点の位置の番号", |s| {
+            // 0番のメッシュの2番の頂点は、どのリストも使わないように、リストの番号を変える。
+            let at = s.image.u32(s.meshes[0], "VertexData") as usize;
+            for list in &s.lists[..2] {
+                s.image.set(*list, "IndexNum", 0_u16);
+                s.image.set(*list, "VertexNum", 0_u16);
+            }
+            s.image.data[at + 2] = 4;
+        }),
         ("材質の層の個数", |s| {
             s.image.set(s.materials[0], "DiffuseLayerNum", 9_u32)
         }),

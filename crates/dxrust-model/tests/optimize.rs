@@ -120,6 +120,11 @@ fn file() -> Vec<u8> {
         frames: vec![
             frame(vec![soup(0.0), soup(100.0)]),
             frame(vec![soup(200.0)]),
+            // メッシュのないフレーム。
+            SourceFrame {
+                smoothing_angle: 0.125,
+                ..Default::default()
+            },
         ],
         materials: vec![white(), white()],
         ..Default::default()
@@ -246,7 +251,7 @@ fn 頂点の統合は面の内容を変えない() {
     let plain = load(|_| ());
     let merged = load(|options| options.position_optimize = true);
     assert_eq!(corners(&merged), corners(&plain));
-    for (merged, plain) in merged.frames().iter().zip(plain.frames()) {
+    for (merged, plain) in merged.frames()[..2].iter().zip(plain.frames()) {
         // 1つの列は、2x7の位置を、上下の面が共有する。
         let mesh_num = plain.positions.len() / (72 * 3);
         assert_eq!(merged.positions.len(), 6 * 14 * mesh_num);
@@ -288,7 +293,8 @@ fn 法線の計算は法線だけを変える() {
             assert_near(*normal, face_normal(face));
         }
     }
-    for frame in remade.frames() {
+    assert_eq!(remade.frames()[2], plain.frames()[2]);
+    for frame in &remade.frames()[..2] {
         assert!(frame.auto_create_normal);
         assert_eq!(frame.smoothing_angle, FRAC_PI_4);
         assert!(frame.has_tangent_binormal);

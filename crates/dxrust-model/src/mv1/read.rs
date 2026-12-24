@@ -80,7 +80,7 @@ type Result<T> = std::result::Result<T, ModelError>;
 /// - 先頭の識別子が違うとき: [`ModelError::UnknownFormat`]
 /// - 内容が壊れているとき: [`ModelError::Corrupted`]
 /// - DxLibが読み込みに対応していない種類のキーか、圧縮された頂点があるとき: [`ModelError::Unsupported`]
-/// - メモリが足りないとき: [`ModelError::OutOfMemory`]
+/// - 展開したデータか、頂点を置くメモリが足りないとき: [`ModelError::OutOfMemory`]
 pub fn load_mv1(data: &[u8], name: &str, options: &LoadModelOptions) -> Result<ModelData> {
     let compressed = data.strip_prefix(MAGIC).ok_or(ModelError::UnknownFormat)?;
     let body = dxa_decode(compressed).map_err(|error| match error.kind() {
@@ -902,6 +902,10 @@ fn read_mesh(
     let back_culling = MeshCulling::from_code(cursor.u8()?.into())
         .ok_or(ModelError::corrupted("カリングの番号が不正です"))?;
     let uv_set_num = usize::from(cursor.u8()?);
+    // 組の数は、ディフューズの層の数か1になる。頂点を作り直すときに、組の数だけメモリが増えるのを防ぐ。
+    if uv_set_num > MATERIAL_LAYER_MAX_NUM {
+        return Err(ModelError::corrupted("テクスチャ座標の組が多すぎます"));
+    }
     // テクスチャ座標は、この値によらず1組に2つずつ記録される。
     cursor.skip(1)?;
     let vertex_flag = cursor.u32()?;
