@@ -258,6 +258,21 @@ impl Graphics {
         self.user_image.replace(None);
     }
 
+    /// 描画先を一時的に裏画面にして、`draw`を呼ぶ。まだ描いていないものは、先に元の描画先に描く。
+    pub(crate) fn draw_on_main(
+        &self,
+        draw: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.render_vertex()?;
+        let target = Target::back(&self.main.borrow());
+        let target = self.target.replace(target);
+        // 失敗しても、描画先は必ず戻す。
+        let result = draw().and_then(|()| Ok(self.render_vertex()?));
+        self.batch.discard();
+        self.target.replace(target);
+        result
+    }
+
     /// まだ描いていないものを描き、現在の描画先の内容を、読み取るテクスチャに反映する。
     pub(crate) fn resolve_target(&self) -> Result<(), GraphicsError> {
         self.screen()?.resolve(&self.device);

@@ -54,6 +54,7 @@ mod image_wic;
 mod input;
 mod instance;
 mod log;
+mod log_draw;
 mod model;
 mod soft_image;
 mod sound;
@@ -176,6 +177,8 @@ pub use font::{
     FontDrawType,
     FontOptions,
     FontType,
+    RotaStringOptions,
+    StringColor,
     check_font_name,
     enum_font_name,
     enum_font_name_ex,
@@ -238,6 +241,7 @@ pub use graphics::{
     Vertex2d,
     Vertex3d,
     VideoMemorySize,
+    WriteZMode,
     ZBufferBitDepth,
 };
 pub use handle::HandleType;

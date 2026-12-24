@@ -561,6 +561,20 @@ impl GraphTexture {
         }
     }
 
+    /// `rect`の範囲に、テクスチャと同じ形式で同じ大きさの`image`を書き込む。
+    ///
+    /// 先に呼ばれた描画を待たないため、`rect`は、まだ描いていない描画に使われていない範囲でなければならない。
+    /// ミップマップと、描画先としての画面には反映しない。
+    pub(super) fn write_unused(&self, graphics: &Graphics, rect: Rect, image: &BaseImage) {
+        assert_eq!(self.format, TextureFormat::Normal(image.color_data()));
+        assert_eq!(
+            (rect.width(), rect.height()),
+            (image.width(), image.height())
+        );
+        let data = (image.data(), image.pitch());
+        self.update(graphics, (0, 0), Some(rect), data);
+    }
+
     /// 1つの面の1つのミップマップに、`data`を書き込む。`rect`が`None`なら、全体に書き込む。
     /// `data`は、画素のデータと、1行(圧縮形式ではブロックの1行)のバイト数の組。
     fn update(
