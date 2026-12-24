@@ -165,6 +165,7 @@ pub use graphics::{
     BlendDesc,
     BlendMode,
     BlendOp,
+    CameraClip,
     CmpType,
     CustomBlend,
     DisplayInfo,
