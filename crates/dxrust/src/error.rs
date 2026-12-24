@@ -62,6 +62,9 @@ pub enum Error {
     /// 音の出力のエラーです。
     #[error(transparent)]
     Sound(#[from] SoundError),
+    /// フォントのエラーです。
+    #[error(transparent)]
+    Font(#[from] FontError),
     /// 日時を変換できません。
     #[error("日時を変換できません")]
     DateTime(#[source] OsError),
@@ -186,6 +189,23 @@ pub enum SystemError {
     /// 指定した番号のモニターがありません。
     #[error("指定した番号のモニターがありません")]
     MonitorNotFound,
+    /// OSの機能が失敗しました。
+    #[error(transparent)]
+    Os(#[from] OsError),
+}
+
+/// フォントの処理で起きるエラーです。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FontError {
+    /// 文字の字形を得られません。
+    #[error("文字`{ch}`の字形を得られません")]
+    Glyph {
+        /// 得られなかった文字。
+        ch: char,
+        /// 原因。
+        source: OsError,
+    },
     /// OSの機能が失敗しました。
     #[error(transparent)]
     Os(#[from] OsError),

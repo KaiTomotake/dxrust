@@ -169,7 +169,7 @@ fn dxgi_format(format: TextureFormat) -> Option<DXGI_FORMAT> {
 }
 
 /// 画像の幅と高さの上限。
-fn max_texture_size(level: FeatureLevel) -> u32 {
+pub(super) fn max_texture_size(level: FeatureLevel) -> u32 {
     use FeatureLevel::*;
     match level {
         Level9_1 | Level9_2 => 2048,

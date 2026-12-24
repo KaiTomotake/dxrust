@@ -42,6 +42,9 @@
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示に使う |
+| `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
+| `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
+| `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -172,6 +175,15 @@ Zバッファを使う処理は、`Graphics::z_buffer`で、現在の描画先�
 
 `Batch`は、描くたびに必要な状態をすべて設定し、ほかの処理が設定した状態に頼りません。
 `screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。コンテキストを直接使う側も、必要な状態をすべて設定します。
+
+### フォント
+
+`FontResource::glyph`で、1文字の字形`Glyph`を得ます。キャッシュになければ、`gdi.rs`で得た画像を`raster.rs`で加工して作ります。
+`Glyph`は、本体と縁の画像、置く位置、次の文字までの幅を持ちます。`Rc`で持つので、キャッシュから追い出されても使い続けられます。
+
+文字列を並べる位置は、`FontResource::layout`で計算します。描画や計測でも、同じ結果になるように、この関数を使います。計測に要る最終位置など、足りない値は、この関数が返すようにします。
+
+`Font`はテクスチャを持ちません。描画の処理は、`Glyph`の画像からテクスチャを作ります。字形は、`font_max_width_to_handle`の値より大きいことがあります。
 
 ### 座標変換
 
