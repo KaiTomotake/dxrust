@@ -5,6 +5,7 @@
 //! 書き込み先への直接の描画と、作業用のテクスチャの使い分けは、`Graphics::draw_filter`が行う。
 
 mod color;
+mod graph_blend;
 mod spatial;
 
 use std::rc::Rc;
@@ -21,6 +22,7 @@ use dxrust_core::{
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 
+pub use self::graph_blend::{GraphBlend, GraphBlendScalingFilterMode, RgbaSelect};
 use super::{
     Graphics,
     batch::{Blit, Effect, EffectConstants},
@@ -30,14 +32,16 @@ use super::{
     render_target::{DrawScreen, ScreenOptions},
     screen::Screen,
     shader::EffectShader,
-    state::DrawMode,
+    state::{DrawMode, SamplerKey},
 };
-use crate::{Dx, Error, Rect};
+use crate::{Dx, Error, Rect, app::Inner};
 
-/// フィルターが使う、すべてのシェーダー。
+/// フィルターと画像の合成が使う、すべてのシェーダー。
 #[cfg(feature = "testing")]
 pub(super) fn shaders() -> impl Iterator<Item = EffectShader> {
-    color::shaders().chain(spatial::shaders())
+    color::shaders()
+        .chain(spatial::shaders())
+        .chain(graph_blend::shaders())
 }
 
 /// 画像に掛けるフィルターの種類と引数です。[`Dx::graph_filter`]などに渡します。DxLibの`DX_GRAPH_FILTER_…`に当たります。
@@ -365,7 +369,7 @@ pub enum HueType {
     Absolute(i32),
 }
 
-/// [`Dx::graph_filter_blt`]と[`Dx::graph_filter_rect_blt`]が、フィルターの結果を書き込む方法です。
+/// [`Dx::graph_filter_blt`]や[`Dx::graph_blend_blt`]などが、フィルターか合成の結果を書き込む方法です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GraphFilterBltBlendMode {
     /// 混ぜずに、色もアルファも置き換えます。
@@ -377,11 +381,13 @@ pub enum GraphFilterBltBlendMode {
     Alpha,
 }
 
-/// 1回の描画で行うフィルターの計算。
+/// 1回の描画で行う、フィルターか合成の計算。
 struct Pass {
     shader: EffectShader,
     constants: EffectConstants,
     sub_texture: Option<SubTexture>,
+    /// シェーダーの`s1`のサンプラー。使わなければ`None`。
+    sub_sampler: Option<SamplerKey>,
     /// 画素の間の色の決め方。
     draw_mode: DrawMode,
     /// 書き込まない画素があるか。
@@ -460,6 +466,65 @@ enum Dest {
     /// 裏画面。
     Screen(Screen),
     Graph(Rc<GraphTexture>),
+}
+
+/// 書き込む先と、書き込む方法。
+struct FilterDest {
+    target: Dest,
+    /// `target`のテクスチャか画面のうち、書き込める範囲。
+    area: Rect,
+    blend_mode: GraphFilterBltBlendMode,
+    /// 元の画像と同じ画像か。
+    same_graph: bool,
+}
+
+impl FilterDest {
+    /// `dest`に書き込めなければ`Error`を返す。
+    fn new(
+        inner: &Inner,
+        graphics: &Graphics,
+        source: &GraphResource,
+        dest: DrawScreen,
+    ) -> Result<Self, Error> {
+        let blend_mode = inner.graphics.filter_blend_mode.get();
+        match dest.normalized() {
+            DrawScreen::GraphSurface(_) => {
+                let reason = "最初の面の、最も大きいミップマップのほかは指定できません";
+                Err(CoreError::invalid_argument("dest", reason).into())
+            }
+            DrawScreen::Graph(dest) => {
+                let dest = dest.get(inner)?;
+                check_not_cube_map("dest", dest)?;
+                work_channel_type(dest.texture.format).map_err(image_error)?;
+                let same_graph =
+                    Rc::ptr_eq(&source.texture, &dest.texture) && source.area == dest.area;
+                Ok(Self {
+                    target: Dest::Graph(Rc::clone(&dest.texture)),
+                    area: dest.area.pixels,
+                    blend_mode: if same_graph {
+                        GraphFilterBltBlendMode::NoBlend
+                    } else {
+                        blend_mode
+                    },
+                    same_graph,
+                })
+            }
+            DrawScreen::Back | DrawScreen::Front => {
+                let screen = graphics.main.borrow().clone();
+                let (width, height) = screen.size();
+                Ok(Self {
+                    target: Dest::Screen(screen),
+                    area: Rect::new(0, 0, width as i32, height as i32),
+                    blend_mode,
+                    same_graph: false,
+                })
+            }
+        }
+    }
+
+    fn size(&self) -> (u32, u32) {
+        (self.area.width(), self.area.height())
+    }
 }
 
 impl GraphFilter {
@@ -595,6 +660,7 @@ impl Graphics {
                 }),
                 None,
             ],
+            sub_sampler: pass.sub_sampler,
             draw_mode: pass.draw_mode,
             blend: blend_mode.preset().blend,
         };
@@ -765,30 +831,7 @@ impl Dx {
         let graphics = inner.graphics.get()?;
         let source = source.get(inner)?;
         check_not_cube_map("source", source)?;
-        let mut blend_mode = inner.graphics.filter_blend_mode.get();
-        let mut same_graph = false;
-        let (dest, dest_area) = match dest.into().normalized() {
-            DrawScreen::GraphSurface(_) => {
-                let reason = "最初の面の、最も大きいミップマップのほかは指定できません";
-                return Err(CoreError::invalid_argument("dest", reason).into());
-            }
-            DrawScreen::Graph(dest) => {
-                let dest = dest.get(inner)?;
-                check_not_cube_map("dest", dest)?;
-                work_channel_type(dest.texture.format).map_err(image_error)?;
-                if Rc::ptr_eq(&source.texture, &dest.texture) && source.area == dest.area {
-                    same_graph = true;
-                    blend_mode = GraphFilterBltBlendMode::NoBlend;
-                }
-                (Dest::Graph(Rc::clone(&dest.texture)), dest.area.pixels)
-            }
-            DrawScreen::Back | DrawScreen::Front => {
-                let screen = graphics.main.borrow().clone();
-                let (width, height) = screen.size();
-                let area = Rect::new(0, 0, width as i32, height as i32);
-                (Dest::Screen(screen), area)
-            }
-        };
+        let dest = FilterDest::new(inner, &graphics, source, dest.into())?;
         let plan = match color::pass(filter, inner, source)? {
             Some(pass) => Plan::Color(Box::new(pass)),
             None => Plan::Spatial(spatial::filter(filter, inner, &graphics, source)?),
@@ -796,7 +839,7 @@ impl Dx {
         if rect.is_empty() {
             return Err(image_error(ImageError::InvalidRect(rect)));
         }
-        let (source_size, dest_size) = (source.size(), (dest_area.width(), dest_area.height()));
+        let (source_size, dest_size) = (source.size(), dest.size());
         let position = (dest_x, dest_y);
         let region = match &plan {
             Plan::Color(_) => clip(rect, filter.source_size(source_size), position, dest_size)
@@ -809,27 +852,28 @@ impl Dx {
         graphics.resolve_target()?;
         // それぞれのテクスチャの座標に直す。
         let source_area = source.area.pixels;
-        let region = region.offset(source_area, dest_area);
+        let region = region.offset(source_area, dest.area);
         match &plan {
             Plan::Color(pass) => {
-                graphics.draw_filter(&source.texture, region, &dest, pass, blend_mode)
+                graphics.draw_filter(&source.texture, region, &dest.target, pass, dest.blend_mode)
             }
             Plan::Spatial(filter) => {
                 let rect = clip(rect, source_size, (rect.left, rect.top), source_size)
                     .map(|(rect, _)| offset(rect, source_area.left, source_area.top))
-                    .filter(|_| same_graph);
+                    .filter(|_| dest.same_graph);
                 let source = spatial::Source {
                     texture: &source.texture,
                     area: source_area,
                 };
-                graphics.draw_spatial(filter, &source, region, &dest, rect, blend_mode)
+                graphics.draw_spatial(filter, &source, region, &dest.target, rect, dest.blend_mode)
             }
         }
     }
 
-    /// [`Dx::graph_filter_blt`]と[`Dx::graph_filter_rect_blt`]の結果を書き込む方法を設定します。
-    /// `SetGraphFilterBltBlendMode`に当たります。
+    /// フィルターと合成の結果を書き込む方法を設定します。`SetGraphFilterBltBlendMode`に当たります。
     ///
+    /// [`Dx::graph_filter_blt`]、[`Dx::graph_filter_rect_blt`]、[`Dx::graph_blend_blt`]、[`Dx::graph_blend_rect_blt`]、
+    /// [`Dx::graph_blend_rect_blt2`]で使います。
     /// 既定値は[`GraphFilterBltBlendMode::NoBlend`]です。
     /// 元の画像と書き込み先が同じ画像なら、この設定によらず、混ぜずに置き換えます。
     pub fn set_graph_filter_blt_blend_mode(&self, blend_mode: GraphFilterBltBlendMode) {

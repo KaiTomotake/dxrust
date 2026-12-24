@@ -695,7 +695,9 @@ pub(super) struct Effect<'a> {
     pub(super) constants: EffectConstants,
     /// 2つ目と3つ目に読む画像。シェーダーの`t1`と`t2`になる。
     pub(super) sub_textures: [Option<&'a ID3D11ShaderResourceView>; 2],
-    /// 画素の間の色の決め方。
+    /// シェーダーの`s1`のサンプラー。使わなければ`None`。
+    pub(super) sub_sampler: Option<SamplerKey>,
+    /// `t0`の画像の、画素の間の色の決め方。
     pub(super) draw_mode: DrawMode,
     pub(super) blend: CustomBlend,
 }
@@ -1365,7 +1367,10 @@ impl Batch {
             draw_mode: DrawMode::Bilinear,
             ..DrawState::copy().sampler
         };
-        let shadow_sampler = cached(device, &self.samplers, shadow_sampler, |key| {
+        let sub_sampler = effect
+            .and_then(|effect| effect.sub_sampler)
+            .unwrap_or(shadow_sampler);
+        let sub_sampler = cached(device, &self.samplers, sub_sampler, |key| {
             create_sampler(device, key)
         })?;
         let written;
@@ -1457,7 +1462,7 @@ impl Batch {
                 shadow_map2,
             ];
             context.PSSetShaderResources(0, Some(&textures));
-            context.PSSetSamplers(0, Some(&[Some(sampler), Some(shadow_sampler)]));
+            context.PSSetSamplers(0, Some(&[Some(sampler), Some(sub_sampler)]));
             if let Some((buffer, maps, vertices, views, samplers)) = &maps {
                 let data = maps.constants.as_ptr().cast();
                 context.UpdateSubresource(*buffer, 0, None, data, 0, 0);
