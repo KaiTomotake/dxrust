@@ -1095,6 +1095,7 @@ impl DxBuilder {
 /// ウィンドウとメッセージ処理の関数です。
 impl Dx {
     /// ウィンドウメッセージを処理し、キーとマウスのボタンの状態を取得します。`ProcessMessage`に当たります。
+    /// 再生中の動画([`Movie`](crate::Movie))も、今の時刻のフレームまで進めます。
     ///
     /// 続けてよいときは`true`、ウィンドウが閉じられるなどして終了するときは`false`を返します。
     /// 一度`false`を返した後は、常に`false`を返します。
@@ -1107,6 +1108,9 @@ impl Dx {
     /// - メッセージを待てないときと、フルスクリーンの画面モードを変えられないときは[`Error::Window`]。
     /// - キーやマウスの状態を取得できないときは[`Error::Input`]。
     /// - [`DrawScreen::Front`](crate::DrawScreen::Front)を描画先にしているときは、[`Dx::screen_flip`]と同じエラー。
+    /// - 再生中の動画を復号できないときは[`MovieError::Decode`](crate::MovieError::Decode)。
+    ///   その動画の再生は止まり、ほかの動画の再生は続きます。もう一度呼べば、処理を続けられます。
+    ///   2つ以上の動画が失敗したときは、最初のエラーだけを返します。
     pub fn process_message(&self) -> Result<bool, Error> {
         let running = self.enter().process_message();
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。
@@ -1115,7 +1119,11 @@ impl Dx {
             return Ok(false);
         }
         inner.update_input()?;
-        self.copy_front_screen()?;
+        let updated = inner.update_movies();
+        let copied = self.copy_front_screen();
+        // 動画のエラーは1回しか返らないので、優先する。
+        updated?;
+        copied?;
         Ok(true)
     }
 

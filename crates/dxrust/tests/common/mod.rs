@@ -7,6 +7,7 @@
 pub mod font;
 pub mod graph;
 pub mod model;
+pub mod movie;
 pub mod scene;
 pub mod shader;
 pub mod sprite;
@@ -90,6 +91,11 @@ pub fn post(dx: &dxrust::Dx, message: u32, wparam: usize) {
 
 /// 別のスレッドから、`dx`のウィンドウのキューにメッセージを入れる関数を作る。
 pub fn poster(dx: &dxrust::Dx, message: u32, wparam: usize) -> impl FnOnce() + Send + 'static {
+    repeated_poster(dx, message, wparam)
+}
+
+/// [`poster`]と同じで、何度も呼べる関数を作る。
+pub fn repeated_poster(dx: &dxrust::Dx, message: u32, wparam: usize) -> impl Fn() + Send + 'static {
     // `HWND`は`Send`ではないが、数値として渡してよい。
     let hwnd = dx.main_window_handle().unwrap().0 as usize;
     move || {
