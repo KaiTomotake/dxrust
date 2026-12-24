@@ -150,8 +150,12 @@ pub use graphics::{
     DrawMode,
     FeatureLevel,
     Graph,
+    GraphColorBitDepth,
+    GraphOptions,
     SwapEffect,
+    TransColor,
 };
+pub use handle::HandleType;
 pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, Sound};
 pub use system::{

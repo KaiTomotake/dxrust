@@ -29,6 +29,8 @@
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
 | `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`、画像の読み込みと塗りつぶし、変形しない描画 |
+| `crates/dxrust/src/graphics/graph_options.rs` | 画像の作成の設定`GraphOptions` |
+| `crates/dxrust/src/graphics/surfaces.rs` | 画像を、設定に従ってテクスチャの画素に変換する処理 |
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
@@ -87,6 +89,7 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 
 `pub struct Graph(Handle<GraphResource>);`のように、資源ごとの型で包みます。作成には`Handle::new`、
 使用には`Handle::get`を使います。`get`は、終了した`Dx`や別の`Dx`のハンドルを`Error`にします。
+資源には`Resource`を実装します。`HANDLE_TYPE`に種類を書くと、`handle_num`と`dump_handle_info`の対象になります。
 解放の処理は、資源の型の`Drop`に書きます。`Dx`より後に呼ばれることがあります。
 
 ### エラー
@@ -156,6 +159,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 ログは出力しません。`Dx::builder()`から始める試験では、`out_application_log_valid_flag(false)`を設定するか、
 一時フォルダーに出力します。
 画素は、`dxrust::testing::read_back_screen`と`read_back_graph`で読み戻し、`common::assert_pixels`で比べます。
+16ビットの形式とキューブマップの面は、`read_back_graph_surface`で、テクスチャの形式のまま読み戻します。
 
 音の試験では、`dxrust::testing::ManualSoundOutput`を機器の代わりに使い、出力された標本を比べます。
 

@@ -9,11 +9,13 @@ mod blend;
 mod device;
 mod frame;
 mod graph;
+mod graph_options;
 mod layout;
 mod presenter;
 mod screen;
 mod shader;
 mod state;
+mod surfaces;
 mod swap_chain;
 
 use std::{
@@ -43,6 +45,7 @@ pub use self::{
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
     device::{AdapterLuid, FeatureLevel},
     graph::Graph,
+    graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
@@ -94,8 +97,6 @@ pub(crate) struct GraphicsState {
     wait_vsync: Cell<bool>,
     draw_setting: Cell<DrawSetting>,
     frame: Cell<FrameInfo>,
-    /// 作られている画像の数。画像は`Dx`より後に破棄されることがあるため、共有する。
-    graph_num: Rc<Cell<usize>>,
 }
 
 impl GraphicsState {
@@ -106,7 +107,6 @@ impl GraphicsState {
             wait_vsync: Cell::new(config.wait_vsync),
             draw_setting: Cell::default(),
             frame: Cell::default(),
-            graph_num: Rc::default(),
         }
     }
 

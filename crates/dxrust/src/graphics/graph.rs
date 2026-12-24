@@ -1,28 +1,37 @@
 //! 画像ハンドルと、変形しない描画。
 
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use dxrust_core::{
-    AlphaSource,
     BaseImage,
-    ChannelFormat,
     ChannelType,
     ColorData,
-    ColorMatchBltOptions,
     ColorU8,
     CompressedFormat,
     Error as CoreError,
     ImageError,
     TextureFormat,
-    TextureImage,
 };
 use windows::Win32::Graphics::{
+    Direct3D::D3D_SRV_DIMENSION_TEXTURECUBE,
     Direct3D11::{
         D3D11_BIND_RENDER_TARGET,
         D3D11_BIND_SHADER_RESOURCE,
         D3D11_BOX,
+        D3D11_FORMAT_SUPPORT_MIP_AUTOGEN,
+        D3D11_FORMAT_SUPPORT_RENDER_TARGET,
+        D3D11_FORMAT_SUPPORT_SHADER_SAMPLE,
+        D3D11_FORMAT_SUPPORT_TEXTURE2D,
+        D3D11_FORMAT_SUPPORT_TEXTURECUBE,
         D3D11_RESOURCE_MISC_GENERATE_MIPS,
+        D3D11_RESOURCE_MISC_TEXTURECUBE,
+        D3D11_SHADER_RESOURCE_VIEW_DESC,
+        D3D11_SHADER_RESOURCE_VIEW_DESC_0,
         D3D11_SUBRESOURCE_DATA,
+        D3D11_TEXCUBE_SRV,
         D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT,
         ID3D11ShaderResourceView,
@@ -30,7 +39,11 @@ use windows::Win32::Graphics::{
     },
     Dxgi::Common::{
         DXGI_FORMAT,
+        DXGI_FORMAT_B4G4R4A4_UNORM,
+        DXGI_FORMAT_B5G5R5A1_UNORM,
+        DXGI_FORMAT_B5G6R5_UNORM,
         DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_B8G8R8X8_UNORM,
         DXGI_FORMAT_BC1_UNORM,
         DXGI_FORMAT_BC2_UNORM,
         DXGI_FORMAT_BC3_UNORM,
@@ -52,7 +65,14 @@ use windows::Win32::Graphics::{
     },
 };
 
-use super::{Graphics, batch::Vertex, device::FeatureLevel, state::Transparency};
+use super::{
+    Graphics,
+    batch::Vertex,
+    device::FeatureLevel,
+    graph_options::GraphOptions,
+    state::Transparency,
+    surfaces::{self, CUBE_MAP_SURFACE_NUM, Surfaces},
+};
 use crate::{
     Dx,
     Error,
@@ -62,11 +82,8 @@ use crate::{
     Rect,
     app::Inner,
     error::{OsError, OsResultExt as _, required},
-    handle::Handle,
+    handle::{Handle, HandleType, Resource},
 };
-
-/// アルファを持たない画像で、透過する色。
-const TRANS_COLOR: ColorU8 = ColorU8::new(0, 0, 0, 255);
 
 /// 描画に使う画像です。DxLibのグラフィックハンドルに当たります。
 ///
@@ -78,8 +95,8 @@ const TRANS_COLOR: ColorU8 = ColorU8::new(0, 0, 0, 255);
 #[doc(alias = "InitGraph")]
 pub struct Graph(Handle<GraphResource>);
 
-impl std::fmt::Debug for Graph {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Graph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Graph").finish_non_exhaustive()
     }
 }
@@ -92,173 +109,22 @@ pub(super) struct GraphResource {
     pub(super) width: u32,
     pub(super) height: u32,
     mip_map_count: u32,
-    pub(super) transparency: Transparency,
-    _count: GraphCount,
+    /// アルファを使わない画像では`None`。
+    pub(super) transparency: Option<Transparency>,
+    cube_map: bool,
+    /// 読み込んだファイルのフルパス。
+    file_path: Option<PathBuf>,
 }
 
-/// 作られている画像の数。1つの値が、1つの画像に当たる。
-struct GraphCount(Rc<Cell<usize>>);
+impl Resource for GraphResource {
+    const HANDLE_TYPE: Option<HandleType> = Some(HandleType::Graph);
 
-impl GraphCount {
-    fn new(count: &Rc<Cell<usize>>) -> Self {
-        count.set(count.get() + 1);
-        Self(Rc::clone(count))
-    }
-}
-
-impl Drop for GraphCount {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
-    }
-}
-
-/// テクスチャに送る画素。
-struct Surfaces {
-    format: TextureFormat,
-    transparency: Transparency,
-    width: u32,
-    height: u32,
-    /// 大きいミップマップから順に並ぶ、画素のデータと、1行(圧縮形式ではブロックの1行)のバイト数。
-    levels: Vec<(Vec<u8>, usize)>,
-}
-
-impl Surfaces {
-    /// 画素を、テクスチャの形式に変換する。
-    fn new(image: GraphImage, alpha_mask: Option<&BaseImage>) -> Result<Self, ImageError> {
-        match image {
-            GraphImage::BaseImage(image) => Self::from_levels(vec![image], alpha_mask),
-            GraphImage::TextureImage(image) => {
-                if alpha_mask.is_some() {
-                    let image = image.convert_normal_format(0, 0)?;
-                    return Self::from_levels(vec![image], alpha_mask);
-                }
-                if let TextureFormat::Compressed(format) = image.format()
-                    && can_use_compressed(format, image.width(), image.height())
-                {
-                    return Self::from_compressed(&image, format);
-                }
-                // キューブマップは、最初の面だけを使う。
-                let levels = (0..image.mip_map_count())
-                    .map(|mip_map| image.convert_normal_format(0, mip_map))
-                    .collect::<Result<_, _>>()?;
-                Self::from_levels(levels, None)
-            }
+    fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "大きさ {}x{}", self.width, self.height)?;
+        match &self.file_path {
+            Some(path) => write!(f, "、ファイル {}", path.display()),
+            None => f.write_str("、ファイルなし"),
         }
-    }
-
-    /// `levels`には、同じ形式の画像を、大きいミップマップから順に並べる。
-    fn from_levels(
-        levels: Vec<BaseImage>,
-        alpha_mask: Option<&BaseImage>,
-    ) -> Result<Self, ImageError> {
-        let first = &levels[0];
-        let (width, height) = (first.width(), first.height());
-        let source = first.color_data();
-        let color_data = texture_color_data(source, alpha_mask.is_some())?;
-        let has_alpha = source.has_alpha() || alpha_mask.is_some();
-
-        let mask = alpha_mask.map(BaseImage::as_image_ref);
-        let alpha = match (&mask, source) {
-            (Some(mask), _) => AlphaSource::Mask(mask),
-            (None, ColorData::Channels(_)) => AlphaSource::Source,
-            (None, _) if has_alpha => AlphaSource::Source,
-            (None, _) => AlphaSource::TransColor(TRANS_COLOR),
-        };
-        let options = ColorMatchBltOptions {
-            alpha,
-            ..Default::default()
-        };
-        let levels = levels
-            .into_iter()
-            .map(|level| {
-                // 行の間に余白がある画像は、最後の行の余白がないことがあるため、複製する。
-                let packed = level.data().len() == level.height() as usize * row_bytes(&level);
-                let level =
-                    if packed && color_data == source && matches!(alpha, AlphaSource::Source) {
-                        level
-                    } else {
-                        let mut converted =
-                            BaseImage::new(level.width(), level.height(), color_data)?;
-                        level.color_match_blt(level.rect(), &mut converted, 0, 0, &options)?;
-                        if color_data != source {
-                            clear_missing_colors(&mut converted, source);
-                        }
-                        converted
-                    };
-                let pitch = level.pitch();
-                Ok((level.into_data(), pitch))
-            })
-            .collect::<Result<_, ImageError>>()?;
-        Ok(Self {
-            format: color_data.into(),
-            transparency: if has_alpha {
-                Transparency::AlphaChannel
-            } else {
-                Transparency::AlphaTest
-            },
-            width,
-            height,
-            levels,
-        })
-    }
-
-    fn from_compressed(image: &TextureImage, format: CompressedFormat) -> Result<Self, ImageError> {
-        let levels = (0..image.mip_map_count())
-            .map(|mip_map| {
-                let data = image.surface_data(0, mip_map)?.to_vec();
-                let width = (image.width() >> mip_map).max(1);
-                Ok((data, width.div_ceil(4) as usize * format.block_byte()))
-            })
-            .collect::<Result<_, ImageError>>()?;
-        Ok(Self {
-            format: format.into(),
-            transparency: Transparency::AlphaChannel,
-            width: image.width(),
-            height: image.height(),
-            levels,
-        })
-    }
-}
-
-/// `source`から4成分に変換した画像で、`source`にない色の成分を0にする。変換では最大値になるが、1成分か2成分のテクスチャでは0になるため、それに合わせる。
-fn clear_missing_colors(image: &mut BaseImage, source: ColorData) {
-    let ColorData::Channels(format) = source else {
-        return;
-    };
-    let (channel_num, component_byte) = (
-        usize::from(format.channel_num()),
-        image.color_data().pixel_byte() / 4,
-    );
-    if channel_num < 3 {
-        // 4成分の画素は4バイトの倍数なので、`BaseImage::new`で作った画像には行の余白がない。
-        for pixel in image.data_mut().chunks_exact_mut(component_byte * 4) {
-            pixel[channel_num * component_byte..3 * component_byte].fill(0);
-        }
-    }
-}
-
-/// 余白を除いた、1行のバイト数。
-fn row_bytes(image: &BaseImage) -> usize {
-    image.width() as usize * image.color_data().pixel_byte()
-}
-
-/// 圧縮したまま使えるか。DXT2とDXT4は、色に掛かったアルファを戻すために展開する。
-///
-/// Direct3D 11は、圧縮形式のテクスチャの幅と高さが4の倍数であることを求める。
-fn can_use_compressed(format: CompressedFormat, width: u32, height: u32) -> bool {
-    !matches!(format, CompressedFormat::Dxt2 | CompressedFormat::Dxt4)
-        && width.is_multiple_of(4)
-        && height.is_multiple_of(4)
-}
-
-/// `source`の画像を送るテクスチャの形式。`alpha`なら、必ずアルファを持つ形式にする。
-fn texture_color_data(source: ColorData, alpha: bool) -> Result<ColorData, ImageError> {
-    match source {
-        ColorData::Channels(format) if alpha || format.channel_num() == 3 => {
-            Ok(ChannelFormat::new(4, format.channel_type())?.into())
-        }
-        ColorData::Channels(_) => Ok(source),
-        _ => Ok(ColorData::ARGB8),
     }
 }
 
@@ -266,6 +132,10 @@ fn texture_color_data(source: ColorData, alpha: bool) -> Result<ColorData, Image
 fn dxgi_format(format: TextureFormat) -> Option<DXGI_FORMAT> {
     Some(match format {
         TextureFormat::Normal(ColorData::ARGB8) => DXGI_FORMAT_B8G8R8A8_UNORM,
+        TextureFormat::Normal(ColorData::XRGB8) => DXGI_FORMAT_B8G8R8X8_UNORM,
+        TextureFormat::Normal(ColorData::ARGB4) => DXGI_FORMAT_B4G4R4A4_UNORM,
+        TextureFormat::Normal(ColorData::A1R5G5B5) => DXGI_FORMAT_B5G5R5A1_UNORM,
+        TextureFormat::Normal(ColorData::R5G6B5) => DXGI_FORMAT_B5G6R5_UNORM,
         TextureFormat::Normal(ColorData::Channels(format)) => {
             match (format.channel_type(), format.channel_num()) {
                 (ChannelType::U8, 1) => DXGI_FORMAT_R8_UNORM,
@@ -305,13 +175,60 @@ fn max_texture_size(level: FeatureLevel) -> u32 {
     }
 }
 
-fn check_size(graphics: &Graphics, width: u32, height: u32) -> Result<(), ImageError> {
-    let valid = 1..=max_texture_size(graphics.device.feature_level);
-    if valid.contains(&width) && valid.contains(&height) {
+/// キューブマップの1辺の上限。
+fn max_cube_map_size(level: FeatureLevel) -> u32 {
+    use FeatureLevel::*;
+    match level {
+        Level9_1 | Level9_2 => 512,
+        _ => max_texture_size(level),
+    }
+}
+
+fn check_size(
+    graphics: &Graphics,
+    width: u32,
+    height: u32,
+    options: &GraphOptions,
+) -> Result<(), ImageError> {
+    let level = graphics.device.feature_level;
+    let max = if options.cube_map {
+        max_cube_map_size(level)
+    } else {
+        max_texture_size(level)
+    };
+    let valid = 1..=max;
+    // キューブマップの面は、正方形でなければならない。
+    if valid.contains(&width) && valid.contains(&height) && (!options.cube_map || width == height) {
         Ok(())
     } else {
         Err(ImageError::InvalidSize { width, height })
     }
+}
+
+/// `color_data`の形式の画像を作れるか。`cube_map`はキューブマップにするか、`mip_map`はミップマップを持つか。
+///
+/// 16ビットの形式と、アルファを持たない形式を扱えないデバイスがある。
+fn supports_format(
+    graphics: &Graphics,
+    color_data: ColorData,
+    cube_map: bool,
+    mip_map: bool,
+) -> bool {
+    let Some(format) = dxgi_format(color_data.into()) else {
+        return false;
+    };
+    let mut required = D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0;
+    if cube_map {
+        required |= D3D11_FORMAT_SUPPORT_TEXTURECUBE.0;
+    }
+    if mip_map {
+        // 塗りつぶした後に、ミップマップを作り直すために使う。
+        required |= D3D11_FORMAT_SUPPORT_RENDER_TARGET.0 | D3D11_FORMAT_SUPPORT_MIP_AUTOGEN.0;
+    }
+    let required = required as u32;
+    // SAFETY: 値の取得だけで、前提条件はない。扱えない形式では`Error`になる。
+    let support = unsafe { graphics.device.device.CheckFormatSupport(format) };
+    support.is_ok_and(|support| support & required == required)
 }
 
 fn image_error(error: ImageError) -> Error {
@@ -319,10 +236,15 @@ fn image_error(error: ImageError) -> Error {
 }
 
 impl Graph {
-    fn new(inner: &Inner, graphics: &Graphics, surfaces: &Surfaces) -> Result<Self, Error> {
+    fn new(
+        inner: &Inner,
+        graphics: &Graphics,
+        surfaces: &Surfaces,
+        file_path: Option<PathBuf>,
+    ) -> Result<Self, Error> {
         let format =
             dxgi_format(surfaces.format).ok_or(image_error(ImageError::UnsupportedFormat))?;
-        let mip_map_count = surfaces.levels.len() as u32;
+        let mip_map_count = surfaces.mip_map_count;
         let mut bind = D3D11_BIND_SHADER_RESOURCE.0;
         let mut misc = 0;
         if mip_map_count > 1 && matches!(surfaces.format, TextureFormat::Normal(_)) {
@@ -330,11 +252,18 @@ impl Graph {
             bind |= D3D11_BIND_RENDER_TARGET.0;
             misc |= D3D11_RESOURCE_MISC_GENERATE_MIPS.0;
         }
+        if surfaces.cube_map {
+            misc |= D3D11_RESOURCE_MISC_TEXTURECUBE.0;
+        }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: surfaces.width,
             Height: surfaces.height,
             MipLevels: mip_map_count,
-            ArraySize: 1,
+            ArraySize: if surfaces.cube_map {
+                CUBE_MAP_SURFACE_NUM
+            } else {
+                1
+            },
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
@@ -357,20 +286,24 @@ impl Graph {
                 height: surfaces.height,
                 mip_map_count,
                 transparency: surfaces.transparency,
-                _count: GraphCount::new(&inner.graphics.graph_num),
+                cube_map: surfaces.cube_map,
+                file_path,
             },
         )))
     }
 
     /// 画像を作る。`alpha_mask`があれば、その赤の成分をアルファにする。
+    /// `file_path`は、画像を読み込んだファイルのフルパス。
     pub(super) fn from_graph_image(
         inner: &Inner,
         image: GraphImage,
         alpha_mask: Option<&BaseImage>,
+        options: &GraphOptions,
+        file_path: Option<PathBuf>,
     ) -> Result<Self, Error> {
         let graphics = inner.graphics.get()?;
         let (width, height) = (image.width(), image.height());
-        check_size(&graphics, width, height).map_err(image_error)?;
+        check_size(&graphics, width, height, options).map_err(image_error)?;
         if alpha_mask.is_some_and(|mask| (mask.width(), mask.height()) != (width, height)) {
             return Err(CoreError::invalid_argument(
                 "alpha_mask",
@@ -378,8 +311,11 @@ impl Graph {
             )
             .into());
         }
-        let surfaces = Surfaces::new(image, alpha_mask).map_err(image_error)?;
-        Self::new(inner, &graphics, &surfaces)
+        let surfaces = Surfaces::new(image, alpha_mask, options, |color_data, mip_map| {
+            supports_format(&graphics, color_data, options.cube_map, mip_map)
+        })
+        .map_err(image_error)?;
+        Self::new(inner, &graphics, &surfaces, file_path)
     }
 
     pub(super) fn get(&self, inner: &Inner) -> Result<&GraphResource, Error> {
@@ -387,12 +323,17 @@ impl Graph {
     }
 
     #[cfg(feature = "testing")]
-    pub(crate) fn texture(&self, inner: &Inner) -> Result<&ID3D11Texture2D, Error> {
-        Ok(&self.get(inner)?.texture)
+    pub(crate) fn texture(
+        &self,
+        inner: &Inner,
+    ) -> Result<(&ID3D11Texture2D, TextureFormat), Error> {
+        let resource = self.get(inner)?;
+        Ok((&resource.texture, resource.format))
     }
 }
 
-/// `surfaces`の画素を入れたテクスチャを作る。`desc`の大きさ、形式、ミップマップの数は、`surfaces`に合わせる。
+/// `surfaces`の画素を入れたテクスチャを作る。
+/// `desc`の大きさ、形式、面の数、ミップマップの数は、`surfaces`に合わせる。
 fn create_texture(
     graphics: &Graphics,
     desc: &D3D11_TEXTURE2D_DESC,
@@ -407,26 +348,47 @@ fn create_texture(
             SysMemSlicePitch: 0,
         })
         .collect();
+    let view_desc = surfaces
+        .cube_map
+        .then_some(D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: desc.Format,
+            ViewDimension: D3D_SRV_DIMENSION_TEXTURECUBE,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D11_TEXCUBE_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: desc.MipLevels,
+                },
+            },
+        });
     let device = &graphics.device.device;
     let mut texture = None;
     let mut view = None;
-    // SAFETY: `data`は、ミップマップの数だけの要素を持つ。それが指す画素は、`Surfaces`が`desc`の大きさと形式で
+    // SAFETY: `data`は、面とミップマップの数の積だけの要素を持つ。それが指す画素は、`Surfaces`が`desc`の大きさと形式で
     // 用意したもので、呼び出しの間有効である。
     // ビューは、同じデバイスで作り、シェーダーから参照できる設定にしたテクスチャに作る。
+    // `view_desc`は、キューブマップとして作ったテクスチャの、すべてのミップマップを指す。
     unsafe {
         device
             .CreateTexture2D(desc, Some(data.as_ptr()), Some(&mut texture))
             .os("CreateTexture2D")?;
         let texture = required(texture, "CreateTexture2D")?;
         device
-            .CreateShaderResourceView(&texture, None, Some(&mut view))
+            .CreateShaderResourceView(
+                &texture,
+                view_desc.as_ref().map(std::ptr::from_ref),
+                Some(&mut view),
+            )
             .os("CreateShaderResourceView")?;
         Ok((texture, required(view, "CreateShaderResourceView")?))
     }
 }
 
 impl GraphResource {
-    /// `rect`を`color`で塗る。`rect`は空でなく、画像の内側になければならない。
+    fn rect(&self) -> Rect {
+        Rect::new(0, 0, self.width as i32, self.height as i32)
+    }
+
+    /// すべての面の`rect`を`color`で塗る。`rect`は空でなく、画像の内側になければならない。
     fn fill_rect(&self, graphics: &Graphics, rect: Rect, color: ColorU8) -> Result<(), Error> {
         let TextureFormat::Normal(color_data) = self.format else {
             return Err(image_error(ImageError::UnsupportedFormat));
@@ -444,18 +406,25 @@ impl GraphResource {
             bottom: rect.bottom as u32,
             back: 1,
         };
-        // SAFETY: 書き込む領域はテクスチャの内側にある。`image`は、領域と同じ大きさで、テクスチャと同じ形式である。
+        let surface_num = if self.cube_map {
+            CUBE_MAP_SURFACE_NUM
+        } else {
+            1
+        };
+        // SAFETY: 書き込む領域は、`surface_num`個のどの面でも内側にある。`image`は、領域と同じ大きさで、テクスチャと同じ形式である。
         // ミップマップを持つ圧縮していないテクスチャは、`GenerateMips`を使える設定で作った。
         unsafe {
             let context = graphics.context();
-            context.UpdateSubresource(
-                &self.texture,
-                0,
-                Some(&region),
-                image.data().as_ptr().cast(),
-                image.pitch() as u32,
-                0,
-            );
+            for surface in 0..surface_num {
+                context.UpdateSubresource(
+                    &self.texture,
+                    surface * self.mip_map_count,
+                    Some(&region),
+                    image.data().as_ptr().cast(),
+                    image.pitch() as u32,
+                    0,
+                );
+            }
             if self.mip_map_count > 1 {
                 context.GenerateMips(&self.view);
             }
@@ -479,15 +448,35 @@ impl Dx {
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     /// - 画像を作れないとき: [`Error::Graphics`]
     pub fn make_graph(&self, width: u32, height: u32) -> Result<Graph, Error> {
+        self.make_graph_with_options(width, height, &GraphOptions::default())
+    }
+
+    /// 設定を指定して、すべての成分が0の画像を作ります。`MakeGraph`に当たります。
+    ///
+    /// アルファを不透明度として使う画像にするには、[`GraphOptions::alpha_channel`]を`true`にします。
+    /// `false`なら、[`Dx::make_graph`]と同じように使います。このとき、[`GraphOptions::trans_color`]が
+    /// [`TransColor::None`](crate::TransColor::None)なら、アルファを使わない不透明な画像になります。
+    /// ほかに使う設定は、`blend_graph`、`color_bit_depth`、`cube_map`です。
+    /// `trans_color`の色と、`trans_color_graph`、`premul_alpha`、`alpha_image_load`は使いません。
+    ///
+    /// # Errors
+    ///
+    /// - キューブマップで、幅と高さが違うとき: [`ImageError::InvalidSize`]
+    /// - ほかは、[`Dx::make_graph`]と同じです。
+    pub fn make_graph_with_options(
+        &self,
+        width: u32,
+        height: u32,
+        options: &GraphOptions,
+    ) -> Result<Graph, Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
-        check_size(&graphics, width, height).map_err(image_error)?;
-        let image = BaseImage::new(width, height, ColorData::ARGB8).map_err(image_error)?;
-        let surfaces = Surfaces {
-            transparency: Transparency::AlphaTest,
-            ..Surfaces::new(image.into(), None).map_err(image_error)?
-        };
-        Graph::new(inner, &graphics, &surfaces)
+        check_size(&graphics, width, height, options).map_err(image_error)?;
+        let surfaces = Surfaces::empty(width, height, options, |color_data, mip_map| {
+            supports_format(&graphics, color_data, options.cube_map, mip_map)
+        })
+        .map_err(image_error)?;
+        Graph::new(inner, &graphics, &surfaces, None)
     }
 
     /// 画像ファイルを読み込みます。`LoadGraph`に当たります。
@@ -498,6 +487,7 @@ impl Dx {
     /// アルファもアルファマスクもない画像では、黒(0, 0, 0)の画素を透過色として扱います。
     /// 成分ごとの大きさが同じ形式([`ColorData::Channels`])の画像では、透過色を使いません。
     /// キューブマップは、最初の面だけを使います。
+    /// これらの扱いを変えるには、[`Dx::load_graph_with_options`]を使います。
     ///
     /// ```no_run
     /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
@@ -520,18 +510,54 @@ impl Dx {
     /// - 画像を作れないとき: [`Error::Graphics`]
     #[doc(alias = "LoadGraphWithStrLen")]
     pub fn load_graph(&self, path: impl AsRef<Path>) -> Result<Graph, Error> {
+        self.load_graph_with_options(path, &GraphOptions::default())
+    }
+
+    /// 設定を指定して、画像ファイルを読み込みます。`LoadGraph`に当たります。
+    ///
+    /// 設定の効果は[`GraphOptions`]を、ほかの点は[`Dx::load_graph`]を参照してください。
+    ///
+    /// # Errors
+    ///
+    /// - キューブマップを作る設定で、画像がキューブマップでないとき: [`ImageError::SurfaceNotFound`]
+    /// - キューブマップを作る設定で、面が正方形でないとき: [`ImageError::InvalidSize`]
+    /// - BC7の画像で、`blend_graph`、`premul_alpha`、`trans_color_graph`のために展開が必要なとき:
+    ///   [`ImageError::UnsupportedFormat`]
+    /// - ほかは、[`Dx::load_graph`]と同じです。
+    pub fn load_graph_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        options: &GraphOptions,
+    ) -> Result<Graph, Error> {
+        let path = path.as_ref();
         // 描画を使わない設定では、ファイルを読む前に失敗させる。
         self.enter().graphics.get()?;
-        let (image, alpha_mask) =
-            self.create_graph_image_plus_alpha(path, &LoadImageOptions::default())?;
-        Graph::from_graph_image(self.enter(), image, alpha_mask.as_ref())
+        let load_options = LoadImageOptions::default();
+        let image = self.create_graph_image_to_file(path, &load_options)?;
+        // ブレンド画像では、マスクより赤の成分を優先するため、読む必要がない。
+        let alpha_mask = if options.alpha_image_load && !options.blend_graph {
+            self.create_alpha_mask(path, &load_options)?
+        } else {
+            None
+        };
+        // 独自の読み込み関数だけが扱える、フルパスにできない名前は、そのまま覚える。
+        let full_path = self
+            .convert_full_path(path, None)
+            .unwrap_or_else(|_| path.to_owned());
+        Graph::from_graph_image(
+            self.enter(),
+            image,
+            alpha_mask.as_ref(),
+            options,
+            Some(full_path),
+        )
     }
 
     /// 作られている画像の数を返します。`GetGraphNum`に当たります。
     ///
     /// 複製した[`Graph`]は、合わせて1つと数えます。
     pub fn graph_num(&self) -> usize {
-        self.enter().graphics.graph_num.get()
+        self.handle_num(HandleType::Graph)
     }
 
     /// 画像の幅と高さを返します。`GetGraphSize`に当たります。
@@ -554,9 +580,109 @@ impl Dx {
         Ok((width as f32, height as f32))
     }
 
+    /// 画像に使っているテクスチャの幅と高さを返します。`GetGraphTextureSize`に当たります。
+    ///
+    /// 1つの画像に、同じ大きさの1つのテクスチャを使うため、[`Dx::graph_size`]と同じ値です。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::graph_size`]と同じです。
+    pub fn graph_texture_size(&self, graph: &Graph) -> Result<(u32, u32), Error> {
+        self.graph_size(graph)
+    }
+
+    /// 画像が、テクスチャのどの部分を使っているかを返します。`GetGraphUseBaseGraphArea`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::graph_size`]と同じです。
+    pub fn graph_use_base_graph_area(&self, graph: &Graph) -> Result<Rect, Error> {
+        Ok(graph.get(self.enter())?.rect())
+    }
+
+    /// ミップマップの数を返します。`GetGraphMipmapCount`に当たります。最も大きい画像も数えるため、1以上です。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::graph_size`]と同じです。
+    pub fn graph_mipmap_count(&self, graph: &Graph) -> Result<u32, Error> {
+        Ok(graph.get(self.enter())?.mip_map_count)
+    }
+
+    /// 画像を読み込んだファイルのフルパスを返します。`GetGraphFilePath`に当たります。
+    ///
+    /// ファイルから読み込んだ画像でなければ、`None`を返します。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::graph_size`]と同じです。
+    pub fn graph_file_path<'a>(&self, graph: &'a Graph) -> Result<Option<&'a Path>, Error> {
+        Ok(graph.get(self.enter())?.file_path.as_deref())
+    }
+
+    /// 画像に使っているテクスチャの、画素の形式を返します。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::graph_size`]と同じです。
+    #[doc(alias = "GetTexColorData3")]
+    pub fn graph_texture_format(&self, graph: &Graph) -> Result<TextureFormat, Error> {
+        Ok(graph.get(self.enter())?.format)
+    }
+
+    /// `source`の形式の画像を`options`の設定で読み込むときの、テクスチャの画素の形式を返します。
+    /// `GetTexColorData`に当たります。
+    ///
+    /// アルファマスクとミップマップは、ないものとします。圧縮形式の画像を展開するときは、`source`を
+    /// [`ColorData::ARGB8`]にします。
+    /// 作った画像の形式は、[`Dx::graph_texture_format`]で得られます。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// use dxrust::{ColorData, GraphColorBitDepth, GraphOptions};
+    ///
+    /// let options = GraphOptions {
+    ///     color_bit_depth: GraphColorBitDepth::Bit16,
+    ///     ..Default::default()
+    /// };
+    /// // 16ビットのテクスチャを扱えるデバイスでは、`ColorData::ARGB4`になる。
+    /// let color_data = dx.tex_color_data(ColorData::ARGB8, &options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// 描画を使わない設定のとき、[`GraphicsError::Disabled`]を返します。
+    #[doc(alias = "GetTexColorData")]
+    #[doc(alias = "GetTexColorData2")]
+    #[doc(alias = "GetTexFormatIndex")]
+    pub fn tex_color_data(
+        &self,
+        source: ColorData,
+        options: &GraphOptions,
+    ) -> Result<ColorData, Error> {
+        let graphics = self.enter().graphics.get()?;
+        surfaces::tex_color_data(source, options, |color_data, mip_map| {
+            supports_format(&graphics, color_data, options.cube_map, mip_map)
+        })
+        .map_err(image_error)
+    }
+
+    /// 作れる画像の、幅と高さの上限を返します。`GetMaxGraphTextureSize`に当たります。
+    ///
+    /// # Errors
+    ///
+    /// 描画を使わない設定のとき、[`GraphicsError::Disabled`]を返します。
+    pub fn max_graph_texture_size(&self) -> Result<(u32, u32), Error> {
+        let graphics = self.enter().graphics.get()?;
+        let size = max_texture_size(graphics.device.feature_level);
+        Ok((size, size))
+    }
+
     /// 画像の全体を、`color`で塗ります。`FillGraph`に当たります。アルファも`color`の値にします。
     ///
-    /// ミップマップがあれば、作り直します。
+    /// ミップマップがあれば、作り直します。キューブマップでは、6つの面をすべて塗ります。
     ///
     /// # Errors
     ///
@@ -564,8 +690,8 @@ impl Dx {
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     /// - 描画を使わない設定のときと、先に呼んだ描画に失敗したとき: [`Error::Graphics`]。画像は塗りません。
     pub fn fill_graph(&self, graph: &Graph, color: ColorU8) -> Result<(), Error> {
-        let (width, height) = self.graph_size(graph)?;
-        self.fill_rect_graph(graph, Rect::new(0, 0, width as i32, height as i32), color)
+        let rect = graph.get(self.enter())?.rect();
+        self.fill_rect_graph(graph, rect, color)
     }
 
     /// 画像のうち`rect`の内側を、`color`で塗ります。`FillRectGraph`に当たります。
@@ -578,8 +704,7 @@ impl Dx {
         let inner = self.enter();
         let resource = graph.get(inner)?;
         let graphics = inner.graphics.get()?;
-        let whole = Rect::new(0, 0, resource.width as i32, resource.height as i32);
-        if !whole.contains_rect(rect) {
+        if !resource.rect().contains_rect(rect) {
             return Err(image_error(ImageError::InvalidRect(rect)));
         }
         resource.fill_rect(&graphics, rect, color)
@@ -596,6 +721,7 @@ impl Dx {
     /// # Errors
     ///
     /// 描画を使わない設定のとき、別の[`Dx`]の画像のとき、描画の資源を作れないときに、`Error`を返します。
+    /// `graph`がキューブマップのときは、[`CoreError::InvalidArgument`]を返します。
     /// 描画はまとめて行うため、先に呼んだ描画の失敗を返すことがあります。このときは、`graph`も描きません。
     pub fn draw_graph(&self, x: i32, y: i32, graph: &Graph, trans: bool) -> Result<(), Error> {
         self.draw_graph_at(x as f32, y as f32, graph, trans, true)
@@ -629,8 +755,16 @@ impl Dx {
         let inner = self.enter();
         let resource = graph.get(inner)?;
         let graphics = inner.graphics.get()?;
+        if resource.cube_map {
+            return Err(CoreError::invalid_argument(
+                "graph",
+                "キューブマップは、2次元の描画では使えません",
+            )
+            .into());
+        }
         let setting = inner.graphics.draw_setting.get();
-        let state = setting.graph_state(trans.then_some(resource.transparency), integer);
+        let transparency = resource.transparency.filter(|_| trans);
+        let state = setting.graph_state(transparency, integer);
         let diffuse = setting.diffuse_color();
         let (right, bottom) = (x + resource.width as f32, y + resource.height as f32);
         let [left_top, right_top, left_bottom, right_bottom] = [
@@ -673,44 +807,18 @@ mod tests {
     }
 
     #[test]
-    fn 最後の行の余白がない画像は詰め直す() {
-        // 2×2画素。1行は8バイトの画素と4バイトの余白で、最後の行には余白がない。
-        let data = (0..20).collect();
-        let image = BaseImage::from_raw(2, 2, ColorData::ARGB8, 12, data).unwrap();
-        let surfaces = Surfaces::new(image.into(), None).unwrap();
-        let expected = (0..8).chain(12..20).collect();
-        assert_eq!(surfaces.levels, [(expected, 8)]);
-    }
-
-    #[test]
-    fn 行に余白があっても画素は変わらない() {
-        for channel_type in [
-            ChannelType::U8,
-            ChannelType::U16,
-            ChannelType::F16,
-            ChannelType::F32,
+    fn 機能レベルごとのキューブマップの大きさの上限() {
+        // Microsoftの「Direct3D feature levels」の表の値。
+        for (level, size) in [
+            (FeatureLevel::Level9_1, 512),
+            (FeatureLevel::Level9_2, 512),
+            (FeatureLevel::Level9_3, 4096),
+            (FeatureLevel::Level10_0, 8192),
+            (FeatureLevel::Level10_1, 8192),
+            (FeatureLevel::Level11_0, 16384),
+            (FeatureLevel::Level11_1, 16384),
         ] {
-            for channel_num in 1..=4 {
-                let format = ChannelFormat::new(channel_num, channel_type).unwrap();
-                let byte = ColorData::from(format).pixel_byte();
-                // 1×2画素。画素の後に、同じ大きさの余白がある。F16とF32で非数にならない値を使う。
-                let data = (0..byte as u8 * 4).map(|value| value + 1).collect();
-                let image = BaseImage::from_raw(1, 2, format.into(), byte * 2, data).unwrap();
-                let surfaces = Surfaces::new(image.into(), None).unwrap();
-                let [(data, pitch)] = &surfaces.levels[..] else {
-                    panic!("段の数が違う");
-                };
-                if channel_num == 3 {
-                    // 4成分に変換するため、描画の試験で確かめる。
-                    continue;
-                }
-                let row = |y: usize| {
-                    let start = y * byte * 2;
-                    (start..start + byte).map(|value| value as u8 + 1)
-                };
-                assert!(data[..byte].iter().copied().eq(row(0)));
-                assert!(data[*pitch..][..byte].iter().copied().eq(row(1)));
-            }
+            assert_eq!(max_cube_map_size(level), size);
         }
     }
 }
