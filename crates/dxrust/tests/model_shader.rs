@@ -1058,9 +1058,17 @@ fn 材質の画像を決まった番号に渡す() {
         use_shaders(&dx, VS_RAW, read);
         let vivid = render(&dx, || dx.draw_model(&model)).pixel(1, 1);
         if is_toon {
-            for (actual, expected) in vivid.into_iter().zip([255.0, 127.5, 63.75, 255.0]) {
-                // 画素の1辺は128なので、座標は最大で半画素ずれる。
-                assert!((f64::from(actual) - expected).abs() <= 2.0, "{vivid:?}");
+            // 1辺が128画素なので、赤は63と64、緑は31と32、青は15と16番目の画素の中間を読む。
+            // 画素の色は、原典の`RGBtoVMaxRGBI`と同じく、座標の比の小数を切り捨てたもの。
+            let average = |position: u32| {
+                let texels = [(0, 0), (0, 1), (1, 0), (1, 1)]
+                    .map(|(red, own)| (position + own) * 255 / (63 + red));
+                f64::from(texels.into_iter().sum::<u32>()) / 4.0
+            };
+            let expected = [255.0, average(31), average(15), 255.0];
+            for (actual, expected) in vivid.into_iter().zip(expected) {
+                // 誤差は、画面に書き込むときの丸め。
+                assert!((f64::from(actual) - expected).abs() <= 1.0, "{vivid:?}");
             }
         } else {
             assert_eq!(vivid, nothing);
