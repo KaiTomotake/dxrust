@@ -289,7 +289,8 @@ impl Projection {
             ProjectionMode::Ortho => MatrixD::ortho(size, near, far, aspect),
             ProjectionMode::Matrix(matrix) => {
                 check_matrix(&matrix)?;
-                // 後で方法を変えたときに失敗しないように、使わない設定も調べる。
+                // 後で正射影に切り替えられない設定を残さないように、使わない設定も調べる。
+                // 切り替えるときに大きさや距離を変えると、その値しだいで失敗することがある。
                 MatrixD::ortho(size, near, far, aspect)?;
                 Ok(matrix)
             }

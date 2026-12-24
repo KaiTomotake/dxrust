@@ -345,7 +345,7 @@ impl ZBuffer {
             device.context.ClearDepthStencilView(
                 &self.view,
                 (D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL).0,
-                CLEAR_DEPTH,
+                device.depth(CLEAR_DEPTH),
                 0,
             );
         }
