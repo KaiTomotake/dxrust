@@ -43,6 +43,9 @@ const RED: Rgba = [255, 0, 0, 255];
 const GREEN: Rgba = [0, 255, 0, 255];
 const WHITE: Rgba = [255; 4];
 
+/// 混ぜた色の誤差の上限。描画する色、アルファ、掛けた2つの値の丸めの誤差は、Direct3D 11の仕様で、それぞれ0.6以下になる。
+const BLEND_TOLERANCE: f64 = 2.4;
+
 /// 塗りつぶすかを受け取って、`center`を中心に図形を描く関数。
 type Draw = fn(&Dx, VectorD, Rgba, bool) -> Result<(), Error>;
 
@@ -696,7 +699,7 @@ fn 色と不透明度の設定に従う() {
         for (channel, back) in BACK.into_iter().enumerate().take(3) {
             let expected = f64::from(rgba[channel]) * alpha + f64::from(back) * (1.0 - alpha);
             assert!(
-                (f64::from(actual[channel]) - expected).abs() < 1.1,
+                (f64::from(actual[channel]) - expected).abs() < BLEND_TOLERANCE,
                 "{name}: {actual:?} {channel} {expected}"
             );
         }
@@ -709,7 +712,7 @@ fn 色と不透明度の設定に従う() {
             let color = 255.0 - f64::from(rgba[channel]);
             let expected = color * alpha + f64::from(back) * (1.0 - alpha);
             assert!(
-                (f64::from(actual[channel]) - expected).abs() < 1.1,
+                (f64::from(actual[channel]) - expected).abs() < BLEND_TOLERANCE,
                 "{name}: {actual:?} {channel} {expected}"
             );
         }
