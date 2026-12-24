@@ -533,18 +533,18 @@ impl Batch {
         texture: ID3D11ShaderResourceView,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
-        let blend_state = cached(&self.blend_states, state.blend, |key| {
+        let blend_state = cached(device, &self.blend_states, state.blend, |key| {
             create_blend_state(device, key)
         })?;
-        let sampler = cached(&self.samplers, state.sampler, |key| {
+        let sampler = cached(device, &self.samplers, state.sampler, |key| {
             create_sampler(device, key)
         })?;
-        let rasterizer = cached(&self.rasterizers, state.rasterizer, |key| {
+        let rasterizer = cached(device, &self.rasterizers, state.rasterizer, |key| {
             create_rasterizer(device, key)
         })?;
         let (z_view, z_state) = match (output.z_buffer, state.depth) {
             (Some(z_buffer), Some(key)) => {
-                let state = cached(&self.depth_states, key, |key| {
+                let state = cached(device, &self.depth_states, key, |key| {
                     create_depth_state(device, key)
                 })?;
                 (Some(&z_buffer.view), Some(state))
@@ -649,6 +649,7 @@ const CACHE_NUM: usize = 256;
 
 /// `cache`から値を返す。なければ`create`で作り、`cache`に残す。上限に達していれば、先に空にする。
 fn cached<K: Copy + Eq + Hash, V: Clone>(
+    device: &Device,
     cache: &RefCell<HashMap<K, V>>,
     key: K,
     create: impl FnOnce(K) -> Result<V, GraphicsError>,
@@ -659,6 +660,9 @@ fn cached<K: Copy + Eq + Hash, V: Clone>(
     }
     if cache.len() >= CACHE_NUM {
         cache.clear();
+        // Direct3D 11は、参照がなくなったものをすぐには破棄しない。`Flush`を呼ぶまで、制限の数に含まれる。
+        // SAFETY: 引数はなく、デバイスのコンテキストは有効である。
+        unsafe { device.context.Flush() };
     }
     let value = create(key)?;
     cache.insert(key, value.clone());

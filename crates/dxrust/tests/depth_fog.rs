@@ -1439,6 +1439,20 @@ fn ポリゴンの画像を補間する() {
 }
 
 #[test]
+fn ポリゴンの画像の座標はテクスチャの全体を基準にする() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let pixels = pattern();
+    let graph = opaque_graph(&dx, 4, &pixels);
+    let part = dx.derivation_graph(&graph, Rect::new(1, 2, 3, 4)).unwrap();
+    set_ortho_camera(&dx);
+    // 原典の3D描画は、一部を使う画像でも、頂点の座標をそのままテクスチャの座標に使う。
+    draw_full(&dx, [0.0, 0.0, 1.0, 1.0], &part, false);
+    assert_pixels(&screen(&dx), |x, y| pixels[(y / 12 * 4 + x / 16) as usize]);
+    dx.end().unwrap();
+}
+
+#[test]
 fn ポリゴンに使えない画像() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();
