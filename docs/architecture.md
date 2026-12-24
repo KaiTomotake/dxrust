@@ -47,7 +47,8 @@
 | `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
-| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示に使う |
+| `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs` |
+| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルターに使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
 | `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
@@ -205,6 +206,15 @@ Zバッファを直接読み書きする処理では、`Device::depth`で値を�
 
 `Batch`は、描くたびに必要な状態をすべて設定し、ほかの処理が設定した状態に頼りません。
 `screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。コンテキストを直接使う側も、必要な状態をすべて設定します。
+
+画像を加工しながら写すときは、`Batch::copy_with`に`Effect`を渡します。頂点シェーダーは`base.hlsl`のものを使い、
+ピクセルシェーダーは`EffectShader`で選びます。`EffectShader`は、最初に使うときにコンパイルして残します。
+新しいHLSLのファイルは、`EffectFile`に加えます。使うシェーダーは、`compile_all_shaders`でもコンパイルし、
+すべての機能レベルで使えることを試験します。
+
+フィルターの種類は、`GraphFilter`に加え、`EffectShader`、定数、2つ目の画像を`Pass`にまとめます。`Graphics::draw_filter`が、
+`Pass`の結果を書き込み先に書き込みます。書き込み先が、描画先にできない画像か、読む画像と同じテクスチャなら、
+作業用のテクスチャ`Graphics::filter_work`に描いてから写します。描かない画素があるシェーダーでは、`Pass::discards`を`true`にします。
 
 ### フォント
 
