@@ -294,6 +294,32 @@ fn 終了すると書庫を閉じる() {
     assert_eq!(file.gets().unwrap().as_deref(), Some("archive"));
     drop(file);
     fs::remove_file(&path).unwrap();
+
+    // 読み込み方法を利用者が持ち続けていても、書庫は閉じる。
+    let path = dir.write("data.dxa", archive("a", "archive"));
+    let dx = self::dx();
+    let function = dx.stream_function();
+    assert_eq!(read(&dx, dir.0.join("data/a")).unwrap(), b"archive");
+    dx.end().unwrap();
+    fs::remove_file(&path).unwrap();
+    drop(function);
+}
+
+#[test]
+fn 書庫や中のファイルと同じ名前のフォルダーを区別する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    fs::create_dir(dir.0.join("folder.dxa")).unwrap();
+    fs::create_dir_all(dir.0.join("data/a")).unwrap();
+    let path = dir.write("data.dxa", archive("a", "archive"));
+    let dx = dx();
+    assert_eq!(read(&dx, dir.0.join("folder/a")), Err(ErrorKind::NotFound));
+    for priority in [DxArchivePriority::Archive, DxArchivePriority::Folder] {
+        dx.set_dx_archive_priority(priority);
+        assert_eq!(read(&dx, dir.0.join("data/a")).unwrap(), b"archive");
+    }
+    assert_eq!(dx.dx_archive_check_file(&path, r"\a"), Ok(true));
+    assert_eq!(dx.dx_archive_check_file(&path, r"C:\a"), Ok(false));
 }
 
 #[test]

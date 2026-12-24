@@ -24,8 +24,6 @@ const FLAG_NO_KEY: u32 = 1;
 const FLAG_NO_HEAD_PRESS: u32 = 2;
 /// 親のフォルダーや、圧縮後の大きさがないことを表す値。
 const NONE: u64 = u64::MAX;
-/// 終端の文字を含む名前の、大きさの上限(バイト)。原典のバッファの大きさによる。
-const MAX_NAME_LENGTH: u64 = 2048;
 /// Windowsのファイルの属性のうち、フォルダーを表すもの。
 const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
 
@@ -245,8 +243,12 @@ impl Archive {
 
     /// 英字を大文字にした名前。
     fn upper_name(&self, entry: &Entry) -> Result<&[u8], ArchiveError> {
-        let length = self.name_length(entry)?;
-        self.until_nul(self.table_range(entry.name, 4, length)?)
+        self.until_nul(self.upper_name_area(entry)?)
+    }
+
+    /// 英字を大文字にした名前と、その後の余白。
+    fn upper_name_area(&self, entry: &Entry) -> Result<&[u8], ArchiveError> {
+        self.table_range(entry.name, 4, self.name_length(entry)?)
     }
 
     /// 元の名前。大文字の名前の後に、同じ大きさで記録されている。
@@ -259,12 +261,7 @@ impl Archive {
     fn name_length(&self, entry: &Entry) -> Result<u64, ArchiveError> {
         // 4で割った長さの後に、照合を速めるための検査値がある。検査値は使わない。
         let head = self.table_range(0, entry.name, 4)?;
-        let length = u64::from(u16::from_le_bytes([head[0], head[1]])) * 4;
-        // 多くのファイルが1つの長い名前を指す書庫で、検索に時間がかかりすぎるのを防ぐ。
-        if length > MAX_NAME_LENGTH {
-            return Err(corrupted("名前が長すぎます"));
-        }
-        Ok(length)
+        Ok(u64::from(u16::from_le_bytes([head[0], head[1]])) * 4)
     }
 
     fn until_nul<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], ArchiveError> {
@@ -283,11 +280,15 @@ impl Archive {
         name: &str,
         is_dir: bool,
     ) -> Result<Option<Entry>, ArchiveError> {
-        let Ok(name) = self.format.encode(&name.to_ascii_uppercase()) else {
-            return Ok(None);
+        let name = match self.format.encode(&name.to_ascii_uppercase()) {
+            Ok(encoded) if !name.contains('\0') => encoded,
+            _ => return Ok(None),
         };
+        let nul = &[0; 4][..unit_size(self.format)];
         for entry in self.entries(directory)?.iter().map(Entry::new) {
-            if entry.is_dir() == is_dir && self.upper_name(&entry)? == name {
+            // 長い名前が多くても遅くならないように、終わりを探さずに比べる。
+            let rest = self.upper_name_area(&entry)?.strip_prefix(&*name);
+            if entry.is_dir() == is_dir && rest.is_some_and(|rest| rest.starts_with(nul)) {
                 return Ok(Some(entry));
             }
         }
@@ -437,7 +438,9 @@ impl Archive {
         let Some((directory, _)) = self.walk(folders)? else {
             return Ok(None);
         };
-        let count = self.entries(&directory)?.len();
+        let entries = self.entries(&directory)?;
+        self.check_names(entries)?;
+        let count = entries.len();
         let archive = Arc::clone(self);
         let pattern = (*pattern).to_owned();
         Ok(Some((0..count).filter_map(move |index| {
@@ -453,11 +456,30 @@ impl Archive {
         })))
     }
 
+    /// 1つのフォルダーの名前が、情報テーブルに収まる大きさであることを確かめる。
+    ///
+    /// 同じフォルダーの名前は互いに異なるため、正しい書庫では重ならない。
+    /// 多くのファイルが1つの長い名前を指す書庫で、検索結果が大きくなりすぎるのを防ぐ。
+    fn check_names(&self, entries: &[[u8; Entry::SIZE]]) -> Result<(), ArchiveError> {
+        let mut rest = self.table.len() as u64;
+        for entry in entries.iter().map(Entry::new) {
+            let size = 4 + self.name_length(&entry)? * 2;
+            rest = rest
+                .checked_sub(size)
+                .ok_or(corrupted("複数のファイルの名前が重なっています"))?;
+        }
+        Ok(())
+    }
+
     fn file_info(&self, entry: &Entry) -> io::Result<(String, FileInfo)> {
         let name = self
             .format
             .decode(self.original_name(entry)?)
             .map_err(|_| corrupted("名前を文字として読めません"))?;
+        // フォルダーのパスとつないだときに、その外を指さないようにする。
+        if matches!(name.as_str(), "" | "." | "..") || name.contains(['/', '\\', ':']) {
+            return Err(corrupted("ファイル名に使えない名前があります").into());
+        }
         let info = FileInfo {
             name: (&name).into(),
             is_dir: entry.is_dir(),

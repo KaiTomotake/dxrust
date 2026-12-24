@@ -4,11 +4,17 @@ use std::{
     collections::BTreeMap,
     io::{self, Cursor, ErrorKind, Read as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        Mutex,
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 use super::{super::*, Builder, SECRET_KEY, text};
-use crate::{Error, FileError, FileInfo, FindIterator, Stream, StreamFunction};
+use crate::{Error, FileError, FileInfo, FileIoError, FindIterator, Stream, StreamFunction};
 
 /// 試験で使うフルパス。Windowsではドライブ名を付ける。
 fn full(path: &str) -> PathBuf {
@@ -147,6 +153,9 @@ fn 途中のフォルダーも書庫に見立て上から順に探す() {
     files.write("game/a/b.dxa", archive("c.txt", "deep"));
     assert_eq!(read(&function, "a/b/c.txt"), text_of("deep"));
     files.take_opened();
+    // 書庫を直接調べても、パスから見つけたことを忘れない。
+    assert_eq!(function.check_file("a/b.dxa", "c.txt"), Ok(true));
+    files.take_opened();
     // 一度見つけた書庫を使い、上のフォルダーを調べ直さない。読むために1回だけ開く。
     assert_eq!(read(&function, "a/b/c.txt"), text_of("deep"));
     assert_eq!(files.take_opened(), [full("game/a/b.dxa")]);
@@ -181,7 +190,13 @@ fn 設定した順に探し見つからなければもう一方を使う() {
         assert_eq!(read(&function, "data/none.txt"), Err(ErrorKind::NotFound));
     }
 
-    // フォルダーのファイルが開けないことを、書庫のファイルで隠さない。
+    // 同じ名前のフォルダーは、Windowsでは開くとアクセスの拒否になる。
+    function.set_priority(DxArchivePriority::Folder);
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::NotADirectory] {
+        files.fail("game/data/archive.txt", kind);
+        assert_eq!(read(&function, "data/archive.txt"), text_of("archive"));
+    }
+    // フォルダーのファイルが使用中などで開けないことを、書庫のファイルで隠さない。
     files.fail("game/data/both.txt", ErrorKind::ResourceBusy);
     function.set_priority(DxArchivePriority::Folder);
     assert_eq!(
@@ -223,12 +238,34 @@ fn 読めない書庫をエラーにする() {
         assert_eq!(read(&function, "data/b.txt"), Err(ErrorKind::ResourceBusy));
         assert_eq!(find(&function, "other/*"), Err(ErrorKind::NotFound));
         assert_eq!(find(&function, "data/x/*"), Err(ErrorKind::ResourceBusy));
+        // フォルダーにあるファイルを開けないときは、その原因を返す。
+        files.fail("game/data/c.txt", ErrorKind::PermissionDenied);
+        assert_eq!(
+            read(&function, "data/c.txt"),
+            Err(ErrorKind::PermissionDenied)
+        );
     }
-    files.fail("game/data/c.txt", ErrorKind::PermissionDenied);
-    assert_eq!(
-        read(&function, "data/c.txt"),
-        Err(ErrorKind::PermissionDenied)
-    );
+}
+
+#[test]
+fn 上の書庫を開けない間は下の書庫を使い続けない() {
+    let (files, function) = setup();
+    files.fail("game/a.dxa", ErrorKind::ResourceBusy);
+    files.write("game/a/b.dxa", archive("c.txt", "deep"));
+    for _ in 0..2 {
+        assert_eq!(read(&function, "a/b/c.txt"), text_of("deep"));
+        assert_eq!(
+            read(&function, "a/b/none.txt"),
+            Err(ErrorKind::ResourceBusy)
+        );
+    }
+    // 複数の書庫を開けなければ、上の書庫の原因を返す。
+    files.fail("game/x.dxa", ErrorKind::ResourceBusy);
+    files.fail("game/x/y.dxa", ErrorKind::TimedOut);
+    assert_eq!(read(&function, "x/y/z"), Err(ErrorKind::ResourceBusy));
+    // 開けるようになれば、上の書庫を優先する。
+    files.write("game/a.dxa", archive("b/c.txt", "shallow"));
+    assert_eq!(read(&function, "a/b/c.txt"), text_of("shallow"));
 }
 
 #[test]
@@ -284,17 +321,18 @@ fn 鍵文字列はこれから開く書庫に使う() {
     files.write("game/sjis.dxa", key.file("a.txt", "a").build());
     function.set_key_string(Some("鍵")).unwrap();
     assert_eq!(function.check_file("sjis.dxa", "a.txt"), Ok(true));
-    assert!(matches!(
-        function.set_key_string(Some("😀")),
-        Err(Error::CharCode(_))
-    ));
-    assert!(matches!(
-        function.set_key_string(Some("a\0b")),
-        Err(Error::InvalidArgument {
-            name: "key_string",
-            ..
-        })
-    ));
+    for key_string in ["😀", "a\0b"] {
+        let error = function.set_key_string(Some(key_string)).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidArgument {
+                name: "key_string",
+                ..
+            }
+        ));
+        // 鍵の一部を、エラーに出さない。
+        assert!(!format!("{error:?} {error}").contains('😀'));
+    }
 }
 
 fn read_bytes(function: &ArchiveStreamFunction, path: &str) -> Vec<u8> {
@@ -302,6 +340,205 @@ fn read_bytes(function: &ArchiveStreamFunction, path: &str) -> Vec<u8> {
     let mut stream = function.open(Path::new(path)).unwrap();
     stream.read_to_end(&mut data).unwrap();
     data
+}
+
+#[test]
+fn メモリの書庫にも鍵文字列を使う() {
+    let (files, function) = setup();
+    files.write("game/file.dxa", SECRET_KEY);
+    files.write("game/async.dxa", SECRET_KEY);
+    assert!(function.pre_load("file.dxa").is_err());
+    assert!(function.set_mem_image(SECRET_KEY, "image.dxa").is_err());
+    function.set_key_string(Some("secret key")).unwrap();
+    function.pre_load("file.dxa").unwrap();
+    function.set_mem_image(SECRET_KEY, "image.dxa").unwrap();
+    let task = function.pre_load_async("async.dxa").unwrap();
+    task.wait().unwrap();
+    for folder in ["file", "image", "async"] {
+        let data = read_bytes(&function, &format!("{folder}/Sub/both.bin"));
+        assert_eq!(data, text(9000));
+    }
+}
+
+/// `Files`を開くたびに、処理を挟む読み込み元。
+struct Hooked<F> {
+    files: Files,
+    hook: F,
+}
+
+impl<F: Fn(&Path) + Send + Sync> StreamFunction for Hooked<F> {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn Stream>> {
+        let result = self.files.open(path);
+        (self.hook)(path);
+        result
+    }
+
+    fn current_dir(&self) -> io::Result<PathBuf> {
+        self.files.current_dir()
+    }
+
+    fn find(&self, pattern: &Path) -> io::Result<FindIterator> {
+        self.files.find(pattern)
+    }
+}
+
+#[test]
+fn 別のスレッドの読み込みは始めたときの鍵文字列を使う() {
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let hooked = Hooked {
+        files: Files::default(),
+        hook: move |_: &Path| wait.lock().unwrap().recv().unwrap(),
+    };
+    hooked.files.write("game/data.dxa", SECRET_KEY);
+    let function = Arc::new(ArchiveStreamFunction::new(Arc::new(hooked)));
+    function.set_key_string(Some("secret key")).unwrap();
+    let task = function.pre_load_async("data.dxa").unwrap();
+    function.set_key_string(None).unwrap();
+    let is_idle = task.idle_chk();
+    resume.send(()).unwrap();
+    task.wait().unwrap();
+    // 先に確かめると、失敗したときにスレッドの終わりを待ち続ける。
+    assert!(!is_idle);
+}
+
+#[test]
+fn 探している間に上の書庫が加わったら次から使う() {
+    let slot = Arc::new(OnceLock::<Arc<ArchiveStreamFunction>>::new());
+    let hooked = Hooked {
+        files: Files::default(),
+        hook: {
+            let slot = Arc::clone(&slot);
+            move |path: &Path| {
+                // 上の書庫がないことを確かめた後、下の書庫を開いている間に加える。
+                if path == full("game/a/b.dxa") {
+                    let image = archive("b/c.txt", "shallow");
+                    slot.get().unwrap().set_mem_image(image, "a.dxa").unwrap();
+                }
+            }
+        },
+    };
+    hooked.files.write("game/a/b.dxa", archive("c.txt", "deep"));
+    let function = Arc::new(ArchiveStreamFunction::new(Arc::new(hooked)));
+    assert!(slot.set(Arc::clone(&function)).is_ok());
+    assert_eq!(read(&function, "a/b/c.txt"), text_of("deep"));
+    assert_eq!(read(&function, "a/b/c.txt"), text_of("shallow"));
+}
+
+/// 破棄するときに、書庫を操作するデータ。
+struct ReleaseOnDrop {
+    data: Cursor<Vec<u8>>,
+    function: Arc<OnceLock<Arc<ArchiveStreamFunction>>>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if let Some(function) = self.function.get() {
+            // ロックを持ったまま破棄すると、ここで止まる。
+            assert_eq!(function.release("none.dxa"), Ok(false));
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl AsRef<[u8]> for ReleaseOnDrop {
+    fn as_ref(&self) -> &[u8] {
+        self.data.get_ref()
+    }
+}
+
+impl io::Read for ReleaseOnDrop {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // 要求より少しずつ返す読み込み元でも、続きを読む。
+        let length = buffer.len().min(5);
+        self.data.read(&mut buffer[..length])
+    }
+}
+
+impl io::Seek for ReleaseOnDrop {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        self.data.seek(position)
+    }
+}
+
+/// 開くたびに、`ReleaseOnDrop`を返す読み込み元。最初に開いたときに、もう1度同じ書庫を開く。
+struct Nested {
+    function: Arc<OnceLock<Arc<ArchiveStreamFunction>>>,
+    dropped: Arc<AtomicUsize>,
+    opened: AtomicUsize,
+}
+
+impl StreamFunction for Nested {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn Stream>> {
+        if path != full("game/data.dxa") {
+            return Err(ErrorKind::NotFound.into());
+        }
+        if self.opened.fetch_add(1, Ordering::Relaxed) == 0 {
+            let function = self.function.get().unwrap();
+            assert_eq!(function.check_file("data.dxa", "a.txt"), Ok(true));
+        }
+        Ok(Box::new(ReleaseOnDrop {
+            data: Cursor::new(archive("a.txt", "0123456789")),
+            function: Arc::clone(&self.function),
+            dropped: Arc::clone(&self.dropped),
+        }))
+    }
+
+    fn current_dir(&self) -> io::Result<PathBuf> {
+        Ok(full("game"))
+    }
+
+    fn find(&self, _: &Path) -> io::Result<FindIterator> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn 利用者のデータをロックの外で破棄する() {
+    let slot = Arc::new(OnceLock::<Arc<ArchiveStreamFunction>>::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let function = Arc::new(ArchiveStreamFunction::new(Arc::new(Nested {
+        function: Arc::clone(&slot),
+        dropped: Arc::clone(&dropped),
+        opened: AtomicUsize::new(0),
+    })));
+    assert!(slot.set(Arc::clone(&function)).is_ok());
+    // 開いている間に同じ書庫が登録されると、後から開いたほうを破棄する。
+    assert_eq!(function.check_file("data.dxa", "a.txt"), Ok(true));
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(read(&function, "data/a.txt"), text_of("0123456789"));
+    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+
+    let image = || ReleaseOnDrop {
+        data: Cursor::new(archive("a.txt", "memory")),
+        function: Arc::clone(&slot),
+        dropped: Arc::clone(&dropped),
+    };
+    // 置き換え、手放し、すべての手放しのそれぞれで、前の書庫を破棄する。
+    function.set_mem_image(image(), "data.dxa").unwrap();
+    assert_eq!(dropped.load(Ordering::Relaxed), 3);
+    assert_eq!(function.release("data.dxa"), Ok(true));
+    assert_eq!(dropped.load(Ordering::Relaxed), 4);
+    function.set_mem_image(image(), "data.dxa").unwrap();
+    function.release_all();
+    assert_eq!(dropped.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn 書庫の内容の誤りをファイルのエラーから得る() {
+    let (files, function) = setup();
+    files.write("game/data.dxa", b"DX\x07\0");
+    let error = function
+        .open(Path::new("data/a.txt"))
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(
+        FileIoError::from(error).archive_error(),
+        Some(&ArchiveError::UnsupportedVersion { version: 7 })
+    );
+    let error = FileIoError::from(io::Error::from(ErrorKind::InvalidData));
+    assert_eq!(error.archive_error(), None);
 }
 
 #[test]

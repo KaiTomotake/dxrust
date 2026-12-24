@@ -40,6 +40,15 @@ struct Settings {
     key_string: KeyString,
 }
 
+/// 開いたことのある書庫の一覧。
+#[derive(Default)]
+struct Archives {
+    /// 書庫のパスを`cache_key`で変換した値から引く。
+    opened: HashMap<OsString, Cached>,
+    /// 書庫を置き換えるたびに増える値。探している間に置き換わったことを検出する。
+    generation: u64,
+}
+
 /// 開いたことのある書庫。
 struct Cached {
     archive: Arc<Archive>,
@@ -54,8 +63,7 @@ struct Cached {
 pub struct ArchiveStreamFunction {
     base: Arc<dyn StreamFunction>,
     settings: Mutex<Settings>,
-    /// 書庫のパスを`cache_key`で変換した値から引く。
-    archives: Mutex<HashMap<OsString, Cached>>,
+    archives: Mutex<Archives>,
 }
 
 /// 書庫として調べるファイル。
@@ -117,17 +125,19 @@ impl ArchiveStreamFunction {
     ///
     /// # Errors
     ///
-    /// - Shift_JISで表せない文字があるときは[`Error::CharCode`]。
-    /// - ヌル文字があるときは[`Error::InvalidArgument`]。
+    /// Shift_JISで表せない文字か、ヌル文字があるときは[`Error::InvalidArgument`]を返します。
     pub fn set_key_string(&self, key_string: Option<&str>) -> Result<(), Error> {
         let key_string = match key_string {
-            Some(text) if text.contains('\0') => {
-                return Err(Error::invalid_argument(
-                    "key_string",
-                    "ヌル文字は使えません",
-                ));
-            }
-            Some(text) => KeyString::new(CharCodeFormat::ShiftJis.encode(text)?),
+            Some(text) => match CharCodeFormat::ShiftJis.encode(text) {
+                Ok(bytes) if !bytes.contains(&0) => KeyString::new(bytes),
+                // 変換のエラーは鍵の一部の文字を含むため、渡さない。
+                _ => {
+                    return Err(Error::invalid_argument(
+                        "key_string",
+                        "ヌル文字と、Shift_JISで表せない文字は使えません",
+                    ));
+                }
+            },
             None => KeyString::default(),
         };
         lock(&self.settings).key_string = key_string;
@@ -142,11 +152,12 @@ impl ArchiveStreamFunction {
     /// - 書庫の内容が正しくないときは[`Error::Archive`]。
     /// - `path`をフルパスに変換できないときは[`Error::InvalidArgument`]か[`FileError::Io`]。
     pub fn pre_load(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        self.pre_load_full_path(&self.full_path(path.as_ref())?)
+        self.pre_load_full_path(&self.full_path(path.as_ref())?, &self.key_string())
     }
 
     /// 書庫の全体を、別のスレッドでメモリに読み込みます。
     ///
+    /// 鍵文字列は、この関数を呼んだときのものを使います。
     /// 読み込みの失敗は[`DxArchivePreLoadTask::wait`]が返します。
     ///
     /// # Errors
@@ -158,16 +169,18 @@ impl ArchiveStreamFunction {
         path: impl AsRef<Path>,
     ) -> Result<DxArchivePreLoadTask, Error> {
         let path = self.full_path(path.as_ref())?;
+        let key_string = self.key_string();
         let this = Arc::clone(self);
         let worker = Worker::spawn("dxrust-archive-pre-load", move || {
-            this.pre_load_full_path(&path)
+            this.pre_load_full_path(&path, &key_string)
         })?;
         Ok(DxArchivePreLoadTask { worker })
     }
 
-    fn pre_load_full_path(&self, path: &Path) -> Result<(), Error> {
+    fn pre_load_full_path(&self, path: &Path, key_string: &KeyString) -> Result<(), Error> {
         let key = cache_key(path);
         let is_loaded = lock(&self.archives)
+            .opened
             .get(&key)
             .is_some_and(|cached| cached.archive.is_in_memory());
         if is_loaded {
@@ -177,7 +190,7 @@ impl ArchiveStreamFunction {
             let mut stream = self.base.open(path)?;
             let size = stream.seek(io::SeekFrom::End(0))?;
             let image = read_range(&mut stream, 0, size)?;
-            self.open_memory(Image::new(image))
+            Archive::open_memory(Image::new(image), key_string)
         };
         let archive = load().map_err(|error| archive_error(path, error))?;
         self.replace(key, archive);
@@ -196,8 +209,7 @@ impl ArchiveStreamFunction {
         emulate_path: impl AsRef<Path>,
     ) -> Result<(), Error> {
         let path = self.full_path(emulate_path.as_ref())?;
-        let archive = self
-            .open_memory(Image::new(image))
+        let archive = Archive::open_memory(Image::new(image), &self.key_string())
             .map_err(|error| archive_error(&path, error))?;
         self.replace(cache_key(&path), archive);
         Ok(())
@@ -206,19 +218,20 @@ impl ArchiveStreamFunction {
     /// 開いた書庫を手放し、あったかを返します。
     ///
     /// 書庫の中のファイルを開いている間は、それを閉じたときに解放します。
+    /// [`pre_load_async`](Self::pre_load_async)で読んでいる途中の書庫は、手放した後でメモリに置かれます。
     ///
     /// # Errors
     ///
     /// `path`をフルパスに変換できないときは[`Error::InvalidArgument`]か[`FileError::Io`]を返します。
     pub fn release(&self, path: impl AsRef<Path>) -> Result<bool, Error> {
         let key = cache_key(&self.full_path(path.as_ref())?);
-        let removed = lock(&self.archives).remove(&key);
+        let removed = lock(&self.archives).opened.remove(&key);
         Ok(removed.is_some())
     }
 
     /// 開いた書庫を、すべて手放します。
     pub fn release_all(&self) {
-        let removed = std::mem::take(&mut *lock(&self.archives));
+        let removed = std::mem::take(&mut lock(&self.archives).opened);
         // 利用者から受け取ったデータの`Drop`を、ロックがない状態で呼ぶ。
         drop(removed);
     }
@@ -237,7 +250,7 @@ impl ArchiveStreamFunction {
     ) -> Result<bool, Error> {
         let path = self.full_path(path.as_ref())?;
         let archive = self
-            .archive(&path, false)
+            .archive(&path)
             .map_err(|error| archive_error(&path, error))?;
         Ok(archive.contains(target_path.as_ref())?)
     }
@@ -253,18 +266,18 @@ impl ArchiveStreamFunction {
         convert_full_path(path, current_dir)
     }
 
-    fn open_memory(&self, image: Image) -> io::Result<Archive> {
-        let key_string = lock(&self.settings).key_string.clone();
-        Archive::open_memory(image, &key_string)
+    fn key_string(&self) -> KeyString {
+        lock(&self.settings).key_string.clone()
     }
 
     fn replace(&self, key: OsString, archive: Archive) {
         let mut archives = lock(&self.archives);
         // 上のフォルダーに見立てる書庫が増えたかもしれないため、調べ直す。
-        for cached in archives.values_mut() {
+        archives.generation = archives.generation.wrapping_add(1);
+        for cached in archives.opened.values_mut() {
             cached.is_resolved = false;
         }
-        let previous = archives.insert(
+        let previous = archives.opened.insert(
             key,
             Cached {
                 archive: Arc::new(archive),
@@ -277,22 +290,25 @@ impl ArchiveStreamFunction {
     }
 
     /// フルパスで指定した書庫を返す。開いていなければ、ファイルから開く。
-    fn archive(&self, path: &Path, is_resolved: bool) -> io::Result<Arc<Archive>> {
+    fn archive(&self, path: &Path) -> io::Result<Arc<Archive>> {
         let key = cache_key(path);
-        if let Some(cached) = lock(&self.archives).get_mut(&key) {
-            cached.is_resolved |= is_resolved;
+        if let Some(cached) = lock(&self.archives).opened.get(&key) {
             return Ok(Arc::clone(&cached.archive));
         }
-        let key_string = lock(&self.settings).key_string.clone();
-        let archive = Archive::open_file(Arc::clone(&self.base), path.to_owned(), &key_string)?;
+        let opened =
+            Archive::open_file(Arc::clone(&self.base), path.to_owned(), &self.key_string())?;
+        let opened = Arc::new(opened);
         // 開いている間に別のスレッドが登録していれば、そちらを使う。
-        let mut archives = lock(&self.archives);
-        let cached = archives.entry(key).or_insert_with(|| Cached {
-            archive: Arc::new(archive),
-            is_resolved: false,
-        });
-        cached.is_resolved |= is_resolved;
-        Ok(Arc::clone(&cached.archive))
+        // このとき`opened`は、ロックがない状態で破棄する。
+        let archive = {
+            let mut archives = lock(&self.archives);
+            let cached = archives.opened.entry(key).or_insert_with(|| Cached {
+                archive: Arc::clone(&opened),
+                is_resolved: false,
+            });
+            Arc::clone(&cached.archive)
+        };
+        Ok(archive)
     }
 
     /// 最上位のフォルダーから順に、それに見立てる書庫を探す。
@@ -304,8 +320,9 @@ impl ArchiveStreamFunction {
         let candidates = candidates(&path, &lock(&self.settings).extension);
 
         let archives = lock(&self.archives);
+        let generation = archives.generation;
         for candidate in &candidates {
-            if let Some(cached) = archives.get(&cache_key(&candidate.path))
+            if let Some(cached) = archives.opened.get(&cache_key(&candidate.path))
                 && cached.is_resolved
             {
                 return Ok(Resolved {
@@ -318,8 +335,12 @@ impl ArchiveStreamFunction {
 
         let mut failure = None;
         for candidate in candidates {
-            match self.archive(&candidate.path, true) {
+            match self.archive(&candidate.path) {
                 Ok(archive) => {
+                    // 上のフォルダーの書庫を開けなかったときは、次も調べ直す。
+                    if failure.is_none() {
+                        self.set_resolved(&candidate.path, generation);
+                    }
                     return Ok(Resolved {
                         found: Some((archive, candidate.inner)),
                         failure,
@@ -330,8 +351,7 @@ impl ArchiveStreamFunction {
                     Ok(ArchiveError::InvalidSignature) => {}
                     Ok(error) => return Err(error.into()),
                     // 同じ名前のフォルダーは、開くとアクセスの拒否になる。
-                    Err(error) if is_missing(&error) => {}
-                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+                    Err(error) if is_missing_or_dir(&error) => {}
                     Err(error) => failure = failure.or(Some(error)),
                 },
             }
@@ -340,6 +360,16 @@ impl ArchiveStreamFunction {
             found: None,
             failure,
         })
+    }
+
+    /// `generation`のときに探して見つけた書庫に、印を付ける。
+    fn set_resolved(&self, path: &Path, generation: u64) {
+        let mut archives = lock(&self.archives);
+        if archives.generation == generation
+            && let Some(cached) = archives.opened.get_mut(&cache_key(path))
+        {
+            cached.is_resolved = true;
+        }
     }
 
     /// 優先する順に、書庫とフォルダーから探す。
@@ -353,7 +383,7 @@ impl ArchiveStreamFunction {
         let folder_error = match priority {
             DxArchivePriority::Archive => None,
             DxArchivePriority::Folder => match in_folder() {
-                Err(error) if is_missing(&error) => Some(error),
+                Err(error) if is_missing_or_dir(&error) => Some(error),
                 result => return result,
             },
         };
@@ -472,6 +502,11 @@ fn is_missing(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
+}
+
+/// ファイルがないか、ファイルではなくフォルダーである可能性があるかを返す。
+fn is_missing_or_dir(error: &io::Error) -> bool {
+    is_missing(error) || error.kind() == io::ErrorKind::PermissionDenied
 }
 
 /// 書庫を開くときのエラーを、書庫の内容の誤りと、ファイルを読めないことに分ける。

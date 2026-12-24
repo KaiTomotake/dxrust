@@ -119,6 +119,8 @@ impl Dx {
     /// 同じ名前のDXアーカイブとフォルダーのどちらを優先するかを設定します。`SetDXArchivePriority`に当たります。
     ///
     /// 優先したほうにファイルがなければ、もう一方から探します。
+    /// ファイルがあっても開けないときは、もう一方から探さずに`Error`を返します。
+    /// ただし、アクセスを拒否されたときは、同じ名前のフォルダーと区別できないため、もう一方からも探します。
     pub fn set_dx_archive_priority(&self, priority: DxArchivePriority) {
         self.archive().set_priority(priority);
     }
@@ -177,6 +179,7 @@ impl Dx {
     /// # Errors
     ///
     /// `file_path`をフルパスに変換できないときと、スレッドを作れないときは[`Error::Core`]を返します。
+    /// 鍵文字列は、この関数を呼んだときのものを使います。
     /// 読み込みの失敗は[`DxArchivePreLoadTask::wait`]が返します。
     pub fn dx_archive_pre_load_async(
         &self,
@@ -189,6 +192,7 @@ impl Dx {
     ///
     /// `DXArchiveRelease`と`DXArchiveReleaseMemImage`に当たります。
     /// 書庫の中のファイルを開いている間は、それを閉じたときに解放します。次に使うときは、開き直します。
+    /// [`Dx::dx_archive_pre_load_async`]で読んでいる途中の書庫は、手放した後でメモリに置かれます。
     ///
     /// # Errors
     ///

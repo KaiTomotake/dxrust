@@ -159,9 +159,15 @@ fn 鍵の元になる文字列を原典の長さで打ち切る() {
     assert_ne!(file_key(10, 2028, 1), file_key(10, 2100, 1));
     // 2バイト単位では、鍵文字列の長さが奇数なら、残り2027バイトから2バイトを除いた2025バイトを超えるまで写す。
     assert_eq!(file_key(13, 2026, 2), file_key(13, 2100, 2));
-    assert_ne!(file_key(13, 2024, 2), file_key(13, 2100, 2));
+    assert_ne!(file_key(13, 2025, 2), file_key(13, 2100, 2));
     assert_eq!(file_key(10, 2028, 2), file_key(10, 2100, 2));
-    assert_ne!(file_key(10, 2026, 2), file_key(10, 2100, 2));
+    assert_ne!(file_key(10, 2027, 2), file_key(10, 2100, 2));
+    // 4バイト単位では、残りから4バイトを除いた大きさを、4の倍数に切り上げる。
+    for key_length in 12..=15 {
+        let limit = file_key(key_length, 2100, 4);
+        assert_eq!(file_key(key_length, 2024, 4), limit);
+        assert_ne!(file_key(key_length, 2023, 4), limit);
+    }
 }
 
 #[test]
@@ -268,6 +274,10 @@ fn lz圧縮の遠い参照と最長の一致を展開する() {
         decode(&[8, 0xff, 0xff, 0x6f, 0x11, 0x01], 0x2003),
         literals[..0x2003]
     );
+    // 最も縮むデータ。4バイトの符号が0x2003バイトを表す。
+    let codes = [b"a".to_vec(), [8, 0xfd, 0xff, 0].repeat(2100)].concat();
+    let expected = vec![b'a'; 1 + 2100 * 0x2003];
+    assert!(decode_lz(&codes, expected.len() as u32).unwrap() == expected);
 }
 
 #[test]
@@ -288,13 +298,19 @@ fn 壊れたlz圧縮をエラーにする() {
         (b"a\x08\x00\x00", 4),
         (b"a\x08\x00\x00", 6),
         (b"ab", 1),
+        (b"ab\x08\x00\x00", 1),
         (b"\x08\x08", 0),
         (b"", 1),
-        // データの長さからありえない大きさ。
-        (b"a\x08\x04\xff\x00", u32::MAX),
     ] {
         assert_corrupted(decode_lz(codes, size));
     }
+    // データの長さからありえない大きさは、展開する前にエラーにする。
+    assert_eq!(
+        archive_error(decode_lz(b"a\x08\x00", u32::MAX)),
+        ArchiveError::Corrupted {
+            reason: "LZ圧縮の展開後の大きさが一致しません"
+        }
+    );
     for data in [
         &[0; 8][..],
         &[0, 0, 0, 0, 8, 0, 0, 0, 0],
@@ -749,6 +765,8 @@ fn 最上位のフォルダーの情報を確かめる() {
         // ファイルの数と位置が、情報テーブルの範囲を超える。
         (16, 1000),
         (16, NONE),
+        // 大きさの計算であふれて、0になる。
+        (16, 1 << 61),
         (24, 1 << 20),
         (24, NONE),
     ] {
@@ -759,32 +777,131 @@ fn 最上位のフォルダーの情報を確かめる() {
 }
 
 #[test]
-fn 名前の長さと終わりを確かめる() {
-    let with_name = |length: usize| {
-        let name: &'static str = "a".repeat(length).leak();
-        (name, Builder::default().file(name, "x").build())
-    };
-    // 終端の文字を入れて2048バイトまで。
-    let (name, data) = with_name(2047);
-    let archive = open(data, &KeyString::default()).unwrap();
-    assert_file(&archive, name, b"x");
-    assert_eq!(find_names(&archive, "*"), [name]);
-    let (name, data) = with_name(2048);
-    let archive = open(data, &KeyString::default()).unwrap();
-    assert_corrupted(read(&archive, name));
-
+fn 名前の終わりを確かめる() {
     // 1つの名前は、長さ、検査値、`ABC`、`abc`と、それぞれの終端の文字。
     let data = Builder::default().file("abc", "x").build();
     let end = |name: &[u8]| data.windows(4).position(|bytes| bytes == name).unwrap() + 3;
-    // 大文字の名前は、元の名前の始まりまでに終わらなければならない。
+    // 大文字の名前は、元の名前の始まりまでに終わらなければ、どの名前とも一致しない。
     let mut broken = data.clone();
     broken[end(b"ABC\0")] = b'D';
     let archive = open(broken, &KeyString::default()).unwrap();
-    assert_corrupted(read(&archive, "abc"));
+    for path in ["abc", "abcd", "abcdabc"] {
+        assert!(read(&archive, path).unwrap().is_none(), "{path}");
+    }
     let mut broken = data.clone();
     broken[end(b"abc\0")] = b'd';
     let archive = open(broken, &KeyString::default()).unwrap();
     assert_file(&archive, "abc", b"x");
     let mut files = archive.find(Path::new("*")).unwrap().unwrap();
     assert_corrupted(files.next().unwrap());
+
+    // 名前の一部や、余白のヌル文字を含めた名前とは一致しない。
+    let data = Builder::default().file("ab", "x").build();
+    let archive = open(data, &KeyString::default()).unwrap();
+    assert_file(&archive, "ab", b"x");
+    assert!(read(&archive, "a").unwrap().is_none());
+    assert!(read(&archive, "ab\0").unwrap().is_none());
+}
+
+#[test]
+fn フォルダーの外を指す名前をエラーにする() {
+    let data = Builder::default().file("ab", "x").build();
+    let name = data.windows(3).position(|bytes| bytes == b"ab\0").unwrap();
+    for replaced in [b"..", b".\0", b"\0\0", b"/a", b"a\\", b"c:"] {
+        let mut broken = data.clone();
+        broken[name..name + 2].copy_from_slice(replaced);
+        let archive = open(broken, &KeyString::default()).unwrap();
+        let mut files = archive.find(Path::new("*")).unwrap().unwrap();
+        assert_corrupted(files.next().unwrap());
+    }
+}
+
+#[test]
+fn 重なった名前で検索結果を大きくしない() {
+    // 2つのファイルが同じ名前を指しても、情報テーブルに収まる大きさなら読める。
+    let build = |length: usize, count: usize| {
+        let mut builder = Builder::default().file("x".repeat(length).leak(), "");
+        for _ in 1..count {
+            builder = builder.file("y", "");
+        }
+        let mut data = builder.build();
+        // 名前`y`の位置を、すべて長い名前の位置に変える。最上位のフォルダーの名前は12バイトを使う。
+        let long = 12_u64;
+        let first = long + 4 + ((length as u64 + 4) / 4 * 4) * 2;
+        for index in 0..count as u64 - 1 {
+            replace_word(&mut data, first + index * 12, long);
+        }
+        open(data, &KeyString::default()).unwrap()
+    };
+    let archive = build(1000, 2);
+    assert_corrupted(archive.find(Path::new("*")).map(drop));
+    // 名前を指定して開くだけなら、メモリを使わないため読める。
+    assert!(read(&archive, &"x".repeat(1000)).unwrap().is_some());
+    let archive = build(40, 2);
+    assert_eq!(find_names(&archive, "*").len(), 2);
+}
+
+#[test]
+fn 途中で切れた情報テーブルをエラーにする() {
+    let data = Builder::default().file("a", "a").build();
+    let archive = &data[..data.len() - 1];
+    assert_corrupted(open(archive, &KeyString::default()));
+    // 書庫より大きい情報テーブルのために、メモリを確保しない。
+    let mut broken = data;
+    broken[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_corrupted(open(broken, &KeyString::default()));
+}
+
+#[test]
+fn ハフマン圧縮だけのファイルの大きさの矛盾をエラーにする() {
+    let build = |size: u64| {
+        let mut data = Builder::default()
+            .file("a", vec![7; 1003])
+            .press(false, true)
+            .build();
+        // 圧縮したデータの中にも、元の大きさがビット列として記録されている。
+        replace_word(&mut data, 1003, size);
+        open(data, &KeyString::default()).unwrap()
+    };
+    assert_file(&build(1003), "a", &[7; 1003]);
+    for size in [0, 1002, 1004] {
+        assert_corrupted(read(&build(size), "a"));
+    }
+}
+
+#[test]
+fn ほかの属性の付いたフォルダーをたどる() {
+    let mut data = Builder::default().file("d/a", "x").build();
+    // フォルダー`d`の、属性、3つの日時、情報の位置。最上位のフォルダーとは、位置が異なる。
+    let folder: Vec<u8> = [0x10, 0, 0, 0, 32_u64]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let position = data
+        .windows(folder.len())
+        .position(|bytes| bytes == folder)
+        .unwrap();
+    // 読み取り専用。
+    data[position] = 0x11;
+    let archive = open(data, &KeyString::default()).unwrap();
+    assert_file(&archive, "d/a", b"x");
+    assert!(find(&archive, "d").unwrap()[0].is_dir);
+}
+
+#[test]
+fn データの始まりの位置をヘッダーから読む() {
+    // 書庫の64バイト目からのデータを、ヘッダーの後に4バイトの余白があるものとして読む。
+    let mut data = Builder::default().file("a", "0123456789").build();
+    replace_word(&mut data, 64, 68);
+    replace_word(&mut data, 10, 6);
+    let archive = open(data, &KeyString::default()).unwrap();
+    assert_file(&archive, "a", b"456789");
+}
+
+#[test]
+fn 確保できない大きさをエラーにする() {
+    for size in [u64::MAX, i64::MAX as u64] {
+        let error = new_vec(size).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+    }
 }
