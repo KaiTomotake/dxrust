@@ -916,9 +916,25 @@ fn カメラを残して描画先を変えても使える() {
     };
     let dest = dest(&dx);
     let normal_graph = make_graph(&dx, &normals);
-    dx.graph_filter_blt(&normal_graph, &dest, &SETTING.filter(&graph))
+    let check = |name: &str| {
+        dx.graph_filter_blt(&normal_graph, &dest, &SETTING.filter(&graph))
+            .unwrap();
+        scene.check(&read(&dx, &dest), ALL, (0, 0), &SETTING, name);
+    };
+    check("残したカメラ");
+
+    // 画面の中心かビューポート行列を設定すると、今の描画先が基準になる。
+    let (width, height) = (f64::from(WIDTH) * 2.0, f64::from(HEIGHT) * 3.0);
+    let (x, y) = (width / 2.0, height / 2.0);
+    dx.set_camera_screen_center(x, y).unwrap();
+    check("画面の中心");
+
+    dx.set_draw_screen(&graph).unwrap();
+    PERSPECTIVE.set(&dx);
+    dx.set_draw_screen(&large).unwrap();
+    dx.set_transform_to_viewport(MatrixD::viewport(x, y, width, height))
         .unwrap();
-    scene.check(&read(&dx, &dest), ALL, (0, 0), &SETTING, "残したカメラ");
+    check("ビューポート行列");
 }
 
 #[test]
