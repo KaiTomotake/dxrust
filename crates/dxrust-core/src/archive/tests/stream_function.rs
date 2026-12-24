@@ -413,7 +413,10 @@ fn 読み込んでいる間に登録したメモリの書庫を残す() {
         files: Files::default(),
         hook: {
             let slot = Arc::clone(&slot);
-            move |_: &Path| {
+            move |path: &Path| {
+                if path != full("game/data.dxa") {
+                    return;
+                }
                 let image = archive("a.txt", "memory");
                 slot.get()
                     .unwrap()
