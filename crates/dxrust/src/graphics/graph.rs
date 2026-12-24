@@ -97,7 +97,7 @@ use crate::{
 ///
 /// 同じテクスチャを使うすべての画像を破棄すると、テクスチャを解放します。
 /// `DeleteGraph`と`DeleteSharingGraph`に当たる関数はありません。
-/// [`Dx::set_draw_screen`]、[`Dx::set_draw_z_buffer`]、[`Dx::set_blend_graph`]で設定した画像は、設定を変えるまで残ります。
+/// [`Dx::set_draw_screen`]、[`Dx::set_draw_z_buffer`]、[`Dx::set_blend_graph`]、[`Dx::set_mask_screen_graph`]で設定した画像は、設定を変えるまで残ります。
 /// 描いた直後に破棄しても、描画の結果は変わりません。
 #[derive(Clone)]
 #[doc(alias = "DeleteGraph")]

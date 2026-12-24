@@ -51,7 +51,7 @@ fn check_index(name: &'static str, index: usize, len: usize) -> Result<(), CoreE
 ///
 /// カメラとライトは、ほかの3D描画と同じものを使います。材質の色や画像、合成の方法は、モデルのデータに従い、
 /// [`Dx::set_draw_bright`]、[`Dx::set_draw_blend_mode`]、[`Dx::set_material_param`]などの設定は使いません。
-/// フォグ、描く範囲、シャドウマップ、[`Dx::set_write_alpha_channel_flag`]の設定は使います。
+/// フォグ、描く範囲、マスク、シャドウマップ、[`Dx::set_write_alpha_channel_flag`]の設定は使います。
 ///
 /// 材質の画像は、1枚目のディフューズマップだけを使います。2枚目以降のディフューズマップ、法線マップ、スペキュラマップ、
 /// スフィアマップ、トゥーンレンダリングの陰は、まだ描けません。これらの画像は、利用者のシェーダーにも渡しません。
@@ -66,7 +66,7 @@ fn check_index(name: &'static str, index: usize, len: usize) -> Result<(), CoreE
 /// - 終了した[`Dx`]か別の[`Dx`]で作ったモデルのとき: [`Error::HandleOwnerMismatch`]
 /// - 描画を使わない設定のとき: [`GraphicsError::Disabled`](crate::GraphicsError::Disabled)
 /// - カメラから見た位置が、`f32`で表せる範囲を超えることがあるとき: [`CoreError::InvalidArgument`]
-/// - モデルの画像が、現在の描画先のとき: [`GraphicsError::DrawScreenInUse`](crate::GraphicsError::DrawScreenInUse)
+/// - モデルの画像か、マスクにした画像が、現在の描画先のとき: [`GraphicsError::DrawScreenInUse`](crate::GraphicsError::DrawScreenInUse)
 /// - [`ModelDrawMode::NormalDepth`](crate::ModelDrawMode::NormalDepth)に設定していて、デバイスの機能レベルが10.0より低いとき:
 ///   [`GraphicsError::UnsupportedFeatureLevel`](crate::GraphicsError::UnsupportedFeatureLevel)
 /// - [`ModelDrawMode::NormalDepth`](crate::ModelDrawMode::NormalDepth)に設定していて、2つ目の描画先の大きさか

@@ -143,6 +143,11 @@ pub enum GraphicsError {
     /// シャドウマップに描いている間([`Dx::shadow_map_draw`](crate::Dx::shadow_map_draw))は使えない機能を使いました。
     #[error("シャドウマップに描いている間は、この機能を使えません")]
     ShadowMapDrawing,
+    /// マスク画面がないときに、マスク画面を使う機能を使いました。
+    ///
+    /// 先に、[`Dx::create_mask_screen`](crate::Dx::create_mask_screen)を呼んでください。
+    #[error("マスク画面がありません")]
+    MaskScreenNotCreated,
     /// 使っているDirect3D 11の機能レベルでは、この機能を使えません。
     #[error("この機能には、Direct3D 11の機能レベル{required:?}以上が必要です")]
     UnsupportedFeatureLevel {

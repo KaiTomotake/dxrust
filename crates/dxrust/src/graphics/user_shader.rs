@@ -292,11 +292,10 @@ impl Graphics {
         };
 
         let screen = self.screen()?;
-        let output = ShaderOutput {
-            target_views: self.shader_target_views(&screen)?,
-            z_buffer: state.depth.and_then(|_| self.z_buffer()),
-            size: screen.size(),
-        };
+        self.check_mask_graph()?;
+        let target_views = self.shader_target_views(&screen)?;
+        let z_buffer = state.depth.and_then(|_| self.z_buffer());
+        let size = screen.size();
         let shaders = ShaderSet {
             vertex: &vertex.shader,
             input_layout,
@@ -306,9 +305,19 @@ impl Graphics {
             textures,
             samplers,
         };
-        Ok(self
-            .batch
-            .draw_with_shaders(&self.device, &output, state, &shaders, geometry)?)
+        // 2つ目以降の描画先には、マスクを使わない。
+        self.with_mask(&|| state.area_in(size), &|target_view| {
+            let mut target_views = target_views.clone();
+            target_views[0] = Some(target_view.clone());
+            let output = ShaderOutput {
+                target_views,
+                z_buffer: z_buffer.clone(),
+                size,
+            };
+            self.batch
+                .draw_with_shaders(&self.device, &output, state, &shaders, geometry)
+        })?;
+        Ok(())
     }
 }
 
