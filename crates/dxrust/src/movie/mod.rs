@@ -60,7 +60,7 @@ pub enum MovieError {
         /// 原因。
         source: OsError,
     },
-    /// 再生中の動画では使えない機能です。先に[`Dx::pause_movie_to_graph`]で止めてください。
+    /// 再生中の動画では使えない機能です。先に[`Dx::pause_movie_to_graph`](crate::Dx::pause_movie_to_graph)で止めてください。
     #[error("再生中の動画では使えません")]
     Playing,
     /// 同じ動画の復号の途中で、再び操作しました。
@@ -74,7 +74,7 @@ fn file_name(path: Option<&Path>) -> String {
     path.map_or_else(String::new, |path| format!("`{}`", path.display()))
 }
 
-/// 動画を開くときの設定です。[`Dx::open_movie_to_graph_with_options`]に渡します。
+/// 動画を開くときの設定です。[`Dx::open_movie_to_graph_with_options`](crate::Dx::open_movie_to_graph_with_options)に渡します。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OpenMovieOptions {
     /// `true`なら、映像の右半分の赤の成分を、左半分のアルファにします。`SetMovieRightImageAlphaFlag`に当たります。
@@ -90,10 +90,10 @@ pub struct OpenMovieOptions {
     pub color_a8r8g8b8: bool,
 }
 
-/// 動画のハンドルです。[`Dx::open_movie_to_graph`]で作ります。
+/// 動画のハンドルです。[`Dx::open_movie_to_graph`](crate::Dx::open_movie_to_graph)で作ります。
 ///
 /// [`graph`](Self::graph)が返す画像に、今のフレームが入ります。描画には、この画像を使います。
-/// 画像は、再生中に[`Dx::process_message`]を呼ぶたびに更新されます。
+/// 画像は、再生中に[`Dx::process_message`](crate::Dx::process_message)を呼ぶたびに更新されます。
 ///
 /// 複製(`clone`)した値は、同じ動画を指します。最後の値を破棄すると、再生を止めて動画を閉じます。
 /// 残っている画像は、最後のフレームのままになります。
@@ -110,6 +110,8 @@ struct MovieResource {
     decoder: RefCell<Box<dyn MovieDecoder>>,
     /// 音声がないか、鳴らせなければ`None`。
     sound: Option<MovieSound>,
+    /// `decoder`の位置を、読む前に合わせ直す必要がある。位置を変えるときと、復号に失敗した後に設定する。
+    needs_seek: Cell<bool>,
     /// 復号や待つ処理の前に、借用を手放す。
     player: RefCell<Player>,
 }
@@ -154,7 +156,7 @@ impl fmt::Debug for Movie {
 impl Movie {
     /// 今のフレームが入る画像を返します。
     ///
-    /// [`Dx::draw_graph`]などの、画像を使うすべての関数に渡せます。描画先にはできません。
+    /// [`Dx::draw_graph`](crate::Dx::draw_graph)などの、画像を使うすべての関数に渡せます。描画先にはできません。
     /// この画像から作った、画像の一部を使う画像も、一緒に更新されます。
     pub fn graph(&self) -> &Graph {
         &self.0.resource().graph
@@ -241,13 +243,6 @@ impl MovieResource {
         }
     }
 
-    fn decode_error(&self, source: OsError) -> MovieError {
-        MovieError::Decode {
-            path: self.path.clone(),
-            source,
-        }
-    }
-
     /// 映像と音声を止める。
     fn stop(&self) {
         self.timeline(Timeline::stop);
@@ -274,8 +269,18 @@ impl MovieResource {
         decoder: &mut dyn MovieDecoder,
         frame: u64,
     ) -> Result<bool, Error> {
-        let image = decoder.read(frame);
-        let Some(image) = image.map_err(|source| self.decode_error(source))? else {
+        // 途中で失敗するかpanicしたら、次に合わせ直す。
+        let result = if self.needs_seek.replace(true) {
+            decoder.seek(frame).and_then(|()| decoder.read(frame))
+        } else {
+            decoder.read(frame)
+        };
+        let Some(image) = result.map_err(|source| MovieError::Decode {
+            path: self.path.clone(),
+            source,
+        })?
+        else {
+            self.needs_seek.set(false);
             return Ok(false);
         };
         let image = Rc::new(image);
@@ -286,21 +291,26 @@ impl MovieResource {
             player.image_updated = true;
         }
         self.graph.write_whole(inner, &graph_image)?;
+        self.needs_seek.set(false);
         Ok(true)
-    }
-
-    fn seek_decoder(&self, decoder: &mut dyn MovieDecoder, frame: u64) -> Result<(), Error> {
-        let result = decoder.seek(frame);
-        result.map_err(|source| self.decode_error(source).into())
     }
 
     /// 止まっていれば、今のフレームから再生を始める。
     fn play(&self, inner: &Inner, looping: bool) -> Result<(), Error> {
-        self.with_decoder(|_| {
-            if self.timeline(|timeline| timeline.is_playing()) {
+        self.with_decoder(|decoder| {
+            let (playing, frame, time) = self.timeline(|timeline| {
+                (
+                    timeline.is_playing(),
+                    timeline.frame(),
+                    timeline.frame_time(),
+                )
+            });
+            if playing {
                 return Ok(());
             }
-            let time = self.timeline(|timeline| timeline.frame_time());
+            if self.needs_seek.get() {
+                self.show(inner, decoder, frame)?;
+            }
             self.start(inner, time, |timeline, now| timeline.play(now, looping));
             Ok(())
         })
@@ -343,7 +353,7 @@ impl MovieResource {
             match step {
                 Step::Same => return Ok(()),
                 Step::Forward => {}
-                Step::Restarted => self.seek_decoder(decoder, frame)?,
+                Step::Restarted => self.needs_seek.set(true),
             }
             if self.show(inner, decoder, frame)? {
                 self.player.borrow_mut().last_update = Some(inner.movie.clock());
@@ -372,7 +382,7 @@ impl MovieResource {
             if let Some(sound) = &self.sound {
                 sound.stop();
             }
-            self.seek_decoder(decoder, frame)?;
+            self.needs_seek.set(true);
             self.show(inner, decoder, frame)?;
             if self.timeline(|timeline| timeline.is_playing()) {
                 let time = self.timeline(|timeline| timeline.rate().time_of(frame));
@@ -391,19 +401,46 @@ impl MovieResource {
         if playing {
             return Err(MovieError::Playing.into());
         }
-        // フレームの数で割った余りは、和が桁あふれしないほど小さい。
-        let next = (frame + u64::from(frame_num) % total) % total;
+        let next = (u128::from(frame) + u128::from(frame_num)) % u128::from(total);
+        // `total`より小さいので、桁は落ちない。
+        let next = next as u64;
         self.with_decoder(|decoder| {
             if let Some(sound) = &self.sound {
                 sound.stop();
             }
             if next < frame {
-                self.seek_decoder(decoder, next)?;
+                self.needs_seek.set(true);
             }
             self.show(inner, decoder, next)?;
             self.timeline(|timeline| timeline.seek(0, next));
             Ok(())
         })
+    }
+}
+
+/// 試験のための、画像を作る関数。フレームの番号を受け取り、画像が変わらなければ`None`を返す。
+#[cfg(feature = "testing")]
+pub(crate) type FakeRead = Box<dyn FnMut(u64) -> Option<BaseImage>>;
+
+#[cfg(feature = "testing")]
+struct FakeDecoder(FakeRead);
+
+#[cfg(feature = "testing")]
+impl MovieDecoder for FakeDecoder {
+    fn seek(&mut self, _: u64) -> Result<(), OsError> {
+        Ok(())
+    }
+
+    fn read(&mut self, frame: u64) -> Result<Option<BaseImage>, OsError> {
+        Ok((self.0)(frame))
+    }
+}
+
+#[cfg(feature = "testing")]
+impl Movie {
+    /// 映像の復号を、`read`に替える。
+    pub(crate) fn replace_decoder(&self, read: FakeRead) {
+        *self.0.resource().decoder.borrow_mut() = Box::new(FakeDecoder(read));
     }
 }
 

@@ -25,6 +25,9 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 時刻のずれが1秒のこの数分の1より小さければ、前の標本の続きとみなす。時刻の丸めによる誤差に当たる。
 const TOLERANCE_DIVISOR: u64 = 20;
 
+/// 読んだ位置より前に残す標本の組の数。ミキサーは、標本の間を補うために、少し前の位置から読み直すことがある。
+const KEPT: u64 = 256;
+
 /// 先に復号しておく標本と、復号するスレッドへの指示。位置と数は、標本の組を単位とする。
 struct State {
     /// `samples`の先頭の位置。
@@ -103,6 +106,7 @@ impl Buffer {
         state.read_position = position + (output.len() / self.channels) as u64;
         // 使い終えた標本を捨てる。
         let used = position
+            .saturating_sub(KEPT)
             .saturating_sub(state.start)
             .min(self.end(&state) - state.start);
         state.samples.drain(..used as usize * self.channels);
@@ -110,7 +114,8 @@ impl Buffer {
         let skip = (state.start.saturating_sub(position)).min(output.len() as u64) as usize;
         if position <= self.end(&state) {
             let output = output.iter_mut().skip(skip * self.channels);
-            for (output, sample) in output.zip(&state.samples) {
+            let passed = position.saturating_sub(state.start) as usize * self.channels;
+            for (output, sample) in output.zip(state.samples.iter().skip(passed)) {
                 *output = *sample;
             }
         }
@@ -420,6 +425,7 @@ impl Drop for MovieSound {
 
 #[cfg(test)]
 mod tests {
+    use dxrust_core::Mixer;
     use windows::Win32::Foundation::E_FAIL;
 
     use super::*;
@@ -612,20 +618,60 @@ mod tests {
         });
     }
 
-    #[test]
-    fn まだない標本と捨てた標本は無音になる() {
+    /// `range`の標本を溜めたバッファを作る。
+    fn filled(range: std::ops::Range<u64>) -> Buffer {
         let buffer = Buffer::new(2, 1000);
         {
             let mut state = buffer.lock();
-            state.start = 10;
-            state.samples = [10.0, -10.0, 11.0, -11.0, 12.0, -12.0].into();
+            state.start = range.start;
+            let samples = range.flat_map(|value| [value as f32, -(value as f32)]);
+            state.samples = samples.collect();
         }
+        buffer
+    }
+
+    #[test]
+    fn まだない標本と捨てた標本は無音になる() {
+        let buffer = filled(10..13);
         assert_eq!(read(&buffer, 8, 4), [0.0, 0.0, 10.0, 11.0]);
         assert_eq!(read(&buffer, 11, 3), [11.0, 12.0, 0.0]);
-        assert_eq!(read(&buffer, 10, 2), [0.0, 11.0]);
         assert_eq!(read(&buffer, 0, 3), [0.0; 3]);
         assert_eq!(read(&buffer, 20, 3), [0.0; 3]);
         assert_eq!(buffer.lock().read_position, 23);
+
+        let buffer = filled(0..1000);
+        assert_eq!(read(&buffer, 600, 2), [600.0, 601.0]);
+        // 直前の256個は残っていて、それより前は捨てられている。
+        assert_eq!(read(&buffer, 343, 3), [0.0, 344.0, 345.0]);
+        assert_eq!(read(&buffer, 998, 3), [998.0, 999.0, 0.0]);
+        assert_eq!(read(&buffer, 2000, 1), [0.0]);
+        assert_eq!(buffer.lock().samples.len(), 0);
+    }
+
+    #[test]
+    fn 遅い速度でも音が途切れない() {
+        for frequency in [250, 333, 500, 900, 1000] {
+            let source = Source {
+                buffer: Arc::new(filled(0..5000)),
+                format: SoundFormat::new(1000, 2, SampleFormat::F32),
+                total_samples: 5000,
+            };
+            let mut mixer = Mixer::new(1000);
+            let id = mixer.add(source, []);
+            mixer.sound_mut(id).unwrap().set_frequency(frequency);
+            mixer.play(id, false, true);
+            let mut output = Vec::new();
+            for _ in 0..11 {
+                let mut block = [[0.0; 2]; 441];
+                mixer.render(&mut block);
+                output.extend(block);
+            }
+            // 値は位置に等しいので、間を補っても、位置に比例する。
+            for (i, [left, _]) in output.into_iter().enumerate() {
+                let expected = i as f32 * frequency as f32 / 1000.0;
+                assert!((left - expected).abs() < 0.01, "{frequency} {i}: {left}");
+            }
+        }
     }
 
     fn append(end: u64, position: u64, exact: bool) -> (Vec<f32>, bool) {

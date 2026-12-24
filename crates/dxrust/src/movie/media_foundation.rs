@@ -5,7 +5,7 @@ use std::{ffi::c_void, sync::OnceLock};
 use dxrust_core::{BaseImage, ColorData, FileRead, MAX_CHANNELS};
 use windows::{
     Win32::{
-        Foundation::E_OUTOFMEMORY,
+        Foundation::{E_FAIL, E_OUTOFMEMORY},
         Media::MediaFoundation::{
             IMF2DBuffer2,
             IMFAttributes,
@@ -36,6 +36,7 @@ use windows::{
             MF_SOURCE_READER_MEDIASOURCE,
             MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
             MF_SOURCE_READERF_ENDOFSTREAM,
+            MF_SOURCE_READERF_ERROR,
             MF_VERSION,
             MF2DBuffer_LockFlags_Read,
             MFAudioFormat_Float,
@@ -310,6 +311,10 @@ impl Reader {
             };
             self.failure.check(result.os("ReadSample"))?;
             let is_set = |flag: i32| flags & flag as u32 != 0;
+            if is_set(MF_SOURCE_READERF_ERROR.0) {
+                let error = OsError::new("ReadSample", E_FAIL);
+                return Err(self.failure.error().unwrap_or(error));
+            }
             format_changed |= is_set(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0);
             if let Some(sample) = sample {
                 return Ok(Some(Sample {
@@ -612,7 +617,13 @@ impl VideoDecoder {
             return Err(MovieError::Open(error));
         };
         decoder.info.size = picture.layout.size;
+        // 開けたので、途中の失敗は、OSが読み直して済んでいる。
+        decoder.reader.failure.clear_error();
         Ok(decoder)
+    }
+
+    pub(super) fn info(&self) -> MovieInfo {
+        self.info
     }
 
     fn with_reader(reader: Reader, keep_alpha: bool) -> Result<Self, OsError> {
@@ -675,10 +686,6 @@ impl VideoDecoder {
 }
 
 impl MovieDecoder for VideoDecoder {
-    fn info(&self) -> MovieInfo {
-        self.info
-    }
-
     fn seek(&mut self, frame: u64) -> Result<(), OsError> {
         self.pending = None;
         self.fresh = true;
@@ -762,6 +769,8 @@ impl AudioDecoder {
         // AACの拡張(SBRとPS)のように、復号して初めて、周波数とチャンネルの数が分かる形式がある。
         let first = reader.read()?;
         let format = AudioFormat::of_media_type(&reader.current_type()?)?;
+        // 開けたので、途中の失敗は、OSが読み直して済んでいる。
+        reader.failure.clear_error();
         Ok(Self {
             first,
             reader,

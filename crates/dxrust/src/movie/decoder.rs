@@ -19,8 +19,6 @@ pub(super) struct MovieInfo {
 
 /// 動画の映像を復号する処理。形式を増やすときは、これを実装する。
 pub(super) trait MovieDecoder {
-    fn info(&self) -> MovieInfo;
-
     /// 次の`read`で、`frame`の画像を返せるようにする。
     fn seek(&mut self, frame: u64) -> Result<(), OsError>;
 

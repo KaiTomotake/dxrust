@@ -55,6 +55,7 @@ use crate::{
     Graph,
     GraphicsError,
     Model,
+    Movie,
     MultiSample,
     Rect,
     TextureFormat,
@@ -527,4 +528,11 @@ pub fn font_cache(dx: &Dx, font: &Font, text: &str) -> Result<(usize, Vec<bool>)
 /// 動画の再生位置を進める時計を、`clock`(マイクロ秒)で止めます。`None`なら、OSの時計に戻します。
 pub fn set_movie_clock(dx: &Dx, clock: Option<u64>) {
     dx.enter().movie.clock.set(clock);
+}
+
+/// 動画の映像の復号を、`read`に替えます。
+///
+/// `read`は、表示するフレームの番号を受け取り、動画と同じ大きさの画像を返します。画像が変わらなければ`None`を返します。
+pub fn replace_movie_decoder(movie: &Movie, read: impl FnMut(u64) -> Option<BaseImage> + 'static) {
+    movie.replace_decoder(Box::new(read));
 }

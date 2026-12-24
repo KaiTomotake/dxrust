@@ -6,7 +6,7 @@
 mod common;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::{self, Read, Seek, SeekFrom},
     path::Path,
     rc::Rc,
@@ -20,10 +20,11 @@ use std::{
 
 use common::{
     TempDir,
-    graph::{Rgba, clear, screen},
+    graph::{Rgba, base_image, clear, screen},
     movie::{Sound, Source},
 };
 use dxrust::{
+    BaseImage,
     ColorData,
     CoreError,
     DrawScreen,
@@ -48,6 +49,7 @@ use dxrust::{
         ManualSoundOutput,
         presentation,
         read_back_graph,
+        replace_movie_decoder,
         set_message_hook,
         set_movie_clock,
         sound_count,
@@ -428,7 +430,7 @@ fn 再生による更新の時刻だけを返す() {
     assert_eq!(dx.process_message(), Ok(true));
     dx.set_always_run_flag(false);
     common::post(&dx, WM_ACTIVATE, 0);
-    let thread = common::post_later(&dx, Duration::from_millis(300), WM_ACTIVATE, 1);
+    let thread = common::post_later(&dx, Duration::from_millis(1100), WM_ACTIVATE, 1);
     while !thread.is_finished() {
         assert_eq!(dx.process_message(), Ok(true));
     }
@@ -437,11 +439,16 @@ fn 再生による更新の時刻だけを返す() {
     dx.pause_movie_to_graph(&movie).unwrap();
     dx.seek_movie_to_graph_to_frame(&movie, 0).unwrap();
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    // 速度を変えても、待っていた時間の分は進まない。
+    dx.set_play_speed_rate_movie_to_graph(&movie, 1.0).unwrap();
     std::thread::sleep(Duration::from_millis(120));
     let before = now_count();
     dx.update_movie_to_graph(&movie).unwrap();
     let after = now_count();
     let updated = dx.last_update_time_movie_to_graph(&movie).unwrap().unwrap();
+    // 待っていた1秒の分も進むと、終わりに達して止まる。
+    let (frame, playing) = position(&dx, &movie);
+    assert!((1..=9).contains(&frame) && playing, "{frame} {playing}");
     assert!(
         (before..=after).contains(&updated),
         "{before} {updated} {after}"
@@ -483,7 +490,12 @@ fn 動画の情報をログに出力する() {
     assert_eq!(log.matches(info).count(), 2, "{log}");
     let with_path = format!("{info}、ファイル `{}`", path.display());
     assert_eq!(log.matches(&with_path).count(), 1, "{log}");
-    assert_eq!(log.matches("動画の音声を使えません: ").count(), 1, "{log}");
+    // 原因の、OSのエラーコードまで出力する。
+    let mut lines = log
+        .lines()
+        .filter(|line| line.contains("動画の音声を使えません: "));
+    assert!(lines.next().unwrap().contains("(0x"), "{log}");
+    assert_eq!(lines.next(), None);
 }
 
 #[test]
@@ -993,7 +1005,21 @@ fn 途中で読めなくなると再生を止める() {
     // 位置を変えたときの失敗も返す。
     assert_decode_error(dx.seek_movie_to_graph_to_frame(&broken, 59), "a.avi");
     assert_decode_error(dx.add_movie_frame_to_graph(&broken2, 40), "b.avi");
-    // 再び読めるようになれば、同じ動画を続けて使える。
+    // 再び読めるようになれば、位置を変えなくても、報告された位置から続けられる。
+    reading.set(NORMAL);
+    let frame = position(&dx, &broken2).0;
+    dx.play_movie_to_graph(&broken2, PlayType::Back).unwrap();
+    let check = |frame: u64| {
+        assert_eq!(position(&dx, &broken2).0, frame);
+        let image = read_back_graph(&dx, broken2.graph(), 0).unwrap();
+        assert_eq!(image.pixel(100, 7), opaque(pixel(frame as u32, 100, 7)));
+    };
+    check(frame);
+    clock += 100;
+    process(&dx, clock);
+    check(frame + 1);
+    dx.pause_movie_to_graph(&broken2).unwrap();
+    // 位置を変えて続けることもできる。
     reading.set(NORMAL);
     dx.seek_movie_to_graph_to_frame(&broken, 30).unwrap();
     dx.play_movie_to_graph(&broken, PlayType::Back).unwrap();
@@ -1371,6 +1397,118 @@ fn 速度に合わせて音声も速くなる() {
 }
 
 #[test]
+fn 極端な速度でも再生できる() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let movie = open(&dx, &WITH_SOUND);
+    for (speed, end) in [
+        (1e-300, (0, true)),
+        (1000.0, (9, false)),
+        (f64::MAX, (9, false)),
+    ] {
+        dx.seek_movie_to_graph(&movie, 0).unwrap();
+        set_movie_clock(&dx, Some(0));
+        dx.set_play_speed_rate_movie_to_graph(&movie, speed)
+            .unwrap();
+        dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+        output.render(1);
+        process(&dx, 1000);
+        assert_eq!(position(&dx, &movie), end, "{speed}");
+    }
+}
+
+/// 全画素が`value`の、`SILENT`と同じ大きさの画像。
+fn plain(value: u8) -> BaseImage {
+    let pixels = vec![[value, value, value, 255]; (SIZE.0 * SIZE.1) as usize];
+    base_image(ColorData::XRGB8, SIZE.0, &pixels)
+}
+
+#[test]
+fn 画像が変わらなければ更新とみなさない() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    let movie = open(&dx, &SILENT);
+    // 3フレーム目と4フレーム目は、2フレーム目と同じ画像になる。
+    replace_movie_decoder(&movie, |frame| {
+        (!(3..=4).contains(&frame)).then(|| plain(frame as u8 + 50))
+    });
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    for (time, value, last_update, is_updated) in [
+        (200, 52, 200, true),
+        (300, 52, 200, false),
+        (450, 52, 200, false),
+        (500, 55, 500, true),
+    ] {
+        process(&dx, time);
+        assert_eq!(position(&dx, &movie), (time / 100, true));
+        let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
+        assert_eq!(image.pixel(3, 4), [value, value, value, 255]);
+        assert_eq!(
+            dx.last_update_time_movie_to_graph(&movie),
+            Ok(Some(last_update))
+        );
+        let (_, updated) = dx.movie_base_image_to_graph(&movie).unwrap();
+        assert_eq!(updated, is_updated, "{time}");
+    }
+}
+
+#[test]
+fn 復号の途中で操作すると失敗する() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    let dx = Rc::new(dx);
+    let movie = open(&dx, &SILENT);
+    let results = Rc::new(RefCell::new(Vec::new()));
+    let (inner_dx, inner_results) = (Rc::downgrade(&dx), Rc::clone(&results));
+    // 動画が自分自身を持ち続けないように、後で取り除く。
+    let inner_movie = Rc::new(RefCell::new(Some(movie.clone())));
+    let slot = Rc::clone(&inner_movie);
+    replace_movie_decoder(&movie, move |frame| {
+        let dx = inner_dx.upgrade().unwrap();
+        let slot = slot.borrow();
+        let movie = slot.as_ref().unwrap();
+        inner_results.borrow_mut().extend([
+            dx.play_movie_to_graph(movie, PlayType::Back),
+            dx.pause_movie_to_graph(movie),
+            dx.seek_movie_to_graph(movie, 0),
+            dx.seek_movie_to_graph_to_frame(movie, 0),
+            dx.update_movie_to_graph(movie),
+        ]);
+        // 状態は調べられ、メッセージの処理も続けられる。
+        assert_eq!(dx.tell_movie_to_graph_to_frame(movie), Ok(3));
+        assert_eq!(dx.movie_state_to_graph(movie), Ok(true));
+        dx.movie_base_image_to_graph(movie).unwrap();
+        assert_eq!(dx.process_message(), Ok(true));
+        Some(plain(frame as u8))
+    });
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    process(&dx, 300);
+    assert_eq!(
+        results.take(),
+        [(); 5].map(|()| Err(MovieError::Busy.into()))
+    );
+    // 元の処理は、最後まで行われる。
+    assert_eq!(position(&dx, &movie), (3, true));
+    let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
+    assert_eq!(image.pixel(0, 0), [3, 3, 3, 255]);
+
+    // 止まっている間の操作の途中では、フレームの加算も失敗する。
+    dx.pause_movie_to_graph(&movie).unwrap();
+    let (inner_dx, inner_results) = (Rc::downgrade(&dx), Rc::clone(&results));
+    let slot = Rc::clone(&inner_movie);
+    replace_movie_decoder(&movie, move |_| {
+        let dx = inner_dx.upgrade().unwrap();
+        let result = dx.add_movie_frame_to_graph(slot.borrow().as_ref().unwrap(), 1);
+        inner_results.borrow_mut().push(result);
+        None
+    });
+    dx.add_movie_frame_to_graph(&movie, 2).unwrap();
+    assert_eq!(results.take(), [Err(MovieError::Busy.into())]);
+    assert_eq!(position(&dx, &movie), (5, false));
+    inner_movie.take();
+}
+
+#[test]
 fn 音量を設定する() {
     let _lock = common::lock();
     let (dx, output) = manual();
@@ -1554,6 +1692,8 @@ fn 圧縮した動画を再生する() {
     check(5);
     process(&dx, 990);
     check(29);
+    // AACの符号化器は、先頭に無音を加えることがあるので、0.1秒を読み飛ばす。
+    output.render(10);
     // 1ブロックに、ちょうど1周期が入る。
     for _ in 0..20 {
         let block = next_block(&output);

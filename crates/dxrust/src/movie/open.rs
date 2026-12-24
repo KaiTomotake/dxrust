@@ -1,7 +1,7 @@
 //! 動画を開く処理。
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -16,11 +16,12 @@ use super::{
     OpenMovieOptions,
     Player,
     decoder::MovieDecoder as _,
+    file_name,
     media_foundation::VideoDecoder,
     sound::MovieSound,
     timeline::Timeline,
 };
-use crate::{Dx, Error, GraphOptions, TransColor, app::Inner, handle::Handle};
+use crate::{Dx, Error, GraphOptions, TransColor, app::Inner, handle::Handle, log::Chain};
 
 /// 動画を開く関数と、画像の大きさを調べる関数です。
 ///
@@ -136,7 +137,11 @@ impl Dx {
         let inner = self.enter();
         let sound = sound.unwrap_or_else(|error| {
             // 記録に失敗しても、映像は再生できる。
-            let _ = (inner.log).add_system(format_args!("動画の音声を使えません: {error}"));
+            let _ = (inner.log).add_system(format_args!(
+                "動画{}の音声を使えません: {}",
+                file_name(path),
+                Chain(&error)
+            ));
             None
         });
         let resource = MovieResource {
@@ -146,6 +151,7 @@ impl Dx {
             size: info.size,
             decoder: RefCell::new(Box::new(decoder)),
             sound,
+            needs_seek: Cell::new(false),
             player: RefCell::new(Player {
                 timeline,
                 volume: 0,

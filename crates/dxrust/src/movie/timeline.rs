@@ -13,7 +13,7 @@ pub(super) struct FrameRate {
 }
 
 impl FrameRate {
-    /// 分子か分母が0なら、原典と同じく毎秒60フレームとする。
+    /// 分子か分母が0なら、毎秒60フレームとする。原典が、このときの1フレームの時間に使う値と同じ。
     pub(super) fn new(numerator: u32, denominator: u32) -> Self {
         if numerator == 0 || denominator == 0 {
             Self {

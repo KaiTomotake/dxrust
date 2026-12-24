@@ -33,6 +33,10 @@ impl Dx {
     ///
     /// すでに再生中なら、何もしません。終わりまで再生した動画をもう一度再生するときは、先に
     /// [`Dx::seek_movie_to_graph`]で先頭に戻します。
+    ///
+    /// # Errors
+    ///
+    /// 前の復号の失敗の後で、今のフレームを復号し直せないときは[`MovieError::Decode`](crate::MovieError::Decode)。
     pub fn play_movie_to_graph(&self, movie: &Movie, play_type: PlayType) -> Result<(), Error> {
         let inner = self.enter();
         let looping = play_type == PlayType::Loop;
@@ -45,7 +49,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 今のフレームを復号できないときは[`MovieError::Decode`]。この場合も、再生は止まります。
+    /// 今のフレームを復号できないときは[`MovieError::Decode`](crate::MovieError::Decode)。この場合も、再生は止まります。
     pub fn pause_movie_to_graph(&self, movie: &Movie) -> Result<(), Error> {
         let inner = self.enter();
         movie.0.get(inner)?.pause(inner)
@@ -57,8 +61,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - 再生中なら[`MovieError::Playing`]。
-    /// - 復号できないときは[`MovieError::Decode`]。
+    /// - 再生中なら[`MovieError::Playing`](crate::MovieError::Playing)。
+    /// - 復号できないときは[`MovieError::Decode`](crate::MovieError::Decode)。
     pub fn add_movie_frame_to_graph(&self, movie: &Movie, frame_num: u32) -> Result<(), Error> {
         let inner = self.enter();
         movie.0.get(inner)?.add_frame(inner, frame_num)
@@ -71,7 +75,7 @@ impl Dx {
     /// # Errors
     ///
     /// - `time`が動画の長さ以上なら[`CoreError::InvalidArgument`]。位置は変わりません。
-    /// - 復号できないときは[`MovieError::Decode`]。このとき、再生は止まります。
+    /// - 復号できないときは[`MovieError::Decode`](crate::MovieError::Decode)。このとき、再生は止まります。
     pub fn seek_movie_to_graph(&self, movie: &Movie, time: u64) -> Result<(), Error> {
         let rate = movie.read(self, |player| player.timeline.rate())?;
         self.seek_movie(
@@ -88,7 +92,7 @@ impl Dx {
     /// # Errors
     ///
     /// - `frame`がフレームの数以上なら[`CoreError::InvalidArgument`]。位置は変わりません。
-    /// - 復号できないときは[`MovieError::Decode`]。このとき、再生は止まります。
+    /// - 復号できないときは[`MovieError::Decode`](crate::MovieError::Decode)。このとき、再生は止まります。
     pub fn seek_movie_to_graph_to_frame(&self, movie: &Movie, frame: u64) -> Result<(), Error> {
         self.seek_movie(movie, "frame", frame)
     }
@@ -134,7 +138,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 復号できないときは[`MovieError::Decode`]。このとき、再生は止まります。
+    /// 復号できないときは[`MovieError::Decode`](crate::MovieError::Decode)。このとき、再生は止まります。
     pub fn update_movie_to_graph(&self, movie: &Movie) -> Result<(), Error> {
         let inner = self.enter();
         movie.0.get(inner)?.update(inner)

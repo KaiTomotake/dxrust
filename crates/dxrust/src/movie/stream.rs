@@ -76,8 +76,10 @@ impl StreamFailure {
 
     /// 読み込みの失敗を記録し、OSに返すエラーを作る。
     fn record(&self, error: &io::Error) -> Error {
-        let code =
-            (error.raw_os_error()).map_or(E_FAIL, |code| WIN32_ERROR(code as u32).to_hresult());
+        // 0は、OSに成功として伝わってしまう。
+        let code = (error.raw_os_error())
+            .filter(|code| *code != 0)
+            .map_or(E_FAIL, |code| WIN32_ERROR(code as u32).to_hresult());
         self.lock().error.get_or_insert(code);
         code.into()
     }
@@ -413,6 +415,7 @@ mod tests {
         for (error, code) in [
             (None, None),
             (Some(io::ErrorKind::PermissionDenied.into()), Some(E_FAIL)),
+            (Some(io::Error::from_raw_os_error(0)), Some(E_FAIL)),
             (
                 Some(io::Error::from_raw_os_error(ERROR_DISK_FULL.0 as i32)),
                 Some(disk_full),
