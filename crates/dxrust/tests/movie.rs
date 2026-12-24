@@ -886,14 +886,14 @@ const PANIC: u32 = 2;
 /// ほかの読み方に変わるまで戻らない。
 const BLOCK_READING: u32 = 3;
 /// `LONG`の後ろのほう(`UNREADABLE_FRAMES`)を読むと、`ERROR_DISK_FULL`で失敗する。
-///
 const FAIL_LATER: u32 = 4;
 /// 映像の後に開かれる、音声のストリームだけがpanicする。
 const PANIC_SOUND: u32 = 5;
-/// `UNREADABLE_FRAMES`を読むと、ほかの読み方に変わるまで戻らない。
+/// `UNREADABLE_FRAMES`を読むと、ほかの読み方に変わるまで、1回に最長で1秒待つ。
 ///
 /// OSは、動画を開いた直後から先を読み、すぐにファイルのほぼ全体を読み終えることがある。失敗すると、それより前の
 /// 標本も渡さないことがある。途中で確実に失敗させるときは、開く前からこの読み方にし、失敗させるときに変える。
+/// 待つ時間に上限があるのは、開く処理が、先読みの終わりを待つことがあるため。
 const HOLD_LATER: u32 = 6;
 
 /// `FAIL_LATER`と`HOLD_LATER`で読めないフレーム。
@@ -942,9 +942,11 @@ impl Read for SwitchableStream {
         let frame =
             self.file.position() as usize * LONG.frame_num as usize / self.file.get_ref().len();
         let is_unreadable = UNREADABLE_FRAMES.contains(&frame);
+        let start = Instant::now();
         let mode = loop {
             let mode = self.mode.load(Ordering::SeqCst);
-            if mode != BLOCK_READING && !(mode == HOLD_LATER && is_unreadable) {
+            let is_held = mode == HOLD_LATER && is_unreadable && start.elapsed().as_secs() < 1;
+            if mode != BLOCK_READING && !is_held {
                 break mode;
             }
             std::thread::sleep(Duration::from_millis(5));
