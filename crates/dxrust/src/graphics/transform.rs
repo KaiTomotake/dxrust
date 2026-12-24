@@ -36,7 +36,7 @@ pub(super) struct Transform {
     /// 画面上で、射影後の原点が移る位置。
     pub(super) screen_center: (f64, f64),
     viewport: MatrixD,
-    projection_viewport: MatrixD,
+    pub(super) projection_viewport: MatrixD,
     /// `projection_viewport`の逆行列。求められなければ`None`。
     inverse_projection_viewport: Option<MatrixD>,
 }
@@ -342,7 +342,8 @@ impl Dx {
     /// 2D描画の座標に掛ける行列を設定します。`SetTransformTo2D`に当たります。
     ///
     /// 描く範囲は変換しません。4列目の成分で割るため、遠近のある変形もできます。
-    /// Z座標は常に0として扱い、3行目と3列目は使いません。画面の大きさや描画先を変えても残ります。
+    /// Z座標は常に0として扱い、3行目と3列目は使いません。[`Dx::set_draw_z`]のZ値も変わりません。
+    /// 画面の大きさや描画先を変えても残ります。
     ///
     /// ```no_run
     /// # fn example(dx: &dxrust::Dx, graph: &dxrust::Graph) -> Result<(), dxrust::Error> {
@@ -439,7 +440,7 @@ impl Dx {
     /// # Errors
     ///
     /// 要素に無限大や非数があれば[`CoreError::InvalidArgument`]を返します。
-    /// 設定済みのクリップ面の距離、正射影の大きさ、ドットアスペクト比が極端な値で、
+    /// 設定済みの正射影の大きさとドットアスペクト比が極端な値で、
     /// [`Dx::setup_camera_ortho`]の射影行列の要素が表せる範囲を超えるときは、
     /// [`CoreError::NotRepresentable`]を返します。
     pub fn set_transform_to_projection(&self, matrix: impl Into<MatrixD>) -> Result<(), Error> {

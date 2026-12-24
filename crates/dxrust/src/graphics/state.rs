@@ -4,6 +4,7 @@ use dxrust_core::ColorU8;
 
 use super::{
     blend::{BlendMode, CustomBlend, ShaderBlend},
+    depth_fog::{DepthFogSetting, DepthKey, RasterizerKey, State3d, TextureAddressMode},
     transform::{IDENTITY_2D, Matrix2d},
 };
 use crate::{Dx, Error, Rect};
@@ -24,9 +25,10 @@ pub enum DrawMode {
     Anisotropic,
 }
 
-/// アルファテストの比べ方です。DxLibの`DX_CMP_…`に当たります。
+/// アルファテストとZバッファでの、値の比べ方です。DxLibの`DX_CMP_…`に当たります。
 ///
-/// 描画する画素のアルファを、基準の値と比べます。
+/// [`Dx::set_draw_alpha_test`]では描く画素のアルファを、指定した基準の値と比べます。
+/// [`Dx::set_z_buffer_cmp_type`]では描く画素のZ値を、基準となるZバッファの値と比べます。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CmpType {
     /// 描きません。
@@ -69,6 +71,17 @@ impl CmpType {
             Self::Always => [true, true, true],
         }
     }
+
+    /// 大小の向きを逆にした値に使うと、同じ結果になる比べ方。
+    pub(super) fn reversed(self) -> Self {
+        match self {
+            Self::Less => Self::Greater,
+            Self::LessEqual => Self::GreaterEqual,
+            Self::Greater => Self::Less,
+            Self::GreaterEqual => Self::LessEqual,
+            Self::Never | Self::Equal | Self::NotEqual | Self::Always => self,
+        }
+    }
 }
 
 /// 画像の透過の種類。
@@ -99,6 +112,7 @@ pub(crate) struct DrawSetting {
     /// 描画先を替えたときに、描く範囲を戻すか。
     pub(super) reset_on_set_draw_screen: bool,
     pub(super) transform_2d: Matrix2d,
+    pub(super) depth_fog: DepthFogSetting,
 }
 
 impl Default for DrawSetting {
@@ -117,6 +131,7 @@ impl Default for DrawSetting {
             area: None,
             reset_on_set_draw_screen: true,
             transform_2d: IDENTITY_2D,
+            depth_fog: DepthFogSetting::default(),
         }
     }
 }
@@ -134,7 +149,14 @@ pub(crate) struct DrawState {
     pub(super) add_color: [i32; 3],
     /// 設定された描く範囲。[`DrawState::area_in`]で、描画先の内側だけにする。
     area: Option<Rect>,
+    /// `None`なら、Zバッファを使わない。
+    pub(super) depth: Option<DepthKey>,
+    pub(super) rasterizer: RasterizerKey,
+    /// 2D描画のZ値。頂点に書き込むため、違っていても同時に描ける。
+    pub(super) z: f32,
     pub(super) transform_2d: Matrix2d,
+    /// 2D描画では`None`。
+    pub(super) three_d: Option<State3d>,
 }
 
 impl DrawState {
@@ -145,6 +167,7 @@ impl DrawState {
             sampler: SamplerKey {
                 draw_mode: DrawMode::Nearest,
                 max_anisotropy: 1,
+                address: [TextureAddressMode::Clamp; 2],
             },
             blend: BlendKey {
                 blend: preset.blend,
@@ -156,7 +179,11 @@ impl DrawState {
             alpha_test: (CmpType::Always.passes(), 0),
             add_color: [0; 3],
             area: None,
+            depth: None,
+            rasterizer: RasterizerKey::default(),
+            z: 0.0,
             transform_2d: IDENTITY_2D,
+            three_d: None,
         }
     }
 
@@ -184,6 +211,8 @@ pub(super) struct SamplerKey {
     pub(super) draw_mode: DrawMode,
     /// [`DrawMode::Anisotropic`]でなければ1。
     pub(super) max_anisotropy: u8,
+    /// U方向とV方向の設定。
+    pub(super) address: [TextureAddressMode; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -248,6 +277,7 @@ impl DrawSetting {
                     DrawMode::Anisotropic => self.max_anisotropy,
                     _ => 1,
                 },
+                address: [TextureAddressMode::Clamp; 2],
             },
             blend: BlendKey {
                 blend: preset.blend,
@@ -259,7 +289,14 @@ impl DrawSetting {
             alpha_test: (cmp_type.passes(), alpha_ref),
             add_color: self.add_color,
             area: self.area,
+            depth: self.depth_fog.z_2d.depth(),
+            rasterizer: RasterizerKey {
+                z_bias: self.depth_fog.z_2d.bias(),
+                ..Default::default()
+            },
+            z: self.depth_fog.draw_z,
             transform_2d: self.transform_2d,
+            three_d: None,
         }
     }
 }

@@ -159,6 +159,7 @@ pub(super) struct DeviceConfig {
     pub(super) warp: bool,
     pub(super) adapter: Option<AdapterSelector>,
     pub(super) bgra: bool,
+    pub(super) reversed_z: bool,
 }
 
 impl DeviceConfig {
@@ -193,9 +194,16 @@ pub(crate) struct Device {
     pub(super) luid: AdapterLuid,
     pub(crate) warp: bool,
     pub(super) bgra: bool,
+    /// Zバッファに、手前が1、奥が0の値を書き込むか。
+    pub(super) reversed_z: bool,
 }
 
 impl Device {
+    /// 手前が0、奥が1のZ値を、Zバッファの値にする。
+    pub(super) fn depth(&self, z: f32) -> f32 {
+        if self.reversed_z { 1.0 - z } else { z }
+    }
+
     /// `window`は、画面座標でのウィンドウの矩形。アダプターの自動選択に使う。
     pub(super) fn new(config: &DeviceConfig, window: Rect) -> Result<Self, GraphicsError> {
         if config.warp {
@@ -288,6 +296,7 @@ impl Device {
             luid,
             warp,
             bgra: config.bgra,
+            reversed_z: config.reversed_z,
         })
     }
 

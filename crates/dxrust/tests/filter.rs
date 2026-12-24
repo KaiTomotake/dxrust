@@ -15,6 +15,7 @@ use dxrust::{
     BrightClipType,
     ChannelFormat,
     ChannelType,
+    CmpType,
     ColorData,
     ColorF,
     CompressedFormat,
@@ -410,6 +411,8 @@ fn 描画の設定と順序を守る() {
     dx.set_draw_add_color(50, 60, 70);
     dx.set_draw_blend_mode(BlendMode::Sub, 100);
     dx.set_write_alpha_channel_flag(false);
+    dx.set_use_z_buffer_flag(true);
+    dx.set_z_buffer_cmp_type(CmpType::Never);
     clear(&dx, BACK);
     dx.graph_filter_blt(&source, DrawScreen::Back, &INVERT)
         .unwrap();
@@ -424,6 +427,7 @@ fn 描画の設定と順序を守る() {
     // 設定は変わらない。
     assert_eq!(dx.draw_blend_mode(), (BlendMode::Sub, 100));
     assert_eq!(dx.draw_area(), Rect::new(1, 1, 2, 2));
+    assert!(dx.use_z_buffer_flag());
 
     // 先に描いたものの上に書き込み、後から描いたものは手前になる。
     dx.set_draw_screen(DrawScreen::Back).unwrap();
@@ -431,6 +435,7 @@ fn 描画の設定と順序を守る() {
     dx.set_draw_add_color(0, 0, 0);
     dx.set_draw_blend_mode(BlendMode::NoBlend, 0);
     dx.set_write_alpha_channel_flag(true);
+    dx.set_use_z_buffer_flag(false);
     dx.draw_graph(0, 0, &white, false).unwrap();
     dx.graph_filter_blt(&source, DrawScreen::Back, &INVERT)
         .unwrap();

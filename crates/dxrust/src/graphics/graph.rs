@@ -397,6 +397,15 @@ impl GraphTexture {
         Rect::new(0, 0, self.width as i32, self.height as i32)
     }
 
+    /// 三角形に貼って描けない画像なら、`Error`を返す。
+    pub(super) fn check_drawable(&self, graphics: &Graphics) -> Result<(), Error> {
+        if self.cube_map {
+            let reason = "キューブマップは、描画する画像には使えません";
+            return Err(CoreError::invalid_argument("graph", reason).into());
+        }
+        Ok(graphics.check_not_draw_screen(self)?)
+    }
+
     /// テクスチャの全体。
     fn area(&self) -> GraphArea {
         GraphArea {
@@ -1115,14 +1124,7 @@ impl Dx {
         let inner = self.enter();
         let GraphResource { texture, area, .. } = graph.get(inner)?;
         let graphics = inner.graphics.get()?;
-        if texture.cube_map {
-            return Err(CoreError::invalid_argument(
-                "graph",
-                "キューブマップは、2次元の描画では使えません",
-            )
-            .into());
-        }
-        graphics.check_not_draw_screen(texture)?;
+        texture.check_drawable(&graphics)?;
         let setting = inner.graphics.draw_setting.get();
         let transparency = texture.transparency.filter(|_| trans);
         let state = setting.graph_state(transparency, integer);
