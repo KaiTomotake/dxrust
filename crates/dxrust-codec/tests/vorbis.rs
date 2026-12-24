@@ -482,6 +482,9 @@ fn 同時に流れる別のストリームを読み飛ばす() {
     pages.insert(3, second.remove(0));
     pages.extend(second);
     assert_eq!(decode(&Page::join(&pages)), decode(MONO));
+    // つないだ2つ目の部分でも、別のストリームを読み飛ばす。
+    let bytes = [MONO, &Page::join(&pages)].concat();
+    assert_eq!(decode(&bytes), decode(MONO).repeat(2));
 }
 
 /// 音声のページに書かれた位置に`offset`を加える。
@@ -627,6 +630,26 @@ fn ページをまたぐパケットを読む() {
                 expected[position..expected.len().min(position + 1)]
             );
         }
+    }
+}
+
+#[test]
+fn ページをまたぐヘッダーを読む() {
+    let packets = small_packets(&[1, 0, 1]);
+    let expected = decode(&Page::join(&small_config().pages(1, &packets)));
+    // 表紙の画像を入れたファイルでは、コメントが1ページに収まらない。
+    for len in [70_000, 200_000] {
+        let mut config = small_config();
+        let picture = [b"METADATA_BLOCK_PICTURE=".to_vec(), vec![b'A'; len]].concat();
+        config.comments = vec![picture, b"LOOPSTART=7".to_vec()];
+        let pages = config.pages(1, &packets);
+        assert_eq!(pages[1].segments, [255; 255]);
+        let bytes = Page::join(&pages);
+        let comments = read_comments(Cursor::new(&bytes)).unwrap();
+        assert_eq!(comments[0].comment, "A".repeat(len));
+        assert_eq!(comments[1].comment, "7");
+        assert_eq!(open(&bytes).unwrap().comments(), comments);
+        assert_eq!(decode(&bytes), expected);
     }
 }
 

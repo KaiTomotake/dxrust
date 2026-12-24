@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn 定義どおりの計算と一致する() {
-        for size in [64_usize, 128, 2048] {
+        for size in (6..=13).map(|exponent| 1_usize << exponent) {
             let mut state = 1_u32;
             let input: Vec<f32> = (0..size / 2)
                 .map(|_| {
@@ -110,7 +110,9 @@ mod tests {
             // 丸め誤差は、入力の大きさの合計に、段の数と`f32`の精度を掛けた値を超えない。
             let sum: f32 = input.iter().map(|value| value.abs()).sum();
             let limit = sum * size.ilog2() as f32 * f32::EPSILON;
-            for (index, &actual) in first.iter().chain(&second).enumerate() {
+            let output = first.iter().chain(&second).enumerate();
+            // 大きなブロックでは、定義どおりの計算に時間がかかるため、一部だけを比べる。
+            for (index, &actual) in output.step_by(size / 512 + 1) {
                 let time = index as f64 + 0.5 + size as f64 / 4.0;
                 let expected: f64 = input
                     .iter()

@@ -188,7 +188,7 @@ impl<R: Read + Seek> VorbisReader<R> {
     ///
     /// # Errors
     ///
-    /// ファイルを読めないときは[`SoundDataError::Read`]、開いた後に内容が変わったときは
+    /// ファイルを読めないときは[`SoundDataError::Read`]、開いた後に内容が変わり、続きを復号できないときは
     /// [`SoundDataError::InvalidOgg`]、復号に使う表のメモリが足りないときは[`SoundDataError::OutOfMemory`]。
     /// 位置は、最後に書き込んだ標本の次になります。続けて呼ぶと、その位置から読み直します。
     pub fn read(&mut self, samples: &mut [f32]) -> Result<usize, SoundDataError> {

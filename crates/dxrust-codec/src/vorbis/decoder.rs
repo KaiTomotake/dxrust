@@ -226,3 +226,25 @@ fn overlap<'a>(
         *output = if sample.is_finite() { sample } else { 0.0 };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 窓は重ねると元の大きさに戻る() {
+        for size in (6..=13).map(|exponent| 1 << exponent) {
+            let slope = slope(size);
+            assert_eq!(slope.len(), size / 2);
+            assert!(slope.is_sorted());
+            for (index, (up, down)) in slope.iter().zip(slope.iter().rev()).enumerate() {
+                // 復元のための条件。
+                assert!((up * up + down * down - 1.0).abs() < 1e-6, "{size} {index}");
+                // 仕様の4.3.1節の式。
+                let inner = ((index as f64 + 0.5) / size as f64 * std::f64::consts::PI).sin();
+                let expected = (std::f64::consts::FRAC_PI_2 * inner.powi(2)).sin();
+                assert!((f64::from(*up) - expected).abs() < 1e-7, "{size} {index}");
+            }
+        }
+    }
+}
