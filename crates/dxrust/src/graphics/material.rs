@@ -8,18 +8,19 @@ use crate::{Dx, Error};
 ///
 /// 3D図形とポリゴンでは[`Dx::set_material_param`]で設定し、モデルでは[`Dx::create_simple_model`]に渡します。
 /// 色の成分は、1.0で元の明るさになります。
+///
+/// 3D図形とポリゴンでは、`diffuse`のほかのアルファを使いません。`diffuse`と`specular`は、
+/// [`Dx::set_material_use_vert_dif_color`]と[`Dx::set_material_use_vert_spc_color`]が`false`のときに使います。
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[doc(alias = "MATERIALPARAM")]
 pub struct MaterialParam {
-    /// 面の色と不透明度。[`Dx::set_material_use_vert_dif_color`]が`false`のときに使います。
-    /// 既定値は(0.8, 0.8, 0.8, 1.0)です。
+    /// 面の色と不透明度。既定値は(0.8, 0.8, 0.8, 1.0)です。
     pub diffuse: ColorF,
-    /// 環境光に掛ける色。アルファは使いません。既定値は0.0なので、環境光は見えません。
+    /// 環境光に掛ける色。既定値は0.0なので、環境光は見えません。
     pub ambient: ColorF,
-    /// 光沢の色。[`Dx::set_material_use_vert_spc_color`]が`false`のときに使います。アルファは使いません。
-    /// 既定値は(0.8, 0.8, 0.8, 0.0)です。
+    /// 光沢の色。既定値は(0.8, 0.8, 0.8, 0.0)です。
     pub specular: ColorF,
-    /// 光が当たらなくても見える色。アルファは使いません。既定値は0.0です。
+    /// 光が当たらなくても見える色。既定値は0.0です。
     pub emissive: ColorF,
     /// 光沢の鋭さ。大きいほど、光沢が小さくなります。既定値は20.0です。
     pub power: f32,

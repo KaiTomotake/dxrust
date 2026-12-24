@@ -1,5 +1,5 @@
 // ライトの計算。`base.hlsl`の前に置いてコンパイルする。
-// 原典の`Base_3D_LightDirSpotPoint_PS.hlsl`などに当たる。座標と向きは、すべてビュー座標で表す。
+// 原典の`Base_3D_PixelLighting_PS.hlsl`などに当たる。座標と向きは、すべてビュー座標で表す。
 
 // 同時に計算するライトの数の上限。`lighting.rs`の`LIGHT_NUM`と同じ。
 #define LIGHT_NUM 6

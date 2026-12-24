@@ -539,7 +539,7 @@ impl Dx {
 ///
 /// # Errors
 ///
-/// - 終了した別の[`Dx`]で作った[`Light`]のとき: [`Error::HandleOwnerMismatch`]
+/// - 終了した[`Dx`]か別の[`Dx`]で作った[`Light`]のとき: [`Error::HandleOwnerMismatch`]
 /// - 設定する値が正しくないとき: 名前から`_handle`を除いた関数と同じです。
 impl Dx {
     /// 平行光源を追加します。`CreateDirLightHandle`に当たります。

@@ -1,7 +1,7 @@
 //! ライトとマテリアルの試験。
 //!
 //! 期待値は、照明式を`f64`で計算する`Model::shade`から求める。式は、原典のシェーダー
-//! `Base_3D_LightDirSpotPoint_PS.hlsl`などと、ライトの定義から書いた。
+//! `Base_3D_PixelLighting_PS.hlsl`などと、ライトの定義から書いた。
 
 #![cfg(windows)]
 
@@ -817,6 +817,110 @@ fn アルファブレンドとフォグはライトの計算の後に掛かる()
         assert_near(&image, |_, _| {
             [0, 1, 2].map(|i| (light[i] + shine[i] + fog[i]) / 2.0)
         });
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 画素の間で補間した法線の長さを1に直す() {
+    let _lock = common::lock();
+    let dx = init();
+    let model = parallel([dir_light(v(0.3, -0.2, 1.0))]);
+    let _lights = model.apply(&dx);
+    // 左の辺と右の辺の法線は、互いに90度違う。
+    let normals = [v(-1.0, 0.0, -1.0), v(1.0, 0.0, -1.0)].map(unit);
+    let corners = FLAT.corners();
+    let vertices = [0, 1, 2, 3].map(|i| vertex(corners[i], normals[i % 2]));
+    let image = render(&dx, || {
+        dx.draw_polygon_indexed_3d(&vertices, &QUAD, None, false)
+    });
+    assert_near(&image, |x, y| {
+        let u = (f64::from(x) + 0.5) / f64::from(WIDTH);
+        let normal = normals[0] * (1.0 - u) + normals[1] * u;
+        model.shade(FLAT.pixel(x, y), normal)
+    });
+    dx.end().unwrap();
+}
+
+#[test]
+fn 色を4倍にするブレンドと乗算は光沢を足した色に掛かる() {
+    let _lock = common::lock();
+    let dx = init();
+    let gray = |value| ColorF::new(value, value, value, 1.0);
+    let model = parallel([LightSetting {
+        diffuse: gray(0.1),
+        specular: gray(0.2),
+        ..dir_light(v(0.1, 0.2, 1.0))
+    }]);
+    let _lights = model.apply(&dx);
+    let color = model.shade(FLAT.pixel(0, 0), FACING);
+    // 4倍にしても、1を超えない成分がある。
+    assert!(color.iter().any(|&value| value * 4.0 < 1.0), "{color:?}");
+    let alpha = 128.0 / 255.0;
+    for (blend_mode, param, expected) in [
+        (BlendMode::AlphaX4, 255, color.map(|value| value * 4.0)),
+        // 白い背景に掛ける。
+        (
+            BlendMode::MulAlpha,
+            128,
+            color.map(|value| 1.0 - alpha + value * alpha),
+        ),
+    ] {
+        dx.set_draw_blend_mode(blend_mode, param);
+        clear(&dx, WHITE);
+        FLAT.draw(&dx, None, true).unwrap();
+        let actual = screen(&dx).pixel(5, 5);
+        for i in 0..3 {
+            let expected = expected[i].min(1.0) * 255.0;
+            assert!(
+                (f64::from(actual[i]) - expected).abs() < 1.5,
+                "{blend_mode:?} {actual:?} {expected}"
+            );
+        }
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 図形の光沢の色には輝度が掛かり反転モードでも反転しない() {
+    let _lock = common::lock();
+    let dx = init();
+    use_z_buffer(&dx);
+    let half = ColorF::new(0.5, 0.5, 0.5, 1.0);
+    let model = parallel([LightSetting {
+        diffuse: half,
+        specular: half,
+        ..dir_light(v(0.1, 0.2, 1.0))
+    }]);
+    let _lights = model.apply(&dx);
+    for blend_mode in [BlendMode::NoBlend, BlendMode::InvSrc] {
+        for bright in [255, 128] {
+            dx.set_draw_blend_mode(blend_mode, 255);
+            dx.set_draw_bright(bright, bright, bright);
+            let bright = f64::from(bright) / 255.0;
+            let expected = Model {
+                diffuse: model.diffuse.map(|value| match blend_mode {
+                    BlendMode::InvSrc => 1.0 - value * bright,
+                    _ => value * bright,
+                }),
+                specular: model.specular.map(|value| value * bright),
+                ..model.clone()
+            }
+            .shade(ZERO, FACING);
+            let image = render(&dx, || {
+                let (pos1, pos2) = (ortho(0.0, 0.0, 40.0), ortho(64.0, 48.0, 60.0));
+                dx.draw_cube_3d(pos1, pos2, SURFACE, true)
+            });
+            let actual = image.pixel(5, 5);
+            for i in 0..3 {
+                let expected = expected[i].min(1.0) * 255.0;
+                // 図形の色と輝度の積は、8ビットに切り捨てる。
+                assert!(
+                    (f64::from(actual[i]) - expected).abs() < 2.0,
+                    "{blend_mode:?} {bright} {actual:?} {expected}"
+                );
+            }
+        }
     }
     dx.end().unwrap();
 }
