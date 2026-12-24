@@ -925,30 +925,13 @@ impl Read for SwitchableStream {
         }
         match self.mode.load(Ordering::SeqCst) {
             PANIC => panic!("読み込みでのpanic"),
-            FAIL if {
-                eprintln!(
-                    "DIAG fail id={:p} pos={}",
-                    self as *const _,
-                    self.file.position()
-                );
-                false
-            } =>
-            {
-                unreachable!()
-            }
             FAIL => Err(io::Error::from_raw_os_error(ERROR_DISK_FULL.0 as i32)),
             _ => {
                 // 最初の64キビバイトは、`FileRead`の先読みに残っていることがある。
                 if self.file.position() < 1 << 18 {
                     self.starts.fetch_add(1, Ordering::SeqCst);
                 }
-                let r = self.file.read(buffer);
-                eprintln!(
-                    "DIAG read id={:p} end={}",
-                    self as *const _,
-                    self.file.position()
-                );
-                r
+                self.file.read(buffer)
             }
         }
     }
@@ -2044,49 +2027,4 @@ fn ウィンドウが非アクティブの間は時計を止める() {
     }
     let (after, _) = position(&dx, &movie);
     assert!(after >= frame + 2, "{frame} {after}");
-}
-
-#[test]
-fn 診断() {
-    let _lock = common::lock();
-    let (dx, output) = manual();
-    let reading = Reading::new(&dx, &LONG);
-    let first = open(&dx, &SILENT);
-    for (i, wait) in [0, 0, 0, 0, 30, 100, 300, 1000, 0, 0]
-        .into_iter()
-        .enumerate()
-    {
-        eprintln!("DIAG ==== {i} wait={wait} len={}", LONG.avi(32).len());
-        reading.set(NORMAL);
-        set_movie_clock(&dx, Some(0));
-        let a = dx.open_movie_to_graph("a.avi").unwrap();
-        eprintln!("DIAG -- a opened");
-        let b = dx.open_movie_to_graph("b.avi").unwrap();
-        eprintln!("DIAG -- b opened");
-        let last = open(&dx, &SILENT);
-        for movie in [&first, &a, &b, &last] {
-            dx.play_movie_to_graph(movie, PlayType::Back).unwrap();
-        }
-        next_block(&output);
-        std::thread::sleep(Duration::from_millis(wait));
-        reading.set(FAIL);
-        eprintln!("DIAG -- FAIL");
-        set_movie_clock(&dx, Some(5_500_000));
-        let r = dx.process_message();
-        eprintln!("DIAG result={r:?}");
-        for m in [&a, &b] {
-            eprintln!(
-                "DIAG state={:?} pos={:?}",
-                dx.movie_state_to_graph(m),
-                position(&dx, m)
-            );
-            eprintln!(
-                "DIAG pixel={:?} expected={:?}",
-                read_back_graph(&dx, m.graph(), 0).unwrap().pixel(100, 7),
-                opaque(pixel(55, 100, 7))
-            );
-        }
-        eprintln!("DIAG next={:?}", dx.process_message());
-    }
-    panic!("診断");
 }
