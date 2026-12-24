@@ -25,6 +25,7 @@ use dxrust::{
     FileError,
     FindIterator,
     LoopArea,
+    OggComment,
     PlayType,
     ReadSoundFunction,
     SampleFormat,
@@ -551,8 +552,137 @@ fn 使わない読み込み処理を設定する() {
         data_error(dx.load_sound_mem2(&path, &path)),
         SoundDataError::UnknownFileFormat
     );
+    // 使わない処理の形式だけを読めなくなる。
+    dx.load_sound_mem_by_mem_image(OGG).unwrap();
+    dx.set_disable_read_sound_function_mask(&[ReadSoundFunction::Ogg]);
+    dx.load_sound_mem_by_mem_image(&image).unwrap();
+    assert_eq!(
+        data_error(dx.load_sound_mem_by_mem_image(OGG)),
+        SoundDataError::UnknownFileFormat
+    );
+    dx.set_disable_read_sound_function_mask(&[ReadSoundFunction::Ogg, ReadSoundFunction::Pcm]);
+    for image in [&image, OGG] {
+        assert_eq!(
+            data_error(dx.load_sound_mem_by_mem_image(image)),
+            SoundDataError::UnknownFileFormat
+        );
+    }
     dx.set_disable_read_sound_function_mask(&[]);
     dx.load_sound_mem_by_mem_image(&image).unwrap();
+    dx.load_sound_mem_by_mem_image(OGG).unwrap();
+}
+
+// Ogg Vorbis
+
+/// 44100Hzのステレオで、長さは9000サンプル。ループ範囲は、1000から2000サンプル。
+/// 復号の正しさは、`dxrust-codec`の試験で確かめている。
+const OGG: &[u8] = include_bytes!("../../dxrust-codec/tests/data/vorbis/stereo.ogg");
+/// `OGG`を公式のライブラリで復号した標本。
+const OGG_SAMPLES: &[u8] = include_bytes!("../../dxrust-codec/tests/data/vorbis/stereo.f32");
+
+/// `start`番目からの標本が、次の1ブロックに出ることを確かめる。
+#[track_caller]
+fn assert_next_ogg(output: &ManualSoundOutput, start: usize) {
+    let expected = OGG_SAMPLES.as_chunks::<4>().0;
+    let expected = expected[start * 2..].as_chunks::<2>().0;
+    let block = output.render(1);
+    assert_eq!(block.len(), BLOCK);
+    for (index, (actual, expected)) in block.iter().zip(expected).enumerate() {
+        for (actual, expected) in actual.iter().zip(expected) {
+            // 16ビットに丸めるため、最小の差の半分までずれる。残りは復号の誤差。
+            let error = (actual - f32::from_le_bytes(*expected)).abs() * 32768.0;
+            assert!(error <= 0.75, "{index}: {error}");
+        }
+    }
+}
+
+#[test]
+fn oggを読み込んで再生する() {
+    let _lock = common::lock();
+    let dir = TempDir::new("ogg");
+    let path = dir.write("曲.ogg", OGG);
+    let (dx, output) = manual();
+    for sound in [
+        dx.load_sound_mem(&path).unwrap(),
+        dx.load_sound_mem_by_mem_image(OGG).unwrap(),
+    ] {
+        assert_eq!(dx.sound_total_sample(&sound), Ok(9000));
+        assert_eq!(
+            dx.loop_area_sample_pos_sound_mem(&sound),
+            Ok(area(1000, 3000))
+        );
+        dx.play_sound_mem(&sound, PlayType::Loop, true).unwrap();
+        assert_next_ogg(&output, 0);
+        assert_next_ogg(&output, BLOCK);
+        dx.set_current_position_sound_mem(3000 - BLOCK as u64, &sound)
+            .unwrap();
+        dx.play_sound_mem(&sound, PlayType::Loop, false).unwrap();
+        assert_next_ogg(&output, 3000 - BLOCK);
+        assert_next_ogg(&output, 1000);
+        dx.stop_sound_mem(&sound, true).unwrap();
+        output.render(1);
+    }
+    // テキストの範囲を、コメントの範囲より優先する。
+    dir.write("曲_loop.txt", b"LOOPSTART=5,LOOPEND=50");
+    let sound = dx.load_sound_mem(&path).unwrap();
+    assert_eq!(dx.loop_area_sample_pos_sound_mem(&sound), Ok(area(5, 50)));
+    let sound = dx.load_soft_sound(&path).unwrap();
+    assert_eq!(
+        sound.format(),
+        SoundFormat::new(44100, 2, SampleFormat::I16)
+    );
+    assert_eq!(sound.sample_num(), 9000);
+    // 壊れたファイルや対応しないファイルでは、形式に応じて、理由の分かるエラーを返す。
+    let mut broken = mono(&[1]);
+    broken[36..40].copy_from_slice(b"none");
+    assert!(matches!(
+        data_error(dx.load_sound_mem_by_mem_image(&broken)),
+        SoundDataError::InvalidWav { .. }
+    ));
+    let mut unsupported = mono(&[1]);
+    unsupported[20] = 2;
+    assert_eq!(
+        data_error(dx.load_sound_mem_by_mem_image(&unsupported)),
+        SoundDataError::UnsupportedSampleFormat {
+            format_tag: 2,
+            bits_per_sample: 16
+        }
+    );
+    assert!(matches!(
+        data_error(dx.load_sound_mem_by_mem_image(&OGG[..1000])),
+        SoundDataError::InvalidOgg { .. }
+    ));
+}
+
+#[test]
+fn oggのコメントを読む() {
+    let _lock = common::lock();
+    let dir = TempDir::new("ogg_comment");
+    let (dx, _output) = manual();
+    let comment = |name: &str, comment: &str| OggComment {
+        name: name.to_owned(),
+        comment: comment.to_owned(),
+    };
+    assert_eq!(
+        dx.ogg_comments(dir.write("曲.ogg", OGG)),
+        Ok(vec![
+            comment("TITLE", "試験"),
+            comment("LOOPSTART", "1000"),
+            comment("LOOPLENGTH", "2000"),
+        ])
+    );
+    assert!(matches!(
+        dx.ogg_comments(dir.0.join("none.ogg")),
+        Err(Error::Core(CoreError::File(FileError::Open { .. })))
+    ));
+    assert_eq!(
+        data_error(dx.ogg_comments(dir.write("a.wav", &mono(&[1])))),
+        SoundDataError::UnknownFileFormat
+    );
+    assert!(matches!(
+        data_error(dx.ogg_comments(dir.write("short.ogg", &OGG[..1000]))),
+        SoundDataError::InvalidOgg { .. }
+    ));
 }
 
 // 再生

@@ -5,6 +5,7 @@
 pub(crate) mod backend;
 mod level;
 mod load;
+mod ogg;
 mod play;
 mod position;
 mod soft_player;

@@ -1,3 +1,5 @@
+use crate::FileIoError;
+
 /// 音のデータのエラーです。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -18,6 +20,24 @@ pub enum SoundDataError {
         format_tag: u16,
         /// 1つの標本のビット数。
         bits_per_sample: u16,
+    },
+    /// Ogg Vorbisのファイルの内容が壊れています。
+    #[error("Ogg Vorbisのファイルが壊れています: {reason}")]
+    InvalidOgg {
+        /// 壊れていると判断した理由。
+        reason: &'static str,
+    },
+    /// Ogg Vorbisのファイルが、対応していない機能を使っています。
+    #[error("対応していないOgg Vorbisのファイルです: {reason}")]
+    UnsupportedOgg {
+        /// 対応していない機能の説明。
+        reason: &'static str,
+    },
+    /// 音声ファイルの読み取りに失敗しました。
+    #[error("音声ファイルの読み取りに失敗しました")]
+    Read {
+        /// 原因。
+        source: FileIoError,
     },
     /// チャンネルの数かサンプリング周波数が、扱える範囲にありません。
     #[error("扱えない音の形式です({channels}チャンネル、{samples_per_sec}Hz)")]

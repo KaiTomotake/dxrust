@@ -23,13 +23,18 @@ pub(super) struct Wav {
     pub(super) loop_area: Option<LoopArea>,
 }
 
+/// RF64なら`true`、RIFFなら`false`を返す。WAVファイルでなければ`None`を返す。
+pub(super) fn is_rf64(bytes: &[u8]) -> Option<bool> {
+    match bytes.first_chunk::<12>()? {
+        [b'R', b'I', b'F', b'F', .., b'W', b'A', b'V', b'E'] => Some(false),
+        [b'R', b'F', b'6', b'4', .., b'W', b'A', b'V', b'E'] => Some(true),
+        _ => None,
+    }
+}
+
 /// WAVファイルを調べる。チャンクの順序は問わない。
 pub(super) fn parse(bytes: &[u8]) -> Result<Wav, SoundDataError> {
-    let rf64 = match bytes.first_chunk::<12>() {
-        Some([b'R', b'I', b'F', b'F', .., b'W', b'A', b'V', b'E']) => false,
-        Some([b'R', b'F', b'6', b'4', .., b'W', b'A', b'V', b'E']) => true,
-        _ => return Err(SoundDataError::UnknownFileFormat),
-    };
+    let rf64 = is_rf64(bytes).ok_or(SoundDataError::UnknownFileFormat)?;
 
     let mut format = None;
     let mut data = None;

@@ -14,6 +14,8 @@
 | `crates/dxrust-core/src/archive/` | DXアーカイブの解析と展開。`stream_function.rs`の`ArchiveStreamFunction`が、書庫をフォルダーに見立てる |
 | `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
+| `crates/dxrust-codec/src/ogg/` | Oggコンテナのページとパケットの読み取り。中身の形式には依存しない |
+| `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
 | `crates/dxrust/src/com.rs` | COMの寿命 |
@@ -205,6 +207,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 
 - 新しい音声形式: 標本をすべて展開するなら、`PcmSound`を作る関数を`Dx::read_sound`に加え、`ReadSoundFunction`に
   列挙子を加えます。少しずつ展開するなら、`SampleSource`を実装した型を`Mixer::add`に渡します。
+  Ogg Vorbisを少しずつ復号するには、`dxrust_codec::vorbis::VorbisReader`を使います。
   `SampleSource`は、音を出力するスレッドから、`Mixer`のロックを持ったまま呼ばれます。時間のかかる処理は
   別のスレッドで済ませておきます。
 - 標本を追加しながら鳴らす音: `Mixer::add_player`で作る`SamplePlayer`を使います。位置の移動やループがある音には、
