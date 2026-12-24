@@ -28,6 +28,7 @@ use dxrust::{
     GraphFilterBltBlendMode,
     GraphOptions,
     GraphicsError,
+    HueType,
     ImageError,
     MultiSample,
     Rect,
@@ -947,7 +948,7 @@ fn 最も小さいガンマ値と極端な引数でも失敗しない() {
     }
     for value in [i32::MIN, i32::MAX] {
         let filter = GraphFilter::Hsb {
-            hue: dxrust::HueType::Relative(value),
+            hue: HueType::Relative(value),
             saturation: value,
             bright: value,
             premul_alpha: false,

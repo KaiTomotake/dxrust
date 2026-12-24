@@ -161,7 +161,8 @@ pub enum GraphFilter {
     },
     /// 色とアルファが`target`と等しい画素を、`next`にします。
     ///
-    /// 8ビットより細かい値を持つ画像では、差が0.5より小さければ等しいとみなします。
+    /// 比べる色に小数があれば、差が0.5より小さいときに等しいとみなします。8ビットより細かい値を持つ画像や、
+    /// `premul_alpha`が`true`で色をアルファで割ったときに、小数になります。
     #[doc(alias = "DX_GRAPH_FILTER_REPLACEMENT")]
     #[doc(alias = "DX_GRAPH_FILTER_PMA_REPLACEMENT")]
     Replacement {

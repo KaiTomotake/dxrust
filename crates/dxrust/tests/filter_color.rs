@@ -1021,6 +1021,20 @@ fn 小数の画像で結果の範囲と小さいアルファを扱う() {
     assert_eq!([r, b, a], [0.0, 0.0, 0.0]);
     assert!((g - 0.52925).abs() < 1e-5, "{g}");
 
+    // `max`と等しい値は0に、わずかでも大きい値は1にする。
+    let level = GraphFilter::Level {
+        min: 100,
+        max: 100,
+        gamma: 100,
+        after_min: 0,
+        after_max: 255,
+        premul_alpha: false,
+    };
+    let max = 100.0 / 255.0;
+    let pixel = ColorF::new(max - 1e-5, max, max + 1e-5, 1.0);
+    let result = apply_float(&dx, &level, 1, &[pixel]);
+    assert_eq!(result, [0.0, 0.0, 1.0, 1.0]);
+
     // 0.001より小さいアルファでは、黒にする。
     for (alpha, expected) in [(0.0011, 0.5), (0.0009, 0.0)] {
         let half = alpha / 2.0;
