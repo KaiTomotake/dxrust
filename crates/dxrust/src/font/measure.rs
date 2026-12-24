@@ -32,7 +32,7 @@ pub struct DrawCharInfo {
     pub variation: Option<char>,
     /// 文字列の中での、`ch`の始まりのバイト位置。
     pub byte_index: usize,
-    /// X座標。縦書きの2行目からは、行が左に進むので、負の値になります。
+    /// X座標。縦書きの2行目からは、行間と倍率が正なら、行が左に進むので、負の値になります。
     pub draw_x: f32,
     /// Y座標。
     pub draw_y: f32,

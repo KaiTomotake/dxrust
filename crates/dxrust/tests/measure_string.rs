@@ -9,7 +9,9 @@ use std::{cell::Cell, fmt};
 
 use common::graph::{Rgba, clear, color, screen};
 use dxrust::{
+    BaseImage,
     CharSet,
+    ColorData,
     CoreError,
     DrawCharInfo,
     DrawStringSize,
@@ -406,6 +408,22 @@ fn 異体字の番号と改行をはさんだ組の調整() {
         dx.draw_string_width_to_handle("A\u{e0100}V", &font),
         Ok(variation + av + v)
     );
+    // 順が反対だと、調整が違う組。
+    let (first, second, amount) = *pairs
+        .iter()
+        .find(|(first, second, amount)| {
+            first.is_ascii_alphabetic()
+                && second.is_ascii_alphabetic()
+                && kerning(&pairs, *second, *first) != *amount
+        })
+        .unwrap();
+    let text = format!("{first}{second}");
+    let widths = advance(&dx, &font, &text) + advance(&dx, &font, &second.to_string());
+    assert_eq!(
+        dx.draw_string_width_to_handle(&text, &font),
+        Ok(widths + amount),
+        "{text}"
+    );
     // 無視した改行も、間にある文字なので、前後の文字は調整しない。
     dx.set_font_ignore_lf_flag(true);
     assert_eq!(dx.draw_string_width_to_handle("A\nV", &font), Ok(a + v));
@@ -474,6 +492,18 @@ fn 負の字間と行間() {
         dx.draw_string_width_to_handle(text, &font),
         Ok(wide + space)
     );
+    let mut image = BaseImage::new(1, 1, ColorData::ARGB8).unwrap();
+    let drawn = dx.font_cache_string_draw_to_handle(
+        0,
+        0,
+        text,
+        color(TEXT),
+        &mut image,
+        None,
+        &font,
+        false,
+    );
+    assert_eq!(drawn.unwrap().0, (wide + space) as u32);
     // 2行目は上に進むので、1行目の下端までの長さになる。
     assert_eq!(
         dx.draw_string_size_to_handle(text, &font, false),
