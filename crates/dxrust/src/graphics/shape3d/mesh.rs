@@ -12,8 +12,15 @@ use dxrust_core::{Error as CoreError, math::VectorD};
 /// 左手座標系で外側から見ると、三角形の頂点は時計回りに並ぶ。
 #[derive(Debug, Default)]
 pub(super) struct Mesh {
-    pub(super) positions: Vec<VectorD>,
+    pub(super) vertices: Vec<MeshVertex>,
     pub(super) indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MeshVertex {
+    pub(super) position: VectorD,
+    /// 図形の外側への向き。長さは1。
+    pub(super) normal: VectorD,
 }
 
 /// 軸の向きと、軸に垂直な2つの向き。`u × axis = v`になる。
@@ -26,16 +33,72 @@ struct Frame {
 }
 
 /// 断面の線の点。
+///
+/// 角では、同じ位置に、隣の面の法線を持つ2つの点を続けて置く。
 #[derive(Debug, Clone, Copy)]
 struct Section {
     /// 軸の向きの位置。
     height: f64,
     /// 軸からの距離。
     radius: f64,
+    normal: SectionNormal,
 }
 
-const fn section(height: f64, radius: f64) -> Section {
-    Section { height, radius }
+/// 断面での法線。軸の向きの成分と、軸から離れる向きの成分。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SectionNormal {
+    axial: f64,
+    radial: f64,
+}
+
+/// 軸の終点の側の、端の面の法線。
+const UPPER: SectionNormal = SectionNormal {
+    axial: 1.0,
+    radial: 0.0,
+};
+/// 軸の始点の側の、端の面の法線。
+const LOWER: SectionNormal = SectionNormal {
+    axial: -1.0,
+    radial: 0.0,
+};
+/// 円柱の側面の法線。
+const OUTWARD: SectionNormal = SectionNormal {
+    axial: 0.0,
+    radial: 1.0,
+};
+/// 管の内側の面の法線。
+const INWARD: SectionNormal = SectionNormal {
+    axial: 0.0,
+    radial: -1.0,
+};
+
+const fn section(height: f64, radius: f64, normal: SectionNormal) -> Section {
+    Section {
+        height,
+        radius,
+        normal,
+    }
+}
+
+/// 高さが`center`の点を中心とする、半径`radius`の円弧の上の点。`(sin, cos)`は、軸に垂直な面からの角度の正弦と余弦。
+fn arc(center: f64, radius: f64, (sin, cos): (f64, f64)) -> Section {
+    let normal = SectionNormal {
+        axial: sin,
+        radial: cos,
+    };
+    section(center + sin * radius, cos * radius, normal)
+}
+
+impl Section {
+    /// 同じ位置の点か。
+    fn overlaps(&self, other: &Self) -> bool {
+        (self.height, self.radius) == (other.height, other.radius)
+    }
+
+    /// 端の面の点か。
+    fn is_on_end(&self) -> bool {
+        self.normal.radial == 0.0
+    }
 }
 
 /// `div_num`のときに、軸の周りに置く頂点の数。原典と同じ。
@@ -46,7 +109,7 @@ fn around(div_num: u8) -> usize {
 /// 断面の線の点から作る頂点。
 #[derive(Debug, Clone, Copy)]
 enum Ring {
-    /// 軸の上の1点。
+    /// 軸の上にあり、法線も軸の向きの、1つの頂点。
     Pole(usize),
     /// 最初の頂点の番号。`num`個の頂点が、軸の周りに並ぶ。
     Circle { start: usize, num: usize },
@@ -67,42 +130,60 @@ impl Mesh {
     pub(super) fn cube(pos1: VectorD, pos2: VectorD, fill: bool) -> Self {
         let low = VectorD::new(pos1.x.min(pos2.x), pos1.y.min(pos2.y), pos1.z.min(pos2.z));
         let high = VectorD::new(pos1.x.max(pos2.x), pos1.y.max(pos2.y), pos1.z.max(pos2.z));
+        let select = |high_side, low, high| if high_side { high } else { low };
         // 番号の1の位の2進数でX、2の位でY、4の位でZを選ぶ。
-        let positions = (0..8)
-            .map(|i| {
-                let select = |bit, low, high| if i & bit == 0 { low } else { high };
-                VectorD::new(
-                    select(1, low.x, high.x),
-                    select(2, low.y, high.y),
-                    select(4, low.z, high.z),
-                )
-            })
-            .collect();
-        let indices = if fill {
-            // 面ごとに、外側から見た左上、右上、左下、右下。
-            [
-                [2, 3, 0, 1],
-                [7, 6, 5, 4],
-                [6, 2, 4, 0],
-                [3, 7, 1, 5],
-                [6, 7, 2, 3],
-                [0, 1, 4, 5],
-            ]
-            .into_iter()
-            .flat_map(|[a, b, c, d]| [a, b, c, d, c, b])
-            .collect()
-        } else {
-            [1, 2, 4]
-                .into_iter()
-                .flat_map(|bit| {
-                    (0..8)
-                        .filter(move |i| i & bit == 0)
-                        .map(move |i| [i, i | bit])
-                })
-                .flatten()
-                .collect()
+        let corner = |i: usize| {
+            VectorD::new(
+                select(i & 1 != 0, low.x, high.x),
+                select(i & 2 != 0, low.y, high.y),
+                select(i & 4 != 0, low.z, high.z),
+            )
         };
-        Self { positions, indices }
+        if fill {
+            // 面ごとに、法線と、外側から見た左上、右上、左下、右下。
+            let faces = [
+                ((0.0, 0.0, -1.0), [2, 3, 0, 1]),
+                ((0.0, 0.0, 1.0), [7, 6, 5, 4]),
+                ((-1.0, 0.0, 0.0), [6, 2, 4, 0]),
+                ((1.0, 0.0, 0.0), [3, 7, 1, 5]),
+                ((0.0, 1.0, 0.0), [6, 7, 2, 3]),
+                ((0.0, -1.0, 0.0), [0, 1, 4, 5]),
+            ];
+            Self {
+                vertices: faces
+                    .into_iter()
+                    .flat_map(|((x, y, z), corners)| {
+                        corners.map(|i| MeshVertex {
+                            position: corner(i),
+                            normal: VectorD::new(x, y, z),
+                        })
+                    })
+                    .collect(),
+                indices: (0..faces.len())
+                    .flat_map(|face| [0, 1, 2, 3, 2, 1].map(|i| face * 4 + i))
+                    .collect(),
+            }
+        } else {
+            // 頂点の法線は、集まる3つの面の法線の中間の向きにする。
+            let component = 3.0_f64.sqrt().recip();
+            let sign = |high_side| select(high_side, -component, component);
+            Self {
+                vertices: (0..8)
+                    .map(|i| MeshVertex {
+                        position: corner(i),
+                        normal: VectorD::new(sign(i & 1 != 0), sign(i & 2 != 0), sign(i & 4 != 0)),
+                    })
+                    .collect(),
+                indices: [1, 2, 4]
+                    .into_iter()
+                    .flat_map(|bit| {
+                        (0..8)
+                            .filter(move |i| i & bit == 0)
+                            .flat_map(move |i| [i, i | bit])
+                    })
+                    .collect(),
+            }
+        }
     }
 
     /// 球。上下の頂点の間に、`div_num + 1`個の輪を置く。
@@ -114,12 +195,13 @@ impl Mesh {
         let ring_num = usize::from(div_num) + 1;
         let sections: Vec<_> = (0..=ring_num + 1)
             .map(|i| match i {
-                0 => section(radius, 0.0),
-                i if i == ring_num + 1 => section(-radius, 0.0),
-                i => {
-                    let (sin, cos) = (FRAC_PI_2 - PI / (ring_num + 1) as f64 * i as f64).sin_cos();
-                    section(sin * radius, cos * radius)
-                }
+                0 => section(radius, 0.0, UPPER),
+                i if i == ring_num + 1 => section(-radius, 0.0, LOWER),
+                i => arc(
+                    0.0,
+                    radius,
+                    (FRAC_PI_2 - PI / (ring_num + 1) as f64 * i as f64).sin_cos(),
+                ),
             })
             .collect();
         Self::lathe(frame, &sections, false, around(div_num), fill)
@@ -156,24 +238,16 @@ impl Mesh {
         let half: Vec<_> = (1..=ring_num)
             .map(|i| {
                 if i == ring_num {
-                    return (0.0, radius);
+                    return (0.0, 1.0);
                 }
-                let (sin, cos) = (FRAC_PI_2 - FRAC_PI_2 / ring_num as f64 * i as f64).sin_cos();
-                (sin * radius, cos * radius)
+                (FRAC_PI_2 - FRAC_PI_2 / ring_num as f64 * i as f64).sin_cos()
             })
             .collect();
-        let sections: Vec<_> = [section(length + radius, 0.0)]
+        let sections: Vec<_> = [section(length + radius, 0.0, UPPER)]
             .into_iter()
-            .chain(
-                half.iter()
-                    .map(|&(height, radius)| section(length + height, radius)),
-            )
-            .chain(
-                half.iter()
-                    .rev()
-                    .map(|&(height, radius)| section(-height, radius)),
-            )
-            .chain([section(-radius, 0.0)])
+            .chain(half.iter().map(|&angle| arc(length, radius, angle)))
+            .chain((half.iter().rev()).map(|&(sin, cos)| arc(0.0, radius, (-sin, cos))))
+            .chain([section(-radius, 0.0, LOWER)])
             .collect();
         Ok(Self::lathe(frame, &sections, false, around(div_num), fill))
     }
@@ -187,12 +261,17 @@ impl Mesh {
         fill: bool,
     ) -> Result<Self, CoreError> {
         Self::between("pos1, pos2", pos1, pos2, div_num, fill, false, |length| {
-            let side = [section(length, radius), section(0.0, radius)];
+            let mut sections = vec![
+                section(length, radius, UPPER),
+                section(length, radius, OUTWARD),
+                section(0.0, radius, OUTWARD),
+                section(0.0, radius, LOWER),
+            ];
             if fill {
-                vec![section(length, 0.0), side[0], side[1], section(0.0, 0.0)]
-            } else {
-                side.to_vec()
+                sections.insert(0, section(length, 0.0, UPPER));
+                sections.push(section(0.0, 0.0, LOWER));
             }
+            sections
         })
     }
 
@@ -206,10 +285,14 @@ impl Mesh {
     ) -> Result<Self, CoreError> {
         Self::between("pos1, pos2", pos1, pos2, div_num, fill, true, |length| {
             vec![
-                section(length, outer),
-                section(0.0, outer),
-                section(0.0, inner),
-                section(length, inner),
+                section(length, outer, UPPER),
+                section(length, outer, OUTWARD),
+                section(0.0, outer, OUTWARD),
+                section(0.0, outer, LOWER),
+                section(0.0, inner, LOWER),
+                section(0.0, inner, INWARD),
+                section(length, inner, INWARD),
+                section(length, inner, UPPER),
             ]
         })
     }
@@ -223,9 +306,15 @@ impl Mesh {
         fill: bool,
     ) -> Result<Self, CoreError> {
         Self::between("top, bottom", top, bottom, div_num, fill, false, |length| {
-            let mut sections = vec![section(length, 0.0), section(0.0, radius)];
+            let (axial, radial) = radius.atan2(length).sin_cos();
+            let side = SectionNormal { axial, radial };
+            let mut sections = vec![
+                section(length, 0.0, side),
+                section(0.0, radius, side),
+                section(0.0, radius, LOWER),
+            ];
             if fill {
-                sections.push(section(0.0, 0.0));
+                sections.push(section(0.0, 0.0, LOWER));
             }
             sections
         })
@@ -261,10 +350,16 @@ impl Mesh {
         let mut mesh = Self::default();
         let rings: Vec<_> = sections
             .iter()
-            .map(|&section| mesh.add_ring(&frame, section, num))
+            .map(|section| (section, mesh.add_ring(&frame, section, num)))
             .collect();
         let next = rings.iter().skip(1).chain(closed.then_some(&rings[0]));
-        for (&upper, &lower) in rings.iter().zip(next) {
+        for (&(upper_section, upper), &(lower_section, lower)) in rings.iter().zip(next) {
+            if upper_section.overlaps(lower_section) {
+                continue;
+            }
+            // 点が軸の上にあれば、輪のすべての頂点が同じ位置になる。
+            let (upper_circle, lower_circle) =
+                (upper_section.radius != 0.0, lower_section.radius != 0.0);
             for i in 0..num {
                 let [a, b, c, d] = [
                     upper.index(i),
@@ -274,23 +369,28 @@ impl Mesh {
                 ];
                 if !fill {
                     // 軸の上の線は、1回だけ描く。
-                    if i == 0 || a != b || c != d {
+                    if i == 0 || upper_circle || lower_circle {
                         mesh.indices.extend([a, c]);
                     }
                     continue;
                 }
                 // 頂点が軸の上で重なる三角形は、面積がない。
-                if a != b {
+                if upper_circle {
                     mesh.indices.extend([a, b, c]);
                 }
-                if c != d {
+                if lower_circle {
                     mesh.indices.extend([d, c, b]);
                 }
             }
         }
         if !fill {
-            for ring in rings {
-                if let Ring::Circle { .. } = ring {
+            for (section, ring) in &rings {
+                // 角の輪は、重複しないように、端の面の側だけを描く。
+                let is_drawn_by_end = !section.is_on_end()
+                    && sections
+                        .iter()
+                        .any(|other| other.is_on_end() && other.overlaps(section));
+                if section.radius != 0.0 && !is_drawn_by_end {
                     mesh.indices
                         .extend((0..num).flat_map(|i| [ring.index(i), ring.index(i + 1)]));
                 }
@@ -299,17 +399,29 @@ impl Mesh {
         mesh
     }
 
-    fn add_ring(&mut self, frame: &Frame, section: Section, num: usize) -> Ring {
-        let Section { height, radius } = section;
+    fn add_ring(&mut self, frame: &Frame, section: &Section, num: usize) -> Ring {
+        let &Section {
+            height,
+            radius,
+            normal,
+        } = section;
         let center = frame.origin + frame.axis * height;
-        let start = self.positions.len();
-        if radius == 0.0 {
-            self.positions.push(center);
+        let axial = frame.axis * normal.axial;
+        let start = self.vertices.len();
+        if radius == 0.0 && normal.radial == 0.0 {
+            self.vertices.push(MeshVertex {
+                position: center,
+                normal: axial,
+            });
             return Ring::Pole(start);
         }
-        self.positions.extend((0..num).map(|i| {
+        self.vertices.extend((0..num).map(|i| {
             let (sin, cos) = (TAU / num as f64 * i as f64).sin_cos();
-            center + (frame.u * cos + frame.v * sin) * radius
+            let radial = frame.u * cos + frame.v * sin;
+            MeshVertex {
+                position: center + radial * radius,
+                normal: axial + radial * normal.radial,
+            }
         }));
         Ring::Circle { start, num }
     }
@@ -453,7 +565,7 @@ mod tests {
         for div_num in [0, 1, 7] {
             for fill in [false, true] {
                 for (name, mesh, distance) in solids(div_num, fill) {
-                    for &position in &mesh.positions {
+                    for &MeshVertex { position, .. } in &mesh.vertices {
                         let distance = distance(position);
                         // 塗りつぶすときの、円の中心も表面にある。
                         assert!(
@@ -505,18 +617,32 @@ mod tests {
         }
     }
 
+    fn positions(mesh: &Mesh) -> Vec<VectorD> {
+        mesh.vertices.iter().map(|vertex| vertex.position).collect()
+    }
+
+    /// 頂点の番号を、同じ位置にある最初の頂点の番号に直した、`indices`。
+    fn indices_by_position(mesh: &Mesh) -> Vec<usize> {
+        let positions = positions(mesh);
+        let first = |index: usize| {
+            let position = positions[index];
+            positions.iter().position(|&other| other == position)
+        };
+        mesh.indices.iter().map(|&i| first(i).unwrap()).collect()
+    }
+
     #[test]
     fn 塗りつぶす面は隙間なく閉じて外側を向く() {
         for div_num in [0, 5] {
             for (name, mesh, distance) in solids(div_num, true) {
                 // 閉じた面では、どの辺も、逆向きに1回ずつ使われる。
                 let mut edges = HashMap::new();
-                for triangle in mesh.indices.chunks(3) {
+                for triangle in indices_by_position(&mesh).chunks(3) {
                     let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
                     for edge in [(a, b), (b, c), (c, a)] {
                         *edges.entry(edge).or_insert(0) += 1;
                     }
-                    let [a, b, c] = [a, b, c].map(|i| mesh.positions[i]);
+                    let [a, b, c] = [a, b, c].map(|i| mesh.vertices[i].position);
                     let normal = (b - a).cross(c - a).normalize().unwrap();
                     let center = (a + b + c) * (1.0 / 3.0);
                     assert!(
@@ -535,17 +661,111 @@ mod tests {
     fn 線は重複せず頂点をすべて使う() {
         for (name, mesh, _) in solids(3, false) {
             let mut edges = HashMap::new();
-            let mut used = vec![false; mesh.positions.len()];
-            for line in mesh.indices.chunks(2) {
+            for line in indices_by_position(&mesh).chunks(2) {
                 let [a, b] = [line[0], line[1]];
                 assert_ne!(a, b, "{name}");
                 *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
-                used[a] = true;
-                used[b] = true;
             }
             assert!(edges.values().all(|&count| count == 1), "{name}");
+            let mut used = vec![false; mesh.vertices.len()];
+            for &index in &mesh.indices {
+                used[index] = true;
+            }
             assert!(used.into_iter().all(|used| used), "{name}");
         }
+    }
+
+    /// `POS2`から`POS1`への向き。
+    fn axis() -> VectorD {
+        (POS1 - POS2).normalize().unwrap()
+    }
+
+    /// 軸から`position`へ離れる向き。
+    fn radial(position: VectorD) -> VectorD {
+        let along = axis() * (position - POS1).dot(axis());
+        (position - POS1 - along).normalize().unwrap()
+    }
+
+    #[test]
+    fn 塗りつぶす面の法線は図形の曲面に垂直になる() {
+        let cone_side = |radial: VectorD| {
+            // 母線は、長さの分だけ軸の向きに進むと、半径の分だけ外側に広がる。
+            let length = (POS1 - POS2).size();
+            (radial * length + axis() * 2.0).normalize().unwrap()
+        };
+        for div_num in [0, 5] {
+            for (name, mesh, _) in solids(div_num, true) {
+                for triangle in mesh.indices.chunks(3) {
+                    let vertices = [0, 1, 2].map(|i| mesh.vertices[triangle[i]]);
+                    let [a, b, c] = vertices.map(|vertex| vertex.position);
+                    let face = (b - a).cross(c - a).normalize().unwrap();
+                    let is_end = face.dot(axis()).abs() > 1.0 - 1e-9;
+                    for MeshVertex { position, normal } in vertices {
+                        let expected = match name {
+                            "sphere" => (position - POS1) * 0.5,
+                            "capsule" => {
+                                let height = (position - POS2).dot(axis());
+                                let height = height.clamp(0.0, (POS1 - POS2).size());
+                                (position - POS2 - axis() * height) * 0.5
+                            }
+                            // 端の面と、直方体のすべての面は平ら。
+                            _ if name == "cube" || is_end => face,
+                            "cylinder" => radial(position),
+                            "tube" if radial(position).dot(face) > 0.0 => radial(position),
+                            "tube" => -radial(position),
+                            // 頂点では、母線ごとに違う向きになる。
+                            _ if (position - POS1).size() < 1e-9 => {
+                                cone_side(radial(position + normal))
+                            }
+                            _ => cone_side(radial(position)),
+                        };
+                        assert_near(normal, expected);
+                        assert!(normal.dot(face) > 0.5, "{name} {normal:?} {face:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 線の法線は線がある面に垂直になる() {
+        for (name, mesh, _) in solids(3, false) {
+            for line in mesh.indices.chunks(2) {
+                let [a, b] = [mesh.vertices[line[0]], mesh.vertices[line[1]]];
+                let direction = (b.position - a.position).normalize().unwrap();
+                for vertex in [a, b] {
+                    let (axial, position) = (vertex.normal.dot(axis()), vertex.position);
+                    match name {
+                        // 頂点に集まる3つの辺と、同じ角度になる。
+                        "cube" => {
+                            let center = (POS1 + POS2) * 0.5;
+                            let outside = position - center;
+                            assert_near(
+                                vertex.normal,
+                                v(outside.x.signum(), outside.y.signum(), outside.z.signum())
+                                    * (1.0 / 3.0_f64.sqrt()),
+                            );
+                        }
+                        "sphere" => assert_near(vertex.normal, (position - POS1) * 0.5),
+                        "capsule" => {
+                            let height = (position - POS2).dot(axis());
+                            let height = height.clamp(0.0, (POS1 - POS2).size());
+                            assert_near(vertex.normal, (position - POS2 - axis() * height) * 0.5);
+                        }
+                        // 側面の線は側面に、端の線は端の面に垂直になる。
+                        _ if direction.dot(axis()).abs() > 1e-9 => {
+                            assert!(vertex.normal.dot(direction).abs() < 1e-9, "{name}");
+                            assert!(axial.abs() < 0.9, "{name}");
+                        }
+                        _ => assert!((axial.abs() - 1.0).abs() < 1e-9, "{name}"),
+                    }
+                }
+            }
+        }
+    }
+
+    fn v(x: f64, y: f64, z: f64) -> VectorD {
+        VectorD::new(x, y, z)
     }
 
     fn assert_near(actual: VectorD, expected: VectorD) {
@@ -557,11 +777,10 @@ mod tests {
 
     #[test]
     fn 輪の最初の頂点と並ぶ向きは原典と同じ() {
-        let v = VectorD::new;
         let half = 0.5_f64.sqrt();
         // 球は、上から順に、X軸からZ軸へ回る。`DivNum`が0なら、赤道の1つの輪になる。
         let sphere = Mesh::sphere(v(1.0, 2.0, 3.0), 2.0, 0, true);
-        for (actual, expected) in sphere.positions.iter().zip([
+        for (actual, expected) in positions(&sphere).into_iter().zip([
             v(1.0, 4.0, 3.0),
             v(3.0, 2.0, 3.0),
             v(1.0, 2.0, 5.0),
@@ -569,29 +788,29 @@ mod tests {
             v(1.0, 2.0, 1.0),
             v(1.0, 0.0, 3.0),
         ]) {
-            assert_near(*actual, expected);
+            assert_near(actual, expected);
         }
         // カプセルは、`pos2`の側から始まる。軸がY軸なら、X軸からZ軸へ回る。`DivNum`が0なら、半球ごとに2つの輪になる。
         let capsule = Mesh::capsule(v(0.0, 0.0, 0.0), v(0.0, 3.0, 0.0), 1.0, 0, false).unwrap();
-        assert_near(capsule.positions[0], v(0.0, 4.0, 0.0));
+        assert_near(capsule.vertices[0].position, v(0.0, 4.0, 0.0));
         for (index, height, radius) in [
             (1, 3.0 + half, half),
             (5, 3.0, 1.0),
             (9, 0.0, 1.0),
             (13, -half, half),
         ] {
-            assert_near(capsule.positions[index], v(radius, height, 0.0));
-            assert_near(capsule.positions[index + 1], v(0.0, height, radius));
+            assert_near(capsule.vertices[index].position, v(radius, height, 0.0));
+            assert_near(capsule.vertices[index + 1].position, v(0.0, height, radius));
         }
-        assert_near(capsule.positions[17], v(0.0, -1.0, 0.0));
+        assert_near(capsule.vertices[17].position, v(0.0, -1.0, 0.0));
         // 円柱は、`pos1`の側から始まり、`(1, 0, 0) × (pos1 - pos2)`の向きが最初になる。
         let cylinder = Mesh::cylinder(v(0.0, 0.0, 5.0), v(0.0, 0.0, 0.0), 1.0, 0, false).unwrap();
-        assert_near(cylinder.positions[0], v(0.0, -1.0, 5.0));
-        assert_near(cylinder.positions[1], v(-1.0, 0.0, 5.0));
-        assert_near(cylinder.positions[4], v(0.0, -1.0, 0.0));
+        assert_near(cylinder.vertices[0].position, v(0.0, -1.0, 5.0));
+        assert_near(cylinder.vertices[1].position, v(-1.0, 0.0, 5.0));
+        assert_near(cylinder.vertices[8].position, v(0.0, -1.0, 0.0));
         // 軸がX軸と平行なら、`(0, 0, 1) × (pos1 - pos2)`の向きが最初になる。
         let cylinder = Mesh::cylinder(v(5.0, 0.0, 0.0), v(0.0, 0.0, 0.0), 1.0, 0, false).unwrap();
-        assert_near(cylinder.positions[0], v(5.0, 1.0, 0.0));
+        assert_near(cylinder.vertices[0].position, v(5.0, 1.0, 0.0));
     }
 
     #[test]
@@ -599,9 +818,9 @@ mod tests {
         let capsule = Mesh::capsule(POS1, POS1, 2.0, 3, true).unwrap();
         assert!(
             capsule
-                .positions
+                .vertices
                 .iter()
-                .all(|&position| ((position - POS1).size() - 2.0).abs() < 1e-12)
+                .all(|vertex| ((vertex.position - POS1).size() - 2.0).abs() < 1e-12)
         );
         for mesh in [
             Mesh::cylinder(POS1, POS1, 2.0, 3, true),
@@ -630,7 +849,7 @@ mod tests {
     #[test]
     fn 内側の半径が0の管は軸の線を1回だけ描く() {
         let mesh = Mesh::tube(POS1, POS2, (0.0, 2.0), 3, false).unwrap();
-        let on_axis = |index: usize| mesh.positions[index] == POS1 || mesh.positions[index] == POS2;
+        let on_axis = |index: usize| [POS1, POS2].contains(&mesh.vertices[index].position);
         let lines = mesh
             .indices
             .chunks(2)

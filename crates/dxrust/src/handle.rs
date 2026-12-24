@@ -32,6 +32,11 @@ pub enum HandleType {
     /// ハンドルではないため、数えません。
     #[doc(alias = "DX_HANDLETYPE_SOFTSOUND")]
     SoftSoundPlayer,
+    /// ライト([`Light`](crate::Light))。
+    ///
+    /// 初めからある既定のライトも数えます。
+    #[doc(alias = "DX_HANDLETYPE_LIGHT")]
+    Light,
 }
 
 /// ハンドルが持つ資源。
@@ -148,6 +153,31 @@ impl<T: Resource> Handle<T> {
         } else {
             Err(Error::HandleOwnerMismatch)
         }
+    }
+
+    /// 同じ資源のハンドルか。
+    pub(crate) fn same_resource(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// 資源の解放を妨げずに、後からハンドルを得られる値を作る。
+    pub(crate) fn downgrade(&self) -> WeakHandle<T> {
+        WeakHandle {
+            shared: Rc::downgrade(&self.shared),
+        }
+    }
+}
+
+/// 資源を持たないハンドル。
+pub(crate) struct WeakHandle<T> {
+    shared: Weak<Shared<T>>,
+}
+
+impl<T> WeakHandle<T> {
+    /// ハンドルを返す。資源が解放されていれば`None`。
+    pub(crate) fn upgrade(&self) -> Option<Handle<T>> {
+        let shared = self.shared.upgrade()?;
+        Some(Handle { shared })
     }
 }
 

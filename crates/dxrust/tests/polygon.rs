@@ -9,7 +9,17 @@ mod common;
 use common::{
     assert_pixels,
     graph::{Rgba, alpha_graph, clear, color, opaque_graph, screen},
-    scene::{HEIGHT, WIDTH, builder, in_polygon, ortho, painted_bounds, set_ortho_camera, v},
+    scene::{
+        FACING,
+        HEIGHT,
+        WIDTH,
+        builder,
+        in_polygon,
+        ortho,
+        painted_bounds,
+        set_ortho_camera,
+        v,
+    },
 };
 use dxrust::{
     BlendMode,
@@ -90,8 +100,10 @@ fn vertex_2d(((x, y), uv, rgba): Point) -> Vertex2d {
 fn vertex_3d(((x, y), uv, rgba): Point) -> Vertex3d<f64> {
     Vertex3d {
         position: ortho(x.into(), y.into(), 20.0),
+        normal: FACING,
         uv,
         diffuse: color(rgba),
+        specular: color([0; 4]),
     }
 }
 
@@ -912,6 +924,9 @@ fn 三次元の頂点の正しくない値を拒む() {
         for position in [v(bad, 0.0, 0.0), v(0.0, bad, 0.0), v(0.0, 0.0, bad)] {
             check(Vertex3d { position, ..good });
         }
+        for normal in [v(bad, 0.0, 0.0), v(0.0, bad, 0.0), v(0.0, 0.0, bad)] {
+            check(Vertex3d { normal, ..good });
+        }
         let bad = bad as f32;
         for uv in [(bad, 0.0), (0.0, bad)] {
             check(Vertex3d { uv, ..good });
@@ -1005,8 +1020,10 @@ fn 三次元の頂点は原点から遠くても位置がずれない() {
             vertex.position.y as f32,
             vertex.position.z as f32,
         ),
+        normal: Vector::new(0.0, 0.0, -1.0),
         uv: vertex.uv,
         diffuse: vertex.diffuse,
+        specular: vertex.specular,
     });
     let image = render(&dx, || dx.draw_polygon_3d(&vertices, Some(&graph), false));
     assert_eq!(image, expected);

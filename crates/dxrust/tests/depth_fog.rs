@@ -9,7 +9,7 @@ mod common;
 use common::{
     assert_pixels,
     graph::{Rgba, alpha_graph, clear, color, opaque_graph, screen},
-    scene::{HEIGHT, WIDTH, builder, ortho, set_ortho_camera, set_perspective_camera, v},
+    scene::{FACING, HEIGHT, WIDTH, builder, ortho, set_ortho_camera, set_perspective_camera, v},
 };
 use dxrust::{
     BlendMode,
@@ -70,8 +70,10 @@ fn draw_polygon_3d(
         .iter()
         .map(|&(position, uv, diffuse)| Vertex3d {
             position,
+            normal: FACING,
             uv: uv.into(),
             diffuse,
+            specular: ColorU8::default(),
         })
         .collect();
     dx.draw_polygon_3d(&vertices, Some(graph), trans)
@@ -894,6 +896,7 @@ fn 逆zでは遠くの前後を区別できる() {
 fn カメラの設定どおりの位置に描く() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();
+    dx.set_use_lighting(false);
     let graph = opaque_graph(&dx, 1, &[RED]);
     // 既定のカメラでは、z = 0の面の座標が画素の位置になる。Y座標は下端が0である。
     let quad = |left, bottom, right, top, z| {

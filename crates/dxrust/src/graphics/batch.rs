@@ -74,6 +74,7 @@ use windows::{
         Dxgi::Common::{
             DXGI_FORMAT_R8G8B8A8_UNORM,
             DXGI_FORMAT_R32G32_FLOAT,
+            DXGI_FORMAT_R32G32B32_FLOAT,
             DXGI_FORMAT_R32G32B32A32_FLOAT,
             DXGI_SAMPLE_DESC,
         },
@@ -85,6 +86,7 @@ use super::{
     blend::CustomBlend,
     depth_fog::{Culling, DepthKey, FogMode, RasterizerKey, TextureAddressMode},
     device::{Device, FeatureLevel},
+    lighting::{LightingConstants, LightingMode},
     screen::{Screen, ZBuffer},
     shader::{self, EffectShader, Stage},
     state::{BlendKey, CmpType, DrawMode, DrawState, SamplerKey},
@@ -100,6 +102,24 @@ pub(super) const SHADER: &str = include_str!("../../shaders/base.hlsl");
 /// 3D描画のシェーダー。
 pub(super) const SHADER_3D: &str =
     concat!("#define DRAW_3D\n", include_str!("../../shaders/base.hlsl"));
+
+impl LightingMode {
+    /// ライトを計算する3D描画のシェーダー。
+    pub(super) fn shader(self) -> &'static str {
+        match self {
+            Self::Vertex => concat!(
+                "#define DRAW_3D\n#define LIGHTING\n#define VERTEX_LIGHTING\n",
+                include_str!("../../shaders/lighting.hlsl"),
+                include_str!("../../shaders/base.hlsl")
+            ),
+            Self::Pixel => concat!(
+                "#define DRAW_3D\n#define LIGHTING\n#define PIXEL_LIGHTING\n",
+                include_str!("../../shaders/lighting.hlsl"),
+                include_str!("../../shaders/base.hlsl")
+            ),
+        }
+    }
+}
 
 /// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。どの[`Topology`]でも、図形の途中で分かれない。
 const VERTEX_NUM: usize = 2048 * 6;
@@ -149,6 +169,10 @@ pub(crate) struct Vertex {
     uv: [f32; 2],
     /// 赤、緑、青、アルファの順。
     diffuse: [u8; 4],
+    /// ビュー座標での法線。長さは1。ライトの計算だけに使う。
+    normal: [f32; 3],
+    /// 鏡面反射光の色。赤、緑、青、使わない値の順。ライトの計算だけに使う。
+    specular: [u8; 4],
 }
 
 impl Vertex {
@@ -181,7 +205,18 @@ impl Vertex {
             position,
             uv,
             diffuse: [r, g, b, a],
+            normal: [0.0; 3],
+            specular: [0; 4],
         }
+    }
+
+    /// ライトの計算に使う、ビュー座標での法線と、鏡面反射光の色を加える。
+    pub(super) fn with_light(mut self, normal: VectorD, specular: ColorU8) -> Self {
+        let VectorD { x, y, z } = normal;
+        let ColorU8 { b, g, r, a } = specular;
+        self.normal = [x, y, z].map(|value| value as f32);
+        self.specular = [r, g, b, a];
+        self
     }
 
     /// 2D描画の頂点の、Zバッファの値を変える。
@@ -241,7 +276,7 @@ impl<'a> Output<'a> {
 }
 
 /// `base.hlsl`の`Constants`と同じ並びの値。
-type Constants = [[f32; 4]; 14];
+type Constants = [[f32; 4]; 16];
 
 fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -> Constants {
     let flag = |value: bool| f32::from(u8::from(value));
@@ -275,7 +310,7 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
         ]
         .map(|value| value as f32)
     });
-    let mut constants = [[0.0; 4]; 14];
+    let mut constants = [[0.0; 4]; 16];
     constants[..8].copy_from_slice(&[
         position_x,
         position_y,
@@ -297,14 +332,18 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
         [flag(shader.premul_alpha), 0.0, 0.0, 0.0],
     ]);
     if let Some(state) = &state.three_d {
-        let [texture_u, texture_v] = state.texture_transform.map(|[u, v, one]| [u, v, one, 0.0]);
+        let [[u0, u1, u2], [v0, v1, v2]] = state.texture_transform;
+        let surface = &state.surface;
+        let [red, green, blue] = surface.specular.unwrap_or_default();
         let [depth, height] = &state.fogs;
         let mode = |mode| [depth, height].map(|fog| flag(fog.mode == mode));
         let ([linear_x, linear_y], [square_x, square_y]) =
             (mode(FogMode::Linear), mode(FogMode::Exp2));
         constants[8..].copy_from_slice(&[
-            texture_u,
-            texture_v,
+            [u0, u1, u2, flag(surface.diffuse.is_none())],
+            [v0, v1, v2, flag(surface.specular.is_none())],
+            surface.diffuse.unwrap_or_default(),
+            [red, green, blue, 0.0],
             color(depth.color),
             color(height.color),
             [depth.base, height.base, depth.scale, height.scale],
@@ -336,6 +375,7 @@ struct Pending {
 }
 
 /// 一緒に使うシェーダー。
+#[derive(Clone)]
 struct Shaders {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
@@ -346,10 +386,15 @@ struct Shaders {
 pub(super) struct Batch {
     shaders_2d: Shaders,
     shaders_3d: Shaders,
+    /// ライトを計算する3D描画のシェーダー。最初に使うときに作る。
+    lighting_shaders: RefCell<HashMap<LightingMode, Shaders>>,
     /// 1画素の白い画像。
     white: ID3D11ShaderResourceView,
     constants: ID3D11Buffer,
     effect_constants: ID3D11Buffer,
+    lighting_constants: ID3D11Buffer,
+    /// `lighting_constants`の内容。まだ書き込んでいなければ`None`。
+    lighting: Cell<Option<LightingConstants>>,
     /// `VERTEX_NUM`個の頂点が入る。
     vertices: ID3D11Buffer,
     /// `vertices`のうち、最後に捨ててから書き込んだ頂点の数。
@@ -384,6 +429,16 @@ impl Shaders {
                 s!("COLOR"),
                 DXGI_FORMAT_R8G8B8A8_UNORM,
                 std::mem::offset_of!(Vertex, diffuse),
+            ),
+            (
+                s!("NORMAL"),
+                DXGI_FORMAT_R32G32B32_FLOAT,
+                std::mem::offset_of!(Vertex, normal),
+            ),
+            (
+                s!("SPECULAR"),
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                std::mem::offset_of!(Vertex, specular),
             ),
         ]
         .map(|(name, format, offset)| D3D11_INPUT_ELEMENT_DESC {
@@ -424,6 +479,7 @@ impl Batch {
         Ok(Self {
             shaders_2d: Shaders::new(device, SHADER)?,
             shaders_3d: Shaders::new(device, SHADER_3D)?,
+            lighting_shaders: RefCell::default(),
             white: create_white(device)?,
             constants: create_buffer(
                 device,
@@ -437,6 +493,13 @@ impl Batch {
                 D3D11_BIND_CONSTANT_BUFFER,
                 false,
             )?,
+            lighting_constants: create_buffer(
+                device,
+                size_of::<LightingConstants>(),
+                D3D11_BIND_CONSTANT_BUFFER,
+                false,
+            )?,
+            lighting: Cell::new(None),
             vertices: create_buffer(
                 device,
                 size_of::<Vertex>() * VERTEX_NUM,
@@ -453,6 +516,39 @@ impl Batch {
             pending: RefCell::default(),
             draw_call_count: Cell::new(0),
         })
+    }
+
+    /// `Surface::lighting`を使う図形の、ライトの計算の値を設定する。図形を追加する前に呼ぶ。
+    ///
+    /// 値が変わるなら、前の値を使う図形を、先に`destination`に描く。
+    pub(super) fn set_lighting(
+        &self,
+        destination: &Destination<'_>,
+        constants: &LightingConstants,
+    ) -> Result<(), GraphicsError> {
+        if self.lighting.get().as_ref() == Some(constants) {
+            return Ok(());
+        }
+        let mut pending = self.pending.borrow_mut();
+        let uses_lighting = (pending.state.as_ref())
+            .and_then(|(state, _)| state.three_d.as_ref())
+            .is_some_and(|state| state.surface.lighting.is_some());
+        if uses_lighting {
+            self.flush(&mut pending, destination)?;
+        }
+        self.lighting.set(Some(*constants));
+        // SAFETY: バッファは`context`と同じデバイスで作り、`constants`と同じ大きさである。
+        unsafe {
+            destination.device.context.UpdateSubresource(
+                &self.lighting_constants,
+                0,
+                None,
+                constants.as_ptr().cast(),
+                0,
+                0,
+            );
+        }
+        Ok(())
     }
 
     /// 図形を追加する。状態か画像が直前と違うか、上限に達したら、先にある分を`destination`に描く。
@@ -650,9 +746,18 @@ impl Batch {
             }
             _ => (None, None),
         };
-        let shaders = match state.three_d {
-            Some(_) => &self.shaders_3d,
-            None => &self.shaders_2d,
+        let lighting = (state.three_d.as_ref()).and_then(|state| state.surface.lighting);
+        let lighting_shaders = lighting
+            .map(|mode| {
+                cached(device, &self.lighting_shaders, mode, |mode| {
+                    Shaders::new(device, mode.shader())
+                })
+            })
+            .transpose()?;
+        let shaders = match (&lighting_shaders, &state.three_d) {
+            (Some(shaders), _) => shaders,
+            (None, Some(_)) => &self.shaders_3d,
+            (None, None) => &self.shaders_2d,
         };
         let (pixel_shader, pixel_constants) = match &effect_shader {
             Some(shader) => (shader, &self.effect_constants),
@@ -688,9 +793,16 @@ impl Batch {
                 Some(&0),
             );
             context.VSSetShader(&shaders.vertex, None);
-            context.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            let lighting_constants = Some(self.lighting_constants.clone());
+            context.VSSetConstantBuffers(
+                0,
+                Some(&[Some(self.constants.clone()), lighting_constants.clone()]),
+            );
             context.PSSetShader(pixel_shader, None);
-            context.PSSetConstantBuffers(0, Some(&[Some(pixel_constants.clone())]));
+            context.PSSetConstantBuffers(
+                0,
+                Some(&[Some(pixel_constants.clone()), lighting_constants]),
+            );
             // 使わない段のシェーダーを、残っていれば外す。
             context.HSSetShader(None, None);
             context.DSSetShader(None, None);
