@@ -8,6 +8,7 @@ use dxrust_core::{
 };
 
 use super::{DrawBlendMode, Frame, ModelData, SkinBone, source::to_color_u8};
+use crate::FramePose;
 
 /// モデルの回転の指定方法です。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -178,20 +179,24 @@ pub enum SemiTransDrawMode {
 impl Frame {
     /// このフレームの座標を、親のフレームの座標に変える、初期状態の行列を返します。
     pub fn local_matrix(&self) -> MatrixD {
+        FramePose::new(self).local_matrix()
+    }
+
+    /// 初期状態の回転の行列。
+    pub(crate) fn rotation(&self) -> MatrixD {
         let rotation = |angle: Vector| {
             let [x, y, z] = [angle.x, angle.y, angle.z].map(f64::from);
             MatrixD::rotation_euler(self.rotate_order, x, y, z)
         };
-        let mut matrix = MatrixD::scaling(self.scale.into());
+        let mut matrix = rotation(self.rotate);
         if let Some(angle) = self.pre_rotate {
-            matrix = matrix * rotation(angle);
+            matrix = rotation(angle) * matrix;
         }
-        matrix = matrix * rotation(self.rotate);
         if let Some(angle) = self.post_rotate {
             // 回転の行列の逆行列は、転置行列と同じ。
             matrix = matrix * rotation(angle).transpose();
         }
-        matrix * MatrixD::translation(self.translate.into())
+        matrix
     }
 
     /// 行列を掛ける親のフレームの番号。モデルの行列を掛けるなら`None`を返す。

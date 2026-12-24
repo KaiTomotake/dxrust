@@ -40,11 +40,13 @@ pub(super) fn check_index(name: &'static str, index: usize, len: usize) -> Resul
     if index < len {
         Ok(())
     } else {
-        Err(CoreError::invalid_argument(
-            name,
-            "モデルにある番号にしてください",
-        ))
+        Err(missing_index(name))
     }
+}
+
+/// モデルにない番号のエラー。
+pub(super) const fn missing_index(name: &'static str) -> CoreError {
+    CoreError::invalid_argument(name, "モデルにある番号にしてください")
 }
 
 /// 3Dモデルを描く関数です。
@@ -203,6 +205,7 @@ impl Dx {
         let state = resource.state.get();
         let data = &*base.data.borrow();
         let frames = resource.frame_matrices(data);
+        let deformed = resource.deformed_meshes(data);
         let texture_transforms: Vec<_> = (resource.frames.borrow().iter())
             .map(|frame| frame.texture_transform)
             .collect();
@@ -213,6 +216,8 @@ impl Dx {
                 data,
                 graphs: base.textures.iter().map(ModelTexture::graph).collect(),
                 buffers: &base.buffers,
+                shape_offsets: &deformed.offsets,
+                shape_buffers: &deformed.buffers,
                 frames: &frames,
                 texture_transforms: &texture_transforms,
             },

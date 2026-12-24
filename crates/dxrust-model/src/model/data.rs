@@ -711,13 +711,13 @@ pub enum AnimTimes {
 /// キーの値です。
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnimKeys {
-    /// 1つの値。間は線形に補間します。
+    /// 1つの値。
     Linear(Vec<f32>),
     /// ベクトル。
     Vector(Vec<Vector>),
-    /// クォータニオン。間は線形に補間します。
+    /// Xファイルの向きのクォータニオン。[`Quaternion`]とは逆の向きに回転します。
     QuaternionX(Vec<Quaternion>),
-    /// VMDから作ったクォータニオン。
+    /// VMDファイルの向きのクォータニオン。[`Quaternion`]と同じ向きに回転します。
     QuaternionVmd(Vec<Quaternion>),
     /// 行列。
     Matrix4x4(Vec<Matrix>),

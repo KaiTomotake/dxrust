@@ -121,7 +121,7 @@ impl Dx {
     /// フレームの数を返します。`MV1GetFrameNum`に当たります。
     #[doc(alias = "MV1GetFrameNum")]
     pub fn model_frame_num(&self, model: &Model) -> Result<usize, Error> {
-        Ok(model.0.get(self.enter())?.locals.len())
+        Ok(model.0.get(self.enter())?.base.data.borrow().frames().len())
     }
 
     /// 名前が`name`のフレームの番号を返します。`MV1SearchFrame`に当たります。
@@ -374,7 +374,8 @@ impl Dx {
     /// 現在の、フレームの座標を親の座標に変える行列を返します。
     /// `MV1GetFrameLocalMatrix`と`MV1GetFrameLocalMatrixD`に当たります。
     ///
-    /// [`Dx::set_model_frame_user_local_matrix`]で設定した行列があれば、それを返します。
+    /// [`Dx::set_model_frame_user_local_matrix`]で設定した行列があれば、それを返します。なければ、
+    /// [`Dx::attach_model_anim`]で取り付けたアニメーションの行列か、初期状態の行列を返します。
     /// [`Dx::set_model_frame_user_local_world_matrix`]の行列は反映しません。
     #[doc(alias = "MV1GetFrameLocalMatrix")]
     #[doc(alias = "MV1GetFrameLocalMatrixD")]
@@ -383,9 +384,9 @@ impl Dx {
         model: &Model,
         frame_index: usize,
     ) -> Result<MatrixD, Error> {
-        let (resource, _) = self.model_frame(model, frame_index)?;
+        let (resource, data) = self.model_frame(model, frame_index)?;
         let user = resource.frames.borrow()[frame_index].user_local_matrix;
-        Ok(user.unwrap_or(resource.locals[frame_index]))
+        Ok(user.unwrap_or_else(|| resource.locals(&data)[frame_index]))
     }
 
     /// フレームの座標をワールド座標に変える行列を返します。
@@ -405,9 +406,10 @@ impl Dx {
     ) -> Result<MatrixD, Error> {
         let (resource, data) = self.model_frame(model, frame_index)?;
         let frames = &*resource.frames.borrow();
+        let locals = &*resource.locals(&data);
         let matrix = data.frame_local_world_matrix(
             frame_index,
-            |index| resource.frame_matrix(frames, index),
+            |index| ModelResource::frame_matrix(frames, locals, index),
             &resource.state.get().transform.local_world_matrix(),
         );
         if matrix
