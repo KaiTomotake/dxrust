@@ -100,6 +100,15 @@ impl FeatureLevel {
             .find(|candidate| candidate.to_d3d() == level)
     }
 
+    /// 同時に描画先にできる画像の数。原典と同じ。
+    pub(super) fn multi_draw_screen_num(self) -> u32 {
+        match self {
+            Self::Level9_1 | Self::Level9_2 => 1,
+            Self::Level9_3 => 4,
+            Self::Level10_0 | Self::Level10_1 | Self::Level11_0 | Self::Level11_1 => 8,
+        }
+    }
+
     /// `self`以上の機能レベルを、高い順に返す。
     fn at_least(self) -> Vec<D3D_FEATURE_LEVEL> {
         Self::DESCENDING

@@ -30,6 +30,7 @@ pub(super) struct Surfaces {
     pub(super) transparency: Option<Transparency>,
     pub(super) width: u32,
     pub(super) height: u32,
+    /// 描画先にできる画像では、`levels`にある数より多いことがある。
     pub(super) mip_map_count: u32,
     pub(super) cube_map: bool,
     /// 画素のデータと、1行(圧縮形式ではブロックの1行)のバイト数。
@@ -66,15 +67,17 @@ impl Surfaces {
                     && !(alpha_mask.is_some()
                         || spread
                         || options.blend_graph
-                        || options.premul_alpha)
+                        || options.premul_alpha
+                        || options.draw_valid.is_some())
                 {
                     return Self::from_compressed(&image, format, surface_num);
                 }
-                let mip_map_count = if alpha_mask.is_some() || spread {
-                    1
-                } else {
-                    image.mip_map_count()
-                };
+                let mip_map_count =
+                    if alpha_mask.is_some() || spread || options.draw_valid.is_some() {
+                        1
+                    } else {
+                        image.mip_map_count()
+                    };
                 surfaces(surface_num, mip_map_count)
                     .map(|(surface, mip_map)| image.convert_normal_format(surface, mip_map))
                     .collect::<Result<_, _>>()?
@@ -124,7 +127,10 @@ impl Surfaces {
             (source, alpha, transparency)
         };
 
-        let mip_map_count = images.len() as u32 / surface_num;
+        let mip_map_count = match &options.draw_valid {
+            Some(screen) => screen.mip_levels,
+            None => images.len() as u32 / surface_num,
+        };
         let color_data = texture_color_data(source, transparency, options, |color_data| {
             supports(color_data, mip_map_count > 1)
         })?;
@@ -190,8 +196,9 @@ impl Surfaces {
             ColorData::XRGB8
         };
         let transparency = transparency(source, false, options);
+        let mip_map_count = (options.draw_valid.as_ref()).map_or(1, |screen| screen.mip_levels);
         let color_data = texture_color_data(source, transparency, options, |color_data| {
-            supports(color_data, false)
+            supports(color_data, mip_map_count > 1)
         })?;
         let surface_num = options.surface_num();
         let levels = (0..surface_num)
@@ -206,7 +213,7 @@ impl Surfaces {
             transparency,
             width,
             height,
-            mip_map_count: 1,
+            mip_map_count,
             cube_map: options.cube_map,
             levels,
         })
@@ -321,7 +328,10 @@ fn transparency(
     alpha_mask: bool,
     options: &GraphOptions,
 ) -> Option<Transparency> {
-    if source.has_alpha() || alpha_mask || options.blend_graph {
+    if let Some(screen) = &options.draw_valid {
+        // 描画先にできる画像では、透過色だけの透過を使わない。
+        screen.alpha_channel.then_some(Transparency::AlphaChannel)
+    } else if source.has_alpha() || alpha_mask || options.blend_graph {
         Some(Transparency::AlphaChannel)
     } else if options.trans_color == TransColor::None {
         None
@@ -356,8 +366,9 @@ pub(super) fn tex_color_data(
         source = ColorData::ARGB8;
     }
     let transparency = transparency(source, false, options);
+    let mip_map = (options.draw_valid.as_ref()).is_some_and(|screen| screen.mip_levels > 1);
     texture_color_data(source, transparency, options, |color_data| {
-        supports(color_data, false)
+        supports(color_data, mip_map)
     })
 }
 
@@ -368,6 +379,9 @@ fn texture_color_data(
     options: &GraphOptions,
     supports: impl Fn(ColorData) -> bool,
 ) -> Result<ColorData, ImageError> {
+    if let Some(screen) = &options.draw_valid {
+        return screen.color_data(options.color_bit_depth, supports);
+    }
     let alpha = transparency == Some(Transparency::AlphaChannel);
     let bit_depth = if options.blend_graph {
         GraphColorBitDepth::Bit32

@@ -165,12 +165,16 @@ pub use graphics::{
     CmpType,
     CustomBlend,
     DrawMode,
+    DrawScreen,
     FeatureLevel,
     Graph,
     GraphColorBitDepth,
     GraphOptions,
+    MultiSample,
+    ScreenOptions,
     SwapEffect,
     TransColor,
+    ZBufferBitDepth,
 };
 pub use handle::HandleType;
 pub use input::{

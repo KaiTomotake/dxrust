@@ -27,6 +27,9 @@ use windows::{
                 Common::{
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_FORMAT_BC1_UNORM,
+                    DXGI_FORMAT_D16_UNORM,
+                    DXGI_FORMAT_D24_UNORM_S8_UINT,
+                    DXGI_FORMAT_D32_FLOAT,
                     DXGI_FORMAT_R8G8B8A8_UNORM,
                 },
                 IDXGIDevice1,
@@ -45,6 +48,8 @@ use crate::{
     FeatureLevel,
     Graph,
     GraphicsError,
+    MultiSample,
+    Rect,
     TextureFormat,
     app::Inner,
     error::{OsResultExt as _, required},
@@ -71,16 +76,61 @@ impl Image {
     }
 }
 
-/// 裏画面を読み戻します。
+/// 裏画面を読み戻します。画像を描画先にしているときも、裏画面を読みます。
 pub fn read_back_screen(dx: &Dx) -> Result<Image, Error> {
     let graphics = dx.enter().graphics.get()?;
-    Ok(read_back(&graphics, &graphics.screen()?.texture, 0)?)
+    Ok(read_back(&graphics, &graphics.main_screen()?.texture, 0)?)
+}
+
+/// 現在の描画先と一緒に使うZバッファの、`rect`の内側を`depth`にします。描画先の内側だけを変えます。
+pub fn fill_z_buffer(dx: &Dx, rect: Rect, depth: f32) -> Result<(), Error> {
+    let graphics = dx.enter().graphics.get()?;
+    Ok(graphics.fill_target(rect, None, depth)?)
+}
+
+/// 現在の描画先と一緒に使うZバッファを読み戻します。Zバッファがなければ`None`を返します。
+///
+/// 整数の形式では整数の値を、32ビットの形式では`f32`のビット列を、左上から右へ、上から下へ並べます。
+pub fn read_back_z_buffer(dx: &Dx) -> Result<Option<Vec<u32>>, Error> {
+    let graphics = dx.enter().graphics.get()?;
+    graphics.render_vertex()?;
+    let Some(z_buffer) = graphics.z_buffer() else {
+        return Ok(None);
+    };
+    let desc = texture_desc(&z_buffer.texture);
+    let (byte, mask) = match desc.Format {
+        DXGI_FORMAT_D16_UNORM => (2, u32::MAX),
+        DXGI_FORMAT_D24_UNORM_S8_UINT => (4, 0xFF_FFFF),
+        DXGI_FORMAT_D32_FLOAT => (4, u32::MAX),
+        format => panic!("{format:?}は読み戻せない"),
+    };
+    let data = read_back_rows(
+        &graphics,
+        &z_buffer.texture,
+        0,
+        desc.Width as usize * byte,
+        desc.Height as usize,
+    )?;
+    let value = |bytes: &[u8]| {
+        let mut value = [0; 4];
+        value[..byte].copy_from_slice(bytes);
+        u32::from_le_bytes(value) & mask
+    };
+    Ok(Some(data.chunks_exact(byte).map(value).collect()))
+}
+
+/// 現在の描画先の、実際のサンプル数と品質を返します。
+pub fn draw_screen_multi_sample(dx: &Dx) -> Result<MultiSample, Error> {
+    let graphics = dx.enter().graphics.get()?;
+    let (samples, quality) = graphics.screen()?.sample();
+    Ok(MultiSample { samples, quality })
 }
 
 /// 1つの成分が8ビットの画像の、`mip_map`番目のミップマップを読み戻します。
 pub fn read_back_graph(dx: &Dx, graph: &Graph, mip_map: u32) -> Result<Image, Error> {
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
+    graphics.resolve_target()?;
     Ok(read_back(&graphics, graph.texture(inner)?.0, mip_map)?)
 }
 
@@ -93,6 +143,7 @@ pub fn read_back_graph_surface(
 ) -> Result<BaseImage, Error> {
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
+    graphics.resolve_target()?;
     let (texture, format) = graph.texture(inner)?;
     let TextureFormat::Normal(color_data) = format else {
         panic!("{format:?}は読み戻せない");
@@ -162,9 +213,9 @@ pub fn bound_sampler(dx: &Dx) -> Result<(i32, u32), Error> {
 pub fn compose(dx: &Dx, width: u32, height: u32, window_mode: bool) -> Result<Image, Error> {
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
-    let target = Screen::new(&graphics.device, width, height)?;
+    let target = Screen::plain(&graphics.device, width, height)?;
     let image = if window_mode {
-        Some(graphics.screen()?.size())
+        Some(graphics.main_screen()?.size())
     } else {
         None
     };

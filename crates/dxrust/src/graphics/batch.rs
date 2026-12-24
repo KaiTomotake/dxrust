@@ -13,12 +13,16 @@ use windows::{
         Direct3D11::{
             D3D11_BIND_CONSTANT_BUFFER,
             D3D11_BIND_FLAG,
+            D3D11_BIND_SHADER_RESOURCE,
             D3D11_BIND_VERTEX_BUFFER,
             D3D11_BLEND_DESC,
             D3D11_BUFFER_DESC,
+            D3D11_COMPARISON_ALWAYS,
             D3D11_COMPARISON_NEVER,
             D3D11_CPU_ACCESS_WRITE,
             D3D11_CULL_NONE,
+            D3D11_DEPTH_STENCIL_DESC,
+            D3D11_DEPTH_WRITE_MASK_ALL,
             D3D11_FILL_SOLID,
             D3D11_FILTER_ANISOTROPIC,
             D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -31,27 +35,32 @@ use windows::{
             D3D11_MAPPED_SUBRESOURCE,
             D3D11_RASTERIZER_DESC,
             D3D11_SAMPLER_DESC,
+            D3D11_SUBRESOURCE_DATA,
             D3D11_TEXTURE_ADDRESS_CLAMP,
+            D3D11_TEXTURE2D_DESC,
             D3D11_USAGE_DEFAULT,
             D3D11_USAGE_DYNAMIC,
+            D3D11_USAGE_IMMUTABLE,
             D3D11_VIEWPORT,
             ID3D11BlendState,
             ID3D11Buffer,
+            ID3D11DepthStencilState,
             ID3D11InputLayout,
             ID3D11PixelShader,
             ID3D11RasterizerState,
+            ID3D11RenderTargetView,
             ID3D11SamplerState,
             ID3D11ShaderResourceView,
             ID3D11VertexShader,
         },
-        Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32_FLOAT},
+        Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC},
     },
     core::s,
 };
 
 use super::{
     device::{Device, FeatureLevel},
-    screen::Screen,
+    screen::{Screen, ZBuffer},
     shader::{self, Stage},
     state::{BlendKey, DrawMode, DrawState, SamplerKey},
 };
@@ -85,6 +94,47 @@ impl Vertex {
             position,
             uv,
             diffuse: [r, g, b, a],
+        }
+    }
+}
+
+/// 左上と右下の座標が`position`で、画像の`uv`の範囲を貼る、四角形の2つの三角形。
+pub(super) fn rectangle(position: [f32; 4], uv: [f32; 4], diffuse: ColorU8) -> [Vertex; 6] {
+    let [left, top, right, bottom] = position;
+    let [u0, v0, u1, v1] = uv;
+    let [left_top, right_top, left_bottom, right_bottom] = [
+        ([left, top], [u0, v0]),
+        ([right, top], [u1, v0]),
+        ([left, bottom], [u0, v1]),
+        ([right, bottom], [u1, v1]),
+    ]
+    .map(|(position, uv)| Vertex::new(position, uv, diffuse));
+    [
+        left_top,
+        right_top,
+        left_bottom,
+        right_bottom,
+        left_bottom,
+        right_top,
+    ]
+}
+
+/// 描く先。
+struct Output<'a> {
+    /// `None`なら、色を書き込まない。
+    target_view: Option<&'a ID3D11RenderTargetView>,
+    /// Zバッファと、描いた画素に必ず書き込む値。`None`なら、書き込まない。
+    z_buffer: Option<(&'a ZBuffer, f32)>,
+    size: (u32, u32),
+}
+
+impl<'a> Output<'a> {
+    /// `screen`の色だけに描く。
+    fn color(screen: &'a Screen) -> Self {
+        Self {
+            target_view: Some(&screen.target_view),
+            z_buffer: None,
+            size: screen.size(),
         }
     }
 }
@@ -137,6 +187,10 @@ pub(super) struct Batch {
     pixel_shader: ID3D11PixelShader,
     input_layout: ID3D11InputLayout,
     rasterizer: ID3D11RasterizerState,
+    /// Zの値を、比べずに書き込む設定。
+    write_z: ID3D11DepthStencilState,
+    /// 1画素の白い画像。
+    white: ID3D11ShaderResourceView,
     constants: ID3D11Buffer,
     /// `VERTEX_NUM`個の頂点が入る。
     vertices: ID3D11Buffer,
@@ -181,6 +235,14 @@ impl Batch {
             CullMode: D3D11_CULL_NONE,
             DepthClipEnable: true.into(),
             ScissorEnable: true.into(),
+            // 機能レベル10.0では、これがないとサンプルごとに判定しない。
+            MultisampleEnable: true.into(),
+            ..Default::default()
+        };
+        let write_z_desc = D3D11_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ALL,
+            DepthFunc: D3D11_COMPARISON_ALWAYS,
             ..Default::default()
         };
 
@@ -188,6 +250,7 @@ impl Batch {
         let mut pixel_shader = None;
         let mut input_layout = None;
         let mut rasterizer = None;
+        let mut write_z = None;
         // SAFETY: 設定の構造体と、それが指すデータは、呼び出しの間有効である。
         // 入力レイアウトは、コンパイルした頂点シェーダーの入力と一致する。
         unsafe {
@@ -204,12 +267,17 @@ impl Batch {
             device
                 .CreateRasterizerState(&rasterizer_desc, Some(&mut rasterizer))
                 .os("CreateRasterizerState")?;
+            device
+                .CreateDepthStencilState(&write_z_desc, Some(&mut write_z))
+                .os("CreateDepthStencilState")?;
         }
         Ok(Self {
             vertex_shader: required(vertex_shader, "CreateVertexShader")?,
             pixel_shader: required(pixel_shader, "CreatePixelShader")?,
             input_layout: required(input_layout, "CreateInputLayout")?,
             rasterizer: required(rasterizer, "CreateRasterizerState")?,
+            write_z: required(write_z, "CreateDepthStencilState")?,
+            white: create_white(device)?,
             constants: create_buffer(
                 device,
                 size_of::<Constants>(),
@@ -243,7 +311,7 @@ impl Batch {
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
         debug_assert!(vertices.len().is_multiple_of(3));
-        if state.area.is_some_and(Rect::is_empty) {
+        if state.area_in(screen.size()).is_empty() {
             return Ok(());
         }
         for vertices in vertices.chunks(VERTEX_NUM) {
@@ -285,15 +353,81 @@ impl Batch {
         let Some((state, texture)) = pending.state.take() else {
             return Ok(());
         };
-        let result = self.draw(device, screen, &state, texture, &pending.vertices);
+        let output = Output::color(screen);
+        let result = self.draw(device, &output, &state, texture, &pending.vertices);
         pending.vertices.clear();
-        result
+        result?;
+        self.draw_call_count
+            .set(self.draw_call_count.get().saturating_add(1));
+        Ok(())
+    }
+
+    /// `texture`の画素を、アルファも含めてそのまま`screen`に写す。
+    ///
+    /// `source`は`texture`の大きさの範囲、`(x, y)`は`screen`に写す左上の位置。どちらもはみ出してはならない。
+    /// 追加された三角形より先に描くため、先に`render`を呼ぶ。
+    pub(super) fn copy(
+        &self,
+        device: &Device,
+        screen: &Screen,
+        (x, y): (i32, i32),
+        texture: &ID3D11ShaderResourceView,
+        (width, height): (u32, u32),
+        source: Rect,
+    ) -> Result<(), GraphicsError> {
+        let [left, top, right, bottom] =
+            [source.left, source.top, source.right, source.bottom].map(|value| value as f32);
+        let (width, height) = (width as f32, height as f32);
+        let (x, y) = (x as f32, y as f32);
+        let vertices = rectangle(
+            [x, y, x + (right - left), y + (bottom - top)],
+            [left / width, top / height, right / width, bottom / height],
+            ColorU8::new(255, 255, 255, 255),
+        );
+        let output = Output::color(screen);
+        self.draw(
+            device,
+            &output,
+            &DrawState::copy(),
+            texture.clone(),
+            &vertices,
+        )
+    }
+
+    /// `screen`の`rect`を`color`にし、`z_buffer`の同じ範囲を、組になっている値にする。
+    ///
+    /// `rect`は`screen`の内側になければならない。`color`が`None`なら、色は変えない。
+    /// 追加された三角形より先に描くため、先に`render`を呼ぶ。
+    ///
+    /// `ClearView`は、対応していないドライバーでは失敗を知らせずに何もしないため、使わない。
+    pub(super) fn fill(
+        &self,
+        device: &Device,
+        screen: &Screen,
+        rect: Rect,
+        color: Option<ColorU8>,
+        z_buffer: Option<(&ZBuffer, f32)>,
+    ) -> Result<(), GraphicsError> {
+        let position = [rect.left, rect.top, rect.right, rect.bottom].map(|value| value as f32);
+        let vertices = rectangle(position, [0.0, 0.0, 1.0, 1.0], color.unwrap_or_default());
+        let output = Output {
+            target_view: color.map(|_| &screen.target_view),
+            z_buffer,
+            size: screen.size(),
+        };
+        self.draw(
+            device,
+            &output,
+            &DrawState::copy(),
+            self.white.clone(),
+            &vertices,
+        )
     }
 
     fn draw(
         &self,
         device: &Device,
-        screen: &Screen,
+        output: &Output<'_>,
         state: &DrawState,
         texture: ID3D11ShaderResourceView,
         vertices: &[Vertex],
@@ -306,11 +440,14 @@ impl Batch {
         })?;
         let start = self.write_vertices(device, vertices)?;
 
-        let (width, height) = screen.size();
-        let constants = constants(state, (width, height));
-        let area = state
-            .area
-            .unwrap_or(Rect::new(0, 0, width as i32, height as i32));
+        let (width, height) = output.size;
+        let constants = constants(state, output.size);
+        let area = state.area_in(output.size);
+        // 描く画素のZの値は0なので、ビューポートの範囲で、書き込む値にする。
+        let (z_view, z_state, depth) = match output.z_buffer {
+            Some((z_buffer, depth)) => (Some(&z_buffer.view), Some(&self.write_z), depth),
+            None => (None, None, 0.0),
+        };
         let scissor = windows::Win32::Foundation::RECT {
             left: area.left,
             top: area.top,
@@ -340,7 +477,7 @@ impl Batch {
             context.DSSetShader(None, None);
             context.GSSetShader(None, None);
             // 以前の描画先を画像として使えるように、画像より先に描画先を替える。
-            context.OMSetRenderTargets(Some(&[Some(screen.target_view.clone())]), None);
+            context.OMSetRenderTargets(Some(&[output.target_view.cloned()]), z_view);
             context.PSSetShaderResources(0, Some(&[Some(texture)]));
             context.PSSetSamplers(0, Some(&[Some(sampler)]));
             context.RSSetState(&self.rasterizer);
@@ -349,18 +486,16 @@ impl Batch {
                 TopLeftY: 0.0,
                 Width: width as f32,
                 Height: height as f32,
-                MinDepth: 0.0,
+                MinDepth: depth,
                 MaxDepth: 1.0,
             }]));
             context.RSSetScissorRects(Some(&[scissor]));
             context.OMSetBlendState(&blend_state, None, u32::MAX);
-            context.OMSetDepthStencilState(None, 0);
+            context.OMSetDepthStencilState(z_state, 0);
             context.Draw(vertices.len() as u32, start as u32);
             // 画像を描画先にする処理のために、画像の結び付きを残さない。
             context.PSSetShaderResources(0, Some(&[None]));
         }
-        self.draw_call_count
-            .set(self.draw_call_count.get().saturating_add(1));
         Ok(())
     }
 
@@ -407,6 +542,47 @@ fn cached<K: Copy + Eq + Hash, V: Clone>(
     let value = create(key)?;
     cache.insert(key, value.clone());
     Ok(value)
+}
+
+/// 1画素の白い画像を作る。
+fn create_white(device: &Device) -> Result<ID3D11ShaderResourceView, GraphicsError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 1,
+        Height: 1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let pixel = [255_u8; 4];
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixel.as_ptr().cast(),
+        SysMemPitch: size_of_val(&pixel) as u32,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture = None;
+    let mut view = None;
+    // SAFETY: `data`は、1画素の大きさのデータを指し、呼び出しの間有効である。
+    // ビューは、同じデバイスで作り、シェーダーから参照できる設定にしたテクスチャに作る。
+    unsafe {
+        device
+            .device
+            .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
+            .os("CreateTexture2D")?;
+        let texture = required(texture, "CreateTexture2D")?;
+        device
+            .device
+            .CreateShaderResourceView(&texture, None, Some(&mut view))
+            .os("CreateShaderResourceView")?;
+    }
+    Ok(required(view, "CreateShaderResourceView")?)
 }
 
 /// バッファを作る。`dynamic`なら、CPUから`Map`で書き込めるようにする。

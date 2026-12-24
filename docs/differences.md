@@ -38,7 +38,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | ウィンドウの大きさやモードを変えると、プライマリか指定したディスプレイの中央に置く | ウィンドウがあるディスプレイの中央に置く | 利用者が別のディスプレイに移したウィンドウを、元のディスプレイに戻さないため |
 | クライアント領域がディスプレイの左や上にはみ出すときだけ、位置を直す | 右や下だけにはみ出すときも、収まる位置に動かす | ディスプレイに収まる大きさなら、画面全体が見えるようにするため |
 | 最小化中に大きさを変えると、元に戻したときに大きさを合わせ直す | 変えた時点で、元に戻したときの位置と大きさを設定する | 設定の失敗を、変更した関数から返せるようにするため |
-| 初期化直後の描画先は表画面 | 裏画面だけに描き、`screen_flip`で表示する | ちらつきのない書き方を既定にするため。表画面への描画は`u24-render-target`で扱う |
+| 初期化直後の描画先は表画面 | 裏画面。`screen_flip`で表示する。表画面に描くときは、`DrawScreen::Front`を`set_draw_screen`に渡す | ちらつきのない書き方を既定にするため |
 | `ClearDrawScreen`の矩形を、Direct3D 11版は無視する | `clear_draw_screen_rect`は矩形の内側だけを塗る | ヘッダーに書かれた機能を、描画方式によらず提供するため |
 | 矩形の左か上が負なら、全体を消す | 画面の内側にある部分だけを塗る | 画面の端にかかる矩形で、意図しない範囲が消えるのを防ぐため |
 | 背景色に範囲外の値も渡せる | 各成分を`u8`で受け取る | 無効な値を渡せないようにするため |
@@ -214,7 +214,33 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `GetDrawCallCount`は、`ScreenFlip`が裏画面を転送する描画も数える | `draw_graph`などの描画だけを数える | 利用者が減らせる回数だけを示すため |
 | `GetFPS`は、`ScreenFlip`を2回呼ぶまで意味のない値を返す | `None`を返す | まだ測れないことを区別するため |
 
-`GetGraphSize`に`DX_SCREEN_BACK`を渡して画面の大きさを得る使い方と、裏画面以外への描画は、`u24-render-target`で扱います。
+### 描画先
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `SetDrawScreen`に、画像のハンドルか`DX_SCREEN_BACK`などの整数を渡す | `DrawScreen`を`set_draw_screen`に渡す。`&graph`も渡せる | 取り違えをコンパイル時に防ぐため |
+| `SetDrawValidGraphCreateFlag`と`SetDrawValidAlphaChannelGraphCreateFlag`などの大域的な設定で、後から作る画像を描画先にできるようにする | `ScreenOptions`を`GraphOptions::draw_valid`に設定する。設定を取得する関数はなく、フィールドを読む | 設定の戻し忘れが、ほかの画像に影響しないようにするため |
+| `SetDrawValidFloatTypeGraphCreateFlag`、`SetCreateDrawValidGraphChannelNum`、`SetCreateGraphChannelBitDepth`と、`SetCreateGraphColorBitDepth`の組み合わせで、画素の形式を決める | `ScreenOptions::channel_format`の1つの値で決める。16ビットの`R5G6B5`だけは、`GraphOptions::color_bit_depth`で選ぶ | 無効な組み合わせをなくすため |
+| `SetDrawValidGraphCreateZBufferFlag`と`SetCreateDrawValidGraphZBufferBitDepth`で、Zバッファの有無とビット数を別々に設定する | `ScreenOptions::z_buffer`の1つの値で設定する | 同上 |
+| `SetDrawValidGraphCreateFlag`で作った画像を描画先にしたまま、入力に使える。Direct3D 11が入力を外すため、正しく描かれない | `GraphicsError::DrawScreenInUse`を返す | 誤りに気付けるようにするため |
+| 描画先の画像を削除すると、描画先が表画面になる。Zバッファに使っている画像を削除すると、既定のZバッファに戻る | 設定を変えるまで、画像が残る | 値を持っている間は、資源が有効であるようにするため |
+| `SetUseSetDrawScreenSettingReset(FALSE)`では、描く範囲を設定していなくても、元の描画先の全体が描く範囲として残る | `set_draw_area`で設定した範囲だけが残る。設定していなければ、新しい描画先の全体になる | 新しい描画先の方が大きいときに、一部にしか描けなくなるのを防ぐため |
+| 画面の大きさを変えると、描画先が画面に戻る | 画像を描画先にしていれば、そのままにする | 画像と関係のない操作で、設定が変わらないようにするため |
+| 表画面に描いているときは、`WM_TIMER`で表示を更新する | `process_message`の中で、同じ間隔で更新する。表示の失敗は、`process_message`が返す | 失敗を呼び出し元に伝えるため |
+| `ScreenCopy` | 設けない。`screen_flip`を使う | 裏画面の内容が表示の後も残り、動作が同じになるため |
+| `GetDrawScreenSize`は、描画先が画像でも、画面の大きさを返す | `draw_screen_size`は、現在の描画先の大きさを返す | 原典のヘッダーの説明に合わせるため |
+| `GetGraphSize`に`DX_SCREEN_BACK`を渡して、画面の大きさを得る | 裏画面を描画先にして、`draw_screen_size`を使う | 画面が`Graph`ではないため |
+| `GetDrawFloatCoordType` | 設けない | Direct3D 11では必ず同じ値になるため |
+| 描画先にできる画像の小さいミップマップは、描いても変わらない | `set_draw_screen`で描画先を替えたときに、最も大きい画像から作り直す | 縮小して描いたときに、古い内容が見えないようにするため |
+| `SetCreateDrawValidGraphMipLevels`に、大きさに対して多すぎる数を渡せる | `ImageError::InvalidMipMapCount`を返す | 画像を作れないため |
+| `GetMultiSampleQuality`は、使えないサンプル数で-1を返し、16を超える数を16とみなす | `None`を返す | 使えないことを区別するため |
+| `SetFullSceneAntiAliasingMode`と`SetZBufferBitDepth`を、初期化の後に呼んでも無視する | `DxBuilder`で設定する | 効果のない呼び出しをなくすため |
+| `SetZBufferBitDepth`と`SetCreateDrawValidGraphZBufferBitDepth`にビット数を整数で渡す | `ZBufferBitDepth`を渡す | 無効な値を渡せないようにするため |
+| Direct3D 11版の`SetUseGraphZBuffer`は、Zバッファの設定を変えると、画像の色も0にする | 色は変えない | Zバッファの設定が、描いた内容を消さないようにするため |
+| `SetDrawZBuffer`で指定したZバッファを、描画先の画像より大きくても使う | 大きさとマルチサンプルの設定が同じときだけ使う。違うときは、既定の選び方をする | Direct3D 11が、同じであることを求めるため |
+| Direct3D 11版の`CopyGraphZBufferImage`は、何もせずに成功を返す | ヘッダーの説明のとおりに複製する。条件に合わなければ`Error`を返す | 説明どおりに動くようにするため |
+| `ClearDrawScreenZBuffer`の矩形を、Direct3D 11版は無視する | `clear_draw_screen_z_buffer_rect`は矩形の内側だけを消す。`clear_draw_screen_rect`も、Zバッファの同じ範囲を消す | ヘッダーに書かれた機能を提供するため |
+| `BltDrawValidGraph`は、描画先の画像や、同じ画像への転送を調べない。負の転送先も調べない | `Error`を返す | 結果が定まらない転送を防ぐため |
 
 ## 色情報
 

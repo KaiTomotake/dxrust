@@ -1016,6 +1016,7 @@ impl Dx {
     /// # Errors
     ///
     /// メッセージを待てないときは[`Error::Window`]、キーやマウスの状態を取得できないときは[`Error::Input`]を返します。
+    /// [`DrawScreen::Front`](crate::DrawScreen::Front)を描画先にしているときは、[`Dx::screen_flip`]と同じエラーも返します。
     pub fn process_message(&self) -> Result<bool, Error> {
         let running = self.enter().process_message();
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。
@@ -1024,6 +1025,7 @@ impl Dx {
             return Ok(false);
         }
         inner.update_input()?;
+        self.copy_front_screen()?;
         Ok(true)
     }
 
