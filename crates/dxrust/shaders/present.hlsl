@@ -16,7 +16,8 @@ struct Pixel
     float4 position : SV_Position;
     float2 uv : TEXCOORD0;
     // 表示する範囲の、端の画素の中心。全ての頂点で同じ値にする。
-    nointerpolation float4 bounds : TEXCOORD1;
+    // `nointerpolation`は機能レベル9では使えない。補間しても、誤差はサンプラーの精度より小さい。
+    float4 bounds : TEXCOORD1;
 };
 
 Pixel vs_main(Vertex input)
