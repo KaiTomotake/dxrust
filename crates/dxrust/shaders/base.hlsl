@@ -59,7 +59,7 @@ SamplerState GraphSampler : register(s0);
 
 struct Vertex
 {
-    // 2D描画では、画面の座標とZ値。3D描画では、ビュー座標とワールド座標のY座標。
+    // 2D描画では、画面の座標、Z値、視点からの奥行き。3D描画では、ビュー座標とワールド座標のY座標。
     float4 position : POSITION;
     float2 uv : TEXCOORD0;
     float4 diffuse : COLOR0;
@@ -86,6 +86,8 @@ Pixel vs_main(Vertex input)
     output.uv = float2(dot(uv, TextureU), dot(uv, TextureV));
     output.distances = input.position.zw;
 #else
+    // 画面の位置を変えずに、画像の座標と色を、奥行きに合わせて補間させる。
+    output.position *= input.position.w;
     // Wで割った後のZ値を、変換行列によらず、頂点の値にする。
     output.position.z = input.position.z * output.position.w;
     output.uv = input.uv;

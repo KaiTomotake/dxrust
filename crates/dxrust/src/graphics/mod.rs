@@ -5,6 +5,7 @@
 //! デバイスコンテキストを直接使うときは、先に`Graphics::render_vertex`を呼び、必要な状態をすべて設定する。
 
 mod batch;
+mod billboard;
 mod blend;
 mod camera;
 mod depth_fog;
@@ -19,11 +20,13 @@ mod graph_lock;
 mod graph_options;
 mod graph_source;
 mod layout;
+mod polygon;
 mod presenter;
 mod render_target;
 mod screen;
 mod shader;
 mod shape2d;
+mod shape3d;
 mod state;
 mod surfaces;
 mod swap_chain;
@@ -38,6 +41,8 @@ use std::{
 use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
+#[cfg(feature = "testing")]
+pub(crate) use self::shader::compile_all_shaders;
 use self::{
     batch::{Batch, Destination, Vertex},
     device::Device,
@@ -52,6 +57,7 @@ use self::{
     transform::Transform,
 };
 pub use self::{
+    billboard::{BillboardStyle, RotaGraph3dStyle},
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
     camera::CameraClip,
     depth_fog::{Culling, FogMode, TextureAddressMode},
@@ -71,13 +77,13 @@ pub use self::{
     graph_lock::GraphLock,
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
     graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
+    polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
     shape2d::{LineData, PointData, RectData, ShapeStyle},
+    shape3d::CubeData,
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
-#[cfg(feature = "testing")]
-pub(crate) use self::{depth_fog::Vertex3d, shader::compile_all_shaders};
 pub(crate) use self::{
     display::{
         DeviceName,

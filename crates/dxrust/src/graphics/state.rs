@@ -154,8 +154,8 @@ pub(crate) struct DrawState {
     /// `None`なら、Zバッファを使わない。
     pub(super) depth: Option<DepthKey>,
     pub(super) rasterizer: RasterizerKey,
-    /// 2D描画のZ値。頂点に書き込むため、違っていても同時に描ける。
-    pub(super) z: f32,
+    /// 2D描画のZ値。頂点に書き込むため、違っていても同時に描ける。`None`なら、頂点が持つ値を使う。
+    pub(super) z: Option<f32>,
     pub(super) transform_2d: Matrix2d,
     /// 2D描画では`None`。
     pub(super) three_d: Option<State3d>,
@@ -184,7 +184,7 @@ impl DrawState {
             area: None,
             depth: None,
             rasterizer: RasterizerKey::default(),
-            z: 0.0,
+            z: Some(0.0),
             transform_2d: IDENTITY_2D,
             three_d: None,
         }
@@ -298,29 +298,34 @@ impl DrawSetting {
                 z_bias: self.depth_fog.z_2d.bias(),
                 ..Default::default()
             },
-            z: self.depth_fog.draw_z,
+            z: Some(self.depth_fog.draw_z),
             transform_2d: self.transform_2d,
             three_d: None,
         }
+    }
+
+    /// 利用者が指定した頂点の色に、輝度と不透明度を掛けた色。
+    pub(super) fn vertex_color(&self, color: ColorU8) -> ColorU8 {
+        let multiply = |a: u8, b: u8| (u16::from(a) * u16::from(b) / 255) as u8;
+        let diffuse = self.diffuse_color();
+        ColorU8::new(
+            multiply(color.r, diffuse.r),
+            multiply(color.g, diffuse.g),
+            multiply(color.b, diffuse.b),
+            multiply(color.a, diffuse.a),
+        )
     }
 
     /// 単色の図形の頂点の色。輝度を掛け、不透明度に`color`のアルファを掛ける。
     ///
     /// 色を反転するブレンドモードでは、反転しておく。原典の`SETUP32BITCOLOR`に当たる。
     pub(super) fn shape_color(&self, color: ColorU8) -> ColorU8 {
-        let multiply = |a: u8, b: u8| (u16::from(a) * u16::from(b) / 255) as u8;
-        let diffuse = self.diffuse_color();
-        let inverse = self.blend_mode.preset().shader.inverse;
-        let channel = |value, bright| {
-            let value = multiply(value, bright);
-            if inverse { 255 - value } else { value }
-        };
-        ColorU8::new(
-            channel(color.r, diffuse.r),
-            channel(color.g, diffuse.g),
-            channel(color.b, diffuse.b),
-            multiply(color.a, diffuse.a),
-        )
+        let color = self.vertex_color(color);
+        if self.blend_mode.preset().shader.inverse {
+            ColorU8::new(255 - color.r, 255 - color.g, 255 - color.b, color.a)
+        } else {
+            color
+        }
     }
 
     /// 縁を滑らかにしない、単色の図形を描くときの状態。画像の白い部分を使う。
@@ -414,7 +419,7 @@ impl DrawSetting {
 }
 
 /// 画像の色に関わる設定を無効にする。単色の図形では、画像の色に意味がない。
-fn without_graph_color(state: DrawState) -> DrawState {
+pub(super) fn without_graph_color(state: DrawState) -> DrawState {
     DrawState {
         ignore_graph_color: false,
         shader: ShaderBlend {

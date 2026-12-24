@@ -5,6 +5,7 @@
 #![allow(dead_code, reason = "試験の実行ファイルごとに、使う関数が異なるため")]
 
 pub mod graph;
+pub mod scene;
 
 use std::{
     fs,

@@ -101,15 +101,18 @@ pub(super) const SHADER: &str = include_str!("../../shaders/base.hlsl");
 pub(super) const SHADER_3D: &str =
     concat!("#define DRAW_3D\n", include_str!("../../shaders/base.hlsl"));
 
-/// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。どの[`Topology`]でも、図形の途中で分かれない。
+/// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。
 const VERTEX_NUM: usize = 2048 * 6;
+// どの`Topology`でも、`VERTEX_NUM`個ずつに分けたときに、図形の途中で分かれない。
+const _: () = assert!(VERTEX_NUM.is_multiple_of(6));
 
 /// 並べた頂点から作る図形。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Topology {
     /// 3つずつの頂点で、三角形を作る。
     Triangles,
-    /// 2つずつの頂点で、太さが1画素の線分を作る。終点の画素は描かない。
+    /// 2つずつの頂点で、太さが1画素の線分を作る。始点から終点へ進む線が、画素の中心からの縦と横の差の和が
+    /// 0.5未満の範囲を出たときに、その画素を描く。
     Lines,
     /// 1つの頂点で、1画素の点を作る。
     Points,
@@ -138,7 +141,7 @@ impl Topology {
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Vertex {
-    /// 2D描画では、画面のX座標、Y座標と、Zバッファの値。画素の左上の角が整数になる。4番目は使わない。
+    /// 2D描画では、画面のX座標、Y座標、Zバッファの値と、視点からの奥行き。画素の左上の角が整数になる。
     ///
     /// 3D描画では、ビュー座標と、ワールド座標のY座標。
     position: [f32; 4],
@@ -151,7 +154,19 @@ pub(crate) struct Vertex {
 impl Vertex {
     /// 2D描画の頂点。Zバッファの値は、描くときに設定する。
     pub(crate) fn new([x, y]: [f32; 2], uv: [f32; 2], diffuse: ColorU8) -> Self {
-        Self::with_position([x, y, 0.0, 0.0], uv, diffuse)
+        Self::with_position([x, y, 0.0, 1.0], uv, diffuse)
+    }
+
+    /// Z値を持つ2D描画の頂点。`w`は、遠近に合わせて画像と色を補間するための、視点からの奥行き。
+    ///
+    /// `DrawState::z`が`None`の状態で描く。
+    pub(super) fn new_2d_with_z(
+        [x, y, z]: [f32; 3],
+        w: f32,
+        uv: [f32; 2],
+        diffuse: ColorU8,
+    ) -> Self {
+        Self::with_position([x, y, z, w], uv, diffuse)
     }
 
     /// 3D描画の頂点。
@@ -197,7 +212,7 @@ pub(super) fn rectangle(position: [f32; 4], uv: [f32; 4], diffuse: ColorU8) -> [
     ]
 }
 
-/// まとめた三角形を描く先。
+/// まとめた図形を描く先。
 pub(super) struct Destination<'a> {
     pub(super) device: &'a Device,
     pub(super) screen: &'a Screen,
@@ -400,6 +415,11 @@ impl Shaders {
 }
 
 impl Batch {
+    /// 1画素の白い画像。
+    pub(super) fn white(&self) -> &ID3D11ShaderResourceView {
+        &self.white
+    }
+
     pub(super) fn new(device: &Device) -> Result<Self, GraphicsError> {
         Ok(Self {
             shaders_2d: Shaders::new(device, SHADER)?,
@@ -449,10 +469,9 @@ impl Batch {
         if state.area_in(destination.screen.size()).is_empty() {
             return Ok(());
         }
-        let depth = destination.device.depth(state.z);
         // Z値は頂点に書き込むので、違っていてもまとめる。
         let mut state = *state;
-        state.z = 0.0;
+        let z = state.z.take();
         for vertices in vertices.chunks(VERTEX_NUM) {
             let mut pending = self.pending.borrow_mut();
             let same_state = pending
@@ -466,7 +485,10 @@ impl Batch {
             if state.three_d.is_some() {
                 pending.vertices.extend_from_slice(vertices);
             } else {
-                let vertices = vertices.iter().map(|vertex| vertex.with_depth(depth));
+                let vertices = vertices.iter().map(|vertex| {
+                    let z = z.unwrap_or(vertex.position[2]);
+                    vertex.with_depth(destination.device.depth(z))
+                });
                 pending.vertices.extend(vertices);
             }
         }
