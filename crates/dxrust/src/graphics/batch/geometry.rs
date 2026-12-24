@@ -95,19 +95,22 @@ impl Batch {
             return Ok(());
         }
         let z_buffer = state.depth.and_then(|_| (destination.z_buffer)());
-        let output = Output {
-            z_buffer: z_buffer.as_ref(),
-            ..Output::color(destination.screen)
-        };
-        let source = Source::Buffer(geometry, constants);
-        self.draw(
-            destination.device,
-            &output,
-            state,
-            texture.clone(),
-            None,
-            source,
-        )?;
+        let size = destination.screen.size();
+        (destination.with_mask)(&|| state.area_in(size), &|target_view| {
+            let output = Output {
+                target_view: Some(target_view),
+                z_buffer: z_buffer.as_ref(),
+                size,
+            };
+            self.draw(
+                destination.device,
+                &output,
+                state,
+                texture.clone(),
+                None,
+                Source::Buffer(geometry, constants),
+            )
+        })?;
         self.draw_call_count
             .set(self.draw_call_count.get().saturating_add(1));
         Ok(())

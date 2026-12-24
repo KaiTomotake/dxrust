@@ -257,6 +257,8 @@ pub(super) struct Target {
     pub(super) screen: Screen,
     /// シャドウマップに描いているか。
     is_shadow_map: bool,
+    /// マスクを使って描くか。
+    pub(super) uses_mask: bool,
 }
 
 impl Target {
@@ -266,6 +268,7 @@ impl Target {
             draw_screen: DrawScreen::Back,
             screen: main.clone(),
             is_shadow_map: false,
+            uses_mask: true,
         }
     }
 
@@ -275,6 +278,7 @@ impl Target {
             draw_screen,
             screen: screen.clone(),
             is_shadow_map: true,
+            uses_mask: false,
         }
     }
 }
@@ -309,13 +313,16 @@ impl Graphics {
         self.user_image.replace(None);
     }
 
-    /// 描画先を一時的に裏画面にして、`draw`を呼ぶ。まだ描いていないものは、先に元の描画先に描く。
+    /// 描画先を一時的に裏画面にして、`draw`を呼ぶ。マスクは使わない。まだ描いていないものは、先に元の描画先に描く。
     pub(crate) fn draw_on_main(
         &self,
         draw: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.render_vertex()?;
-        let target = Target::back(&self.main.borrow());
+        let target = Target {
+            uses_mask: false,
+            ..Target::back(&self.main.borrow())
+        };
         let target = self.target.replace(target);
         // 失敗しても、描画先は必ず戻す。
         let result = draw().and_then(|()| Ok(self.render_vertex()?));
@@ -566,6 +573,7 @@ impl Dx {
             draw_screen,
             screen,
             is_shadow_map: false,
+            uses_mask: true,
         });
         drop(old);
         self.update_draw_setting(|setting| {

@@ -331,7 +331,16 @@ pub(super) struct Destination<'a> {
     pub(super) screen: &'a Screen,
     /// `screen`と一緒に使うZバッファを探す関数。必要なときだけ呼ぶ。
     pub(super) z_buffer: &'a dyn Fn() -> Option<ZBuffer>,
+    /// `screen`の範囲に描く関数を受け取り、マスクを使って`screen`に描く。
+    /// 描く範囲は、必要なときだけ求める。
+    pub(super) with_mask: &'a WithMask<'a>,
 }
+
+/// 描く範囲を求める関数と、描く関数を受け取って描く関数。
+type WithMask<'a> = dyn Fn(&dyn Fn() -> Rect, &DrawTo<'_>) -> Result<(), GraphicsError> + 'a;
+
+/// 渡されたビューに描く関数。
+pub(super) type DrawTo<'a> = dyn Fn(&ID3D11RenderTargetView) -> Result<(), GraphicsError> + 'a;
 
 /// 描く図形の頂点。
 enum Source<'a> {
@@ -448,6 +457,47 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
     constants
 }
 
+/// 頂点を画素に直す計算の誤差と、線の太さを含めるために、描く範囲に足す画素の数。
+const AREA_MARGIN: f32 = 2.0;
+
+impl DrawState {
+    /// `size`の描画先のうち、`vertices`の図形が変えることのある範囲。
+    fn area_of(&self, vertices: &[Vertex], size: (u32, u32)) -> Rect {
+        let area = self.area_in(size);
+        if self.three_d.is_some() {
+            return area;
+        }
+        let [row_x, row_y, origin] = self.transform_2d;
+        let mut bounds = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for vertex in vertices {
+            let [x, y, ..] = vertex.position;
+            let [x, y, w]: [f32; 3] =
+                std::array::from_fn(|i| x * row_x[i] + y * row_y[i] + origin[i]);
+            let (x, y) = (x / w, y / w);
+            // 視点の後ろにある頂点からは、範囲を求められない。
+            if !(w > 0.0 && x.is_finite() && y.is_finite()) {
+                return area;
+            }
+            let [left, top, right, bottom] = bounds;
+            bounds = [left.min(x), top.min(y), right.max(x), bottom.max(y)];
+        }
+        let [left, top, right, bottom] = bounds;
+        // `as`は、表せない値を端の値にする。
+        let bounds = Rect::new(
+            (left - AREA_MARGIN) as i32,
+            (top - AREA_MARGIN) as i32,
+            (right + AREA_MARGIN) as i32,
+            (bottom + AREA_MARGIN) as i32,
+        );
+        area.intersect(bounds).unwrap_or_default()
+    }
+}
+
 /// 描く画像に合成する画像。
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct BlendTexture {
@@ -463,8 +513,8 @@ pub(super) type EffectConstants = [[f32; 4]; 16];
 pub(super) struct Effect<'a> {
     pub(super) shader: EffectShader,
     pub(super) constants: EffectConstants,
-    /// 2つ目に読む画像。シェーダーの`t1`になる。
-    pub(super) sub_texture: Option<&'a ID3D11ShaderResourceView>,
+    /// 2つ目と3つ目に読む画像。シェーダーの`t1`と`t2`になる。
+    pub(super) sub_textures: [Option<&'a ID3D11ShaderResourceView>; 2],
     /// 画素の間の色の決め方。
     pub(super) draw_mode: DrawMode,
     pub(super) blend: CustomBlend,
@@ -727,6 +777,7 @@ impl Batch {
     /// 図形を追加する。状態か画像が直前と違うか、上限に達したら、先にある分を`destination`に描く。
     ///
     /// `vertices`には、`state.topology`の図形ごとに頂点を並べる。`blend`は、2D描画の画像に合成する画像。
+    /// `separately`なら、ほかの図形とまとめずに、すぐに描く。
     pub(super) fn push(
         &self,
         destination: &Destination<'_>,
@@ -734,6 +785,7 @@ impl Batch {
         texture: &ID3D11ShaderResourceView,
         blend: Option<&BlendTexture>,
         vertices: &[Vertex],
+        separately: bool,
     ) -> Result<(), GraphicsError> {
         debug_assert!(blend.is_none() || state.three_d.is_none());
         debug_assert!(vertices.len().is_multiple_of(state.topology.vertex_num()));
@@ -743,6 +795,23 @@ impl Batch {
         // Z値は頂点に書き込むので、違っていてもまとめる。
         let mut state = *state;
         let z = state.z.take();
+        let with_depth = |vertex: &Vertex| {
+            if state.three_d.is_some() {
+                return *vertex;
+            }
+            let z = z.unwrap_or(vertex.position[2]);
+            vertex.with_depth(destination.device.depth(z))
+        };
+        let material = || Material {
+            state,
+            texture: texture.clone(),
+            blend: blend.cloned(),
+        };
+        if separately {
+            self.render(destination)?;
+            let vertices: Vec<_> = vertices.iter().map(with_depth).collect();
+            return self.draw_material(destination, &material(), &vertices);
+        }
         for vertices in vertices.chunks(VERTEX_NUM) {
             let mut pending = self.pending.borrow_mut();
             let same_material = pending.material.as_ref().is_some_and(|last| {
@@ -750,21 +819,9 @@ impl Batch {
             });
             if !same_material || pending.vertices.len() + vertices.len() > VERTEX_NUM {
                 self.flush(&mut pending, destination)?;
-                pending.material = Some(Material {
-                    state,
-                    texture: texture.clone(),
-                    blend: blend.cloned(),
-                });
+                pending.material = Some(material());
             }
-            if state.three_d.is_some() {
-                pending.vertices.extend_from_slice(vertices);
-            } else {
-                let vertices = vertices.iter().map(|vertex| {
-                    let z = z.unwrap_or(vertex.position[2]);
-                    vertex.with_depth(destination.device.depth(z))
-                });
-                pending.vertices.extend(vertices);
-            }
+            pending.vertices.extend(vertices.iter().map(with_depth));
         }
         Ok(())
     }
@@ -792,29 +849,44 @@ impl Batch {
         let Some(material) = pending.material.take() else {
             return Ok(());
         };
-        let Material {
+        let result = self.draw_material(destination, &material, &pending.vertices);
+        pending.vertices.clear();
+        result
+    }
+
+    /// `material`の図形を、`destination`に描く。上限より多い頂点は分けて描くが、マスクは1回だけ使う。
+    fn draw_material(
+        &self,
+        destination: &Destination<'_>,
+        Material {
             state,
             texture,
             blend,
-        } = material;
+        }: &Material,
+        vertices: &[Vertex],
+    ) -> Result<(), GraphicsError> {
         let z_buffer = state.depth.and_then(|_| (destination.z_buffer)());
-        let output = Output {
-            z_buffer: z_buffer.as_ref(),
-            ..Output::color(destination.screen)
-        };
-        let result = self.draw(
-            destination.device,
-            &output,
-            &state,
-            texture,
-            blend.as_ref().map(Extra::BlendGraph),
-            Source::Vertices(&pending.vertices),
-        );
-        pending.vertices.clear();
-        result?;
-        self.draw_call_count
-            .set(self.draw_call_count.get().saturating_add(1));
-        Ok(())
+        let size = destination.screen.size();
+        (destination.with_mask)(&|| state.area_of(vertices, size), &|target_view| {
+            let output = Output {
+                target_view: Some(target_view),
+                z_buffer: z_buffer.as_ref(),
+                size,
+            };
+            for vertices in vertices.chunks(VERTEX_NUM) {
+                self.draw(
+                    destination.device,
+                    &output,
+                    state,
+                    texture.clone(),
+                    blend.as_ref().map(Extra::BlendGraph),
+                    Source::Vertices(vertices),
+                )?;
+                self.draw_call_count
+                    .set(self.draw_call_count.get().saturating_add(1));
+            }
+            Ok(())
+        })
     }
 
     /// `texture`の画素を、アルファも含めてそのまま`screen`に写す。
@@ -953,10 +1025,11 @@ impl Batch {
                 })
             })
             .transpose()?;
-        let sub_texture = effect
-            .and_then(|effect| effect.sub_texture)
-            .or(blend.map(|blend| &blend.view))
-            .cloned();
+        let [sub_texture, third_texture] = effect
+            .map_or([blend.map(|blend| &blend.view), None], |effect| {
+                effect.sub_textures
+            })
+            .map(Option::<&_>::cloned);
         let blend_state = cached(device, &self.blend_states, state.blend, |key| {
             create_blend_state(device, key)
         })?;
@@ -1072,7 +1145,8 @@ impl Batch {
             let textures = [
                 Some(texture),
                 sub_texture,
-                shadow_map0,
+                // `Effect`とシャドウマップは、同時に使わない。
+                third_texture.or(shadow_map0),
                 shadow_map1,
                 shadow_map2,
             ];

@@ -11,6 +11,7 @@ mod default_font;
 mod draw;
 mod enumerate;
 mod gdi;
+mod mask;
 mod measure;
 mod options;
 mod placement;

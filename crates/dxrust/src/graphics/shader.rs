@@ -116,6 +116,7 @@ pub(super) struct EffectShader {
 pub(super) enum EffectFile {
     FilterColor,
     FilterSpatial,
+    Mask,
 }
 
 impl EffectShader {
@@ -133,6 +134,7 @@ impl EffectShader {
         let source = match self.file {
             EffectFile::FilterColor => include_str!("../../shaders/filter_color.hlsl"),
             EffectFile::FilterSpatial => include_str!("../../shaders/filter_spatial.hlsl"),
+            EffectFile::Mask => include_str!("../../shaders/mask.hlsl"),
         };
         let premul_alpha = if self.premul_alpha {
             "#define PREMUL_ALPHA\n"
@@ -183,7 +185,7 @@ pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsErr
             compile(source, stage, level)?;
         }
     }
-    for shader in super::filter::shaders() {
+    for shader in super::filter::shaders().chain(super::mask::render::SHADERS) {
         if shader.check(level).is_ok() {
             shader.compile(level)?;
         }

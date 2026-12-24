@@ -25,6 +25,7 @@ mod graph_source;
 mod layout;
 mod light;
 mod lighting;
+mod mask;
 mod material;
 mod polygon;
 mod presenter;
@@ -60,6 +61,7 @@ use self::{
     graph::GraphTexture,
     light::LightState,
     lighting::Lighting,
+    mask::MaskState,
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
@@ -106,6 +108,7 @@ pub use self::{
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
     graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
     light::{Light, LightRangeAtten, LightType},
+    mask::{Mask, MaskChannel, MaskTransMode},
     material::MaterialParam,
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
@@ -133,6 +136,7 @@ pub(crate) use self::{
     },
     glyph::{Corner, GlyphTexture},
     layout::{ImageView, visible_area},
+    mask::mask_value,
     screen::Screen,
     state::{DrawSetting, Transparency},
 };
@@ -325,6 +329,8 @@ pub(crate) struct Graphics {
     shadow_maps: shadow_map::Slots,
     /// 画像に合成する画像。
     blend_graph: RefCell<Option<BlendGraph>>,
+    /// マスク画面と、マスクの設定。
+    mask: RefCell<MaskState>,
     /// 表画面に描いているときに、最後に表示した時刻。
     front_copied_at: Cell<Instant>,
     /// 描画画面の代わりに表示する、利用者の画像。最初に使うときに、画面と同じ大きさで作る。
@@ -380,9 +386,10 @@ impl Graphics {
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
         let state = self.target_state(state)?;
+        // 画像をマスクにすると、途中の値で混ぜるため、重なる図形をまとめると、結果が変わる。
+        let separately = self.check_mask_graph()?;
         self.with_destination(|destination| {
-            self.batch
-                .push(destination, &state, texture, blend, vertices)
+            (self.batch).push(destination, &state, texture, blend, vertices, separately)
         })
     }
 
@@ -407,6 +414,7 @@ impl Graphics {
         constants: &BufferConstants,
     ) -> Result<(), GraphicsError> {
         let state = self.target_state(state)?;
+        self.check_mask_graph()?;
         self.with_destination(|destination| {
             (self.batch).draw_buffer(destination, &state, texture, geometry, constants)
         })
@@ -429,6 +437,7 @@ impl Graphics {
             device: &self.device,
             screen: &self.target.borrow().screen,
             z_buffer: &|| self.z_buffer(),
+            with_mask: &|area, draw| self.with_mask(area, draw),
         })
     }
 
@@ -503,6 +512,7 @@ impl Inner {
             z_buffer_graph: RefCell::default(),
             shadow_maps: RefCell::default(),
             blend_graph: RefCell::default(),
+            mask: RefCell::default(),
             front_copied_at: Cell::new(Instant::now()),
             user_image: RefCell::new(None),
             filter_works: RefCell::default(),
