@@ -107,9 +107,9 @@ impl StreamFailure {
         result.map_err(|error| self.error().unwrap_or(error))
     }
 
-    /// 記録した読み込みの失敗を忘れる。
-    pub(super) fn clear_error(&self) {
-        self.lock().error = None;
+    /// 記録した読み込みの失敗を忘れる。記録があったかを返す。
+    pub(super) fn clear_error(&self) -> bool {
+        self.lock().error.take().is_some()
     }
 }
 
@@ -477,8 +477,9 @@ mod tests {
             assert_eq!(failure.error(), code.map(error));
             catch_unwind(AssertUnwindSafe(|| failure.resume_panic())).unwrap_err();
             failure.resume_panic();
-            failure.clear_error();
+            assert_eq!(failure.clear_error(), code.is_some());
             assert_eq!(failure.error(), None);
+            assert!(!failure.clear_error());
         }
     }
 }

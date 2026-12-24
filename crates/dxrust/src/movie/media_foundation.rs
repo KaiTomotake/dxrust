@@ -247,10 +247,7 @@ impl Reader {
         let reader = Self::create(&self.platform, &self.file, self.name.as_ref());
         self.reader = self.failure.check(reader)?;
         self.failure.check(self.select_stream())?;
-        self.apply_output()?;
-        // 開けたので、途中の失敗と、前のリーダーの先読みの失敗は、もう影響しない。
-        self.failure.clear_error();
-        Ok(())
+        self.apply_output()
     }
 
     /// `stream`だけを読むようにする。
@@ -318,7 +315,10 @@ impl Reader {
         // SAFETY: ストリームの番号と形式は有効である。
         let result =
             unsafe { (self.reader).SetCurrentMediaType(self.stream, None, self.output.as_ref()) };
-        self.failure.check(result.os("SetCurrentMediaType"))
+        self.failure.check(result.os("SetCurrentMediaType"))?;
+        // 開けたので、形式の判定の途中の失敗と、前のリーダーの先読みの失敗は、もう影響しない。
+        self.failure.clear_error();
+        Ok(())
     }
 
     /// 動画全体の長さ(100ナノ秒)。
@@ -385,9 +385,8 @@ impl Reader {
     ///
     /// 失敗した後なら開き直す。OSの先読みだけが失敗したときも、その後の呼び出しは失敗するので、同じく開き直す。
     fn seek(&mut self, time: u64) -> Result<(), OsError> {
-        let is_broken = self.is_broken || self.failure.error().is_some();
+        let is_broken = self.failure.clear_error() || self.is_broken;
         self.is_broken = true;
-        self.failure.clear_error();
         if is_broken {
             self.reopen()?;
         }
@@ -703,8 +702,6 @@ impl VideoDecoder {
             return Err(MovieError::Open(error));
         };
         decoder.info.size = picture.layout.size;
-        // 開けたので、途中の失敗は、OSが読み直して済んでいる。
-        decoder.reader.failure.clear_error();
         Ok(decoder)
     }
 
@@ -715,9 +712,9 @@ impl VideoDecoder {
     fn with_reader(mut reader: Reader, keep_alpha: bool) -> Result<Self, OsError> {
         let native = reader.native_type()?;
         let subtype = subtype(&native)?;
-        let alpha = keep_alpha && [MFVideoFormat_RGB32, MFVideoFormat_ARGB32].contains(&subtype);
+        let has_fourth_byte = [MFVideoFormat_RGB32, MFVideoFormat_ARGB32].contains(&subtype);
         // 記録されたままの形式を求めれば、4バイト目が変わらず、奇数の大きさも、OSの変換で引き伸ばされない。
-        let output = if alpha || subtype == MFVideoFormat_RGB24 {
+        let output = if has_fourth_byte || subtype == MFVideoFormat_RGB24 {
             subtype
         } else {
             MFVideoFormat_RGB32
@@ -732,11 +729,11 @@ impl VideoDecoder {
                 size: layout.size,
                 rate,
                 total_frames: rate.total_frames(duration),
-                has_alpha: alpha,
+                has_alpha: keep_alpha && has_fourth_byte,
             },
             reader,
             layout,
-            alpha,
+            alpha: keep_alpha && has_fourth_byte,
             pending: None,
             fresh: true,
         })
@@ -904,8 +901,6 @@ impl AudioDecoder {
         // AACの拡張(SBRとPS)のように、復号して初めて、周波数とチャンネルの数が分かる形式がある。
         let first = reader.read()?;
         let format = AudioFormat::of_media_type(&reader.current_type()?)?;
-        // 開けたので、途中の失敗は、OSが読み直して済んでいる。
-        reader.failure.clear_error();
         Ok(Self {
             first,
             reader,

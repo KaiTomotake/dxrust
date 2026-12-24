@@ -93,6 +93,7 @@ const SILENT: Source = Source {
 const RAMP: Sound = Sound {
     samples_per_sec: 44100,
     channels: 2,
+    bits: 16,
     channel_mask: None,
     len: None,
     sample: |position, channel| {
@@ -1174,7 +1175,7 @@ fn 音声のpanicも呼び出し側に伝える() {
         assert_eq!(payload.downcast_ref(), Some(&"読み込みでのpanic"));
         seek();
     }
-    assert_eq!(position(&dx, &movie).0, 59);
+    assert_eq!(position(&dx, &movie), (59, true));
     let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
     assert_eq!(image.pixel(100, 7), opaque(pixel(59, 100, 7)));
 }
@@ -1360,30 +1361,36 @@ fn 映像より長い音声は動画の長さで終わる() {
 }
 
 #[test]
-fn 周波数とチャンネルの数が違う音声を鳴らす() {
+fn 周波数とチャンネルの数と標本の形式が違う音声を鳴らす() {
     let _lock = common::lock();
     let (dx, output) = manual();
-    let sound = Sound {
-        samples_per_sec: 22050,
-        channels: 1,
-        sample: |position, _| position as i16,
-        ..RAMP
-    };
-    let movie = open(
-        &dx,
-        &Source {
-            sound: Some(sound),
-            ..SILENT
-        },
-    );
-    dx.seek_movie_to_graph(&movie, 300).unwrap();
-    dx.set_play_speed_rate_movie_to_graph(&movie, 2.0).unwrap();
-    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
-    // 毎秒22050の標本を2倍の速さで鳴らすので、44100Hzの出力では、1つずつ進む。
-    let block = next_block(&output);
-    for (i, frame) in block.iter().enumerate() {
-        for value in frame {
-            assert!((value - (6615 + i) as f32).abs() <= 1.0, "{i}: {value}");
+    for bits in [16, 24, 32, 64] {
+        let sound = Sound {
+            bits,
+            samples_per_sec: 22050,
+            channels: 1,
+            sample: |position, _| position as i16,
+            ..RAMP
+        };
+        let movie = open(
+            &dx,
+            &Source {
+                sound: Some(sound),
+                ..SILENT
+            },
+        );
+        dx.seek_movie_to_graph(&movie, 300).unwrap();
+        dx.set_play_speed_rate_movie_to_graph(&movie, 2.0).unwrap();
+        dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+        // 毎秒22050の標本を2倍の速さで鳴らすので、44100Hzの出力では、1つずつ進む。
+        let block = next_block(&output);
+        for (i, frame) in block.iter().enumerate() {
+            for value in frame {
+                assert!(
+                    (value - (6615 + i) as f32).abs() <= 1.0,
+                    "{bits} {i}: {value}"
+                );
+            }
         }
     }
 }
