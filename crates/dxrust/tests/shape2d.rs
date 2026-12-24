@@ -1836,6 +1836,67 @@ fn どの方法でも縁を滑らかにする() {
 }
 
 #[test]
+fn 明るい色でも縁は中間の濃さになる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(16, 16).init().unwrap();
+    // 倍率か足す色で、色が255を超える。黒い背景では、縁の画素が、縁のかからない画素の半分になる。
+    let black = [0, 0, 0, 255];
+    let ink = color([200, 90, 30, 255]);
+    for mode in [
+        BlendMode::Alpha,
+        BlendMode::Add,
+        BlendMode::AlphaX4,
+        BlendMode::AddX4,
+        BlendMode::HalfAdd,
+        BlendMode::PmaAlpha,
+        BlendMode::PmaAdd,
+        BlendMode::PmaAlphaX4,
+        BlendMode::PmaAddX4,
+    ] {
+        for add_color in [(0, 0, 0), (100, 200, -20), (i32::MAX, i32::MIN, 300)] {
+            dx.set_draw_add_color(add_color.0, add_color.1, add_color.2);
+            for param in [255, 128] {
+                dx.set_draw_blend_mode(mode, param);
+                clear(&dx, black);
+                dx.draw_box_aa((3.5, 3.0), (9.5, 9.0), ink, Fill).unwrap();
+                let image = screen(&dx);
+                let (edge, full) = (image.pixel(3, 6), image.pixel(6, 6));
+                for i in 0..3 {
+                    let error = (f64::from(edge[i]) - f64::from(full[i]) / 2.0).abs();
+                    // 許容誤差の根拠は「どの方法でも縁を滑らかにする」と同じ。
+                    assert!(
+                        error < 1.5 * 1.8,
+                        "{mode:?}({param})、{add_color:?}: {edge:?}と{full:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn 縁を滑らかにしても色の計算は同じように0から255に収まる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(16, 16).init().unwrap();
+    for ink in [BLEND_INK, [200, 90, 30, 255]] {
+        for add_color in [(300, -200, 240), (i32::MAX, i32::MIN, 230)] {
+            dx.set_draw_add_color(add_color.0, add_color.1, add_color.2);
+            for mode in KEEPING_MODES {
+                dx.set_draw_blend_mode(mode, 255);
+                clear(&dx, BLEND_BACK);
+                dx.draw_box(rect(3, 3, 9, 9), color(ink), Fill).unwrap();
+                let solid = screen(&dx).pixel(6, 6);
+                clear(&dx, BLEND_BACK);
+                dx.draw_box_aa((3.5, 3.0), (9.5, 9.0), color(ink), Fill)
+                    .unwrap();
+                let smooth = screen(&dx).pixel(6, 6);
+                assert_eq!(smooth[..3], solid[..3], "{mode:?}、{ink:?}、{add_color:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn 描画の設定に従う() {
     let _lock = common::lock();
     let dx = common::builder().graph_mode(16, 16).init().unwrap();
@@ -1962,6 +2023,45 @@ fn 変換行列で拡大する() {
     assert_eq!(image.pixel(24, 34), INK);
     assert_eq!(image.pixel(24, 6), INK);
     assert_eq!(image.pixel(24, 36), BACK);
+}
+
+#[test]
+fn 線が短い半径より太い楕円は全体を塗る() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(48, 40).init().unwrap();
+    // 太さ5の線は、半径の外側に2画素、内側に2画素広がる。内側の半径が0以下になる。
+    for (rx, ry) in [(2, 9), (1, 9), (9, 2), (9, 1)] {
+        let filled = drawn(&dx, || {
+            dx.draw_oval((23, 19), (rx + 2, ry + 2), ink(), Fill)
+        });
+        let framed = drawn(&dx, || dx.draw_oval((23, 19), (rx, ry), ink(), Line(5)));
+        assert_pixels(&framed, |x, y| filled.pixel(x, y));
+    }
+}
+
+#[test]
+fn 点の数の上限を超えると上限と同じになる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(320, 320).init().unwrap();
+    let circle = |posnum| {
+        drawn(&dx, || {
+            dx.draw_circle_aa((10.0, 10.0), 300.0, posnum, 0.0, ink(), Fill)
+        })
+    };
+    let round = |posnum| {
+        drawn(&dx, || {
+            let (min, max) = ((-290.0, -290.0), (310.0, 310.0));
+            dx.draw_round_rect_aa(min, max, (300.0, 300.0), posnum, ink(), Fill)
+        })
+    };
+    let differs = |a: &Image, b: &Image| {
+        (0..320 * 320).any(|i| a.pixel(i % 320, i / 320) != b.pixel(i % 320, i / 320))
+    };
+    for (draw, limit) in [(&circle as &dyn Fn(u32) -> Image, 256), (&round, 64)] {
+        let image = draw(limit);
+        assert!(!differs(&draw(limit + 1), &image), "{limit}");
+        assert!(differs(&draw(limit - 1), &image), "{limit}");
+    }
 }
 
 #[test]

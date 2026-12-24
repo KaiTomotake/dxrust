@@ -347,29 +347,41 @@ impl DrawSetting {
         setting
     }
 
-    /// `smooth_setting`の設定で、縁を滑らかにする図形を描くときの状態。
-    pub(super) fn smooth_state(&self) -> DrawState {
-        without_graph_color(self.graph_state(Some(Transparency::AlphaChannel), false))
-    }
-
-    /// 縁を滑らかにする図形で、縁の外側にも色が足されるブレンドモードでは、足す色を頂点の色に足しておく。
+    /// `smooth_setting`の設定で、`color`の図形の縁を滑らかにして描くときの、頂点の色と状態。
     ///
-    /// シェーダーで足す色には、縁の不透明度が掛からない。
-    pub(super) fn move_add_color(&mut self, mut color: ColorU8) -> ColorU8 {
+    /// シェーダーで掛ける倍率と足す色は、色が0から255に収まる前の、縁の不透明度を掛けた色に効く。縁の外側に色が
+    /// 足されたり、縁が濃くなったりするブレンドモードでは、頂点の色で先に計算する。
+    pub(super) fn smooth_draw(mut self, mut color: ColorU8) -> (ColorU8, DrawState) {
         let shader = self.blend_mode.preset().shader;
-        // 乗算済みの方法では、シェーダーが、足す色にも画像のアルファを掛ける。
-        if shader.premul_alpha || !(shader.mul || self.needs_premul_edge()) {
-            return color;
+        let moves_add_color = shader.mul || self.needs_premul_edge();
+        let add_color = if moves_add_color {
+            std::mem::take(&mut self.add_color)
+        } else {
+            [0; 3]
+        };
+        let mut state =
+            without_graph_color(self.graph_state(Some(Transparency::AlphaChannel), false));
+        if moves_add_color {
+            // 乗算済みの方法では、倍率と不透明度も頂点の色に掛けておく。
+            let (multiplier, alpha) = if shader.premul_alpha {
+                state.shader.x4 = false;
+                state.shader.premul_alpha = false;
+                (
+                    if shader.x4 { 4.0 } else { 1.0 },
+                    f64::from(color.a) / 255.0,
+                )
+            } else {
+                (1.0, 1.0)
+            };
+            for (channel, value) in [&mut color.r, &mut color.g, &mut color.b]
+                .into_iter()
+                .zip(add_color)
+            {
+                let value = (f64::from(*channel) * multiplier + f64::from(value)) * alpha;
+                *channel = value.round().clamp(0.0, 255.0) as u8;
+            }
         }
-        let [red, green, blue] = std::mem::take(&mut self.add_color);
-        for (channel, value) in [
-            (&mut color.r, red),
-            (&mut color.g, green),
-            (&mut color.b, blue),
-        ] {
-            *channel = i32::from(*channel).saturating_add(value).clamp(0, 255) as u8;
-        }
-        color
+        (color, state)
     }
 
     /// 縁を滑らかにする図形で、縁の不透明度を画像の色にも掛けておくか。

@@ -243,10 +243,10 @@ impl Painter {
 
     /// 縁を滑らかにして描く。`opacity`は、不透明度に掛ける値。
     fn draw_smooth(&self, mesh: &Mesh, opacity: f64, color: ColorU8) -> Result<(), Error> {
-        let mut setting = self.setting.smooth_setting();
+        let setting = self.setting.smooth_setting();
         let mut color = setting.shape_color(color);
         color.a = (f64::from(color.a) * opacity).round() as u8;
-        color = setting.move_add_color(color);
+        let (color, state) = setting.smooth_draw(color);
         let texture = if setting.needs_premul_edge() {
             &self.textures.premul
         } else {
@@ -268,9 +268,7 @@ impl Painter {
                 )
             })
             .collect();
-        Ok(self
-            .graphics
-            .draw_vertices(&setting.smooth_state(), texture, &vertices)?)
+        Ok(self.graphics.draw_vertices(&state, texture, &vertices)?)
     }
 
     fn draw_rounded(&self, shape: &Rounded, color: ColorU8) -> Result<(), Error> {

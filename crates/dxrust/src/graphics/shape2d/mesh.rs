@@ -42,8 +42,15 @@ pub(super) enum Style {
 
 impl Style {
     /// 太さが1より小さい線は、1として扱う。
+    ///
+    /// 1よりわずかに太い線も同じにする。頂点の座標の丸めより細い帯ができて、画素が重なるのを防ぐ。
     pub(super) fn line(thickness: f32) -> Self {
-        Self::Line(f64::from(thickness).max(1.0) / 2.0)
+        let thickness = f64::from(thickness);
+        Self::Line(if thickness < 1.01 {
+            0.5
+        } else {
+            thickness / 2.0
+        })
     }
 }
 
@@ -321,18 +328,17 @@ impl Mesh {
         self.0.extend([a, b, c, c, b, d]);
     }
 
-    /// 4つの頂点の帯を加える。`c`と`d`の間の辺には、`joints`の頂点を順に置く。
+    /// 4つの頂点の帯を加える。`c`と`d`の間の辺には、`joints`の頂点(2つまで)を順に置く。
     ///
     /// 隣の帯と辺の途中の頂点を共有しないと、頂点の座標の丸めで、描かれない画素や重なる画素ができる。
-    fn strip(&mut self, [a, b, c, d]: [MeshVertex; 4], joints: &[Point]) {
-        let mut from = c;
-        for &position in joints {
-            let to = MeshVertex { position, ..c };
-            self.0.extend([a, to, from]);
-            from = to;
-        }
-        self.0.extend([a, d, from]);
-        self.0.extend([a, b, d]);
+    /// 長い帯の全体を、短い辺を持つ三角形で覆うと、丸めで裏返ることがあるので、両端だけを別の三角形にする。
+    fn push_strip(&mut self, [a, b, c, d]: [MeshVertex; 4], joints: &[Point]) {
+        let (Some(&first), Some(&last)) = (joints.first(), joints.last()) else {
+            return self.quad([a, b, c, d]);
+        };
+        let [first, last] = [first, last].map(|position| MeshVertex { position, ..c });
+        self.0.extend([a, first, c, a, b, first]);
+        self.0.extend([first, b, last, last, b, d]);
     }
 
     /// 枠の穴の縁の帯が、ずれが`inner + EDGE`の線の上に持つ頂点。`index`番目の角から次の角までの順に並べる。
@@ -381,7 +387,7 @@ impl Mesh {
                 end(i, inside, |(_, normal)| normal),
                 end(next, inside, |(normal, _)| normal),
             ];
-            self.strip(band, &Self::joints(outline, i, hole));
+            self.push_strip(band, &Self::joints(outline, i, hole));
             if let Some((previous_normal, next_normal)) = outline.right_angle(i) {
                 let base = outline.at(i, inside);
                 self.quad(
@@ -465,7 +471,7 @@ impl Mesh {
             let next = (i + 1) % outline.len();
             let band = [(i, from), (next, from), (i, to), (next, to)]
                 .map(|(index, (offset, hole))| pierced(outline.at(index, offset), hole));
-            self.strip(band, &Self::joints(outline, i, hole));
+            self.push_strip(band, &Self::joints(outline, i, hole));
         }
     }
 
@@ -1198,6 +1204,13 @@ mod tests {
         for (points, radius, areas) in [
             lean(0.08),
             lean(0.005),
+            // 下の辺が、0.05 / 200だけ傾いている。
+            {
+                let points = [[10.0, 10.0], [210.0, 10.0], [210.0, 20.05], [10.0, 20.0]];
+                let cosine = 200.0 / 200.0_f64.hypot(0.05);
+                let radius = 10.05 * cosine / (1.0 + cosine * (1.0 + 0.000_25));
+                (points, radius, vec![[190.0, 5.0, 205.0, 26.0]])
+            },
             (trapezoid, radius, vec![[400.0, 5.0, 600.0, 26.0]]),
         ] {
             let style = Style::Line(4.4);
@@ -1335,6 +1348,55 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn 長い枠の画素も重ねて描かない() {
+        let shapes: [([Point; 4], f64); 4] = [
+            (
+                [[135.0, 33.0], [562.0, 376.0], [505.0, 447.0], [78.0, 104.0]],
+                0.5,
+            ),
+            (
+                [[72.0, 100.0], [581.0, 354.0], [568.0, 380.0], [59.0, 126.0]],
+                1.0,
+            ),
+            (
+                [[78.0, 142.0], [581.0, 249.0], [562.0, 338.0], [59.0, 231.0]],
+                0.5,
+            ),
+            (
+                [[78.0, 142.0], [581.0, 249.0], [562.0, 338.0], [59.0, 231.0]],
+                0.75,
+            ),
+        ];
+        for (points, half) in shapes {
+            // 3つの角だけの直角三角形も調べる。
+            for points in [&points[..], &points[..3]] {
+                let (mesh, _) = Mesh::polygon(points, Style::Line(half)).unwrap();
+                let nums = cover_nums(&mesh, [640, 480]);
+                assert!(nums.iter().all(|&num| num <= 1), "{points:?}, {half}");
+            }
+        }
+    }
+
+    #[test]
+    fn 大きい座標の細い長方形も長方形とみなす() {
+        // 座標が4000の近くでは、単精度の丸めの誤差が約2e-4になる。
+        for i in 0..100 {
+            let (sin, cos) = (f64::from(i) * TAU / 100.0).sin_cos();
+            let points = [
+                [-60.0, -0.025],
+                [60.0, -0.025],
+                [60.0, 0.025],
+                [-60.0, 0.025],
+            ]
+            .map(|[x, y]: Point| {
+                [4000.0 + x * cos - y * sin, 4000.0 + x * sin + y * cos]
+                    .map(|value| f64::from(value as f32))
+            });
+            assert!(Mesh::polygon(&points, Style::Fill).is_some(), "{i}");
         }
     }
 
@@ -1605,6 +1667,8 @@ mod tests {
         assert_eq!(Style::line(0.0), Style::Line(0.5));
         assert_eq!(Style::line(-3.0), Style::Line(0.5));
         assert_eq!(Style::line(1.0), Style::Line(0.5));
+        assert_eq!(Style::line(1.005), Style::Line(0.5));
+        assert_eq!(Style::line(1.25), Style::Line(0.625));
         assert_eq!(Style::line(2.5), Style::Line(1.25));
     }
 }
