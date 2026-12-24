@@ -14,10 +14,7 @@ use super::{
     header::{self, Identification, Modes, Setup},
     invalid,
 };
-use crate::ogg::{OggPage, PacketAssembler, PageReader};
-
-/// 最初のページを探す範囲。公式の`libvorbisfile`と同じ。
-const FIRST_PAGE_LIMIT: u64 = 64 * 1024;
+use crate::ogg::{ChainScanner, OggPage, PacketAssembler, PageReader};
 
 /// ファイル全体の設定ヘッダーの表が持てる値の数は、この2つの値と、設定ヘッダーのバイト数で決まる。
 ///
@@ -345,32 +342,40 @@ fn sound_format(header: &Identification) -> Result<SoundFormat, SoundDataError> 
 
 /// ファイル全体のページを調べる。返す配列は空ではない。
 fn scan<R: Read + Seek>(pages: &mut PageReader<R>) -> Result<Vec<Link>, SoundDataError> {
-    let mut scanner = Scanner::default();
+    let mut scanner = ChainScanner::new(header::is_identification);
     let mut budget = BASE_BUDGET;
-    while let Some(page) = scanner.next_page(pages)? {
-        if let Some(scan) = scanner.select(&page)? {
-            scan.push(&page, &mut budget)?;
+    let mut links = Vec::new();
+    let mut current: Option<LinkScan> = None;
+    while let Some(next) = scanner.next_page(pages).map_err(read_error)? {
+        if next.starts_link
+            && let Some(scan) = current.take()
+        {
+            links.push(scan.finish()?);
         }
+        current
+            .get_or_insert_with(|| LinkScan::new(next.page.serial))
+            .push(&next.page, &mut budget)?;
     }
-    scanner.finish_link()?;
-    if scanner.links.is_empty() {
-        return Err(SoundDataError::UnknownFileFormat);
-    }
-    Ok(scanner.links)
+    let last = current.ok_or(SoundDataError::UnknownFileFormat)?;
+    links.push(last.finish()?);
+    Ok(links)
 }
 
 /// 最初のストリームのコメントだけを読む。
 pub(super) fn scan_comments<R: Read + Seek>(source: R) -> Result<Vec<OggComment>, SoundDataError> {
     let mut pages = PageReader::new(source).map_err(read_error)?;
-    let mut scanner = Scanner::default();
-    while let Some(page) = scanner.next_page(&mut pages)? {
-        if let Some(scan) = scanner.select(&page)?
-            && let Some(comments) = scan.push_until_comments(&page)?
-        {
+    let mut scanner = ChainScanner::new(header::is_identification);
+    let mut current: Option<LinkScan> = None;
+    while let Some(next) = scanner.next_page(&mut pages).map_err(read_error)? {
+        if next.starts_link && current.is_some() {
+            return Err(INCOMPLETE_HEADERS);
+        }
+        let scan = current.get_or_insert_with(|| LinkScan::new(next.page.serial));
+        if let Some(comments) = scan.push_until_comments(&next.page)? {
             return Ok(comments);
         }
     }
-    Err(if scanner.current.is_some() {
+    Err(if current.is_some() {
         INCOMPLETE_HEADERS
     } else {
         SoundDataError::UnknownFileFormat
@@ -378,58 +383,6 @@ pub(super) fn scan_comments<R: Read + Seek>(source: R) -> Result<Vec<OggComment>
 }
 
 const INCOMPLETE_HEADERS: SoundDataError = invalid("3つのヘッダーがそろっていません");
-
-#[derive(Default)]
-struct Scanner {
-    links: Vec<Link>,
-    current: Option<LinkScan>,
-    /// 今のページの前に、ページがあったか。
-    has_page: bool,
-    /// ストリームの始まりのページが続いているか。
-    is_starting: bool,
-}
-
-impl Scanner {
-    fn next_page<R: Read + Seek>(
-        &mut self,
-        pages: &mut PageReader<R>,
-    ) -> Result<Option<OggPage>, SoundDataError> {
-        let limit = if self.has_page {
-            u64::MAX
-        } else {
-            FIRST_PAGE_LIMIT
-        };
-        self.has_page = true;
-        pages.next_page_before(limit).map_err(read_error)
-    }
-
-    /// `page`が、今調べているVorbisのストリームのものなら、その状態を返す。
-    fn select(&mut self, page: &OggPage) -> Result<Option<&mut LinkScan>, SoundDataError> {
-        if page.is_first {
-            // 同時に流れるストリームの始まりは、すべて先頭に並ぶ。その後の始まりは、次につないだもの。
-            if !self.is_starting {
-                self.finish_link()?;
-                self.is_starting = true;
-            }
-            if self.current.is_none() && header::is_identification(&page.body) {
-                self.current = Some(LinkScan::new(page.serial));
-            }
-        } else {
-            self.is_starting = false;
-        }
-        Ok(self
-            .current
-            .as_mut()
-            .filter(|scan| scan.serial == page.serial))
-    }
-
-    fn finish_link(&mut self) -> Result<(), SoundDataError> {
-        if let Some(scan) = self.current.take() {
-            self.links.push(scan.finish()?);
-        }
-        Ok(())
-    }
-}
 
 /// 1つのストリームを調べている途中の状態。
 struct LinkScan {
