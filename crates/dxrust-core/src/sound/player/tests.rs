@@ -91,6 +91,25 @@ fn 再生の途中で始めても止めても続きの位置と記録を失わ�
 }
 
 #[test]
+fn 標本が尽きた後に止める() {
+    let (mut mixer, id) = playing(RATE, &[1.0]);
+    assert_next(&mut mixer, &[1.0, 0.0]);
+    let player = mixer.player_mut(id).unwrap();
+    player.stop();
+    assert!(!player.is_playing());
+    player.add(frames(&[2.0])).unwrap();
+    assert_next(&mut mixer, &[0.0]);
+}
+
+#[test]
+fn 空の標本を追加しても続きの位置が変わらない() {
+    let (mut mixer, id) = playing(500, &[1.0, 3.0]);
+    assert_next(&mut mixer, &[1.0]);
+    mixer.player_mut(id).unwrap().add(frames(&[])).unwrap();
+    assert_next(&mut mixer, &[2.0, 3.0, 1.5, 0.0]);
+}
+
+#[test]
 fn 作った直後の状態に戻す() {
     let (mut mixer, id) = playing(400, &[1.0, 2.0, 3.0, 4.0]);
     assert_next(&mut mixer, &[1.0, 1.4, 1.8, 2.2]);

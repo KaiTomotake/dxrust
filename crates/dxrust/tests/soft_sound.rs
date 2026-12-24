@@ -143,6 +143,10 @@ fn 標本を操作できる音を再生する() {
         let result = dx.load_sound_mem_from_soft_sound(&soft_sound, buffer_num);
         assert_invalid_argument(result, "buffer_num");
     }
+    for buffer_num in [1, 10] {
+        dx.load_sound_mem_from_soft_sound(&soft_sound, buffer_num)
+            .unwrap();
+    }
     // 読み込みのときのループ範囲の設定も使う。
     dx.set_create_sound_loop_area_sample_pos(Some(1..2))
         .unwrap();
@@ -294,6 +298,16 @@ fn 配置に従って再生する() {
         ..SoundFormat::new(44100, 3, SampleFormat::I16)
     };
     let player = started(&dx, format);
+    assert_eq!(dx.soft_sound_player_format(&player), Ok(format));
+    // 3チャンネル以上では、配置の違う音を追加できない。
+    let unmasked = SoundFormat {
+        channel_mask: 0,
+        ..format
+    };
+    assert_eq!(
+        dx.add_data_soft_sound_player(&player, &soft(unmasked, &[4, 5, 6]), 0, 1),
+        Err(SoundDataError::FormatMismatch.into())
+    );
     dx.add_data_soft_sound_player(&player, &soft(format, &[1, 2, 100]), 0, 1)
         .unwrap();
     assert_eq!(next(&output), [[1.0, 2.0], [0.0, 0.0]]);
@@ -423,6 +437,7 @@ fn 機器がなければ再生を始められない() {
     // 機器がなくても、作成と追加はできる。
     let player = dx.make_soft_sound_player(MONO).unwrap();
     dx.add_one_data_soft_sound_player(&player, &[1]).unwrap();
+    assert!(dx.start_soft_sound_player(&player).is_err());
     assert_eq!(dx.check_start_soft_sound_player(&player), Ok(false));
 }
 

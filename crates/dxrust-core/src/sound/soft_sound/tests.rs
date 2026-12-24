@@ -417,6 +417,33 @@ fn 大きい値を整数で読むと範囲に収まる() {
 }
 
 #[test]
+fn 倍精度の標本を整数で読み書きしても精度を失わない() {
+    let mut sound = SoftSound::new(SoundFormat::new(44100, 1, SampleFormat::F64), 1).unwrap();
+    // 16777217は、`f32`では表せない最も小さい正の整数。
+    for value in [16_777_217, i32::MAX, i32::MIN] {
+        sound.write_data(0, 0, value).unwrap();
+        let stored = f64::from(value) / 32768.0;
+        assert_eq!(sound.data_image(), stored.to_le_bytes());
+        assert_eq!(sound.read_data(0, 0), Ok(value));
+    }
+    sound.write_data_f(0, 0, f32::NAN).unwrap();
+    assert_eq!(sound.read_data(0, 0), Ok(0));
+    for value in [f32::INFINITY, f32::NEG_INFINITY] {
+        sound.write_data_f(0, 0, value).unwrap();
+        assert_eq!(sound.read_data_f(0, 0), Ok(0.0));
+    }
+}
+
+#[test]
+fn 単精度の標本に範囲を超える整数を書く() {
+    let mut sound = SoftSound::new(SoundFormat::new(44100, 1, F32), 1).unwrap();
+    for (value, stored) in [(65536, 2.0_f32), (-98304, -3.0)] {
+        sound.write_data(0, 0, value).unwrap();
+        assert_eq!(sound.data_image(), stored.to_le_bytes());
+    }
+}
+
+#[test]
 fn 範囲にない標本を拒否する() {
     let mut sound = SoftSound::new(SoundFormat::new(44100, 2, SampleFormat::I16), 3).unwrap();
     let before = sound.clone();
@@ -585,6 +612,36 @@ fn 異なる形式の音には書き込まない() {
 }
 
 #[test]
+fn 三チャンネル以上で配置が異なる音には書き込まない() {
+    let format = SoundFormat::new(44100, 3, SampleFormat::I16);
+    let source = SoftSound::new(format, 10).unwrap();
+    let masked = SoundFormat {
+        channel_mask: 7,
+        ..format
+    };
+    for len in [10, 20] {
+        let mut dest = SoftSound::new(masked, len).unwrap();
+        let error = Err(SoundDataError::FormatMismatch);
+        assert_eq!(source.write_time_stretch(&mut dest), error);
+        assert_eq!(source.write_pitch_shift(&mut dest), error);
+    }
+}
+
+#[test]
+fn 書き込み先の元の内容を残さない() {
+    let format = SoundFormat::new(8000, 1, F32);
+    for source_len in [0, 100, 200, 300] {
+        let source = SoftSound::new(format, source_len).unwrap();
+        let mut stretched = floats(8000, 1, &[0.5; 200]);
+        let mut shifted = stretched.clone();
+        source.write_time_stretch(&mut stretched).unwrap();
+        source.write_pitch_shift(&mut shifted).unwrap();
+        assert_eq!(channel(&stretched, 0), [0.0; 200], "{source_len}");
+        assert_eq!(channel(&shifted, 0), [0.0; 200], "{source_len}");
+    }
+}
+
+#[test]
 fn どの形式でも長さと音程を変える() {
     let wave = sine(80.0, 8000);
     for sample in FORMATS {
@@ -658,6 +715,9 @@ fn 同じ長さの音にはそのまま複製する() {
         source.write_pitch_shift(&mut shifted).unwrap();
         assert_eq!(stretched.data_image(), source.data_image(), "{sample:?}");
         assert_eq!(shifted.data_image(), source.data_image(), "{sample:?}");
+        // 書き込み先の形式は変えない。
+        assert_eq!(stretched.format(), masked);
+        assert_eq!(shifted.format(), masked);
     }
 }
 
@@ -845,6 +905,16 @@ fn 整数の形式の音を解析する() {
 }
 
 #[test]
+fn 最後のチャンネルも平均に含める() {
+    let values: Vec<f32> = noise(16).iter().flat_map(|&v| [0.0, 0.0, v]).collect();
+    let sound = floats(44100, 3, &values);
+    let (mut average, mut last) = ([0.0; 8], [0.0; 8]);
+    sound.fft_vibration(None, 0, 16, &mut average).unwrap();
+    sound.fft_vibration(Some(2), 0, 16, &mut last).unwrap();
+    assert_close(&average, last.map(|v| f64::from(v) / 3.0), 1e-7);
+}
+
+#[test]
 fn 極端に大きい値の平均があふれない() {
     let sound = floats(44100, 2, &[f32::MAX; 32]);
     let mut buffer = [0.0; 8];
@@ -960,6 +1030,13 @@ fn 解析できない指定を拒否する() {
     );
     assert!(matches!(
         sound.fft_vibration_base(None, 0, 16, &mut buffer, &mut other[..7]),
+        Err(Error::InvalidArgument {
+            name: "imag_buffer",
+            ..
+        })
+    ));
+    assert!(matches!(
+        sound.fft_vibration_base(None, 0, 16, &mut buffer[..7], &mut other),
         Err(Error::InvalidArgument {
             name: "imag_buffer",
             ..
