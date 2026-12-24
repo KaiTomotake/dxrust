@@ -97,6 +97,10 @@ pub(super) struct ShaderInput<'a> {
     pub(super) factor_alpha: f32,
     pub(super) mul_alpha: bool,
     pub(super) alpha_test: Option<AlphaTest>,
+    /// 材質の種類ごとの値。
+    pub(super) type_params: [f32; 3],
+    /// 描く色に足す値。255で、最大の明るさを足す。
+    pub(super) add_color: [i32; 3],
     pub(super) outline_width: f32,
     pub(super) texture_transform: TextureTransform,
     /// 頂点を、ビュー座標にする行列。
@@ -209,12 +213,13 @@ impl ShaderInput<'_> {
         let global = self.lights.material.get().global_ambient;
         let global = [global.r, global.g, global.b, global.a];
         let emissive = [emissive.r, emissive.g, emissive.b, emissive.a];
+        let [param0, param1, param2] = self.type_params;
         rows.extend([
             [diffuse.r, diffuse.g, diffuse.b, diffuse.a],
             [specular.r, specular.g, specular.b, specular.a],
             std::array::from_fn(|i| global[i] * ambient[i] + emissive[i]),
             // 0の0乗を避ける。
-            [power.max(1e-11), 0.0, 0.0, 0.0],
+            [power.max(1e-11), param0, param1, param2],
         ]);
         for fog in self.setting.depth_fog.shader_fogs() {
             let ShaderFog {
@@ -286,6 +291,7 @@ impl ShaderInput<'_> {
             None => (CMP_GREATER, -1),
         };
         let light = self.lights.material.get();
+        let [red, green, blue] = (self.add_color).map(|value| (f64::from(value) / 255.0) as f32);
         vec![
             [1.0, 1.0, 1.0, self.factor_alpha],
             [
@@ -301,7 +307,7 @@ impl ShaderInput<'_> {
                 0.0,
             ],
             [0.0; 4],
-            [0.0; 4],
+            [red, green, blue, 0.0],
         ]
     }
 

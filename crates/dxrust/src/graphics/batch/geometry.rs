@@ -11,7 +11,7 @@ use windows::Win32::Graphics::{
     Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN},
 };
 
-use super::{Batch, BoneRows, Destination, Output, SkinVertex, Source, Topology};
+use super::{Batch, BoneRows, Destination, MaterialMaps, Output, SkinVertex, Source, Topology};
 use crate::GraphicsError;
 
 /// 描く頂点の並び。
@@ -100,6 +100,8 @@ pub(in crate::graphics) struct BufferDraw<'a> {
     pub(in crate::graphics) constants: &'a BufferConstants,
     /// `geometry.skin`のボーンの行列。スキニングをしないなら`None`。
     pub(in crate::graphics) bones: Option<&'a [BoneRows]>,
+    /// 材質の2枚目以降の画像と、`geometry`と同じ順に並ぶ`MapVertex`の頂点バッファ。
+    pub(in crate::graphics) maps: Option<(&'a MaterialMaps, &'a ID3D11Buffer)>,
     /// 2つ目の描画先。1つ目と一緒に使えるものでなければならない。
     pub(in crate::graphics) second_target: Option<&'a ID3D11RenderTargetView>,
 }

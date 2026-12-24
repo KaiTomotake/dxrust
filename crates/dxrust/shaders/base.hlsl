@@ -5,7 +5,8 @@
 // さらに`SKINNING`を定義すると、頂点をボーンの行列で変形する。
 // `OUTLINE`を定義すると、頂点を法線の向きに動かす。ライトは計算しない。
 // `NORMAL_DEPTH`を定義し、`lighting.hlsl`を前に置くと、色の代わりに、ビュー座標での法線と位置を出力する。
-// この3つは、`DRAW_3D`と`VERTEX_BUFFER`も定義するときだけに使う。
+// `MATERIAL_MAPS`を定義し、`model_material.hlsl`を前に置くと、モデルの材質の、2枚目以降の画像も使う。
+// この4つは、`DRAW_3D`と`VERTEX_BUFFER`も定義するときだけに使う。
 // `BLEND_GRAPH`を定義すると、2D描画で、画像にブレンド画像を合成する。`DRAW_3D`と同時には定義しない。
 // 原典の`Base_PS.hlsl`の`ps_normal`と`ps_blend_…`の種類を、定数で切り替える。計算の順序は、`ps_normal`と同じ。
 // ただし3D描画でも、アルファが掛かった色の計算は、2D描画と同じにする。
@@ -160,6 +161,14 @@ struct Vertex
     float4 weights0 : BLENDWEIGHT0;
     float4 weights1 : BLENDWEIGHT1;
 #endif
+#ifdef MATERIAL_MAPS
+    // 2枚目のディフューズマップの座標。
+    float2 sub_uv : TEXCOORD1;
+#ifdef LIGHTING
+    float3 tangent : TANGENT;
+    float3 binormal : BINORMAL;
+#endif
+#endif
 };
 
 struct Pixel
@@ -184,6 +193,13 @@ struct Pixel
 #ifdef PIXEL_SURFACE
     float3 view_position : TEXCOORD4;
     float3 normal : TEXCOORD5;
+#endif
+#ifdef MATERIAL_MAPS
+    float2 sub_uv : TEXCOORD6;
+#ifdef PIXEL_SURFACE
+    float3 tangent : TEXCOORD7;
+    float3 binormal : TEXCOORD8;
+#endif
 #endif
 };
 
@@ -244,6 +260,18 @@ float4 outline_offset(float4 direction)
 }
 #endif
 
+#if defined(MATERIAL_MAPS) && defined(LIGHTING)
+// 面に沿う向きを、座標と同じ行列で変換する。長さは1にする。
+float3 transform_direction(float4 rows[4], float3 direction)
+{
+    float3 result =
+        direction.x * rows[0].xyz + direction.y * rows[1].xyz + direction.z * rows[2].xyz;
+    // 2乗があふれたり0になったりしないように、先に大きさをそろえる。
+    float size = max(max(abs(result.x), abs(result.y)), max(abs(result.z), 1e-30f));
+    return unit(result / size);
+}
+#endif
+
 Pixel vs_main(Vertex input)
 {
     Pixel output;
@@ -258,6 +286,10 @@ Pixel vs_main(Vertex input)
 #endif
 #ifdef LIGHTING
     input.normal = transform_normal(transform, input.normal);
+#ifdef MATERIAL_MAPS
+    input.tangent = transform_direction(transform.rows, input.tangent);
+    input.binormal = transform_direction(transform.rows, input.binormal);
+#endif
 #endif
 #elif defined(VERTEX_BUFFER)
     input.position = input.position.x * LocalX + input.position.y * LocalY
@@ -268,6 +300,11 @@ Pixel vs_main(Vertex input)
 #endif
 #ifdef LIGHTING
     input.normal = input.normal.x * NormalX + input.normal.y * NormalY + input.normal.z * NormalZ;
+#ifdef MATERIAL_MAPS
+    float4 rows[4] = { LocalX, LocalY, LocalZ, LocalOrigin };
+    input.tangent = transform_direction(rows, input.tangent);
+    input.binormal = transform_direction(rows, input.binormal);
+#endif
 #endif
 #endif
 #ifdef VERTEX_BUFFER
@@ -281,6 +318,10 @@ Pixel vs_main(Vertex input)
     output.position += input.position.z * PositionZ;
     float3 uv = float3(input.uv, 1.0f);
     output.uv = float2(dot(uv, TextureU), dot(uv, TextureV));
+#ifdef MATERIAL_MAPS
+    float3 sub_uv = float3(input.sub_uv, 1.0f);
+    output.sub_uv = float2(dot(sub_uv, TextureU), dot(sub_uv, TextureV));
+#endif
 #ifdef SHADOW_MAP
     output.distances = output.position.zw;
 #else
@@ -312,6 +353,10 @@ Pixel vs_main(Vertex input)
 #ifdef PIXEL_SURFACE
     output.view_position = input.position.xyz;
     output.normal = input.normal;
+#ifdef MATERIAL_MAPS
+    output.tangent = input.tangent;
+    output.binormal = input.binormal;
+#endif
 #endif
 #ifdef VERTEX_LIGHTING
     Shaded shaded = light_surface(input.position.xyz, input.normal, output.diffuse.rgb, output.specular);
@@ -345,6 +390,12 @@ float4 ps_main(Pixel input) : SV_Target
     // アルファを使わない混ぜ方でも、描かない部分が残らないようにする。8ビットの最小の値の半分を境にする。
     clip(rate - 0.5f / 255.0f);
 #endif
+#ifdef MATERIAL_MAPS
+    graph = blend_sub_graph(graph, input.sub_uv);
+#ifdef PIXEL_SURFACE
+    input.normal = map_normal(input.uv, input.normal, input.tangent, input.binormal);
+#endif
+#endif
     graph.rgb = IgnoreGraphColor > 0.0f ? float3(1.0f, 1.0f, 1.0f) : graph.rgb;
     graph.rgb = Inverse > 0.0f ? 1.0f - graph.rgb : graph.rgb;
 
@@ -352,6 +403,11 @@ float4 ps_main(Pixel input) : SV_Target
     // アルファが掛かった色には、同じようにアルファを掛けた鏡面反射光とフォグの色を混ぜる。
     float coverage = PremulAlpha > 0.0f && IgnoreGraphAlpha <= 0.0f ? graph.a : 1.0f;
 #endif
+#if defined(MATERIAL_MAPS) && defined(PIXEL_LIGHTING)
+    float4 color = shade_material(graph, total_light(input.view_position, input.normal), input.uv,
+        input.normal, input.diffuse.rgb, input.specular, coverage);
+    color.a *= input.diffuse.a * rate;
+#else
 #ifdef PIXEL_LIGHTING
     Shaded shaded = light_surface(input.view_position, input.normal, input.diffuse.rgb, input.specular);
     input.diffuse.rgb = shaded.diffuse;
@@ -362,6 +418,7 @@ float4 ps_main(Pixel input) : SV_Target
     color.a = (IgnoreGraphAlpha > 0.0f ? input.diffuse.a : color.a) * rate;
 #ifdef LIGHTING
     color.rgb += input.specular * coverage;
+#endif
 #endif
     color.rgb *= Multiplier;
     color = MulBlend > 0.0f ? lerp(1.0f, color, color.a) : color;

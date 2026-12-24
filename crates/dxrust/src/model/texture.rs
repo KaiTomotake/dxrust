@@ -1,34 +1,40 @@
-//! モデルのテクスチャの読み込み。
+//! モデルのテクスチャの情報と、画像の差し替え、追加、読み込み。
+
+mod loader;
 
 use std::{
-    borrow::Cow,
-    path::{Path, PathBuf},
+    cell::{Ref, RefMut},
+    path::Path,
 };
 
-use dxrust_core::{
-    BaseImage,
-    ColorData,
-    ColorF,
-    ColorU8,
-    CompressedFormat,
-    ImageError,
-    PixelAlpha,
-    TextureFormat,
+use dxrust_core::{Error as CoreError, FileError};
+use dxrust_model::{AddressMode, FilterMode, Texture};
+
+pub(super) use self::loader::{ImageFiles, ReadFile, TextureLoader};
+use super::{Model, draw::check_index};
+use crate::{
+    DrawMode,
+    Dx,
+    Error,
+    Graph,
+    TextureAddressMode,
+    graphics::{filter_draw_mode, to_address_mode, to_filter_mode, to_texture_address_mode},
 };
-use dxrust_model::Texture;
-
-use crate::{Dx, Error, Graph, GraphData, GraphImage, GraphOptions, LoadImageOptions, TransColor};
-
-/// 高さから法線を求めるときの、隣の画素との距離の下限。原典と同じ値。
-const MIN_NEXT_PIXEL_LENGTH: f32 = 0.000_001;
 
 /// モデルのテクスチャに使う画像。
+#[derive(Clone)]
 pub(super) enum ModelTexture {
     /// 画像がない。読み込まない設定のときと、テクスチャにファイルの名前がないとき。
     None,
-    /// ファイルから作った画像と、半透明の画素があるか。
-    Loaded { graph: Graph, semi_trans: bool },
-    /// 利用者が渡した画像。
+    /// ファイルから作った画像。
+    Loaded {
+        graph: Graph,
+        /// 半透明の画素があるか。
+        semi_trans: bool,
+        /// 開けず、白い画像で代用したファイル。
+        missing: ImageFiles,
+    },
+    /// モデルを作るときに、利用者が渡した画像。
     User(Graph),
 }
 
@@ -37,15 +43,20 @@ impl ModelTexture {
     pub(super) fn duplicate(&self, dx: &Dx) -> Result<Self, Error> {
         Ok(match self {
             Self::None => Self::None,
-            Self::Loaded { graph, semi_trans } => Self::Loaded {
+            Self::Loaded {
+                graph,
+                semi_trans,
+                missing,
+            } => Self::Loaded {
                 graph: dx.clone_graph(graph)?,
                 semi_trans: *semi_trans,
+                missing: *missing,
             },
             Self::User(graph) => Self::User(graph.clone()),
         })
     }
 
-    pub(super) fn graph(&self) -> Option<&Graph> {
+    fn graph(&self) -> Option<&Graph> {
         match self {
             Self::None => None,
             Self::Loaded { graph, .. } | Self::User(graph) => Some(graph),
@@ -53,7 +64,7 @@ impl ModelTexture {
     }
 
     /// 半透明の画像か。利用者が渡した画像は、画素を調べずに、アルファチャンネルを持つかで決める。
-    pub(super) fn is_semi_trans(&self) -> bool {
+    fn is_semi_trans(&self) -> bool {
         match self {
             Self::None => false,
             Self::Loaded { semi_trans, .. } => *semi_trans,
@@ -62,311 +73,618 @@ impl ModelTexture {
     }
 }
 
-/// ファイルの内容を返す関数。ファイルがなければ`None`を返す。
-pub(super) type ReadFile<'a> = dyn FnMut(&Path) -> Result<Option<Vec<u8>>, Error> + 'a;
-
-/// テクスチャの画像を読み込む。
-pub(super) struct TextureLoader<'a, 'b> {
-    dx: &'a Dx,
-    read_file: &'a mut ReadFile<'b>,
+/// [`Dx::set_model_texture_graph`]で設定した画像。
+#[derive(Clone)]
+struct UserGraph {
+    graph: Graph,
+    semi_trans: bool,
 }
 
-impl<'a, 'b> TextureLoader<'a, 'b> {
-    pub(super) fn new(dx: &'a Dx, read_file: &'a mut ReadFile<'b>) -> Self {
-        Self { dx, read_file }
-    }
+/// モデルごとの、テクスチャの現在の値。原典の`MV1_TEXTURE`に当たる。
+#[derive(Clone)]
+pub(super) struct TextureState {
+    pub(super) info: Texture,
+    image: ModelTexture,
+    /// あれば、`image`の代わりに使う。
+    user: Option<UserGraph>,
+}
 
-    /// `texture`の画像を作る。
-    pub(super) fn load(&mut self, texture: &Texture) -> Result<ModelTexture, Error> {
-        let result = self.load_graph(texture);
-        if let Err(error) = &result {
-            self.log(format_args!(
-                "モデルのテクスチャ「{}」を読み込めません: {error}",
-                texture.name
-            ));
-        }
-        result
-    }
-
-    fn load_graph(&mut self, texture: &Texture) -> Result<ModelTexture, Error> {
-        let color_path = texture.color_file_path.as_deref();
-        let color = color_path
-            .map(|path| self.load_color(Path::new(path), texture.bmp32_all_zero_alpha_to_xrgb8))
-            .transpose()?;
-        let mut alpha = self.load_alpha(texture.alpha_file_path.as_deref(), color_path)?;
-        let mut image = match (color, &alpha) {
-            (Some(image), _) => image,
-            (None, Some(alpha)) => white_image(alpha.width(), alpha.height())?.into(),
-            (None, None) => return Ok(ModelTexture::None),
-        };
-        if let Some(length) = texture.bump_image_next_pixel_length {
-            let base_image = image.into_base_image()?;
-            image = match normal_map(&base_image, length)? {
-                Some(normal_map) => normal_map,
-                None => base_image,
-            }
-            .into();
-        }
-        if texture.reverse {
-            let mut base_image = image.into_base_image()?;
-            base_image.reverse();
-            image = base_image.into();
-            if let Some(alpha) = &mut alpha {
-                alpha.reverse();
-            }
-        }
-        if let Some(mask) = &mut alpha {
-            let (width, height) = (image.width(), image.height());
-            if width > mask.width() || height > mask.height() {
-                *mask = scale(mask, width, height)?;
-            } else if (width, height) != (mask.width(), mask.height()) {
-                image = scale(&image.into_base_image()?, mask.width(), mask.height())?.into();
-            }
-        }
-        let semi_trans = alpha.is_some() || is_semi_trans(&image)?;
-        let data = GraphData {
+impl TextureState {
+    pub(super) fn new(info: Texture, image: ModelTexture) -> Self {
+        Self {
+            info,
             image,
-            alpha_mask: alpha,
-            file_path: None,
+            user: None,
+        }
+    }
+
+    pub(super) fn graph(&self) -> Option<&Graph> {
+        match &self.user {
+            Some(user) => Some(&user.graph),
+            None => self.image.graph(),
+        }
+    }
+
+    pub(super) fn is_semi_trans(&self) -> bool {
+        match &self.user {
+            Some(user) => user.semi_trans,
+            None => self.image.is_semi_trans(),
+        }
+    }
+
+    /// 色の画像が、開けなかったファイルの代わりの、白い画像か。
+    pub(super) fn is_missing(&self) -> bool {
+        match (&self.user, &self.image) {
+            (None, ModelTexture::Loaded { missing, .. }) => missing.color,
+            _ => false,
+        }
+    }
+
+    /// 読み込めている画像のファイル。
+    fn loaded_files(&self) -> ImageFiles {
+        match &self.image {
+            ModelTexture::Loaded { missing, .. } => ImageFiles {
+                color: !missing.color,
+                alpha: !missing.alpha,
+            },
+            ModelTexture::None | ModelTexture::User(_) => ImageFiles::default(),
+        }
+    }
+}
+
+/// [`Dx::add_model_texture`]で加えるテクスチャの設定です。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelTextureOptions {
+    /// 色の画像のファイルのパス。`None`なら、アルファの画像だけを使い、色は白にします。
+    pub color_file_path: Option<String>,
+    /// アルファの画像のファイルのパス。`None`なら、色の画像の名前に`_a`を付けたファイルを探します。
+    pub alpha_file_path: Option<String>,
+    /// U座標とV座標が、0から1の範囲の外にあるときの扱い。
+    pub address_mode: (TextureAddressMode, TextureAddressMode),
+    /// 画像を拡大、縮小するときの画素の選び方。
+    pub filter_mode: DrawMode,
+    /// 色の画像を、高さを表す画像とみなして、法線マップに変えるときの、隣の画素との距離。変えないなら`None`。
+    /// [`Dx::set_model_texture_bump_image`]と同じです。
+    pub bump_image: Option<f32>,
+    /// 画像の上下と左右を反転するか。
+    pub reverse: bool,
+    /// 32ビットのBMPで、すべての画素のアルファが0のとき、不透明とみなすか。
+    pub bmp32_all_zero_alpha_to_xrgb8: bool,
+}
+
+impl Default for ModelTextureOptions {
+    /// 画像を繰り返し、[`DrawMode::Anisotropic`]で補間し、色を変えない設定です。ファイルのパスはありません。
+    fn default() -> Self {
+        Self {
+            color_file_path: None,
+            alpha_file_path: None,
+            address_mode: (TextureAddressMode::Wrap, TextureAddressMode::Wrap),
+            filter_mode: DrawMode::Anisotropic,
+            bump_image: None,
+            reverse: false,
+            bmp32_all_zero_alpha_to_xrgb8: false,
+        }
+    }
+}
+
+/// 画像のファイルを持たず、画像を繰り返すテクスチャ。
+pub(super) fn new_texture(name: &str) -> Texture {
+    Texture {
+        name: name.to_owned(),
+        color_file_path: None,
+        alpha_file_path: None,
+        bump_image_next_pixel_length: None,
+        address_mode_u: AddressMode::Wrap,
+        address_mode_v: AddressMode::Wrap,
+        filter_mode: FilterMode::Anisotropic,
+        reverse: false,
+        bmp32_all_zero_alpha_to_xrgb8: false,
+        scale: [1.0, 1.0],
+    }
+}
+
+const TEXTURE_INDEX: &str = "texture_index";
+
+fn check_bump_image(next_pixel_length: Option<f32>) -> Result<(), CoreError> {
+    if next_pixel_length.is_none_or(|length| length.is_finite() && length >= 0.0) {
+        return Ok(());
+    }
+    let reason = "隣の画素との距離は、0以上の有限の値にしてください";
+    Err(CoreError::invalid_argument("bump_image", reason))
+}
+
+impl Dx {
+    /// `texture_index`番目のテクスチャの現在の値を返す。
+    fn model_texture<'a>(
+        &'a self,
+        model: &'a Model,
+        texture_index: usize,
+    ) -> Result<Ref<'a, TextureState>, Error> {
+        let textures = model.0.get(self.enter())?.textures.borrow();
+        check_index(TEXTURE_INDEX, texture_index, textures.len())?;
+        Ok(Ref::map(textures, |textures| &textures[texture_index]))
+    }
+
+    /// `texture_index`番目のテクスチャの現在の値を、書き換えられるようにして返す。
+    fn model_texture_mut<'a>(
+        &'a self,
+        model: &'a Model,
+        texture_index: usize,
+    ) -> Result<RefMut<'a, TextureState>, Error> {
+        let textures = model.0.get(self.enter())?.textures.borrow_mut();
+        check_index(TEXTURE_INDEX, texture_index, textures.len())?;
+        Ok(RefMut::map(textures, |textures| {
+            &mut textures[texture_index]
+        }))
+    }
+
+    /// `directory`(`None`なら、現在のフォルダー)を基準に、テクスチャの画像を読み込む。
+    pub(super) fn load_model_texture_image(
+        &self,
+        directory: Option<&Path>,
+        texture: &Texture,
+        required: ImageFiles,
+    ) -> Result<ModelTexture, Error> {
+        let mut read_file = |name: &Path| {
+            // 独自の読み込み関数だけが扱える、フルパスにできない名前は、そのまま使う。
+            let path = (self.convert_full_path(name, directory)).unwrap_or_else(|_| {
+                directory.map_or_else(|| name.to_owned(), |directory| directory.join(name))
+            });
+            match self.file_read_fully_load(path) {
+                Ok(file_image) => Ok(Ok(file_image)),
+                Err(Error::Core(CoreError::File(error @ FileError::Open { .. }))) => Ok(Err(error)),
+                Err(error) => Err(error),
+            }
         };
-        let options = GraphOptions {
-            trans_color: TransColor::None,
+        TextureLoader::new(self, &mut read_file, required).load(texture)
+    }
+
+    /// テクスチャの情報を変え、画像を読み込み直す。失敗したら、何も変えない。
+    ///
+    /// `changed`のファイルか、今まで開けていたファイルを開けなければ、`Error`にする。
+    fn reload_model_texture(
+        &self,
+        model: &Model,
+        texture_index: usize,
+        changed: ImageFiles,
+        change: impl FnOnce(&mut Texture),
+    ) -> Result<(), Error> {
+        let texture = self.model_texture(model, texture_index)?;
+        let loaded = texture.loaded_files();
+        let mut info = texture.info.clone();
+        drop(texture);
+        change(&mut info);
+        let required = ImageFiles {
+            color: changed.color || loaded.color,
+            alpha: changed.alpha || loaded.alpha,
+        };
+        let base = &model.0.get(self.enter())?.base;
+        let has_file = info.color_file_path.is_some() || info.alpha_file_path.is_some();
+        // 読み込む間は、利用者の読み込み関数が動くことがあるため、借用を残さない。
+        let image = has_file
+            .then(|| self.load_model_texture_image(base.directory(), &info, required))
+            .transpose()?;
+        let mut texture = self.model_texture_mut(model, texture_index)?;
+        let is_user = matches!(texture.image, ModelTexture::User(_));
+        texture.info = info;
+        match image {
+            Some(image) => texture.image = image,
+            // モデルを作るときに渡した画像は、ファイルに関係なく使い続ける。
+            None if is_user => {}
+            None => texture.image = ModelTexture::None,
+        }
+        Ok(())
+    }
+
+    /// テクスチャを加え、その番号を返す。
+    fn push_model_texture(&self, model: &Model, texture: TextureState) -> Result<usize, Error> {
+        let mut textures = model.0.get(self.enter())?.textures.borrow_mut();
+        textures.push(texture);
+        Ok(textures.len() - 1)
+    }
+}
+
+/// 3Dモデルのテクスチャの関数です。
+///
+/// 材質は、テクスチャの番号で画像を指定します。番号は0から始まります。
+/// 材質が使うテクスチャは、[`Dx::set_model_material_diffuse_map_texture`]などで変えます。
+///
+/// どの設定も、`model`だけに働きます。同じデータを共有する、[`Dx::duplicate_model`]で作ったモデルには影響しません。
+///
+/// ```no_run
+/// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+/// let player = dx.load_model("player.mv1")?;
+/// // 服の画像だけを差し替える。
+/// let clothes = dx.load_model_texture("clothes2.png")?;
+/// for index in 0..dx.model_texture_num(&player)? {
+///     if dx.model_texture_name(&player, index)? == "clothes" {
+///         dx.set_model_texture_graph(&player, index, &clothes, false)?;
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// - 終了した[`Dx`]か別の[`Dx`]で作ったモデルのとき: [`Error::HandleOwnerMismatch`]
+/// - `texture_index`番目のテクスチャがないとき: [`CoreError::InvalidArgument`]
+impl Dx {
+    /// テクスチャの数を返します。`MV1GetTextureNum`に当たります。
+    #[doc(alias = "MV1GetTextureNum")]
+    pub fn model_texture_num(&self, model: &Model) -> Result<usize, Error> {
+        Ok(model.0.get(self.enter())?.textures.borrow().len())
+    }
+
+    /// テクスチャの名前を返します。`MV1GetTextureName`に当たります。
+    #[doc(alias = "MV1GetTextureName")]
+    pub fn model_texture_name(&self, model: &Model, texture_index: usize) -> Result<String, Error> {
+        let texture = self.model_texture(model, texture_index)?;
+        Ok(texture.info.name.clone())
+    }
+
+    /// 色の画像のファイルを変え、画像を読み込みます。`MV1SetTextureColorFilePath`に当たります。
+    ///
+    /// パスは、モデルのファイルがあるフォルダーを基準にします。ファイルから読み込んでいないモデルでは、現在のフォルダーが基準です。
+    /// `None`なら、色の画像を使いません。
+    ///
+    /// [`Dx::set_model_texture_graph`]で画像を設定していれば、その画像を使い続けます。
+    ///
+    /// # Errors
+    ///
+    /// ファイルを開けないときは[`FileError`]、画像を作れないときは[`Dx::load_graph`]と同じエラーも返します。
+    /// どちらの場合も、設定は変わりません。
+    #[doc(alias = "MV1SetTextureColorFilePath")]
+    #[doc(alias = "MV1SetTextureColorFilePathWithStrLen")]
+    pub fn set_model_texture_color_file_path(
+        &self,
+        model: &Model,
+        texture_index: usize,
+        path: Option<&str>,
+    ) -> Result<(), Error> {
+        let changed = ImageFiles {
+            color: true,
             ..Default::default()
         };
-        let graph = self.dx.create_graph_with_mip_maps(data, &options)?;
-        Ok(ModelTexture::Loaded { graph, semi_trans })
+        self.reload_model_texture(model, texture_index, changed, |info| {
+            info.color_file_path = path.map(str::to_owned);
+        })
     }
 
-    fn load_color(&mut self, path: &Path, all_zero_to_xrgb8: bool) -> Result<GraphImage, Error> {
-        let mut file_image = (self.read_file)(path)?;
-        if file_image.is_none()
-            && let Some(path) = bin_path(path)
-        {
-            file_image = (self.read_file)(&path)?;
-        }
-        let Some(file_image) = file_image else {
-            return Ok(self.missing_image(path)?.into());
-        };
-        let mut image = self
-            .dx
-            .create_graph_image_to_mem(&file_image, &LoadImageOptions::default())?;
-        if all_zero_to_xrgb8
-            && file_image.starts_with(b"BM")
-            && let GraphImage::BaseImage(image) = &mut image
-            && image.color_data() == ColorData::ARGB8
-            && image.color_rows()?.flatten().all(|color| color.a == 0)
-        {
-            image.convert_color_data(ColorData::XRGB8)?;
-        }
-        Ok(image)
+    /// 色の画像のファイルのパスを返します。`MV1GetTextureColorFilePath`に当たります。
+    #[doc(alias = "MV1GetTextureColorFilePath")]
+    pub fn model_texture_color_file_path(
+        &self,
+        model: &Model,
+        texture_index: usize,
+    ) -> Result<Option<String>, Error> {
+        let texture = self.model_texture(model, texture_index)?;
+        Ok(texture.info.color_file_path.clone())
     }
 
-    /// アルファの画像を読み込む。`path`がなければ、`color_path`に`_a`を付けたファイルを探す。
-    fn load_alpha(
-        &mut self,
+    /// アルファの画像のファイルを変え、画像を読み込みます。`MV1SetTextureAlphaFilePath`に当たります。
+    ///
+    /// 画像の赤の成分を、アルファにします。`None`なら、色の画像の名前に`_a`を付けたファイルを探し、なければ色の画像のアルファを使います。
+    /// ほかは、[`Dx::set_model_texture_color_file_path`]と同じです。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::set_model_texture_color_file_path`]と同じです。
+    #[doc(alias = "MV1SetTextureAlphaFilePath")]
+    #[doc(alias = "MV1SetTextureAlphaFilePathWithStrLen")]
+    pub fn set_model_texture_alpha_file_path(
+        &self,
+        model: &Model,
+        texture_index: usize,
         path: Option<&str>,
-        color_path: Option<&str>,
-    ) -> Result<Option<BaseImage>, Error> {
-        let file_image = match (path, color_path) {
-            (Some(path), _) => match (self.read_file)(Path::new(path))? {
-                Some(file_image) => file_image,
-                None => return Ok(Some(self.missing_image(Path::new(path))?)),
-            },
-            (None, Some(color_path)) => {
-                match (self.read_file)(Path::new(&alpha_mask_path(color_path)))? {
-                    Some(file_image) => file_image,
-                    None => return Ok(None),
-                }
-            }
-            (None, None) => return Ok(None),
+    ) -> Result<(), Error> {
+        let changed = ImageFiles {
+            alpha: true,
+            ..Default::default()
         };
-        self.dx
-            .create_base_image_to_mem(&file_image, &LoadImageOptions::default())
-            .map(Some)
+        self.reload_model_texture(model, texture_index, changed, |info| {
+            info.alpha_file_path = path.map(str::to_owned);
+        })
     }
 
-    /// 見つからないファイルの代わりに使う画像。
-    fn missing_image(&self, path: &Path) -> Result<BaseImage, ImageError> {
-        self.log(format_args!(
-            "モデルのテクスチャの画像`{}`がないため、白い画像を使います",
-            path.display()
-        ));
-        white_image(8, 8)
+    /// アルファの画像のファイルのパスを返します。`MV1GetTextureAlphaFilePath`に当たります。
+    #[doc(alias = "MV1GetTextureAlphaFilePath")]
+    pub fn model_texture_alpha_file_path(
+        &self,
+        model: &Model,
+        texture_index: usize,
+    ) -> Result<Option<String>, Error> {
+        let texture = self.model_texture(model, texture_index)?;
+        Ok(texture.info.alpha_file_path.clone())
     }
 
-    /// ログに記録する。記録できなくても、読み込みは続ける。
-    fn log(&self, text: std::fmt::Arguments<'_>) {
-        let _ = self.dx.log_file_fmt_add(text);
+    /// ファイルの画像の代わりに、`graph`を使います。`MV1SetTextureGraphHandle`に当たります。
+    ///
+    /// `semi_trans`は、半透明の画像として扱うかです。`true`なら、この画像をディフューズマップに使うメッシュを、
+    /// 不透明なメッシュの後に描きます。
+    ///
+    /// 元に戻すには、[`Dx::reset_model_texture_graph`]を使います。
+    ///
+    /// # Errors
+    ///
+    /// 終了した[`Dx`]か別の[`Dx`]で作った`graph`を渡したときも、[`Error::HandleOwnerMismatch`]を返します。
+    #[doc(alias = "MV1SetTextureGraphHandle")]
+    pub fn set_model_texture_graph(
+        &self,
+        model: &Model,
+        texture_index: usize,
+        graph: &Graph,
+        semi_trans: bool,
+    ) -> Result<(), Error> {
+        self.graph_size(graph)?;
+        let mut texture = self.model_texture_mut(model, texture_index)?;
+        texture.user = Some(UserGraph {
+            graph: graph.clone(),
+            semi_trans,
+        });
+        Ok(())
     }
-}
 
-/// 画像を、半透明とみなすか。圧縮した画像は、展開せずに形式で決める。
-fn is_semi_trans(image: &GraphImage) -> Result<bool, ImageError> {
-    let alpha = match image {
-        GraphImage::BaseImage(image) => image.check_pixel_alpha(),
-        GraphImage::TextureImage(image) => match image.format() {
-            TextureFormat::Compressed(format) => return Ok(format != CompressedFormat::Dxt1),
-            TextureFormat::Normal(_) => image.convert_normal_format(0, 0)?.check_pixel_alpha(),
-        },
-    };
-    Ok(alpha == PixelAlpha::Translucent)
-}
+    /// [`Dx::set_model_texture_graph`]の設定を取り消します。`MV1SetTextureGraphHandle`に-1を渡すことに当たります。
+    pub fn reset_model_texture_graph(
+        &self,
+        model: &Model,
+        texture_index: usize,
+    ) -> Result<(), Error> {
+        self.model_texture_mut(model, texture_index)?.user = None;
+        Ok(())
+    }
 
-/// 名前が`.bmp`で終わるとき、`.bin`に変えた名前。
-fn bin_path(path: &Path) -> Option<PathBuf> {
-    path.extension()?
-        .eq_ignore_ascii_case("bmp")
-        .then(|| path.with_extension("bin"))
-}
+    /// 描画に使っている画像を返します。`MV1GetTextureGraphHandle`に当たります。画像がなければ`None`を返します。
+    #[doc(alias = "MV1GetTextureGraphHandle")]
+    pub fn model_texture_graph(
+        &self,
+        model: &Model,
+        texture_index: usize,
+    ) -> Result<Option<Graph>, Error> {
+        Ok(self.model_texture(model, texture_index)?.graph().cloned())
+    }
 
-/// 拡張子の前に`_a`を付けた名前。利用者の関数に渡すため、区切り文字を変えない。
-fn alpha_mask_path(path: &str) -> String {
-    let name_start = path.rfind(['/', '\\', ':']).map_or(0, |index| index + 1);
-    let extension_start = path[name_start..]
-        .rfind('.')
-        .map_or(path.len(), |index| name_start + index);
-    let (stem, extension) = path.split_at(extension_start);
-    format!("{stem}_a{extension}")
-}
+    /// 画像の座標が0から1の範囲の外にあるときの扱いを、U座標、V座標の順に設定します。
+    /// `MV1SetTextureAddressMode`に当たります。
+    #[doc(alias = "MV1SetTextureAddressMode")]
+    pub fn set_model_texture_address_mode(
+        &self,
+        model: &Model,
+        texture_index: usize,
+        u: TextureAddressMode,
+        v: TextureAddressMode,
+    ) -> Result<(), Error> {
+        let info = &mut self.model_texture_mut(model, texture_index)?.info;
+        info.address_mode_u = to_address_mode(u);
+        info.address_mode_v = to_address_mode(v);
+        Ok(())
+    }
 
-fn white_image(width: u32, height: u32) -> Result<BaseImage, ImageError> {
-    let mut image = BaseImage::new(width, height, ColorData::XRGB8)?;
-    image.fill(ColorU8::new(255, 255, 255, 255));
-    Ok(image)
-}
+    /// 画像の座標が0から1の範囲の外にあるときの扱いを、U座標、V座標の順に返します。
+    /// `MV1GetTextureAddressModeU`と`MV1GetTextureAddressModeV`に当たります。
+    #[doc(alias = "MV1GetTextureAddressModeU")]
+    #[doc(alias = "MV1GetTextureAddressModeV")]
+    pub fn model_texture_address_mode(
+        &self,
+        model: &Model,
+        texture_index: usize,
+    ) -> Result<(TextureAddressMode, TextureAddressMode), Error> {
+        let info = &self.model_texture(model, texture_index)?.info;
+        Ok((
+            to_texture_address_mode(info.address_mode_u),
+            to_texture_address_mode(info.address_mode_v),
+        ))
+    }
 
-/// 赤の成分を高さとみなして、法線マップを作る。
-///
-/// 隣の画素は右と下で、端では反対側の端になる。`next_pixel_length`は、高さの最大値を1としたときの隣との距離。
-///
-/// 赤、緑、青を持つ画像に灰色でない画素があれば、すでに法線マップとみなし、`None`を返す。
-/// パレットを使う画像では、色を調べない。
-fn normal_map(image: &BaseImage, next_pixel_length: f32) -> Result<Option<BaseImage>, ImageError> {
-    let has_colors = match image.color_data() {
-        ColorData::Palette8 { .. } => false,
-        ColorData::Packed(_) => true,
-        ColorData::Channels(format) => format.channel_num() >= 3,
-    };
-    let length = if next_pixel_length > MIN_NEXT_PIXEL_LENGTH {
-        f64::from(next_pixel_length.min(f32::MAX))
-    } else {
-        // 非数も含む。
-        f64::from(MIN_NEXT_PIXEL_LENGTH)
-    };
-    let mut normal_map = BaseImage::new(image.width(), image.height(), ColorData::XRGB8)?;
-    let (width, height) = (image.rect().right, image.rect().bottom);
-    for y in 0..height {
-        for x in 0..width {
-            let color = image.get_pixel(x, y)?;
-            if has_colors && (color.r != color.g || color.r != color.b) {
-                return Ok(None);
+    /// 画像の幅と高さを返します。`MV1GetTextureWidth`と`MV1GetTextureHeight`に当たります。画像がなければ`None`を返します。
+    #[doc(alias = "MV1GetTextureWidth")]
+    #[doc(alias = "MV1GetTextureHeight")]
+    pub fn model_texture_size(
+        &self,
+        model: &Model,
+        texture_index: usize,
+    ) -> Result<Option<(u32, u32)>, Error> {
+        let texture = self.model_texture(model, texture_index)?;
+        texture
+            .graph()
+            .map(|graph| self.graph_size(graph))
+            .transpose()
+    }
+
+    /// 半透明の画像として扱うかを返します。`MV1GetTextureSemiTransState`に当たります。
+    ///
+    /// ファイルから読み込んだ画像では、半透明の画素かアルファの画像があれば`true`です。
+    /// [`Dx::set_model_texture_graph`]で設定した画像では、渡した値です。
+    #[doc(alias = "MV1GetTextureSemiTransState")]
+    pub fn model_texture_semi_trans_state(
+        &self,
+        model: &Model,
+        texture_index: usize,
+    ) -> Result<bool, Error> {
+        Ok(self.model_texture(model, texture_index)?.is_semi_trans())
+    }
+
+    /// 色の画像を、高さを表す画像とみなして、法線マップに変えるかを設定し、画像を読み込み直します。
+    /// `MV1SetTextureBumpImageFlag`と`MV1SetTextureBumpImageNextPixelLength`に当たります。
+    ///
+    /// `next_pixel_length`は、高さの最大値を1としたときの、隣の画素との距離です。小さいほど、凹凸が強くなります。
+    /// `None`なら、変えずに使います。灰色でない画素がある画像は、すでに法線マップとみなし、変えません。
+    ///
+    /// ファイルの画像だけに働きます。
+    ///
+    /// # Errors
+    ///
+    /// `next_pixel_length`が負か無限大か非数のときは[`CoreError::InvalidArgument`]、ファイルを開けないときは[`FileError`]、
+    /// 画像を作れないときは[`Dx::load_graph`]と同じエラーも返します。どの場合も、設定は変わりません。
+    /// 前に読み込んだときにも開けなかったファイルでは、エラーにせず、白い画像を使い続けます。
+    #[doc(alias = "MV1SetTextureBumpImageFlag")]
+    #[doc(alias = "MV1SetTextureBumpImageNextPixelLength")]
+    pub fn set_model_texture_bump_image(
+        &self,
+        model: &Model,
+        texture_index: usize,
+        next_pixel_length: Option<f32>,
+    ) -> Result<(), Error> {
+        check_bump_image(next_pixel_length)?;
+        self.reload_model_texture(model, texture_index, ImageFiles::default(), |info| {
+            info.bump_image_next_pixel_length = next_pixel_length;
+        })
+    }
+
+    /// [`Dx::set_model_texture_bump_image`]の設定を返します。
+    /// `MV1GetTextureBumpImageFlag`と`MV1GetTextureBumpImageNextPixelLength`に当たります。
+    #[doc(alias = "MV1GetTextureBumpImageFlag")]
+    #[doc(alias = "MV1GetTextureBumpImageNextPixelLength")]
+    pub fn model_texture_bump_image(
+        &self,
+        model: &Model,
+        texture_index: usize,
+    ) -> Result<Option<f32>, Error> {
+        let texture = self.model_texture(model, texture_index)?;
+        Ok(texture.info.bump_image_next_pixel_length)
+    }
+
+    /// 画像を拡大、縮小するときの画素の選び方を設定します。`MV1SetTextureSampleFilterMode`に当たります。
+    ///
+    /// [`Dx::set_model_sample_filter_mode`]で、モデル全体に設定していれば、その設定を使います。
+    #[doc(alias = "MV1SetTextureSampleFilterMode")]
+    pub fn set_model_texture_sample_filter_mode(
+        &self,
+        model: &Model,
+        texture_index: usize,
+        filter_mode: DrawMode,
+    ) -> Result<(), Error> {
+        let info = &mut self.model_texture_mut(model, texture_index)?.info;
+        info.filter_mode = to_filter_mode(filter_mode);
+        Ok(())
+    }
+
+    /// [`Dx::set_model_texture_sample_filter_mode`]の設定を返します。`MV1GetTextureSampleFilterMode`に当たります。
+    #[doc(alias = "MV1GetTextureSampleFilterMode")]
+    pub fn model_texture_sample_filter_mode(
+        &self,
+        model: &Model,
+        texture_index: usize,
+    ) -> Result<DrawMode, Error> {
+        let texture = self.model_texture(model, texture_index)?;
+        Ok(filter_draw_mode(texture.info.filter_mode))
+    }
+
+    /// 画像のファイルから、テクスチャを加え、その番号を返します。`MV1AddTexture`に当たります。
+    ///
+    /// ファイルのパスの基準は、[`Dx::set_model_texture_color_file_path`]と同じです。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// use dxrust::ModelTextureOptions;
+    ///
+    /// let player = dx.load_model("player.mv1")?;
+    /// let options = ModelTextureOptions {
+    ///     color_file_path: Some("normal.png".to_owned()),
+    ///     ..Default::default()
+    /// };
+    /// let normal_map = dx.add_model_texture(&player, "normal", &options)?;
+    /// dx.set_model_material_normal_map_texture(&player, 0, Some(normal_map))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// ファイルを開けないときは[`FileError`]、`options`の`bump_image`が負か無限大か非数のときは[`CoreError::InvalidArgument`]、
+    /// 画像を作れないときは[`Dx::load_graph`]と同じエラーも返します。どの場合も、テクスチャは増えません。
+    #[doc(alias = "MV1AddTexture")]
+    #[doc(alias = "MV1AddTextureWithStrLen")]
+    pub fn add_model_texture(
+        &self,
+        model: &Model,
+        name: &str,
+        options: &ModelTextureOptions,
+    ) -> Result<usize, Error> {
+        check_bump_image(options.bump_image)?;
+        let base = &model.0.get(self.enter())?.base;
+        let info = Texture {
+            name: name.to_owned(),
+            color_file_path: options.color_file_path.clone(),
+            alpha_file_path: options.alpha_file_path.clone(),
+            bump_image_next_pixel_length: options.bump_image,
+            address_mode_u: to_address_mode(options.address_mode.0),
+            address_mode_v: to_address_mode(options.address_mode.1),
+            filter_mode: to_filter_mode(options.filter_mode),
+            reverse: options.reverse,
+            bmp32_all_zero_alpha_to_xrgb8: options.bmp32_all_zero_alpha_to_xrgb8,
+            scale: [1.0, 1.0],
+        };
+        let required = ImageFiles {
+            color: true,
+            alpha: true,
+        };
+        let image = self.load_model_texture_image(base.directory(), &info, required)?;
+        self.push_model_texture(model, TextureState::new(info, image))
+    }
+
+    /// `graph`を使うテクスチャを加え、その番号を返します。`MV1AddTextureGraphHandle`に当たります。
+    ///
+    /// `semi_trans`は、半透明の画像として扱うかです。画像を繰り返し、[`DrawMode::Anisotropic`]で補間します。
+    /// 変えるには、[`Dx::set_model_texture_address_mode`]と[`Dx::set_model_texture_sample_filter_mode`]を使います。
+    ///
+    /// # Errors
+    ///
+    /// 終了した[`Dx`]か別の[`Dx`]で作った`graph`を渡したときも、[`Error::HandleOwnerMismatch`]を返します。
+    #[doc(alias = "MV1AddTextureGraphHandle")]
+    pub fn add_model_texture_graph(
+        &self,
+        model: &Model,
+        name: &str,
+        graph: &Graph,
+        semi_trans: bool,
+    ) -> Result<usize, Error> {
+        self.graph_size(graph)?;
+        let texture = TextureState {
+            info: new_texture(name),
+            image: ModelTexture::None,
+            user: Some(UserGraph {
+                graph: graph.clone(),
+                semi_trans,
+            }),
+        };
+        self.push_model_texture(model, texture)
+    }
+
+    /// 3Dモデルに貼る画像を、ファイルから読み込みます。`MV1LoadTexture`に当たります。
+    ///
+    /// [`Dx::load_graph`]と違い、黒い画素を透過させず、縮小して描いてもきれいになるように、ミップマップを作ります。
+    /// 名前が`.bmp`で終わる画像がなければ、`.bin`に変えた名前も探します。
+    ///
+    /// 読み込んだ画像は、[`Dx::set_model_texture_graph`]などに渡します。
+    ///
+    /// # Errors
+    ///
+    /// ファイルを開けないときは[`FileError`]、画像を作れないときは[`Dx::load_graph`]と同じエラーを返します。
+    #[doc(alias = "MV1LoadTexture")]
+    #[doc(alias = "MV1LoadTextureWithStrLen")]
+    pub fn load_model_texture(&self, path: impl AsRef<Path>) -> Result<Graph, Error> {
+        let path = path.as_ref();
+        let Some(color_file_path) = path.to_str() else {
+            let error = std::io::ErrorKind::InvalidFilename.into();
+            return Err(CoreError::from(FileError::open(path, error)).into());
+        };
+        let texture = Texture {
+            color_file_path: Some(color_file_path.to_owned()),
+            ..new_texture("")
+        };
+        let required = ImageFiles {
+            color: true,
+            ..Default::default()
+        };
+        match self.load_model_texture_image(None, &texture, required)? {
+            ModelTexture::Loaded { graph, .. } | ModelTexture::User(graph) => Ok(graph),
+            // 色の画像のファイルがあれば、必ず画像ができる。
+            ModelTexture::None => {
+                let error = std::io::ErrorKind::NotFound.into();
+                Err(CoreError::from(FileError::open(path, error)).into())
             }
-            let right = image.get_pixel((x + 1) % width, y)?.r;
-            let bottom = image.get_pixel(x, (y + 1) % height)?.r;
-            let slope = |next: u8| (f64::from(next) - f64::from(color.r)) / 255.0;
-            // (length, 0, slope(right))と(0, length, slope(bottom))の外積を、lengthで割ったもの。
-            let normal = [-slope(right), -slope(bottom), length];
-            let size = normal.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let [r, g, b] = normal.map(|v| (((v / size) as f32 + 1.0) * 127.5) as u8);
-            normal_map.set_pixel(x, y, ColorU8::new(r, g, b, 255))?;
         }
-    }
-    Ok(Some(normal_map))
-}
-
-/// 画像を拡大縮小する。周りの4つの画素を、線形に補間する。
-fn scale(image: &BaseImage, width: u32, height: u32) -> Result<BaseImage, ImageError> {
-    let mut image = Cow::Borrowed(image);
-    if image.palette().is_some() {
-        image.to_mut().convert_color_data(ColorData::ARGB8)?;
-    }
-    let mut scaled = BaseImage::new(width, height, image.color_data())?;
-    let xs: Vec<_> = scale_positions(image.width(), width).collect();
-    for (y, [top, bottom], v) in scale_positions(image.height(), height) {
-        for &(x, [left, right], u) in &xs {
-            let row = |y| {
-                Ok::<_, ImageError>(lerp(
-                    image.get_pixel_f(left, y)?,
-                    image.get_pixel_f(right, y)?,
-                    u,
-                ))
-            };
-            scaled.set_pixel_f(x, y, lerp(row(top)?, row(bottom)?, v))?;
-        }
-    }
-    Ok(scaled)
-}
-
-/// `source`個の画素を`dest`個に拡大縮小するときの、出力の座標、補間する2つの画素の座標、2つ目の画素の割合。
-fn scale_positions(source: u32, dest: u32) -> impl Iterator<Item = (i32, [i32; 2], f32)> {
-    (0..dest).map(move |index| {
-        let position = f64::from(index) * f64::from(source) / f64::from(dest);
-        let first = position as u32;
-        let second = (first + 1).min(source - 1);
-        let rate = position.fract() as f32;
-        (index as i32, [first as i32, second as i32], rate)
-    })
-}
-
-fn lerp(from: ColorF, to: ColorF, rate: f32) -> ColorF {
-    let lerp = |from: f32, to: f32| from + (to - from) * rate;
-    ColorF::new(
-        lerp(from.r, to.r),
-        lerp(from.g, to.g),
-        lerp(from.b, to.b),
-        lerp(from.a, to.a),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn 名前がbmpで終わるときだけbinに変える() {
-        for (path, expected) in [
-            ("a.bmp", Some("a.bin")),
-            ("dir.x/絵.BmP", Some("dir.x/絵.bin")),
-            ("a.png", None),
-            ("bmp", None),
-            ("a.bmp.png", None),
-        ] {
-            assert_eq!(
-                bin_path(Path::new(path)).as_deref(),
-                expected.map(Path::new)
-            );
-        }
-    }
-
-    #[test]
-    fn 区切り文字を変えずにアルファの画像の名前を作る() {
-        for (path, expected) in [
-            ("a.png", "a_a.png"),
-            ("絵/a.b.png", "絵/a.b_a.png"),
-            (r"x\絵.png", r"x\絵_a.png"),
-            ("x.y/絵", "x.y/絵_a"),
-            (r"x.y\絵", r"x.y\絵_a"),
-            ("c:絵", "c:絵_a"),
-            ("", "_a"),
-        ] {
-            assert_eq!(alpha_mask_path(path), expected);
-        }
-    }
-
-    #[test]
-    fn 拡大縮小で補間する画素を求める() {
-        // 元の座標は、出力の座標×(元の大きさ÷出力の大きさ)。最後の画素の次は、最後の画素を使う。
-        let positions = |source, dest| scale_positions(source, dest).collect::<Vec<_>>();
-        assert_eq!(
-            positions(2, 4),
-            [
-                (0, [0, 1], 0.0),
-                (1, [0, 1], 0.5),
-                (2, [1, 1], 0.0),
-                (3, [1, 1], 0.5)
-            ]
-        );
-        assert_eq!(positions(4, 2), [(0, [0, 1], 0.0), (1, [2, 3], 0.0)]);
-        assert_eq!(positions(1, 2), [(0, [0, 0], 0.0), (1, [0, 0], 0.5)]);
     }
 }

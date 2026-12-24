@@ -151,7 +151,7 @@ impl EffectShader {
 #[cfg(feature = "testing")]
 pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
     use super::batch::{BufferShader, LazyShader, MeshEffect};
-    // 機能レベル10.0未満では、画素ごとにライトを計算せず、シャドウマップとスキニングも使わない。
+    // 機能レベル10.0未満では、画素ごとにライトを計算せず、シャドウマップ、スキニング、材質の2枚目以降の画像も使わない。
     let shaders_3d = [
         (
             LazyShader::Lighting(LightingMode::Vertex),
@@ -188,12 +188,19 @@ pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsErr
         super::batch::SHADER_3D,
         super::presenter::SHADER,
     ];
+    let is_level10 = level >= FeatureLevel::Level10_0;
     for shader in std::iter::once(None).chain((shaders_3d.clone().chain(effects)).map(Some)) {
-        for skinning in [false, true] {
-            if skinning && level < FeatureLevel::Level10_0 {
+        // スキニングをするかと、材質の2枚目以降の画像を使うか。
+        for (skinning, maps) in [(false, false), (true, false), (false, true), (true, true)] {
+            if (skinning || maps) && !is_level10 {
                 continue;
             }
-            let source = BufferShader { shader, skinning }.source();
+            let source = BufferShader {
+                shader,
+                skinning,
+                maps,
+            }
+            .source();
             compile(&source, Stage::Vertex, level)?;
             // ピクセルシェーダーは、スキニングをするかによらない。
             if !skinning {

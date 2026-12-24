@@ -1,21 +1,23 @@
 //! モデルの描画。
 
 use dxrust_core::{ColorU8, Error as CoreError};
-use dxrust_model::{DrawMaterial, ModelData};
+use dxrust_model::{DrawMaterial, Material, ModelData};
 
-use super::{Model, ModelTexture};
+use super::{Model, texture::TextureState};
 use crate::{
     Dx,
     Error,
-    graphics::{ModelPainter, ModelSource, check_finite},
+    graphics::{ModelPainter, ModelSource, ModelTextureSource, check_finite},
 };
 
 /// 描く範囲を決めるために使うもの。
 struct Drawing<'a> {
     data: &'a ModelData,
-    textures: &'a [ModelTexture],
+    /// 材質の現在の値。
+    materials: &'a [Material],
+    textures: &'a [TextureState],
     /// メッシュごとの、色の倍率など。
-    materials: Vec<DrawMaterial>,
+    draw_materials: Vec<DrawMaterial>,
 }
 
 impl Drawing<'_> {
@@ -27,9 +29,15 @@ impl Drawing<'_> {
     ) -> Result<(), Error> {
         let mode = painter.semi_trans_draw_mode();
         let is_semi_trans = |texture: usize| self.textures[texture].is_semi_trans();
-        let order = (self.data).draw_order(frame, &self.materials, mode, is_semi_trans);
+        let order = self.data.draw_order(
+            frame,
+            self.materials,
+            &self.draw_materials,
+            mode,
+            is_semi_trans,
+        );
         for mesh in order {
-            painter.prepare(mesh, None, &self.materials[mesh])?;
+            painter.prepare(mesh, None, &self.draw_materials[mesh])?;
         }
         Ok(())
     }
@@ -54,9 +62,12 @@ pub(super) fn check_index(name: &'static str, index: usize, len: usize) -> Resul
 /// フォグ、描く範囲、マスク、シャドウマップ、[`Dx::set_write_alpha_channel_flag`]の設定は使います。
 /// マスクは、1回の呼び出しで描くものの全体に、1回だけ働きます。
 ///
-/// 材質の画像は、1枚目のディフューズマップだけを使います。2枚目以降のディフューズマップ、法線マップ、スペキュラマップ、
-/// スフィアマップ、トゥーンレンダリングの陰は、まだ描けません。これらの画像は、利用者のシェーダーにも渡しません。
-/// 必要なら、[`Dx::set_use_texture_to_shader`]で設定してください。
+/// 材質の画像は、2枚目までのディフューズマップ、法線マップ、スペキュラマップと、トゥーンレンダリングの画像を使います。
+/// 1枚目のディフューズマップのほかの画像を使う材質と、トゥーンレンダリングの材質では、[`Dx::set_use_pixel_lighting`]の設定に
+/// よらず、画素ごとにライトを計算します。
+///
+/// デバイスの機能レベルが10.0より低いときは、1枚目のディフューズマップだけを使い、トゥーンレンダリングの材質も、普通の材質として
+/// 描きます。
 ///
 /// [`Dx::shadow_map_draw`]に渡した関数の中で描くと、シャドウマップに影を描きます。
 ///
@@ -73,7 +84,7 @@ pub(super) fn check_index(name: &'static str, index: usize, len: usize) -> Resul
 /// - [`ModelDrawMode::NormalDepth`](crate::ModelDrawMode::NormalDepth)に設定していて、2つ目の描画先の大きさか
 ///   マルチサンプルの設定が、描画先と違うとき:
 ///   [`GraphicsError::RenderTargetMismatch`](crate::GraphicsError::RenderTargetMismatch)
-/// - [`Dx::create_simple_model`]に、キューブマップの画像を渡したモデルのとき: [`CoreError::InvalidArgument`]
+/// - モデルの画像に、[`Dx::set_model_texture_graph`]などで、キューブマップを渡していたとき: [`CoreError::InvalidArgument`]
 /// - 利用者のシェーダーで描く設定のとき: [`Dx::draw_primitive_3d_to_shader_use_vertex_buffer`]と同じエラー
 impl Dx {
     /// モデルを描きます。`MV1DrawModel`に当たります。
@@ -127,7 +138,7 @@ impl Dx {
     pub fn draw_model_mesh(&self, model: &Model, mesh_index: usize) -> Result<(), Error> {
         self.draw_model_meshes(model, |drawing, painter| {
             check_index("mesh_index", mesh_index, drawing.data.meshes().len())?;
-            painter.prepare(mesh_index, None, &drawing.materials[mesh_index])
+            painter.prepare(mesh_index, None, &drawing.draw_materials[mesh_index])
         })
     }
 
@@ -149,7 +160,8 @@ impl Dx {
             let lists = drawing.data.triangle_lists();
             check_index("triangle_list_index", triangle_list_index, lists.len())?;
             let mesh = lists[triangle_list_index].mesh;
-            painter.prepare(mesh, Some(triangle_list_index), &drawing.materials[mesh])
+            let draw_material = &drawing.draw_materials[mesh];
+            painter.prepare(mesh, Some(triangle_list_index), draw_material)
         })
     }
 
@@ -206,12 +218,23 @@ impl Dx {
         let texture_transforms: Vec<_> = (resource.frames.borrow().iter())
             .map(|frame| frame.texture_transform)
             .collect();
+        let materials = &*resource.materials.borrow();
+        let textures = &*resource.textures.borrow();
         let painter = ModelPainter::new(
             inner,
             state.draw,
             ModelSource {
                 data,
-                graphs: base.textures.iter().map(ModelTexture::graph).collect(),
+                materials: &materials.materials,
+                material_extras: &materials.extras,
+                textures: textures
+                    .iter()
+                    .map(|texture| ModelTextureSource {
+                        info: &texture.info,
+                        graph: texture.graph(),
+                        is_missing: texture.is_missing(),
+                    })
+                    .collect(),
                 buffers: &base.buffers,
                 frames: &frames,
                 texture_transforms: &texture_transforms,
@@ -219,8 +242,9 @@ impl Dx {
         )?;
         let drawing = Drawing {
             data,
-            textures: &base.textures,
-            materials: resource.mesh_draw_materials(data),
+            materials: &materials.materials,
+            textures,
+            draw_materials: resource.mesh_draw_materials(data),
         };
         draw(&drawing, painter)
     }

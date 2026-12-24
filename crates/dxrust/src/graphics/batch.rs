@@ -197,11 +197,16 @@ pub(super) struct BufferShader {
     pub(super) shader: Option<LazyShader>,
     /// ボーンの行列で変形するか。機能レベル10.0以上でだけ使う。
     pub(super) skinning: bool,
+    /// `MaterialMaps`の画像を使うか。機能レベル10.0以上でだけ使う。
+    pub(super) maps: bool,
 }
 
 impl BufferShader {
     pub(super) fn source(self) -> String {
-        let source = self.shader.map_or(SHADER_3D, LazyShader::source);
+        let source = match self.shader {
+            shader if self.maps => MapShader::from(shader).source(),
+            shader => shader.map_or(SHADER_3D, LazyShader::source),
+        };
         let skinning = if self.skinning {
             "#define SKINNING\n"
         } else {
@@ -211,10 +216,111 @@ impl BufferShader {
     }
 }
 
+/// `MaterialMaps`の画像を使うシェーダーの種類。
+#[derive(Debug, Clone, Copy)]
+enum MapShader {
+    Unlit,
+    Lit,
+    LitShadow,
+    ShadowMap,
+    NormalDepth,
+}
+
+impl From<Option<LazyShader>> for MapShader {
+    fn from(shader: Option<LazyShader>) -> Self {
+        match shader {
+            // 輪郭線では、`MaterialMaps`の画像を使わない。
+            None | Some(LazyShader::Effect(MeshEffect::Outline)) => Self::Unlit,
+            // 画像による明るさの違いが出るように、必ず画素ごとに計算する。
+            Some(LazyShader::Lighting(LightingMode::Vertex | LightingMode::Pixel)) => Self::Lit,
+            Some(LazyShader::Lighting(LightingMode::PixelShadow)) => Self::LitShadow,
+            Some(LazyShader::ShadowMap) => Self::ShadowMap,
+            Some(LazyShader::Effect(MeshEffect::NormalDepth)) => Self::NormalDepth,
+        }
+    }
+}
+
+impl MapShader {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Unlit => concat!(
+                "#define DRAW_3D\n#define MATERIAL_MAPS\n",
+                include_str!("../../shaders/model_material.hlsl"),
+                include_str!("../../shaders/base.hlsl")
+            ),
+            Self::Lit => concat!(
+                "#define DRAW_3D\n#define MATERIAL_MAPS\n#define LIGHTING\n#define PIXEL_LIGHTING\n",
+                include_str!("../../shaders/lighting.hlsl"),
+                include_str!("../../shaders/model_material.hlsl"),
+                include_str!("../../shaders/base.hlsl")
+            ),
+            Self::LitShadow => concat!(
+                "#define DRAW_3D\n#define MATERIAL_MAPS\n#define LIGHTING\n#define PIXEL_LIGHTING\n",
+                include_str!("../../shaders/shadow.hlsl"),
+                include_str!("../../shaders/lighting.hlsl"),
+                include_str!("../../shaders/model_material.hlsl"),
+                include_str!("../../shaders/base.hlsl")
+            ),
+            Self::ShadowMap => concat!(
+                "#define DRAW_3D\n#define MATERIAL_MAPS\n#define SHADOW_MAP\n",
+                include_str!("../../shaders/model_material.hlsl"),
+                include_str!("../../shaders/base.hlsl")
+            ),
+            Self::NormalDepth => concat!(
+                "#define DRAW_3D\n#define MATERIAL_MAPS\n#define LIGHTING\n#define NORMAL_DEPTH\n",
+                include_str!("../../shaders/lighting.hlsl"),
+                include_str!("../../shaders/model_material.hlsl"),
+                include_str!("../../shaders/base.hlsl")
+            ),
+        }
+    }
+}
+
+/// `MaterialMaps`の画像の数。
+pub(super) const MATERIAL_MAP_NUM: usize = 6;
+/// `model_material.hlsl`の最初の画像とサンプラーの番号。
+const MATERIAL_MAP_TEXTURE_SLOT: u32 = 5;
+const MATERIAL_MAP_SAMPLER_SLOT: u32 = 2;
+/// `model_material.hlsl`の`MaterialMaps`の番号。
+const MATERIAL_MAP_CONSTANTS_SLOT: u32 = 4;
+
+/// `model_material.hlsl`の`MaterialMaps`と同じ並びの値。
+type MaterialMapConstants = [[f32; 4]; 4];
+
+/// モデルの材質の、2枚目以降の画像と、その使い方。
+#[derive(Clone)]
+pub(super) struct MaterialMaps {
+    pub(super) constants: MaterialMapConstants,
+    /// 画像と、その読み方。`model_material.hlsl`での番号の順に並ぶ。
+    pub(super) textures: [(ID3D11ShaderResourceView, SamplerKey); MATERIAL_MAP_NUM],
+}
+
+/// `MaterialMaps`を使うときに、`Vertex`とは別の頂点バッファに入れる値。
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub(super) struct MapVertex {
+    /// 2枚目のディフューズマップの座標。
+    pub(super) sub_uv: [f32; 2],
+    /// 長さが1の、接線と従法線。
+    pub(super) tangent: [f32; 3],
+    pub(super) binormal: [f32; 3],
+}
+
+impl MapVertex {
+    pub(super) fn append_to(&self, bytes: &mut Vec<u8>) {
+        let floats = (self.sub_uv.iter())
+            .chain(&self.tangent)
+            .chain(&self.binormal);
+        bytes.extend(floats.flat_map(|value| value.to_le_bytes()));
+    }
+}
+
 /// `base.hlsl`の`VertexBuffer`の番号。
 const BUFFER_CONSTANTS_SLOT: u32 = 3;
 /// `base.hlsl`の`SkinBones`の番号。
 const SKIN_BONES_SLOT: u32 = 2;
+/// `MapVertex`の頂点バッファの番号。
+const MAP_VERTEX_SLOT: u32 = 2;
 /// 1回に使えるボーンの数。`base.hlsl`の`BONE_NUM`と同じ。
 pub(super) const BONE_NUM: usize = 54;
 
@@ -657,6 +763,8 @@ pub(super) struct Batch {
     buffer_constants: ID3D11Buffer,
     /// `BONE_NUM`個の`BoneRows`。機能レベル10.0以上で、最初に使うときに作る。
     bone_constants: OnceCell<ID3D11Buffer>,
+    /// `MaterialMapConstants`の値。最初に使うときに作る。
+    map_constants: OnceCell<ID3D11Buffer>,
     shadow_constants: ID3D11Buffer,
     /// `lighting_constants`と`shadow_constants`の内容。まだ書き込んでいなければ`None`。
     lighting: RefCell<Option<Lighting>>,
@@ -680,14 +788,60 @@ impl Shaders {
         Self::with_elements(device, source, &[])
     }
 
-    /// `Vertex`と`SkinVertex`を受け取るシェーダーを作る。
-    fn with_skinning(device: &Device, source: &str) -> Result<Self, GraphicsError> {
+    /// 頂点バッファから描くシェーダーを作る。`Vertex`のほかに、必要なら`SkinVertex`と`MapVertex`を受け取る。
+    fn for_buffer(device: &Device, shader: BufferShader) -> Result<Self, GraphicsError> {
+        let mut elements = Vec::new();
+        if shader.skinning {
+            elements.extend(Self::skin_elements());
+        }
+        if shader.maps {
+            elements.extend(Self::map_elements());
+        }
+        Self::with_elements(device, &shader.source(), &elements)
+    }
+
+    /// `MapVertex`の並び。
+    fn map_elements() -> [D3D11_INPUT_ELEMENT_DESC; 3] {
+        const FLOAT3: DXGI_FORMAT = DXGI_FORMAT_R32G32B32_FLOAT;
+        [
+            (
+                s!("TEXCOORD"),
+                1,
+                DXGI_FORMAT_R32G32_FLOAT,
+                std::mem::offset_of!(MapVertex, sub_uv),
+            ),
+            (
+                s!("TANGENT"),
+                0,
+                FLOAT3,
+                std::mem::offset_of!(MapVertex, tangent),
+            ),
+            (
+                s!("BINORMAL"),
+                0,
+                FLOAT3,
+                std::mem::offset_of!(MapVertex, binormal),
+            ),
+        ]
+        .map(|(name, index, format, offset)| D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: name,
+            SemanticIndex: index,
+            Format: format,
+            InputSlot: MAP_VERTEX_SLOT,
+            AlignedByteOffset: offset as u32,
+            InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+            ..Default::default()
+        })
+    }
+
+    /// `SkinVertex`の並び。
+    fn skin_elements() -> [D3D11_INPUT_ELEMENT_DESC; 4] {
         let bones = std::mem::offset_of!(SkinVertex, bones);
         let weights = std::mem::offset_of!(SkinVertex, weights);
         let half = 4 * size_of::<f32>();
         const BONES: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UINT;
         const WEIGHTS: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        let elements = [
+        [
             (s!("BLENDINDICES"), 0, BONES, bones),
             (s!("BLENDINDICES"), 1, BONES, bones + 4),
             (s!("BLENDWEIGHT"), 0, WEIGHTS, weights),
@@ -701,8 +855,7 @@ impl Shaders {
             AlignedByteOffset: offset as u32,
             InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
             ..Default::default()
-        });
-        Self::with_elements(device, source, &elements)
+        })
     }
 
     /// `extra`は、`Vertex`に加えて受け取るもの。
@@ -808,6 +961,7 @@ impl Batch {
                 false,
             )?,
             bone_constants: OnceCell::new(),
+            map_constants: OnceCell::new(),
             shadow_constants: create_buffer(
                 device,
                 size_of::<ShadowConstants>(),
@@ -1177,13 +1331,10 @@ impl Batch {
                 let key = BufferShader {
                     shader,
                     skinning: draw.bones.is_some(),
+                    maps: draw.maps.is_some(),
                 };
                 Some(cached(device, &self.buffer_shaders, key, |key| {
-                    if key.skinning {
-                        Shaders::with_skinning(device, &key.source())
-                    } else {
-                        Shaders::new(device, &key.source())
-                    }
+                    Shaders::for_buffer(device, key)
                 })?)
             }
             (Source::Vertices(_), Some(shader)) => {
@@ -1230,6 +1381,21 @@ impl Batch {
             None => None,
         };
 
+        let maps = match buffer_draw.and_then(|draw| draw.maps) {
+            Some((maps, vertices)) => {
+                let mut samplers = [const { None }; MATERIAL_MAP_NUM];
+                for (sampler, (_, key)) in samplers.iter_mut().zip(&maps.textures) {
+                    *sampler = Some(cached(device, &self.samplers, *key, |key| {
+                        create_sampler(device, key)
+                    })?);
+                }
+                let views = maps.textures.each_ref().map(|(view, _)| Some(view.clone()));
+                let buffer = self.map_constants(device)?;
+                Some((buffer, maps, vertices, views, samplers))
+            }
+            None => None,
+        };
+
         let mut constants = constants(state, output.size, device.reversed_z);
         if let Some(blend) = blend {
             constants[BLEND_GRAPH_CONSTANTS].copy_from_slice(&blend.constants);
@@ -1243,7 +1409,7 @@ impl Batch {
         };
         let context = &device.context;
         // SAFETY: 資源はすべて同じデバイスで作った。配列と定数は、呼び出しの間有効である。
-        // `constants`、`effect.constants`、`draw.constants`、`bones`の行は、それぞれの定数バッファと同じ大きさである。頂点バッファの内容は、`Shaders`の入力レイアウトと同じ並びである。
+        // `constants`、`effect.constants`、`draw.constants`、`maps.constants`、`bones`の行は、それぞれの定数バッファと同じ大きさである。頂点バッファの内容は、`Shaders`の入力レイアウトと同じ並びである。
         unsafe {
             context.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
             if let Some(effect) = effect {
@@ -1292,6 +1458,22 @@ impl Batch {
             ];
             context.PSSetShaderResources(0, Some(&textures));
             context.PSSetSamplers(0, Some(&[Some(sampler), Some(shadow_sampler)]));
+            if let Some((buffer, maps, vertices, views, samplers)) = &maps {
+                let data = maps.constants.as_ptr().cast();
+                context.UpdateSubresource(*buffer, 0, None, data, 0, 0);
+                let buffer = Some((*buffer).clone());
+                context.PSSetConstantBuffers(MATERIAL_MAP_CONSTANTS_SLOT, Some(&[buffer]));
+                context.PSSetShaderResources(MATERIAL_MAP_TEXTURE_SLOT, Some(views));
+                context.PSSetSamplers(MATERIAL_MAP_SAMPLER_SLOT, Some(samplers));
+                let (vertices, stride) = (Some((*vertices).clone()), size_of::<MapVertex>() as u32);
+                context.IASetVertexBuffers(
+                    MAP_VERTEX_SLOT,
+                    1,
+                    Some(&vertices),
+                    Some(&stride),
+                    Some(&0),
+                );
+            }
             context.RSSetState(&rasterizer);
             context.RSSetViewports(Some(&[viewport(output.size)]));
             context.RSSetScissorRects(Some(&[scissor]));
@@ -1300,6 +1482,11 @@ impl Batch {
             geometry.draw(context);
             // 画像を描画先にする処理のために、画像の結び付きを残さない。
             context.PSSetShaderResources(0, Some(&[const { None }; 5]));
+            if maps.is_some() {
+                let no_views = [const { None }; MATERIAL_MAP_NUM];
+                context.PSSetShaderResources(MATERIAL_MAP_TEXTURE_SLOT, Some(&no_views));
+                context.IASetVertexBuffers(MAP_VERTEX_SLOT, 1, Some(&None), Some(&0), Some(&0));
+            }
         }
         Ok(())
     }
@@ -1311,6 +1498,15 @@ impl Batch {
         let bytes = size_of::<[BoneRows; BONE_NUM]>();
         let buffer = create_buffer(device, bytes, D3D11_BIND_CONSTANT_BUFFER, false)?;
         Ok(self.bone_constants.get_or_init(|| buffer))
+    }
+
+    fn map_constants(&self, device: &Device) -> Result<&ID3D11Buffer, GraphicsError> {
+        if let Some(buffer) = self.map_constants.get() {
+            return Ok(buffer);
+        }
+        let bytes = size_of::<MaterialMapConstants>();
+        let buffer = create_buffer(device, bytes, D3D11_BIND_CONSTANT_BUFFER, false)?;
+        Ok(self.map_constants.get_or_init(|| buffer))
     }
 
     /// 頂点をバッファに書き込み、それを描く並びを返す。

@@ -157,7 +157,9 @@ pub use dxrust_core::{
     },
 };
 pub use dxrust_model::{
+    GradTexture,
     LoadModelOptions,
+    MaterialBlendType,
     ModelError,
     PmdPmxAnimationFpsMode,
     SaveMv1Options,
@@ -294,7 +296,7 @@ pub use input::{
     TouchInputData,
     TouchInputPoint,
 };
-pub use model::{MeshCategory, Model, ModelVertex};
+pub use model::{MeshCategory, Model, ModelMaterialType, ModelTextureOptions, ModelVertex};
 pub use movie::{Movie, MovieDecodeError, MovieError, MoviePlayType, OpenMovieOptions};
 pub use network::{
     IpData,

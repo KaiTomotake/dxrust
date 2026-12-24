@@ -28,6 +28,7 @@ use dxrust::{
     Dx,
     Error,
     FogMode,
+    GradTexture,
     Graph,
     GraphOptions,
     GraphicsError,
@@ -37,6 +38,7 @@ use dxrust::{
     MeshCategory,
     Model,
     ModelDrawMode,
+    ModelMaterialType,
     ScreenOptions,
     ShaderType,
     Vector,
@@ -934,6 +936,167 @@ fn 行列と材質の定数を渡す() {
         assert_rows(&rows, &[[expected, 0.4, 0.0, 1.0]], "アルファを掛ける");
     }
     dx.set_draw_screen(DrawScreen::Back).unwrap();
+    dx.end().unwrap();
+}
+
+#[test]
+fn 材質の種類ごとの値と足す色を渡す() {
+    let _lock = common::lock();
+    let dx = init();
+    let target = float_target(&dx);
+    dx.set_draw_screen(&target).unwrap();
+    let mut shiny = material([255; 4]);
+    shiny.power = 7.0;
+    let model = load(&dx, source(vec![full()], vec![shiny]));
+    // `MaterialData`の4行目。6個のライトの後にある。
+    let check = |expected: [f64; 3], label: &str| {
+        let [a, b, c] = expected;
+        let rows = vertex_constants(&dx, &target, &model, 0, 46);
+        assert_rows(&rows[45..], &[[7.0, a, b, c]], label);
+        let rows = pixel_constants(&dx, &target, &model, 0, 46);
+        assert_rows(&rows[45..], &[[7.0, a, b, c]], label);
+    };
+    check([0.0; 3], "普通の材質");
+    use ModelMaterialType::*;
+    let (min, max, clip, cmp) = (0.25, 3.5, -1.5, 9.0);
+    for (material_type, expected) in [
+        (MatSpecLuminanceUnorm { min, max }, [0.25, 3.5, 0.0]),
+        (
+            MatSpecLuminanceClipUnorm { min, max, clip },
+            [0.25, 3.5, -1.5],
+        ),
+        (MatSpecLuminanceCmpGreaterEqual { cmp }, [9.0, 0.0, 0.0]),
+        (MatSpecPowerUnorm { min, max }, [0.25, 3.5, 0.0]),
+        (MatSpecPowerClipUnorm { min, max, clip }, [0.25, 3.5, -1.5]),
+        (MatSpecPowerCmpGreaterEqual { cmp }, [9.0, 0.0, 0.0]),
+        (Toon, [0.0; 3]),
+    ] {
+        dx.set_model_material_type(&model, 0, material_type)
+            .unwrap();
+        check(expected, &format!("{material_type:?}"));
+    }
+    // ピクセルシェーダーのb1の`DrawAddColor`。
+    let add_color = || pixel_constants(&dx, &target, &model, 1, 5)[4];
+    assert_eq!(add_color(), [0.0; 4]);
+    dx.set_model_material_draw_add_color(&model, 0, 51, -255, 1020)
+        .unwrap();
+    assert_rows(&[add_color()], &[[0.2, -1.0, 4.0, 0.0]], "足す色");
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    dx.end().unwrap();
+}
+
+/// `slot`番の画像を、`(u, v)`で読んだ色を返す。
+fn read_map(dx: &Dx, model: &Model, slot: u32, u: f64, v: f64) -> Rgba {
+    let read = format!(
+        "Texture2D Image : register(t{slot}); SamplerState Sampler : register(s{slot});
+        float4 main() : SV_Target {{ return Image.SampleLevel(Sampler, float2({u}, {v}), 0); }}"
+    );
+    use_shaders(dx, VS_RAW, &read);
+    render(dx, || dx.draw_model(model)).pixel(1, 1)
+}
+
+#[test]
+fn 材質の画像を決まった番号に渡す() {
+    let _lock = common::lock();
+    let dx = init();
+    // 番号ごとに色が違う、1画素の画像。
+    let colors: [[Rgba; 1]; 7] = std::array::from_fn(|i| [[i as u8 * 30 + 20, 9, 7, 255]]);
+    let names = ["0", "1", "2", "3", "4", "5", "6"];
+    let images: Vec<_> = (names.iter().zip(&colors))
+        .map(|(&name, color)| (name, ColorData::XRGB8, 1, &color[..]))
+        .collect();
+    let make = |material| {
+        let source = dxrust_model::SourceModel {
+            textures: names.map(texture).to_vec(),
+            ..source(vec![full()], vec![material])
+        };
+        load_with_images(&dx, source, &images)
+    };
+    let mut mapped = material([255; 4]);
+    mapped.diffuse_layers = vec![layer(0), layer(6)];
+    mapped.normal_layers = vec![layer(1)];
+    mapped.specular_layers = vec![layer(2)];
+    mapped.toon.diffuse_grad_texture = GradTexture::Texture(3);
+    mapped.toon.specular_grad_texture = GradTexture::Texture(4);
+    mapped.toon.sphere_map_texture = Some(5);
+    // 読む番号と、画像。
+    let slots = [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (7, 6)];
+    // 渡さない番号を読むと0になり、画面の不透明な黒になる。
+    let nothing = [0, 0, 0, 0];
+    for material_type in [
+        MaterialType::Normal,
+        MaterialType::Toon,
+        MaterialType::Toon2,
+    ] {
+        let is_toon = material_type != MaterialType::Normal;
+        let mut material = mapped.clone();
+        material.toon.material_type = material_type;
+        let model = make(material);
+        for (slot, image) in slots {
+            let expected = if is_toon || !(3..=5).contains(&slot) {
+                colors[image][0]
+            } else {
+                nothing
+            };
+            let actual = read_map(&dx, &model, slot, 0.5, 0.5);
+            assert_eq!(actual, expected, "{material_type:?} {slot}");
+        }
+        // 1枚目のディフューズマップがなくても、2枚目は変わらない。
+        dx.set_model_material_diffuse_map_texture(&model, 0, None)
+            .unwrap();
+        assert_eq!(read_map(&dx, &model, 0, 0.5, 0.5), [255; 4]);
+        assert_eq!(read_map(&dx, &model, 7, 0.5, 0.5), colors[6][0]);
+        // 色を、同じ色合いの最も明るい色に変える、3次元の画像。
+        let read = "
+            Texture3D Image : register(t6); SamplerState Sampler : register(s6);
+            float4 main() : SV_Target
+            { return Image.SampleLevel(Sampler, float3(0.5, 0.25, 0.125), 0); }";
+        use_shaders(&dx, VS_RAW, read);
+        let vivid = render(&dx, || dx.draw_model(&model)).pixel(1, 1);
+        if is_toon {
+            for (actual, expected) in vivid.into_iter().zip([255.0, 127.5, 63.75, 255.0]) {
+                // 画素の1辺は128なので、座標は最大で半画素ずれる。
+                assert!((f64::from(actual) - expected).abs() <= 2.0, "{vivid:?}");
+            }
+        } else {
+            assert_eq!(vivid, nothing);
+        }
+        // 利用者が設定した画像を優先する。
+        let user = common::graph::opaque_graph(&dx, 1, &[[1, 2, 3, 255]]);
+        for slot in 1..=7 {
+            dx.set_use_texture_to_shader(slot as usize, Some(&user))
+                .unwrap();
+            assert_eq!(read_map(&dx, &model, slot, 0.5, 0.5), [1, 2, 3, 255]);
+            dx.set_use_texture_to_shader(slot as usize, None).unwrap();
+        }
+    }
+
+    // 画像を使わない材質。
+    let gray = |value: u8| [value, value, value, 255];
+    for material_type in [
+        MaterialType::Normal,
+        MaterialType::Toon,
+        MaterialType::Toon2,
+    ] {
+        let mut material = material([255; 4]);
+        material.toon.material_type = material_type;
+        let model = make(material);
+        for slot in [1, 5, 7] {
+            assert_eq!(read_map(&dx, &model, slot, 0.5, 0.5), nothing, "{slot}");
+        }
+        assert_eq!(read_map(&dx, &model, 2, 0.5, 0.5), [255; 4]);
+        // 標準のグラデーションは、4段階。Toon2の拡散光だけは、白い画像。
+        for (position, value) in [(0.125, 0), (0.375, 85), (0.625, 170), (0.875, 255)] {
+            let (diffuse, specular) = match material_type {
+                MaterialType::Normal => (nothing, nothing),
+                MaterialType::Toon => (gray(value), gray(value)),
+                _ => ([255; 4], gray(value)),
+            };
+            let read = |slot| read_map(&dx, &model, slot, position, 0.5);
+            assert_eq!(read(3), diffuse, "{material_type:?} {position}");
+            assert_eq!(read(4), specular, "{material_type:?} {position}");
+        }
+    }
     dx.end().unwrap();
 }
 
