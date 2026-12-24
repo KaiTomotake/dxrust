@@ -294,7 +294,7 @@ impl Reference<'_> {
                 alpha *= grad[3];
                 mul(base, rgb(grad))
             }
-            // 原典は、加算を半透明と同じに、なしを乗算と同じにする。
+            // 原典は、乗算のほかを、すべて半透明と同じにする。
             Additive => add(base, rgb(grad)),
             None => base,
         };
@@ -1424,7 +1424,9 @@ fn アルファを掛けた色に各種の画像を合成する() {
     for (mut material, name) in [(overwrite(), "標準"), (toon, "Toon"), (sphere, "Toon2")] {
         material.diffuse_layers = vec![layer(0)];
         material.draw_blend_mode = DrawBlendMode::Alpha;
-        material.diffuse.a = 1.0;
+        // 先に収めるか後に収めるかで変わらないように、1を超えない色にする。
+        material.diffuse = color_f([120, 90, 60, 255]);
+        material.specular = color_f([40, 50, 60, 0]);
         let color = [60, 70, 80, 255];
         let images: [(&str, ColorData, &[Rgba]); 2] = [
             ("a", ColorData::ARGB8, &GRAPH),
@@ -1441,9 +1443,7 @@ fn アルファを掛けた色に各種の画像を合成する() {
                 expected.pixel(band * 8 + 3, 9),
             );
             let near = a[..3].iter().zip(&b[..3]).all(|(a, b)| a.abs_diff(*b) <= 1);
-            // 1を超えた色は、先に収めるか後に収めるかで変わる。
-            let is_bright = GRAPH[band as usize][..3].iter().any(|&value| value == 255);
-            assert!(near || is_bright, "{name} {band} {a:?} {b:?}");
+            assert!(near, "{name} {band} {a:?} {b:?}");
         }
     }
     dx.end().unwrap();
@@ -1541,26 +1541,27 @@ fn 描画先と同じ画像は使えない() {
     let dx = init();
     Lights::DEFAULT.set(&dx);
     let target = dx.make_screen(8, 8, true).unwrap();
-    let set: [(&str, &dyn Fn(&mut Material)); 7] = [
-        ("ディフューズマップ", &|m| {
+    type SetImage = fn(&mut Material);
+    let set: [(&str, SetImage); 7] = [
+        ("ディフューズマップ", |m| {
             m.diffuse_layers = vec![layer(0)]
         }),
-        ("2枚目", &|m| {
+        ("2枚目", |m| {
             m.diffuse_layers = vec![layer(1), layer(0)];
         }),
-        ("スペキュラマップ", &|m| {
+        ("スペキュラマップ", |m| {
             m.specular_layers = vec![layer(0)]
         }),
-        ("法線マップ", &|m| m.normal_layers = vec![layer(0)]),
-        ("拡散光のグラデーション", &|m| {
+        ("法線マップ", |m| m.normal_layers = vec![layer(0)]),
+        ("拡散光のグラデーション", |m| {
             m.toon.material_type = MaterialType::Toon;
             m.toon.diffuse_grad_texture = GradTexture::Texture(0);
         }),
-        ("鏡面反射光のグラデーション", &|m| {
+        ("鏡面反射光のグラデーション", |m| {
             m.toon.material_type = MaterialType::Toon;
             m.toon.specular_grad_texture = GradTexture::Texture(0);
         }),
-        ("スフィアマップ", &|m| {
+        ("スフィアマップ", |m| {
             m.toon.material_type = MaterialType::Toon2;
             m.toon.sphere_map_texture = Some(0);
         }),

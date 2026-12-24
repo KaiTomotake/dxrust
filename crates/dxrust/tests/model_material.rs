@@ -462,7 +462,8 @@ fn すべての材質の値を変える() {
     let color = rgb(0.1, 0.7, 0.3, 0.0);
     let material_type = ModelMaterialType::MatSpecLuminanceCmpGreaterEqual { cmp: 0.5 };
     type Set<'a> = &'a dyn Fn(&Dx, &Model) -> Result<(), Error>;
-    let changes: [(&str, Set<'_>, &dyn Fn(&mut Values)); 10] = [
+    type Change<'a> = &'a dyn Fn(&mut Values);
+    let changes: [(&str, Set<'_>, Change<'_>); 10] = [
         (
             "種類",
             &|dx, m| dx.set_model_material_type_all(m, material_type),
@@ -859,8 +860,10 @@ fn ファイルの使えない色を使える範囲に収める() {
         assert_eq!(values.power, power);
     }
     // 使える値は、大きくても変えない。
-    let mut fine = Material::default();
-    fine.power = 5e6;
+    let fine = Material {
+        power: 5e6,
+        ..Default::default()
+    };
     let model = load(&dx, model_source([(); 3].map(|()| fine.clone())));
     assert_eq!(dx.model_material_specular_power(&model, 0), Ok(5e6));
     dx.end().unwrap();
@@ -1009,8 +1012,10 @@ impl Folder {
     }
 
     fn load(&self, dx: &Dx, textures: Vec<Texture>, options: &LoadModelOptions) -> Model {
-        let mut mapped = Material::default();
-        mapped.diffuse_layers = vec![layer(0)];
+        let mapped = Material {
+            diffuse_layers: vec![layer(0)],
+            ..Default::default()
+        };
         let source = SourceModel {
             textures,
             ..source(vec![mesh(0)], vec![mapped])
