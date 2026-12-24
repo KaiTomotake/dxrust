@@ -168,6 +168,7 @@ impl DrawState {
                 draw_mode: DrawMode::Nearest,
                 max_anisotropy: 1,
                 address: [TextureAddressMode::Clamp; 2],
+                largest_mip_map: false,
             },
             blend: BlendKey {
                 blend: preset.blend,
@@ -213,6 +214,8 @@ pub(super) struct SamplerKey {
     pub(super) max_anisotropy: u8,
     /// U方向とV方向の設定。
     pub(super) address: [TextureAddressMode; 2],
+    /// 縮小しても、最も大きいミップマップだけを読むか。
+    pub(super) largest_mip_map: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -278,6 +281,7 @@ impl DrawSetting {
                     _ => 1,
                 },
                 address: [TextureAddressMode::Clamp; 2],
+                largest_mip_map: false,
             },
             blend: BlendKey {
                 blend: preset.blend,
