@@ -78,7 +78,14 @@ pub use self::{
         UseDisplay,
         VideoMemorySize,
     },
-    filter::{BrightClipType, GraphFilter, GraphFilterBltBlendMode, HueType},
+    filter::{
+        BrightClipType,
+        DownScaleDiv,
+        GaussPixelWidth,
+        GraphFilter,
+        GraphFilterBltBlendMode,
+        HueType,
+    },
     graph::Graph,
     graph_div::GraphDivision,
     graph_lock::GraphLock,
@@ -291,8 +298,8 @@ pub(crate) struct Graphics {
     front_copied_at: Cell<Instant>,
     /// 描画画面の代わりに表示する、利用者の画像。最初に使うときに、画面と同じ大きさで作る。
     user_image: RefCell<Option<Screen>>,
-    /// 直接描けない画像にフィルターの結果を書き込むための、最後に使った作業用のテクスチャ。
-    filter_work: RefCell<Option<Rc<GraphTexture>>>,
+    /// 用途ごとに、フィルターで最後に使った作業用のテクスチャ。
+    filter_works: RefCell<[Option<Rc<GraphTexture>>; filter::WORK_NUM]>,
     batch: Batch,
     /// 図形の描画に使う画像。最初に使うときに作る。
     shape_textures: RefCell<Option<ShapeTextures>>,
@@ -410,7 +417,7 @@ impl Inner {
             z_buffer_graph: RefCell::default(),
             front_copied_at: Cell::new(Instant::now()),
             user_image: RefCell::new(None),
-            filter_work: RefCell::new(None),
+            filter_works: RefCell::default(),
             batch,
             shape_textures: RefCell::new(None),
             presenter,

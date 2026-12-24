@@ -58,8 +58,8 @@
 | `crates/dxrust/src/graphics/billboard.rs` | カメラの方を向く画像の描画 |
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
-| `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs` |
-| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルターに使う |
+| `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs`、周りの画素を使う種類は`spatial.rs` |
+| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルターに使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
 | `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
@@ -254,11 +254,18 @@ Zバッファを直接読み書きする処理では、`Device::depth`で値を�
 画像を加工しながら写すときは、`Batch::copy_with`に`Effect`を渡します。頂点シェーダーは`base.hlsl`のものを使い、
 ピクセルシェーダーは`EffectShader`で選びます。`EffectShader`は、最初に使うときにコンパイルして残します。
 新しいHLSLのファイルは、`EffectFile`に加えます。使うシェーダーは、`compile_all_shaders`でもコンパイルし、
-すべての機能レベルで使えることを試験します。
+`EffectShader::min_feature_level`以上のすべての機能レベルで使えることを試験します。機能レベルが足りないデバイスでは、
+描く前に`EffectShader::check`で`Error`を返します。`Effect`は2D描画専用で、画像の大きさを変えて写すこともできます。
 
-フィルターの種類は、`GraphFilter`に加え、`EffectShader`、定数、2つ目の画像を`Pass`にまとめます。`Graphics::draw_filter`が、
+フィルターの種類は、`GraphFilter`に加え、1回の計算ごとに、`EffectShader`、定数、2つ目の画像を`Pass`にまとめます。`Graphics::draw_filter`が、
 `Pass`の結果を書き込み先に書き込みます。書き込み先が、描画先にできない画像か、読む画像と同じテクスチャなら、
 作業用のテクスチャ`Graphics::filter_work`に描いてから写します。描かない画素があるシェーダーでは、`Pass::discards`を`true`にします。
+
+周りの画素を使うフィルターは、`filter/spatial.rs`の`Filter`にします。何回かに分ける計算では、途中の結果を`Graphics::draw_middle`で
+作業用のテクスチャに描き、最後の計算だけを`Graphics::draw_filter`に渡します。画像の一部を使う画像では、`Graphics::isolate`で、
+画像の外側の画素を読まないテクスチャに写します。作業用のテクスチャは、同時に使うものを`Work`で区別します。
+
+Zバッファの値は、`ZBuffer::shader_view`でシェーダーから読めます。機能レベルが10.0より低いデバイスと、マルチサンプルのZバッファでは`None`です。
 
 ### 利用者のシェーダー
 

@@ -32,6 +32,9 @@ use windows::{
                     DXGI_FORMAT_D24_UNORM_S8_UINT,
                     DXGI_FORMAT_D32_FLOAT,
                     DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_FORMAT_R16_TYPELESS,
+                    DXGI_FORMAT_R24G8_TYPELESS,
+                    DXGI_FORMAT_R32_TYPELESS,
                 },
                 IDXGIDevice1,
             },
@@ -114,9 +117,9 @@ pub fn read_back_z_buffer(dx: &Dx) -> Result<Option<Vec<u32>>, Error> {
     };
     let desc = texture_desc(&z_buffer.texture);
     let (byte, mask) = match desc.Format {
-        DXGI_FORMAT_D16_UNORM => (2, u32::MAX),
-        DXGI_FORMAT_D24_UNORM_S8_UINT => (4, 0xFF_FFFF),
-        DXGI_FORMAT_D32_FLOAT => (4, u32::MAX),
+        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS => (2, u32::MAX),
+        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24G8_TYPELESS => (4, 0xFF_FFFF),
+        DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => (4, u32::MAX),
         format => panic!("{format:?}は読み戻せない"),
     };
     let data = read_back_rows(
@@ -286,7 +289,7 @@ pub(crate) fn take_display_mode_failure(restore: bool) -> bool {
     failures.replace(failures.get().saturating_sub(1)) > 0
 }
 
-/// すべてのシェーダーを、指定した機能レベル向けにコンパイルします。
+/// 指定した機能レベルで使うすべてのシェーダーを、その機能レベル向けにコンパイルします。
 pub fn compile_shaders(level: FeatureLevel) -> Result<(), Error> {
     Ok(compile_all_shaders(level)?)
 }

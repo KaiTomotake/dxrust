@@ -10,77 +10,75 @@ use std::{
 
 use dxrust_core::{ColorU8, math::VectorD};
 use windows::{
-    Win32::{
-        Foundation::RECT,
-        Graphics::{
-            Direct3D::{
-                D3D_PRIMITIVE_TOPOLOGY,
-                D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
-                D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
-                D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            },
-            Direct3D11::{
-                D3D11_BIND_CONSTANT_BUFFER,
-                D3D11_BIND_FLAG,
-                D3D11_BIND_SHADER_RESOURCE,
-                D3D11_BIND_VERTEX_BUFFER,
-                D3D11_BLEND_DESC,
-                D3D11_BUFFER_DESC,
-                D3D11_COMPARISON_ALWAYS,
-                D3D11_COMPARISON_EQUAL,
-                D3D11_COMPARISON_FUNC,
-                D3D11_COMPARISON_GREATER,
-                D3D11_COMPARISON_GREATER_EQUAL,
-                D3D11_COMPARISON_LESS,
-                D3D11_COMPARISON_LESS_EQUAL,
-                D3D11_COMPARISON_NEVER,
-                D3D11_COMPARISON_NOT_EQUAL,
-                D3D11_CPU_ACCESS_WRITE,
-                D3D11_CULL_BACK,
-                D3D11_CULL_FRONT,
-                D3D11_CULL_NONE,
-                D3D11_DEPTH_STENCIL_DESC,
-                D3D11_DEPTH_WRITE_MASK_ALL,
-                D3D11_DEPTH_WRITE_MASK_ZERO,
-                D3D11_FILL_SOLID,
-                D3D11_FILTER_ANISOTROPIC,
-                D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                D3D11_FILTER_MIN_MAG_MIP_POINT,
-                D3D11_FLOAT32_MAX,
-                D3D11_INPUT_ELEMENT_DESC,
-                D3D11_INPUT_PER_VERTEX_DATA,
-                D3D11_MAP_WRITE_DISCARD,
-                D3D11_MAP_WRITE_NO_OVERWRITE,
-                D3D11_MAPPED_SUBRESOURCE,
-                D3D11_RASTERIZER_DESC,
-                D3D11_SAMPLER_DESC,
-                D3D11_SUBRESOURCE_DATA,
-                D3D11_TEXTURE_ADDRESS_BORDER,
-                D3D11_TEXTURE_ADDRESS_CLAMP,
-                D3D11_TEXTURE_ADDRESS_MIRROR,
-                D3D11_TEXTURE_ADDRESS_WRAP,
-                D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT,
-                D3D11_USAGE_DYNAMIC,
-                D3D11_USAGE_IMMUTABLE,
-                D3D11_VIEWPORT,
-                ID3D11BlendState,
-                ID3D11Buffer,
-                ID3D11DepthStencilState,
-                ID3D11InputLayout,
-                ID3D11PixelShader,
-                ID3D11RasterizerState,
-                ID3D11RenderTargetView,
-                ID3D11SamplerState,
-                ID3D11ShaderResourceView,
-                ID3D11VertexShader,
-            },
-            Dxgi::Common::{
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_R32G32_FLOAT,
-                DXGI_FORMAT_R32G32B32A32_FLOAT,
-                DXGI_SAMPLE_DESC,
-            },
+    Win32::Graphics::{
+        Direct3D::{
+            D3D_PRIMITIVE_TOPOLOGY,
+            D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+            D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
+            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        },
+        Direct3D11::{
+            D3D11_BIND_CONSTANT_BUFFER,
+            D3D11_BIND_FLAG,
+            D3D11_BIND_SHADER_RESOURCE,
+            D3D11_BIND_VERTEX_BUFFER,
+            D3D11_BLEND_DESC,
+            D3D11_BUFFER_DESC,
+            D3D11_COMPARISON_ALWAYS,
+            D3D11_COMPARISON_EQUAL,
+            D3D11_COMPARISON_FUNC,
+            D3D11_COMPARISON_GREATER,
+            D3D11_COMPARISON_GREATER_EQUAL,
+            D3D11_COMPARISON_LESS,
+            D3D11_COMPARISON_LESS_EQUAL,
+            D3D11_COMPARISON_NEVER,
+            D3D11_COMPARISON_NOT_EQUAL,
+            D3D11_CPU_ACCESS_WRITE,
+            D3D11_CULL_BACK,
+            D3D11_CULL_FRONT,
+            D3D11_CULL_NONE,
+            D3D11_DEPTH_STENCIL_DESC,
+            D3D11_DEPTH_WRITE_MASK_ALL,
+            D3D11_DEPTH_WRITE_MASK_ZERO,
+            D3D11_FILL_SOLID,
+            D3D11_FILTER_ANISOTROPIC,
+            D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            D3D11_FILTER_MIN_MAG_MIP_POINT,
+            D3D11_FLOAT32_MAX,
+            D3D11_INPUT_ELEMENT_DESC,
+            D3D11_INPUT_PER_VERTEX_DATA,
+            D3D11_MAP_WRITE_DISCARD,
+            D3D11_MAP_WRITE_NO_OVERWRITE,
+            D3D11_MAPPED_SUBRESOURCE,
+            D3D11_MIP_LOD_BIAS_MIN,
+            D3D11_RASTERIZER_DESC,
+            D3D11_SAMPLER_DESC,
+            D3D11_SUBRESOURCE_DATA,
+            D3D11_TEXTURE_ADDRESS_BORDER,
+            D3D11_TEXTURE_ADDRESS_CLAMP,
+            D3D11_TEXTURE_ADDRESS_MIRROR,
+            D3D11_TEXTURE_ADDRESS_WRAP,
+            D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_DYNAMIC,
+            D3D11_USAGE_IMMUTABLE,
+            D3D11_VIEWPORT,
+            ID3D11BlendState,
+            ID3D11Buffer,
+            ID3D11DepthStencilState,
+            ID3D11InputLayout,
+            ID3D11PixelShader,
+            ID3D11RasterizerState,
+            ID3D11RenderTargetView,
+            ID3D11SamplerState,
+            ID3D11ShaderResourceView,
+            ID3D11VertexShader,
+        },
+        Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R32G32_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_SAMPLE_DESC,
         },
     },
     core::s,
@@ -321,15 +319,28 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
 }
 
 /// `EffectShader`の定数バッファの内容。使わない部分は0にする。
-pub(super) type EffectConstants = [[f32; 4]; 8];
+pub(super) type EffectConstants = [[f32; 4]; 16];
 
-/// 画像を、決まった計算で加工しながら写す方法。
+/// 画像を、決まった計算で加工しながら写す方法。3D描画には使えない。
 pub(super) struct Effect<'a> {
     pub(super) shader: EffectShader,
     pub(super) constants: EffectConstants,
     /// 2つ目に読む画像。シェーダーの`t1`になる。
     pub(super) sub_texture: Option<&'a ID3D11ShaderResourceView>,
+    /// 画素の間の色の決め方。
+    pub(super) draw_mode: DrawMode,
     pub(super) blend: CustomBlend,
+}
+
+/// 画像の一部を、大きさを変えて写す範囲。
+pub(super) struct Blit<'a> {
+    pub(super) texture: &'a ID3D11ShaderResourceView,
+    /// `texture`の大きさ。
+    pub(super) size: (u32, u32),
+    /// `texture`から読む、左、上、右、下の座標。
+    pub(super) source: [f64; 4],
+    /// 描画先に書き込む範囲。
+    pub(super) dest: Rect,
 }
 
 /// まだGPUに渡していない図形。
@@ -552,41 +563,71 @@ impl Batch {
         &self,
         device: &Device,
         screen: &Screen,
-        position: (i32, i32),
+        (x, y): (i32, i32),
         texture: &ID3D11ShaderResourceView,
         size: (u32, u32),
         source: Rect,
     ) -> Result<(), GraphicsError> {
-        self.copy_with(device, screen, position, texture, size, source, None)
+        let (width, height) = (source.width() as i32, source.height() as i32);
+        let blit = Blit {
+            texture,
+            size,
+            source: [source.left, source.top, source.right, source.bottom].map(f64::from),
+            dest: Rect::new(x, y, x + width, y + height),
+        };
+        self.blit(device, screen, &blit, None)
     }
 
-    /// `texture`の画素を、`effect`で加工して`screen`に写す。引数と注意は、`copy`と同じ。
-    #[expect(clippy::too_many_arguments, reason = "`copy`と引数を揃えるため")]
+    /// `blit`の画素を、`effect`で加工して`screen`に写す。
+    ///
+    /// `blit.dest`は`screen`からはみ出してはならない。その画素の中心に当たる`texture`の位置も、はみ出してはならない。
+    /// 追加された図形より先に描くため、先に`render`を呼ぶ。
     pub(super) fn copy_with(
         &self,
         device: &Device,
         screen: &Screen,
-        (x, y): (i32, i32),
-        texture: &ID3D11ShaderResourceView,
-        (width, height): (u32, u32),
-        source: Rect,
+        blit: &Blit<'_>,
+        effect: &Effect<'_>,
+    ) -> Result<(), GraphicsError> {
+        self.blit(device, screen, blit, Some(effect))
+    }
+
+    fn blit(
+        &self,
+        device: &Device,
+        screen: &Screen,
+        blit: &Blit<'_>,
         effect: Option<&Effect<'_>>,
     ) -> Result<(), GraphicsError> {
-        let [left, top, right, bottom] =
-            [source.left, source.top, source.right, source.bottom].map(|value| value as f32);
-        let (width, height) = (width as f32, height as f32);
-        let (x, y) = (x as f32, y as f32);
+        let Rect {
+            left,
+            top,
+            right,
+            bottom,
+        } = blit.dest;
+        let (width, height) = blit.size;
+        let [u0, v0, u1, v1] = blit.source;
+        let (width, height) = (f64::from(width), f64::from(height));
         let vertices = rectangle(
-            [x, y, x + (right - left), y + (bottom - top)],
-            [left / width, top / height, right / width, bottom / height],
+            [left, top, right, bottom].map(|value| value as f32),
+            [u0 / width, v0 / height, u1 / width, v1 / height].map(|value| value as f32),
             ColorU8::new(255, 255, 255, 255),
         );
         let mut state = DrawState::copy();
         if let Some(effect) = effect {
             state.blend.blend = effect.blend;
+            state.sampler.draw_mode = effect.draw_mode;
+            state.sampler.largest_mip_map = true;
         }
         let output = Output::color(screen);
-        self.draw(device, &output, &state, texture.clone(), effect, &vertices)
+        self.draw(
+            device,
+            &output,
+            &state,
+            blit.texture.clone(),
+            effect,
+            &vertices,
+        )
     }
 
     /// `screen`の`rect`を`color`にし、`z_buffer`の同じ範囲を、組になっているZ値(手前が0、奥が1)にする。
@@ -620,7 +661,7 @@ impl Batch {
         self.draw(device, &output, &state, self.white.clone(), None, &vertices)
     }
 
-    /// `vertices`のZバッファの値は、そのまま使う。
+    /// `vertices`のZバッファの値は、そのまま使う。`effect`は、2D描画の`state`とだけ組み合わせる。
     fn draw(
         &self,
         device: &Device,
@@ -753,8 +794,8 @@ fn viewport((width, height): (u32, u32)) -> D3D11_VIEWPORT {
     }
 }
 
-fn scissor_rect(area: Rect) -> RECT {
-    RECT {
+fn scissor_rect(area: Rect) -> windows::Win32::Foundation::RECT {
+    windows::Win32::Foundation::RECT {
         left: area.left,
         top: area.top,
         right: area.right,
@@ -762,7 +803,7 @@ fn scissor_rect(area: Rect) -> RECT {
     }
 }
 
-/// 1つのキャッシュに残す状態の数の上限。
+/// 1つのキャッシュに残す状態やシェーダーの数の上限。
 ///
 /// Direct3D 11は、同時に持てる状態の数を種類ごとに4096個に制限する。Z値をずらす量などは値の種類が多く、
 /// すべてを残すと、この制限を超えることがある。
@@ -978,6 +1019,12 @@ fn create_sampler(device: &Device, key: SamplerKey) -> Result<ID3D11SamplerState
             _ => max_anisotropy,
         },
         ComparisonFunc: D3D11_COMPARISON_NEVER,
+        // 機能レベル9.1から9.3では`MaxLOD`を変えられないので、番号に下限の値を足して、0以下にする。
+        MipLODBias: if key.largest_mip_map {
+            D3D11_MIP_LOD_BIAS_MIN
+        } else {
+            0.0
+        },
         MaxLOD: D3D11_FLOAT32_MAX,
         ..Default::default()
     };
