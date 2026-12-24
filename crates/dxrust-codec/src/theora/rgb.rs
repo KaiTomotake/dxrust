@@ -18,8 +18,7 @@ const fn table(offset: i32, factor: f64) -> [i32; 256] {
     let mut value = 0;
     while value < 256 {
         let product = (value as i32 - offset) as f64 * factor * (1 << FRACTION_BITS) as f64;
-        // 整数への変換は0の方向に切り捨てる。
-        table[value] = (product + if product < 0.0 { -0.5 } else { 0.5 }) as i32;
+        table[value] = product.round() as i32;
         value += 1;
     }
     table

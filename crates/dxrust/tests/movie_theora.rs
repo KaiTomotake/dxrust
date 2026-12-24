@@ -153,6 +153,24 @@ fn assert_sound(output: &ManualSoundOutput, samples: &[f32], start: isize) {
     }
 }
 
+/// 再生中の動画を`frame`に移し、そこから2フレーム分の音声が、`samples`と同じことを確かめる。
+///
+/// 位置を変えるたびに、これより長い音声が溜まるまで待つので、復号の速さによらない。
+#[track_caller]
+fn assert_sound_from(
+    dx: &Dx,
+    output: &ManualSoundOutput,
+    movie: &Movie,
+    samples: &[f32],
+    frame: usize,
+) {
+    dx.seek_movie_to_graph_to_frame(movie, frame as u64)
+        .unwrap();
+    for block in 0..2 * FRAME / BLOCK {
+        assert_sound(output, samples, (frame * FRAME + block * BLOCK) as isize);
+    }
+}
+
 #[track_caller]
 fn assert_silent(output: &ManualSoundOutput) {
     assert_eq!(output.render(1), [[0.0; 2]; BLOCK]);
@@ -462,11 +480,13 @@ fn 音声を映像と同じ位置から鳴らす() {
     let movie = open(&dx, &mux(&[&video(0, 10), &sound]));
     assert_silent(&output);
     dx.play_movie_to_graph(&movie, PlayType::Loop).unwrap();
-    for block in 0..100 {
-        assert_sound(&output, expected, block * BLOCK as isize);
+    assert_sound(&output, expected, 0);
+    // 位置を変えると、そのフレームの始まりから鳴る。音声が映像より長くても、動画の長さで終わる。
+    for frame in (0..10).chain([7, 1, 9, 4]) {
+        assert_sound_from(&dx, &output, &movie, expected, frame);
+        assert_frame(&dx, &movie, frame as u64);
     }
-    // 音声が映像より長くても、動画の長さで終わる。
-    assert_silent(&output);
+    dx.seek_movie_to_graph_to_frame(&movie, 0).unwrap();
     // 映像が先頭に戻ると、音声も先頭から鳴る。
     process(&dx, 1050);
     assert_frame(&dx, &movie, 0);
@@ -477,15 +497,6 @@ fn 音声を映像と同じ位置から鳴らす() {
     assert_silent(&output);
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
     assert_sound(&output, expected, 2 * FRAME as isize);
-    // 位置を変えると、そのフレームの始まりから鳴る。
-    for frame in [7, 1, 9, 4] {
-        dx.seek_movie_to_graph_to_frame(&movie, frame).unwrap();
-        assert_frame(&dx, &movie, frame);
-        for block in 0..3 {
-            let start = frame as usize * FRAME + block * BLOCK;
-            assert_sound(&output, expected, start as isize);
-        }
-    }
 }
 
 #[test]
@@ -557,9 +568,10 @@ fn つながれた動画を続けて再生する() {
     expected.resize(5 * FRAME, 0.0);
     expected.extend(&long[..2 * FRAME]);
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
-    for block in 0..expected.len() / BLOCK {
-        assert_sound(&output, &expected, (block * BLOCK) as isize);
+    for frame in 0..7 {
+        assert_sound_from(&dx, &output, &movie, &expected, frame);
     }
+    dx.seek_movie_to_graph_to_frame(&movie, 0).unwrap();
     for (time, value) in [(100, 1), (200, 0), (450, 2), (500, 0), (650, 1)] {
         process(&dx, time);
         assert_level(&dx, &movie, level(value));
