@@ -26,6 +26,13 @@ fn assert_point(matrix: &MatrixD, point: VectorD, expected: VectorD) {
     );
 }
 
+/// 初期状態の値だけを使った、メッシュごとの色の倍率など。
+fn mesh_draw_materials(model: &ModelData, setting: &DrawMaterial) -> Vec<DrawMaterial> {
+    model.mesh_draw_materials(setting, |frame| {
+        DrawMaterial::with_visible(model.frames()[frame].visible)
+    })
+}
+
 /// `frames`のフレームに、材質の番号の一覧`meshes`のメッシュを1つずつ持たせたモデル。
 fn model(frames: Vec<(SourceFrame, &[usize])>, materials: Vec<Material>) -> ModelData {
     let frames = frames
@@ -183,6 +190,14 @@ fn フレームの行列は拡大と3つの回転と平行移動の順に掛け�
     assert_point(&frame.local_matrix(), v(0.0, 1.0, 0.0), v(10.0, 1.0, 0.0));
 }
 
+/// 親の変換を無視するフレーム。
+fn ignoring(parent: Option<usize>) -> SourceFrame {
+    SourceFrame {
+        ignore_parent_transform: true,
+        ..frame(parent)
+    }
+}
+
 #[test]
 fn フレームの行列に親とモデルの行列を掛ける() {
     let translate = |parent, x, ignore_parent_transform| {
@@ -206,7 +221,15 @@ fn フレームの行列に親とモデルの行列を掛ける() {
     );
     let locals: Vec<_> = model.frames().iter().map(Frame::local_matrix).collect();
     let scale = MatrixD::scaling(v(2.0, 1.0, 1.0));
-    let matrices = model.frame_matrices(&locals, &(scale * MatrixD::translation(v(1e9, 0.0, 0.0))));
+    let transform = scale * MatrixD::translation(v(1e9, 0.0, 0.0));
+    let local = |index: usize| FrameMatrix::Local(locals[index]);
+    let matrices = model.frame_matrices(local, &transform);
+    for (index, matrix) in matrices.iter().enumerate() {
+        assert_eq!(
+            model.frame_local_world_matrix(index, local, &transform),
+            *matrix
+        );
+    }
     let actual: Vec<_> = matrices.iter().map(|matrix| matrix.m[3][0] - 1e9).collect();
     assert_eq!(actual, [2.0, 6.0, 14.0, 16.0, 48.0, 64.0]);
 
@@ -220,6 +243,43 @@ fn フレームの行列に親とモデルの行列を掛ける() {
         v(4.0, 0.0, 0.0),
         v(1e9 + 8.0, 5.0, 0.0),
     );
+
+    // ワールド座標への行列を決めたフレームは、親とモデルの行列を使わず、子はその行列を使う。
+    let world = MatrixD::translation(v(100.0, 0.0, 0.0));
+    let frame_matrix = |index: usize| match index {
+        1 | 3 => FrameMatrix::LocalWorld(world),
+        index => local(index),
+    };
+    let matrices = model.frame_matrices(frame_matrix, &transform);
+    let actual: Vec<_> = matrices.iter().map(|matrix| matrix.m[3][0]).collect();
+    assert_eq!(actual, [1e9 + 2.0, 100.0, 104.0, 100.0, 116.0, 1e9 + 64.0]);
+    for (index, matrix) in matrices.iter().enumerate() {
+        assert_eq!(
+            model.frame_local_world_matrix(index, frame_matrix, &transform),
+            *matrix
+        );
+    }
+}
+
+#[test]
+fn 一つのフレームの行列は丸めの誤差も全体と同じになる() {
+    let model = model(
+        (0..6_usize)
+            .map(|index| (frame(index.checked_sub(1)), [].as_slice()))
+            .collect(),
+        Vec::new(),
+    );
+    let local = |index: usize| {
+        let x = 0.1 * (index + 1) as f64;
+        let rotation = MatrixD::rotation_x(x) * MatrixD::rotation_z(0.7 - x);
+        FrameMatrix::Local(rotation * MatrixD::translation(v(x, 0.3, -1.1)))
+    };
+    let transform = MatrixD::rotation_y(0.3) * MatrixD::translation(v(1e3 / 3.0, 0.1, 0.7));
+    let matrices = model.frame_matrices(local, &transform);
+    for (index, matrix) in matrices.iter().enumerate() {
+        let actual = model.frame_local_world_matrix(index, local, &transform);
+        assert_eq!(actual, *matrix, "{index}");
+    }
 }
 
 fn color(value: f32) -> ColorF {
@@ -270,7 +330,8 @@ fn 親が非表示なら子のメッシュも非表示になる() {
         vec![
             (frame(None), &[0, 1]),
             (hidden(Some(0)), &[0]),
-            (frame(Some(1)), &[0]),
+            // 行列では親を使わなくても、表示は親に従う。
+            (ignoring(Some(1)), &[0]),
             (frame(Some(0)), &[0]),
         ],
         vec![Material::default(); 2],
@@ -279,7 +340,7 @@ fn 親が非表示なら子のメッシュも非表示になる() {
         diffuse_scale: color(0.5),
         ..Default::default()
     };
-    let materials = model.mesh_draw_materials(&setting);
+    let materials = mesh_draw_materials(&model, &setting);
     let visible: Vec<_> = materials.iter().map(|material| material.visible).collect();
     assert_eq!(visible, [true, true, false, false, true]);
     assert!(
@@ -292,8 +353,86 @@ fn 親が非表示なら子のメッシュも非表示になる() {
         [0, 1, 4]
     );
     setting.visible = false;
-    let materials = model.mesh_draw_materials(&setting);
+    let materials = mesh_draw_materials(&model, &setting);
     assert!(materials.iter().all(|material| !material.visible));
+}
+
+#[test]
+fn 色の倍率などをモデルと祖先のフレームのすべてで掛ける() {
+    let model = model(
+        vec![
+            (frame(None), &[0]),
+            (frame(Some(0)), &[0]),
+            // 行列では親を使わなくても、色は親に従う。
+            (ignoring(Some(1)), &[0]),
+            (frame(Some(0)), &[0]),
+            (frame(None), &[0]),
+        ],
+        vec![Material::default()],
+    );
+    let setting = |rate| DrawMaterial {
+        diffuse_scale: color(rate),
+        opacity_rate: rate,
+        ..Default::default()
+    };
+    // 順に、モデルの0.5と、フレームごとの値。
+    let rates = [0.5, 0.25, 0.125, 0.75, 1.0];
+    let materials = model.mesh_draw_materials(&setting(0.5), |frame| DrawMaterial {
+        visible: frame != 1,
+        ..setting(rates[frame])
+    });
+    let opacity: Vec<_> = materials.iter().map(|m| m.opacity_rate).collect();
+    let expected = [
+        0.5 * 0.5,
+        0.5 * 0.5 * 0.25,
+        0.5 * 0.5 * 0.25 * 0.125,
+        0.5 * 0.5 * 0.75,
+        0.5,
+    ];
+    assert_eq!(opacity, expected);
+    let red: Vec<_> = materials.iter().map(|m| m.diffuse_scale.r).collect();
+    assert_eq!(red, expected);
+    let visible: Vec<_> = materials.iter().map(|m| m.visible).collect();
+    assert_eq!(visible, [true, false, false, true, true]);
+}
+
+#[test]
+fn 掛け合わせた色の倍率を範囲に収める() {
+    let last = 9;
+    let model = model(
+        (0..=last)
+            .map(|index: usize| (frame(index.checked_sub(1)), &[0][..]))
+            .collect(),
+        vec![Material::default()],
+    );
+    let limit = 1e6;
+    // 上限の値を、`f32`の範囲を超える数だけ重ねてから、0を掛ける。
+    let materials = model.mesh_draw_materials(&DrawMaterial::default(), |frame| {
+        let g = if frame == last { 0.0 } else { limit };
+        let scale = ColorF::new(-limit, g, limit, -limit);
+        DrawMaterial {
+            diffuse_scale: scale,
+            specular_scale: scale,
+            emissive_scale: scale,
+            ambient_scale: scale,
+            ..Default::default()
+        }
+    });
+    let check = |index: usize, expected| {
+        let m = &materials[index];
+        for scale in [
+            m.diffuse_scale,
+            m.specular_scale,
+            m.emissive_scale,
+            m.ambient_scale,
+        ] {
+            assert_eq!(scale, expected, "{index}");
+        }
+    };
+    check(0, ColorF::new(-limit, limit, limit, -limit));
+    check(1, ColorF::new(limit, limit, limit, limit));
+    check(8, ColorF::new(-limit, limit, limit, -limit));
+    check(9, ColorF::new(limit, 0.0, limit, limit));
 }
 
 fn textured(texture: Option<usize>) -> Material {
@@ -400,7 +539,7 @@ fn 不透明と後から半透明と元から半透明の順に描く() {
     };
     use SemiTransDrawMode::{Always, NotSemiTransOnly, SemiTransOnly};
     let order = |model: &ModelData, frame, setting: &DrawMaterial, mode| {
-        let materials = model.mesh_draw_materials(setting);
+        let materials = mesh_draw_materials(model, setting);
         model.draw_order(frame, &materials, mode, |texture| texture == 1)
     };
     let model = frames(materials.clone());

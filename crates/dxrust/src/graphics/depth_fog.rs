@@ -212,7 +212,7 @@ fn check_finite(name: &'static str, value: f32) -> Result<(), CoreError> {
 pub(super) const STAGE_NUM: usize = 16;
 
 /// 画像の座標UとVを求める係数。U、V、1に順に掛けて足す。
-pub(super) type TextureTransform = [[f32; 3]; 2];
+pub(crate) type TextureTransform = [[f32; 3]; 2];
 
 /// 3D描画に関わる設定。Zバッファとカリングの設定は、2D描画でも使う。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -313,7 +313,50 @@ impl DepthFogSetting {
 }
 
 /// 画像の座標を変えない`TextureTransform`。
-const IDENTITY_TEXTURE_TRANSFORM: TextureTransform = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+pub(crate) const IDENTITY_TEXTURE_TRANSFORM: TextureTransform = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+
+/// [`Dx::set_texture_address_transform`]の引数から、画像の座標の係数を求める。
+pub(crate) fn texture_transform(
+    translation: Float2,
+    scale: Float2,
+    rotation_center: Float2,
+    rotation: f32,
+) -> Result<TextureTransform, CoreError> {
+    for (name, values) in [
+        ("translation", [translation.u, translation.v]),
+        ("scale", [scale.u, scale.v]),
+        ("rotation_center", [rotation_center.u, rotation_center.v]),
+        ("rotation", [rotation, rotation]),
+    ] {
+        for value in values {
+            check_finite(name, value)?;
+        }
+    }
+    let vector = |value: Float2, z| VectorD::new(f64::from(value.u), f64::from(value.v), z);
+    let center = vector(rotation_center, 0.0);
+    matrix_texture_transform(
+        &(MatrixD::translation(center * -1.0)
+            * MatrixD::rotation_z(f64::from(rotation))
+            * MatrixD::translation(center)
+            * MatrixD::translation(vector(translation, 0.0))
+            * MatrixD::scaling(vector(scale, 1.0))),
+    )
+}
+
+/// [`Dx::set_texture_address_transform_matrix`]の行列から、画像の座標の係数を求める。
+pub(crate) fn matrix_texture_transform(matrix: &MatrixD) -> Result<TextureTransform, CoreError> {
+    check_matrix(matrix)?;
+    let m = &matrix.m;
+    let transform = [0, 1].map(|column| [m[0][column], m[1][column], m[2][column] + m[3][column]]);
+    let transform = transform.map(|row| row.map(|value| value as f32));
+    if (transform.as_flattened().iter()).all(|value| value.is_finite()) {
+        Ok(transform)
+    } else {
+        Err(CoreError::NotRepresentable {
+            value: "画像の座標の変換行列",
+        })
+    }
+}
 
 /// 3D描画だけで使う状態。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -763,25 +806,9 @@ impl Dx {
         rotation: f32,
     ) -> Result<(), Error> {
         self.enter();
-        for (name, values) in [
-            ("translation", [translation.u, translation.v]),
-            ("scale", [scale.u, scale.v]),
-            ("rotation_center", [rotation_center.u, rotation_center.v]),
-            ("rotation", [rotation, rotation]),
-        ] {
-            for value in values {
-                check_finite(name, value)?;
-            }
-        }
-        let vector = |value: Float2, z| VectorD::new(f64::from(value.u), f64::from(value.v), z);
-        let center = vector(rotation_center, 0.0);
-        self.set_texture_address_transform_matrix(
-            MatrixD::translation(center * -1.0)
-                * MatrixD::rotation_z(f64::from(rotation))
-                * MatrixD::translation(center)
-                * MatrixD::translation(vector(translation, 0.0))
-                * MatrixD::scaling(vector(scale, 1.0)),
-        )
+        let transform = texture_transform(translation, scale, rotation_center, rotation)?;
+        self.update_depth_fog(|setting| setting.texture_transform = transform);
+        Ok(())
     }
 
     /// 3D描画で、画像の座標に掛ける行列を設定します。`SetTextureAddressTransformMatrix`に当たります。
@@ -798,22 +825,7 @@ impl Dx {
         matrix: impl Into<MatrixD>,
     ) -> Result<(), Error> {
         self.enter();
-        let matrix = matrix.into();
-        check_matrix(&matrix)?;
-        let m = &matrix.m;
-        let transform =
-            [0, 1].map(|column| [m[0][column], m[1][column], m[2][column] + m[3][column]]);
-        let transform = transform.map(|row| row.map(|value| value as f32));
-        if !transform
-            .as_flattened()
-            .iter()
-            .all(|value| value.is_finite())
-        {
-            return Err(CoreError::NotRepresentable {
-                value: "画像の座標の変換行列",
-            }
-            .into());
-        }
+        let transform = matrix_texture_transform(&matrix.into())?;
         self.update_depth_fog(|setting| setting.texture_transform = transform);
         Ok(())
     }

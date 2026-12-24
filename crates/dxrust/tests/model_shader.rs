@@ -830,6 +830,20 @@ fn 行列と材質の定数を渡す() {
     let mut expected = outside.repeat(3);
     expected.extend([[2.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0], u, v2, u, v2]);
     assert_rows(&other, &expected, "ほかの行列");
+    // フレームの変換は、テクスチャの倍率を掛けた後に使う。3行目と4行目の平行移動は、まとめて渡す。
+    let mut matrix = MatrixD::IDENTITY;
+    matrix.m[0][..2].copy_from_slice(&[5.0, 7.0]);
+    matrix.m[1][..2].copy_from_slice(&[11.0, 13.0]);
+    matrix.m[2][..2].copy_from_slice(&[0.5, 0.25]);
+    matrix.m[3][..2].copy_from_slice(&[1.0, 2.0]);
+    dx.set_model_frame_texture_address_transform_matrix(&model, 0, matrix)
+        .unwrap();
+    let transformed = vertex_constants(&dx, &target, &model, 2, 18);
+    expected[12] = [2.0 * 5.0, 3.0 * 11.0, 1.5, 0.0];
+    expected[13] = [2.0 * 7.0, 3.0 * 13.0, 2.25, 0.0];
+    assert_rows(&transformed, &expected, "フレームの画像の座標の変換");
+    dx.reset_model_frame_texture_address_transform(&model, 0)
+        .unwrap();
     let map = dx.make_shadow_map(16, 16).unwrap();
     dx.set_shadow_map_light_direction(&map, v(1.0, 0.0, 1.0))
         .unwrap();
@@ -1145,6 +1159,7 @@ fn 輪郭線を利用者のシェーダーで描く() {
             float4 main(float3 position : POSITION, float3 normal : NORMAL{skin}) : SV_Position
             {{
                 float4 p = float4(position + normal * ToonOutLineSize.xyz, 1.0);
+                p.y += 100.0 * any(TextureMatrix[0][0] - float4(1.0, 0.0, 0.0, 0.0));
                 return to_clip(float3(dot(p, {rows}[0]), dot(p, {rows}[1]), dot(p, {rows}[2])));
             }}"
         );
@@ -1179,6 +1194,13 @@ fn 輪郭線を利用者のシェーダーで描く() {
         assert_pixels(&render(&dx, || dx.draw_model(&model)), expected(true, true));
         dx.set_model_draw_mode(ModelDrawMode::Normal);
         show(MeshCategory::Normal, false);
+        // 画像を貼らないので、フレームの画像の座標の変換は渡さない。
+        dx.set_model_frame_texture_address_transform_matrix(
+            &model,
+            0,
+            MatrixD::scaling(v(3.0, 1.0, 1.0)),
+        )
+        .unwrap();
         assert_pixels(
             &render(&dx, || dx.draw_model(&model)),
             expected(false, true),

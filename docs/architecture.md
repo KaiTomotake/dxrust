@@ -17,7 +17,7 @@
 | `crates/dxrust-codec/src/ogg/` | Oggコンテナのページとパケットの読み取り。つながれたストリームから目的の形式を選ぶ処理は`chain.rs`にある。中身の形式には依存しない |
 | `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
 | `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す。RGBへの変換は`rgb.rs`、映像の時刻に合わせた音声の読み取りは`sound.rs` |
-| `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
+| `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、フレームの検索や範囲は`frame.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
@@ -83,7 +83,7 @@
 | `crates/dxrust/src/font/mask.rs` | マスク画面への文字列の描画 |
 | `crates/dxrust/src/font/measure.rs` | 文字列の大きさと、文字ごとの位置を調べる関数 |
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
-| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、描画する関数は`draw.rs`、画像の読み込みは`texture.rs` |
+| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、描画する関数は`draw.rs`、画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
 | `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`と`theora.rs`、音声は`sound.rs` |
@@ -209,7 +209,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 モデルは、2つに分けて持ちます。
 
 - `ModelBase`: 複製したモデルと共有する内容。ファイルから決まる`ModelData`、画像、GPUの頂点バッファ(`ModelBuffers`)を持ちます。`ModelData`は`dxrust-model`にあり、OSを使わずに試験できます
-- `ModelResource`: 位置や再生中のアニメーションなど、モデルごとに変わる状態。`duplicate_model`は、`ModelBase`を`Rc`で共有する新しい`ModelResource`を作ります
+- `ModelResource`: 位置(`ModelState`)、フレームごとの設定(`FrameState`)など、モデルごとに変わる状態。`duplicate_model`は、`ModelBase`を`Rc`で共有する新しい`ModelResource`を作ります
 
 `ModelData`の番号と範囲は、作るときに確かめます。フィールドを公開せず、変える処理は`dxrust-model`の中に書くことで、
 使う側が番号を確かめずに済むようにします。`ModelBase`の`ModelData`は`RefCell`に入れ、頂点の色のように共有する内容を
@@ -224,9 +224,12 @@ MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel:
 
 モデルの描画は、次の順に進みます。
 
-1. `ModelState`(モデルごとの設定)から、`ModelData`の関数で、フレームの行列、メッシュごとの色の倍率(`DrawMaterial`)、描く順序を求めます。
+1. `ModelState`と`FrameState`から、`ModelData`の関数で、フレームの行列、メッシュごとの色の倍率(`DrawMaterial`)、描く順序を求めます。
 2. `ModelPainter::prepare`で、メッシュごとに描く状態と定数を求めて溜めます。画像が使えないなどの`Error`は、ここまでで返します。
 3. `ModelPainter::draw`で、溜めたものを順に描きます。途中で失敗して、モデルの一部だけが描かれるのを防ぐための順序です。
+
+フレームの行列は、`ModelResource::frame_matrix`が決めます。利用者が設定した、親の座標への行列、ワールド座標への行列、
+初期状態の行列(`locals`)の順に、あるものを使います。`ModelData::frame_matrices`が、それを親から順に掛けます。
 
 行列は`f64`で計算し、頂点をビュー座標に変える行列まで掛けてから`f32`にします。1つの頂点に影響するボーンが8個以下で、
 リスト全体で使うボーンが54個以下の三角形のリストは、GPUで頂点を動かします。それより多いものと、機能レベルが10.0より
