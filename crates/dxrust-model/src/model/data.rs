@@ -398,6 +398,31 @@ pub struct Material {
     pub toon: MaterialToon,
 }
 
+impl Default for Material {
+    /// 白いディフューズカラーを持ち、アルファブレンドで描く材質を作ります。ほかの色は黒です。
+    fn default() -> Self {
+        let black = ColorF::new(0.0, 0.0, 0.0, 0.0);
+        Self {
+            name: String::new(),
+            diffuse: ColorF::new(1.0, 1.0, 1.0, 1.0),
+            ambient: black,
+            specular: black,
+            emissive: black,
+            power: 0.0,
+            diffuse_layers: Vec::new(),
+            specular_layers: Vec::new(),
+            normal_layers: Vec::new(),
+            emissive_layers: Vec::new(),
+            shininess_layers: Vec::new(),
+            reflection_factor_layers: Vec::new(),
+            alpha_test: None,
+            draw_blend_mode: DrawBlendMode::Alpha,
+            draw_blend_param: 255,
+            toon: MaterialToon::default(),
+        }
+    }
+}
+
 /// 1つの種類のマップに重ねられるテクスチャの最大数です。
 pub const MATERIAL_LAYER_MAX_NUM: usize = 8;
 
@@ -490,7 +515,7 @@ pub struct Texture {
     pub address_mode_v: AddressMode,
     /// 拡大縮小の方法。
     pub filter_mode: FilterMode,
-    /// 色を反転するか。
+    /// 画像を180度回転するか。上下と左右の両方を反転する。
     pub reverse: bool,
     /// アルファが全て0の32ビットのBMPを、不透明として扱うか。
     pub bmp32_all_zero_alpha_to_xrgb8: bool,

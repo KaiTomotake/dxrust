@@ -1,3 +1,7 @@
+use std::{io, path::PathBuf};
+
+use dxrust_core::FileIoError;
+
 /// 3Dモデルの読み込み、作成、保存で起きるエラーです。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -38,9 +42,25 @@ pub enum ModelError {
     /// メモリが足りません。
     #[error("3Dモデルを扱うメモリが足りません")]
     OutOfMemory,
+    /// ファイルを書き込めません。
+    #[error("3Dモデルのファイル`{}`を書き込めません", path.display())]
+    Save {
+        /// 保存しようとしたファイル。
+        path: PathBuf,
+        /// 原因。
+        source: FileIoError,
+    },
 }
 
 impl ModelError {
+    /// [`ModelError::Save`]を作ります。
+    pub fn save(path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Save {
+            path: path.into(),
+            source: source.into(),
+        }
+    }
+
     pub(crate) const fn corrupted(reason: &'static str) -> Self {
         Self::Corrupted { reason }
     }

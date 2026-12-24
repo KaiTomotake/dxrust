@@ -360,22 +360,88 @@ impl GraphTexture {
         })
     }
 
+    /// `data`の画素を、テクスチャに送る形にする。
+    fn surfaces(
+        graphics: &Graphics,
+        data: GraphData,
+        options: &GraphOptions,
+    ) -> Result<Surfaces, Error> {
+        data.check_alpha_mask()?;
+        let GraphData {
+            image, alpha_mask, ..
+        } = data;
+        check_size(graphics, image.width(), image.height(), options).map_err(image_error)?;
+        Surfaces::new(image, alpha_mask, options, |color_data, mip_map| {
+            supports_format(graphics, color_data, options, mip_map)
+        })
+        .map_err(image_error)
+    }
+
     /// `data`の画素を入れたテクスチャを作る。
     pub(super) fn from_data(
         graphics: &Graphics,
         data: GraphData,
         options: &GraphOptions,
     ) -> Result<Self, Error> {
-        data.check_alpha_mask()?;
-        let GraphData {
-            image, alpha_mask, ..
-        } = data;
-        check_size(graphics, image.width(), image.height(), options).map_err(image_error)?;
-        let surfaces = Surfaces::new(image, alpha_mask, options, |color_data, mip_map| {
-            supports_format(graphics, color_data, options, mip_map)
-        })
-        .map_err(image_error)?;
-        Self::new(graphics, &surfaces, options)
+        Self::new(graphics, &Self::surfaces(graphics, data, options)?, options)
+    }
+
+    /// `from_data`と同じ。ただし、圧縮していない画像にミップマップがなければ、最も小さいものまで作る。
+    ///
+    /// ミップマップを使えない形式と、機能レベル10.0未満で大きさが2のべき乗でないときは、作らない。
+    pub(super) fn from_data_with_mip_maps(
+        graphics: &Graphics,
+        data: GraphData,
+        options: &GraphOptions,
+    ) -> Result<Self, Error> {
+        let mut surfaces = Self::surfaces(graphics, data, options)?;
+        let supports_size = graphics.device.feature_level >= FeatureLevel::Level10_0
+            || surfaces.width.is_power_of_two() && surfaces.height.is_power_of_two();
+        let mut generates = false;
+        if let TextureFormat::Normal(color_data) = surfaces.format
+            && surfaces.mip_map_count == 1
+            && supports_size
+            && supports_format(graphics, color_data, options, true)
+        {
+            surfaces
+                .add_empty_mip_maps(color_data)
+                .map_err(image_error)?;
+            generates = true;
+        }
+        let texture = Self::new(graphics, &surfaces, options)?;
+        if generates {
+            texture.finish(graphics);
+        }
+        Ok(texture)
+    }
+
+    /// 同じ内容の、別のテクスチャを作る。描画先にできるテクスチャでは呼べない。
+    pub(super) fn duplicate(&self, graphics: &Graphics) -> Result<Self, OsError> {
+        assert!(self.screen.is_none() && !self.cube_map);
+        let device = &graphics.device.device;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        let mut texture = None;
+        let mut view = None;
+        // SAFETY: `desc`、`texture`、`view`は書き込み可能である。
+        // 作るテクスチャは、`self.texture`と同じデバイスにあり、大きさ、形式、ミップマップの数が等しい。
+        // `self.texture`は、シェーダーから参照できる設定で作ったため、同じ設定のテクスチャにビューを作れる。
+        unsafe {
+            self.texture.GetDesc(&mut desc);
+            device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .os("CreateTexture2D")?;
+            let texture = required(texture, "CreateTexture2D")?;
+            graphics.context().CopyResource(&texture, &self.texture);
+            device
+                .CreateShaderResourceView(&texture, None, Some(&mut view))
+                .os("CreateShaderResourceView")?;
+            Ok(Self {
+                texture,
+                view: required(view, "CreateShaderResourceView")?,
+                screen: None,
+                ..*self
+            })
+        }
     }
 
     pub(super) fn rect(&self) -> Rect {

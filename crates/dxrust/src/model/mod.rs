@@ -1,0 +1,544 @@
+//! 3Dモデル。
+//!
+//! モデルのデータと形式ごとの読み書きは、OSに依存しない`dxrust-model`にある。ここでは、ファイルの読み込み、
+//! テクスチャの作成、ハンドルを扱う。モデルの機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
+
+mod texture;
+
+use std::{fmt, path::Path, rc::Rc};
+
+use dxrust_core::{Error as CoreError, FileError};
+use dxrust_model::{
+    AddressMode,
+    FilterMode,
+    LayerBlendType,
+    LoadModelOptions,
+    Material,
+    MaterialLayer,
+    ModelData,
+    ModelError,
+    SaveMv1Options,
+    SourceCorner,
+    SourceFace,
+    SourceFrame,
+    SourceMesh,
+    SourceModel,
+    Texture,
+    load_mv1,
+    save_mv1,
+};
+
+use self::texture::{ModelTexture, ReadFile, TextureLoader};
+use crate::{
+    ColorF,
+    ColorU8,
+    Dx,
+    Error,
+    Graph,
+    Vector,
+    app::Inner,
+    handle::{Handle, HandleType, Resource},
+};
+
+/// 3Dモデルです。DxLibのモデルハンドルに当たります。
+///
+/// [`Dx::load_model`]などで作ります。`clone`で複製した値は、同じ1つのモデルを表します。
+/// 別のモデルとして扱う値を作るには、[`Dx::duplicate_model`]か[`Dx::create_clone_model`]を使います。
+///
+/// すべての値を破棄すると、モデルを解放します。`MV1DeleteModel`と`MV1InitModel`に当たる関数はありません。
+#[derive(Clone)]
+#[doc(alias = "MV1DeleteModel")]
+#[doc(alias = "MV1InitModel")]
+pub struct Model(Handle<ModelResource>);
+
+impl fmt::Debug for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Model").finish_non_exhaustive()
+    }
+}
+
+/// モデルの資源。モデルごとに変わる状態を持つ。原典の`MV1_MODEL`に当たる。
+struct ModelResource {
+    base: Rc<ModelBase>,
+}
+
+/// 複製したモデルが共有する部分。原典の`MV1_MODEL_BASE`に当たる。
+struct ModelBase {
+    data: ModelData,
+    /// `data`のテクスチャと同じ順に並ぶ。
+    textures: Vec<ModelTexture>,
+    /// 1回の命令で複数のモデルを描く準備をするか。
+    use_pack_draw: bool,
+}
+
+impl Resource for ModelResource {
+    const HANDLE_TYPE: Option<HandleType> = Some(HandleType::Model);
+
+    fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ModelBase {
+            data,
+            use_pack_draw,
+            ..
+        } = &*self.base;
+        write!(
+            f,
+            "名前 {}、フレーム {}、メッシュ {}、共有 {}",
+            data.name(),
+            data.frames().len(),
+            data.meshes().len(),
+            Rc::strong_count(&self.base)
+        )?;
+        if *use_pack_draw {
+            f.write_str("、複数同時の描画")?;
+        }
+        Ok(())
+    }
+}
+
+impl Model {
+    fn new(inner: &Inner, base: Rc<ModelBase>) -> Self {
+        Self(Handle::new(inner, ModelResource { base }))
+    }
+
+    /// モデルのデータと、テクスチャに使う画像を返す。
+    #[cfg(feature = "testing")]
+    pub(crate) fn base(&self, inner: &Inner) -> Result<(&ModelData, Vec<Option<&Graph>>), Error> {
+        let base = &self.0.get(inner)?.base;
+        let graphs = base.textures.iter().map(ModelTexture::graph).collect();
+        Ok((&base.data, graphs))
+    }
+}
+
+/// [`Dx::create_simple_model`]に渡す頂点です。DxLibの`VERTEX3D`のうち、モデルの作成に使う部分です。
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[doc(alias = "VERTEX3D")]
+pub struct ModelVertex {
+    /// 座標。
+    pub position: Vector,
+    /// 法線。長さを1にします。
+    pub normal: Vector,
+    /// ディフューズカラー。
+    pub diffuse: ColorU8,
+    /// 画像の座標。左上が(0.0, 0.0)、右下が(1.0, 1.0)です。
+    pub uv: (f32, f32),
+}
+
+/// 材質の色です。DxLibの`MATERIALPARAM`に当たります。
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[doc(alias = "MATERIALPARAM")]
+pub struct MaterialParam {
+    /// ディフューズカラー。
+    pub diffuse: ColorF,
+    /// アンビエントカラー。
+    pub ambient: ColorF,
+    /// スペキュラカラー。
+    pub specular: ColorF,
+    /// エミッシブカラー。
+    pub emissive: ColorF,
+    /// スペキュラハイライトの鋭さ。
+    pub power: f32,
+}
+
+/// 3Dモデルの読み込み、作成、複製、保存の関数です。
+///
+/// 描画を使わない設定では、モデルを作る関数は[`GraphicsError::Disabled`](crate::GraphicsError::Disabled)を返します。
+/// 終了した[`Dx`]や別の[`Dx`]で作った[`Model`]を渡すと、[`Error::HandleOwnerMismatch`]を返します。
+impl Dx {
+    /// 3Dモデルのファイルを読み込みます。`MV1LoadModel`に当たります。
+    ///
+    /// 読める形式はMV1です。形式は、拡張子ではなく内容で決めます。
+    /// モデルの名前は、ファイルの名前から拡張子を除いたものになります。
+    ///
+    /// テクスチャの画像は、モデルのファイルがあるフォルダーを基準に探します。名前が`.bmp`で終わる画像がなければ、
+    /// `.bin`に変えた名前も探します。画像のファイルを開けなければ、白い画像を使い、ログに記録します。
+    /// アルファの画像が指定されていなければ、[`Dx::load_graph`]と同じように、`_a`を付けた名前のファイルを探します。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// let player = dx.load_model("player.mv1")?;
+    /// // 同じデータを共有する、もう1つのモデルを作る。
+    /// let player2 = dx.duplicate_model(&player)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - ファイルを読めないとき: [`FileError`]
+    /// - 対応する形式でないとき: [`ModelError::UnknownFormat`]
+    /// - 内容が壊れているか、対応していない内容があるとき: [`ModelError::Corrupted`]、[`ModelError::Unsupported`]
+    /// - テクスチャの画像のファイルを開いた後で読めないとき: [`FileError`]
+    /// - テクスチャの画像の内容が不正なときと、大きすぎるとき: [`Dx::load_graph`]と同じエラー
+    /// - BC7の画像を、アルファの画像、反転、高さから法線への変換と組み合わせたとき:
+    ///   [`ImageError::UnsupportedFormat`](crate::ImageError::UnsupportedFormat)
+    /// - メモリが足りないとき: [`ModelError::OutOfMemory`]など
+    #[doc(alias = "MV1LoadModel")]
+    #[doc(alias = "MV1LoadModelWithStrLen")]
+    pub fn load_model(&self, path: impl AsRef<Path>) -> Result<Model, Error> {
+        self.load_model_with_options(path, &LoadModelOptions::default())
+    }
+
+    /// 設定を指定して、3Dモデルのファイルを読み込みます。`MV1LoadModel`に当たります。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// use dxrust::LoadModelOptions;
+    ///
+    /// let options = LoadModelOptions {
+    ///     re_make_normal: true,
+    ///     ..Default::default()
+    /// };
+    /// let stage = dx.load_model_with_options("stage.mv1", &options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - `options`の値が範囲の外にあるとき: [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
+    /// - ほかは、[`Dx::load_model`]と同じです。
+    pub fn load_model_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        options: &LoadModelOptions,
+    ) -> Result<Model, Error> {
+        let path = path.as_ref();
+        self.check_create_model(options)?;
+        let file_image = self.file_read_fully_load(path)?;
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let data = load_mv1(&file_image, &name, options)?;
+        // 独自の読み込み関数だけが扱える、フルパスにできない名前は、そのまま使う。
+        let full_path = self
+            .convert_full_path(path, None)
+            .unwrap_or_else(|_| path.to_owned());
+        let directory = full_path.parent().unwrap_or(Path::new(""));
+        let mut read_file = |name: &Path| {
+            let path = self
+                .convert_full_path(name, Some(directory))
+                .unwrap_or_else(|_| directory.join(name));
+            match self.file_read_fully_load(path) {
+                Ok(file_image) => Ok(Some(file_image)),
+                Err(Error::Core(CoreError::File(FileError::Open { .. }))) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        self.create_model(data, &mut read_file, options)
+    }
+
+    /// メモリにある3Dモデルのファイルの内容から、モデルを作ります。`MV1LoadModelFromMem`に当たります。
+    ///
+    /// `read_file`は、テクスチャの画像のファイルの内容を返す関数です。モデルに記録された名前をそのまま渡します。
+    /// `None`を返すと、[`Dx::load_model`]でファイルを開けないときと同じように扱います。
+    /// アルファの画像を探すために、記録されていない名前でも呼びます。
+    ///
+    /// モデルの名前は空になります。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// use dxrust::LoadModelOptions;
+    ///
+    /// let file_image = dx.file_read_fully_load("model/player.mv1")?;
+    /// let player = dx.load_model_from_mem(
+    ///     &file_image,
+    ///     |name| dx.file_read_fully_load(std::path::Path::new("texture").join(name)).ok(),
+    ///     &LoadModelOptions::default(),
+    /// )?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// ファイルの読み込みを除き、[`Dx::load_model_with_options`]と同じです。
+    #[doc(alias = "MV1LoadModelFromMem")]
+    pub fn load_model_from_mem(
+        &self,
+        file_image: &[u8],
+        mut read_file: impl FnMut(&Path) -> Option<Vec<u8>>,
+        options: &LoadModelOptions,
+    ) -> Result<Model, Error> {
+        self.check_create_model(options)?;
+        let data = load_mv1(file_image, "", options)?;
+        self.create_model(data, &mut |name| Ok(read_file(name)), options)
+    }
+
+    /// 同じデータを共有する、別のモデルを作ります。`MV1DuplicateModel`に当たります。
+    ///
+    /// 頂点やテクスチャなどを`model`と共有するため、読み込み直すより速く、メモリもほとんど使いません。
+    /// 位置や再生中のアニメーションなどは、モデルごとに別です。`model`の状態は引き継がず、読み込んだ直後の状態になります。
+    ///
+    /// # Errors
+    ///
+    /// 終了した[`Dx`]か別の[`Dx`]で作ったモデルのとき、[`Error::HandleOwnerMismatch`]を返します。
+    #[doc(alias = "MV1DuplicateModel")]
+    pub fn duplicate_model(&self, model: &Model) -> Result<Model, Error> {
+        let inner = self.enter();
+        let base = Rc::clone(&model.0.get(inner)?.base);
+        Ok(Model::new(inner, base))
+    }
+
+    /// 頂点やテクスチャも含めて、別のモデルを作ります。`MV1CreateCloneModel`に当たります。
+    ///
+    /// 共有する部分がないため、頂点や材質などのデータを、`model`に影響を与えずに変えられます。
+    /// モデルを並べるだけなら、[`Dx::duplicate_model`]のほうがメモリを使いません。
+    /// `model`の位置などの状態は引き継がず、読み込んだ直後の状態になります。
+    ///
+    /// [`Dx::create_simple_model`]に渡した画像だけは、複製せずに共有します。
+    ///
+    /// # Errors
+    ///
+    /// - 終了した[`Dx`]か別の[`Dx`]で作ったモデルのとき: [`Error::HandleOwnerMismatch`]
+    /// - テクスチャを作れないとき: [`Error::Graphics`]
+    #[doc(alias = "MV1CreateCloneModel")]
+    pub fn create_clone_model(&self, model: &Model) -> Result<Model, Error> {
+        let inner = self.enter();
+        let base = &model.0.get(inner)?.base;
+        let textures = base
+            .textures
+            .iter()
+            .map(|texture| texture.duplicate(self))
+            .collect::<Result<_, _>>()?;
+        let base = ModelBase {
+            data: base.data.clone(),
+            textures,
+            use_pack_draw: base.use_pack_draw,
+        };
+        Ok(Model::new(inner, Rc::new(base)))
+    }
+
+    /// 頂点から、1つのメッシュだけを持つモデルを作ります。`MV1CreateSimpleModel`に当たります。
+    ///
+    /// `indices`は、`vertices`の番号を、三角形ごとに3つずつ並べたものです。
+    /// `graph`を渡すと、ディフューズマップにします。作ったモデルは、`graph`を共有します。
+    ///
+    /// フレームは「Frame」の1つ、材質は「Material」の1つで、`graph`を渡したときはテクスチャ「Texture」が加わります。
+    /// 座標系は左手系で、三角形は、頂点が時計回りに見える側が表です。裏は描きません。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// use dxrust::{ColorF, LoadModelOptions, MaterialParam, ModelVertex, Vector, get_color};
+    ///
+    /// let vertices = [(0.0, 100.0), (100.0, 0.0), (0.0, 0.0)].map(|(x, y)| ModelVertex {
+    ///     position: Vector::new(x, y, 0.0),
+    ///     normal: Vector::new(0.0, 0.0, -1.0),
+    ///     diffuse: get_color(255, 255, 255),
+    ///     uv: (x / 100.0, 1.0 - y / 100.0),
+    /// });
+    /// let material = MaterialParam {
+    ///     diffuse: ColorF::new(1.0, 1.0, 1.0, 1.0),
+    ///     ambient: ColorF::new(0.2, 0.2, 0.2, 1.0),
+    ///     specular: ColorF::new(0.0, 0.0, 0.0, 0.0),
+    ///     emissive: ColorF::new(0.0, 0.0, 0.0, 0.0),
+    ///     power: 10.0,
+    /// };
+    /// let options = LoadModelOptions::default();
+    /// let triangle = dx.create_simple_model(&vertices, &[0, 1, 2], &material, None, &options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - `indices`の長さが3の倍数でないときと、`options`の値が範囲の外にあるとき:
+    ///   [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
+    /// - `indices`に、`vertices`にない番号があるとき: [`ModelError::InvalidSource`]
+    /// - 頂点か三角形が多すぎるとき: [`ModelError::TooLarge`]
+    /// - 終了した[`Dx`]か別の[`Dx`]で作った`graph`を渡したとき: [`Error::HandleOwnerMismatch`]
+    #[doc(alias = "MV1CreateSimpleModel")]
+    pub fn create_simple_model(
+        &self,
+        vertices: &[ModelVertex],
+        indices: &[u32],
+        material: &MaterialParam,
+        graph: Option<&Graph>,
+        options: &LoadModelOptions,
+    ) -> Result<Model, Error> {
+        self.check_create_model(options)?;
+        if let Some(graph) = graph {
+            self.graph_size(graph)?;
+        }
+        if !indices.len().is_multiple_of(3) {
+            let reason = "3の倍数の個数にしてください";
+            return Err(CoreError::invalid_argument("indices", reason).into());
+        }
+        let data = simple_model(vertices, indices, material, graph.is_some()).build(options)?;
+        let base = ModelBase {
+            data,
+            textures: graph.cloned().map(ModelTexture::User).into_iter().collect(),
+            use_pack_draw: options.use_pack_draw,
+        };
+        Ok(Model::new(self.enter(), Rc::new(base)))
+    }
+
+    /// モデルをMV1ファイルに保存します。`MV1SaveModelToMV1File`に当たります。
+    ///
+    /// 読み込んだ直後の内容を保存します。モデルごとの位置や、再生中のアニメーションの状態は保存しません。
+    /// テクスチャは、画像そのものではなく、画像のファイルの名前を保存します。
+    ///
+    /// `anim_model`を渡すと、`model`のアニメーションの代わりに、そのモデルのアニメーションを保存します。
+    /// 動かすフレームとシェイプは、名前で対応させます。
+    /// [`SaveMv1Options::anim_name_check`]を`false`にすると、フレームは名前ではなく、同じ親を持つフレームの並び順で対応させます。
+    ///
+    /// 頂点の精度を下げて小さくする設定など、保存の方法は`options`で変えられます。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// use dxrust::SaveMv1Options;
+    ///
+    /// let player = dx.load_model("player.mv1")?;
+    /// let walk = dx.load_model("walk.mv1")?;
+    /// let options = SaveMv1Options::default();
+    /// dx.save_model_to_mv1_file(&player, "player_walk.mv1", Some(&walk), &options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// どの場合も、書き込みを始める前なら、ファイルは変わりません。
+    ///
+    /// - 終了した[`Dx`]か別の[`Dx`]で作ったモデルのとき: [`Error::HandleOwnerMismatch`]
+    /// - `anim_model`のアニメーションが動かすフレームかシェイプが、`model`にないとき: [`ModelError::AnimTargetNotFound`]
+    /// - ファイルの大きさが2GiBを超えるときなど、MV1に記録できないとき: [`ModelError::TooLarge`]
+    /// - ファイルを書き込めないとき: [`ModelError::Save`]
+    #[doc(alias = "MV1SaveModelToMV1File")]
+    #[doc(alias = "MV1SaveModelToMV1FileWithStrLen")]
+    pub fn save_model_to_mv1_file(
+        &self,
+        model: &Model,
+        path: impl AsRef<Path>,
+        anim_model: Option<&Model>,
+        options: &SaveMv1Options,
+    ) -> Result<(), Error> {
+        let inner = self.enter();
+        let base = &model.0.get(inner)?.base;
+        let anim_data = anim_model
+            .map(|model| Ok::<_, Error>(&model.0.get(inner)?.base.data))
+            .transpose()?;
+        let file_image = save_mv1(&base.data, anim_data, options)?;
+        let path = path.as_ref();
+        Ok(std::fs::write(path, file_image).map_err(|error| ModelError::save(path, error))?)
+    }
+
+    /// モデルを作れる状態で、設定の値が正しいかを確かめる。
+    fn check_create_model(&self, options: &LoadModelOptions) -> Result<(), Error> {
+        self.enter().graphics.get()?;
+        Ok(options.check()?)
+    }
+
+    /// `data`のテクスチャを読み込み、モデルを作る。
+    ///
+    /// `read_file`は、データに記録された名前のファイルの内容を返す。ファイルがなければ`None`を返す。
+    fn create_model(
+        &self,
+        data: ModelData,
+        read_file: &mut ReadFile<'_>,
+        options: &LoadModelOptions,
+    ) -> Result<Model, Error> {
+        let mut loader = TextureLoader::new(self, read_file);
+        let textures = data
+            .textures()
+            .iter()
+            .map(|texture| {
+                if options.texture_load {
+                    loader.load(texture)
+                } else {
+                    Ok(ModelTexture::None)
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        let base = ModelBase {
+            data,
+            textures,
+            use_pack_draw: options.use_pack_draw,
+        };
+        Ok(Model::new(self.enter(), Rc::new(base)))
+    }
+}
+
+/// [`Dx::create_simple_model`]のモデルの内容。`has_texture`なら、最初のテクスチャをディフューズマップにする。
+fn simple_model(
+    vertices: &[ModelVertex],
+    indices: &[u32],
+    param: &MaterialParam,
+    has_texture: bool,
+) -> SourceModel {
+    let mut material = Material {
+        name: "Material".to_owned(),
+        diffuse: param.diffuse,
+        ambient: param.ambient,
+        specular: param.specular,
+        emissive: param.emissive,
+        power: param.power,
+        ..Default::default()
+    };
+    let mut textures = Vec::new();
+    if has_texture {
+        material.diffuse_layers.push(MaterialLayer {
+            texture: Some(0),
+            blend_type: LayerBlendType::Translucent,
+        });
+        textures.push(Texture {
+            name: "Texture".to_owned(),
+            color_file_path: None,
+            alpha_file_path: None,
+            bump_image_next_pixel_length: None,
+            address_mode_u: AddressMode::Wrap,
+            address_mode_v: AddressMode::Wrap,
+            filter_mode: FilterMode::Anisotropic,
+            reverse: false,
+            bmp32_all_zero_alpha_to_xrgb8: false,
+            scale: [1.0, 1.0],
+        });
+    }
+    let corner = |&index: &u32| {
+        let index = index as usize;
+        SourceCorner {
+            position: index,
+            normal: index,
+            vertex_color: index,
+            uvs: vec![index],
+        }
+    };
+    let mesh = SourceMesh {
+        positions: vertices
+            .iter()
+            .map(|vertex| vertex.position.into())
+            .collect(),
+        normals: vertices.iter().map(|vertex| vertex.normal).collect(),
+        vertex_colors: vertices
+            .iter()
+            .map(|vertex| {
+                let ColorU8 { b, g, r, a } = vertex.diffuse;
+                let [r, g, b, a] = [r, g, b, a].map(|component| f32::from(component) / 255.0);
+                ColorF::new(r, g, b, a)
+            })
+            .collect(),
+        uv_sets: vec![
+            vertices
+                .iter()
+                .map(|vertex| [vertex.uv.0, vertex.uv.1])
+                .collect(),
+        ],
+        faces: indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|face| SourceFace {
+                material: 0,
+                corners: face.iter().map(corner).collect(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    SourceModel {
+        frames: vec![SourceFrame {
+            name: "Frame".to_owned(),
+            meshes: vec![mesh],
+            ..Default::default()
+        }],
+        materials: vec![material],
+        textures,
+        ..Default::default()
+    }
+}
