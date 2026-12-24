@@ -362,6 +362,69 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `SetVerticalFogDensity`は、密度が前と同じなら、始まりの高さを変えても反映しない。`GetVerticalFogDensity`は、始まりの高さを常に0と返す | 始まりの高さも、設定して取得できる | 設定した値を使うため |
 | 始まりと終わりが同じ値や、奥行きによるフォグの負の密度も設定できる | `Error`を返す。始まりと終わりの差が約8.5e37を超えるときも同じ | 濃さが決まらない値を防ぐため。負の密度では、`DX_FOGMODE_EXP`はフォグがかからず、`DX_FOGMODE_EXP2`は正の密度と同じになる |
 
+### 3D図形
+
+`f32`版と`f64`版(末尾が`D`の関数)は、1つの関数にまとめています。
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `SetUseLarge3DPositionSupport`を有効にしたときだけ、原点から遠い図形の座標を`f64`で計算する。`DrawCubeSet3D`、3Dのポリゴン、ビルボードは、有効にしても`f32`で計算する | 3D図形、3Dのポリゴン、ビルボードの座標を、常にビュー座標まで`f64`で計算する | 設定し忘れによる誤差をなくすため |
+| 鏡面反射光の色`SpcColor`を渡す | 渡さない | ライトを使わない描画では、結果に影響しないため。ライトに対応するときに加える |
+| `Color`や`DifColor`のアルファは使わない。使うのは`CUBEDATA`だけ | `color`のアルファを不透明度として使う | 2D描画の色と揃えるため |
+| `DrawCube3D`、`DrawSphere3D`、`DrawCapsule3D`、`DrawCylinder3D`、`DrawTube3D`、`DrawCone3D`では、`SetDrawBlendMode`の`BlendParam`を2回掛ける | 1回だけ掛ける | ほかの描画と、不透明度を一致させるため |
+| `DrawCubeSet3D`は、`DX_BLENDMODE_NOBLEND`でも、`DifColor`のアルファで背景と混ぜる | 混ぜずに書き込む | ブレンドモードのとおりに描くため |
+| 直方体は、`Pos1`と`Pos2`の大小の組み合わせによって、面が裏返る | 大小によらず、外側が表になる | カリングで、外側の面が消えるのを防ぐため |
+| `DivNum`を大きくすると、頂点の番号が16ビットに収まらず、形が崩れる。負の値も渡せる | `div_num`を`u8`で受け取る | 正しく描ける範囲だけを渡せるようにするため |
+| 円柱、円錐、管の両端の点が同じだと、座標が非数になる | 何も描かない | 大きさがない図形のため |
+| 円柱、円錐、カプセル、管は、半径が0なら、塗りつぶさないときに、軸に沿った線を描く。どの図形も、半径が負なら、裏返った図形などになる | 0以下の半径では何も描かない。管では、負の半径を0とみなす | 同上 |
+| 内側の半径が0の管を塗りつぶさずに描くと、軸の線を、軸の周りの頂点の数だけ重ねる | 1回だけ描く | 半透明で、軸の線だけが濃くなるのを防ぐため |
+| 点、線、三角形のほかの図形では、`DX_BLENDMODE_NOBLEND`のとき、`SetUseNoBlendModeParam`を無視する | どの図形も`set_use_no_blend_mode_param`に従う | ほかの描画と、不透明度を一致させるため |
+| 点、線、三角形のほかの図形では、`DX_BLENDMODE_INVSRC`で、色によらず黒になる | どの図形も色を反転する | 2D描画と揃えるため |
+| 無限大や非数の座標と半径を渡せる | `Error`を返す | 描かれない原因に気付けるようにするため |
+| `DrawPixel3D`、`DrawLine3D`、`DrawTriangle3D`には、フォグがかからない | かかる | 3D描画の見え方を揃えるため |
+
+### ポリゴン
+
+次の関数は、1つにまとめています。`…32bitIndexed…`の区別は、番号の型で決まります。
+
+| DxLib | dxrust |
+|---|---|
+| `DrawPolygon` | `draw_polygon` |
+| `DrawPolygonBase` | `draw_primitive` |
+| `DrawPolygonIndexed2D`、`DrawPolygon32bitIndexed2D` | `draw_polygon_indexed_2d` |
+| `DrawPrimitiveIndexed2D`、`DrawPrimitive32bitIndexed2D` | `draw_primitive_indexed_2d` |
+| `DrawPolygon3D`、`DrawPolygon3D2` | `draw_polygon_3d` |
+| `DrawPolygonIndexed3D`、`DrawPolygon32bitIndexed3D` | `draw_polygon_indexed_3d` |
+| `DrawPrimitive3D`、`DrawPolygon3DBase` | `draw_primitive_3d` |
+| `DrawPrimitiveIndexed3D`、`DrawPrimitive32bitIndexed3D`、`DrawPolygonIndexed3DBase`、`DrawPolygon32bitIndexed3DBase` | `draw_primitive_indexed_3d` |
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `DX_NONE_GRAPH`を渡すと、画像を使わない | `graph`に`None`を渡す | 無効なハンドルと区別するため |
+| 3D描画の頂点に`VERTEX3D`と`VERTEX_3D`の2種類がある | `Vertex3d`だけにする | 違いが、ライトに使う法線などの有無だけのため |
+| `VERTEX3D`は、法線、鏡面反射光の色、2つ目のテクスチャ座標も持つ | 持たない | ライトも2つ目のテクスチャも使わない描画では、結果に影響しないため。使う機能に対応するときに加える |
+| `DX_PRIMTYPE_TRIANGLEFAN`では、描かれない | 描かれる | Direct3D 11が扱わない種類を、三角形に直して渡すため |
+| 頂点の番号が頂点の数以上でも、確認せずに読む | `Error`を返す | 範囲外の読み取りを防ぐため |
+| 頂点の数が図形を作れない数でも、成功を返す | `Error`を返す | 頂点の数え間違いに気付けるようにするため |
+| `VERTEX2D`のZ値が0から1の外だと、描かれない部分ができる。`rhw`は確認しない | `Error`を返す。`rhw`は、正で、逆数を表せる値だけを受け取る | 見えなくなる原因に気付けるようにするため |
+| 座標に無限大や非数を渡せる | `Error`を返す | 同上 |
+| `SetDrawBlendMode`が`DX_BLENDMODE_NOBLEND`のとき、`SetUseNoBlendModeParam`を無視する | `set_use_no_blend_mode_param`に従う | ほかの描画と、不透明度を一致させるため |
+| 画像を使わない2D描画では、`TransFlag`を無視する。3D描画では従う | どちらも`trans`に従う | 2D描画と3D描画を揃えるため |
+| 画像を使わない3D描画では、`DX_BLENDMODE_INVSRC`で、頂点の色によらず黒になる | 頂点の色を反転する | 2D描画と揃えるため |
+| 画像を使わない3D描画でも、`SetTextureAddressMode`が`DX_TEXADDRESS_BORDER`だと、画像の座標が0から1の外の部分は、透明な黒になる | 画像の座標によらず、頂点の色で描く | 画像を使わないため |
+| `VERTEX_3D`を使う3D描画には、フォグがかからない | かかる | 3D描画の見え方を揃えるため |
+
+### ビルボードと3D空間の画像
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `DrawBillboard3D`と`DrawRectBillboard3D`に、中心、大きさ、角度、反転を並べて渡す | `BillboardStyle`にまとめる。既定値を使える | 引数の順序の間違いを防ぐため |
+| `DrawRotaGraph3D`と`DrawRota2Graph3D` | `draw_rota_graph_3d`。中心と縦横の拡大率は`RotaGraph3dStyle`で指定する | 違いが、中心と縦横の拡大率を指定できるかだけのため |
+| `DrawGraph3D`、`DrawExtendGraph3D`、`DrawRotaGraph3D`、`DrawRota2Graph3D`は、頂点の位置をCPUで計算し、2D描画のシェーダーで描く。`SetTransformTo2D`の行列が掛かり、`SetTextureAddressTransform`と`SetTextureAddressTransformMatrix`は効かない | ビルボードと同じように、3D描画として描く。`set_transform_to_2d`の行列は掛からず、`set_texture_address_transform`と`set_texture_address_transform_matrix`に従う | ビルボードと揃えるため |
+| ビルボードと、`DrawGraph3D`などの画像には、フォグがかからない | かかる | 3D描画の見え方を揃えるため |
+| `DrawRectBillboard3D`は、範囲が画像の右や下にはみ出すと、内側に縮める。左や上にはみ出すと、何も描かずに成功を返す | `Error`を返す | `derivation_graph`と揃えるため |
+| 無限大や非数の座標、大きさ、角度を渡せる | `Error`を返す | 描かれない原因に気付けるようにするため |
+
 ## カメラと座標変換
 
 `f32`版と`f64`版(末尾が`D`の関数)は、1つの関数にまとめています。同じ行列を扱う次の関数も、1つにまとめています。
@@ -403,7 +466,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | 描く範囲が空のときにカメラを設定すると、すべての座標を視界の中と判定する | 視界の外と判定する。範囲の縁に重なる座標だけは、中と判定する | 何も描かれないため |
 | 描く範囲を空にすると、`GetTransformToAPIViewportMatrix`は以前の範囲の行列を返す | 空の範囲の行列を返す | 描かれる範囲と一致させるため |
 | `CheckCameraViewClip`と`CheckCameraViewClip_Dir`は、非数を含む座標を視界の中と判定する | 視界の外と判定する | 描かれないため |
-| `SetUseLarge3DPositionSupport`で、3D描画の座標の計算を`f64`に切り替える | 設けない。座標変換は常に`f64`で計算する | 設定し忘れによる誤差をなくすため。3D描画での扱いは、`u37-primitive3d`と`u58-model-draw`で実装する |
+| `SetUseLarge3DPositionSupport`で、3D描画の座標の計算を`f64`に切り替える | 設けない。座標変換は常に`f64`で計算する | 設定し忘れによる誤差をなくすため。モデルの描画での扱いは、`u58-model-draw`で実装する |
 | `SetDraw3DScale`は、0に近い値を1とみなす | 0と有限でない値を`Error`にし、ほかはそのまま使う | 指定した値と違う値を、黙って使わないため |
 
 ### 2D描画の変換行列
