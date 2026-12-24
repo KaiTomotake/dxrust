@@ -376,7 +376,7 @@ dxrustでは、縁の幅はどこも1画素で、線の太さは指定したと�
 | `SetUseOldDrawModiGraphCodeFlag`は、整数の座標の関数だけに効く | `_f`が付く関数にも効く | 座標の型で、描き方が変わらないようにするため |
 | `DrawExtendGraphF`は、整数に切り捨てた左右か上下の座標が等しいと、描かずに-1を返す | 座標のとおりに描く | 小数で指定した大きさに描くため |
 | `DrawRectExtendGraph`は、`SetTransformTo2D`の行列があると反転せず、行列がないと画像の全体を拡大した位置を整数に切り捨てる | 行列の有無によらず、反転し、座標のとおりに描く | 結果を1つに決めるため |
-| `DrawModiGraph`、`DrawTile`、回転と拡大を併用した`DrawRotaGraph3`は、画像の縁から一定の距離だけ内側を読む。`DrawRotaGraph`は離さない | どの関数でも、縮小の割合に応じて、画像の範囲の外を読まない距離だけ離す。四角形が画素の境に合うときは離さない | 分割した画像を縮小しても隣の画素が混ざらず、変形しないときは画像を少しも変えないようにするため |
+| `DrawModiGraph`、`DrawTile`、回転と拡大を併用した`DrawRotaGraph3`は、画像の縁から一定の距離だけ内側を読む。`DrawRotaGraph`は離さない | どの関数でも、縮小の割合に応じて、画像の範囲の外を読まない距離だけ離す。四角形が傾いておらず、縁が画素の中心から離れているときは離さない | 分割した画像を縮小しても隣の画素が混ざらず、変形しないときは画像を少しも変えないようにするため |
 | 元の範囲が画像からはみ出したときの結果が、関数と行列の有無によって異なる。残りの部分だけを描く、何も描かない、範囲が縮む、縁の画素が伸びる、テクスチャの隣の画像が見える、のどれかになる | はみ出した部分には描かず、残りの部分の位置と大きさは変えない | 結果を1つに決めるため |
 | 元の範囲の幅か高さが0以下なら、多くの関数は-1を返す。`DrawRectGraphF`、`DrawRectGraphF2`、`DrawRectExtendGraphF2`は調べない。負の値だと、`DrawRectGraphF`と`DrawRectGraphF2`は指定した位置の左か上に反転せずに描き、`DrawRectExtendGraphF2`は反転する | 整数の範囲では`ImageError::InvalidRect`、小数の範囲では`CoreError::InvalidArgument`を返す。`DrawRectExtendGraphF2`のように反転するには、`draw_rect_extend_graph_f`の`corner1`と`corner2`の座標を入れ替える | 誤りの原因が分かるようにするため |
 | 小数の引数に無限大や非数を渡せる | `CoreError::InvalidArgument`を返す | 計算の誤りに気付けるようにするため |

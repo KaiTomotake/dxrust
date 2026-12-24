@@ -272,17 +272,14 @@ impl Quad {
     /// 画像の左右と上下の縁から、離して読む距離。`corners`は、行列で変換した後の画面の座標にする。
     ///
     /// GPUは頂点を1/256画素の単位に丸めるので、縁の画素で、画像の範囲の少し外を読むことがある。
-    pub(super) fn margin(&self) -> [f64; 2] {
+    /// 画素の中心が縁から十分に離れていれば、画像を少しもずらさないように、0を返す。
+    /// `repeated`は、四角形を繰り返し並べるか。並べると、縁と画素の中心の距離が、置く場所ごとに変わる。
+    pub(super) fn margin(&self, repeated: bool) -> [f64; 2] {
         /// 縁がずれる距離の上限。画面の画素を1とする。
         const SHIFT: f64 = 1.0 / 256.0;
         /// テクスチャの座標の、計算の誤差。画像の画素を1とする。
         const MIN: f64 = 1.0 / 256.0;
 
-        let near_integer = |value: &f64| (value - value.round()).abs() < EPSILON;
-        if self.is_upright() && self.corners.as_flattened().iter().all(near_integer) {
-            // 画素の中心が縁から離れているので、画像を少しもずらさない。
-            return [0.0; 2];
-        }
         let [a, b, c, d] = self.corners;
         let length = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
         let area = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
@@ -291,17 +288,32 @@ impl Quad {
         let area = area(a, b, d) + area(c, d, b);
         let [left, top, right, bottom] = self.image;
         // 縁に垂直に1画素進むと、画像の座標は`大きさ * 縁の長さ / 面積`だけ変わる。
-        [
-            ((right - left) * length(a, d).max(length(b, c))),
-            ((bottom - top) * length(a, b).max(length(d, c))),
-        ]
-        .map(|value| value / area * SHIFT)
-        .map(|value| {
-            if value.is_finite() {
-                value.max(MIN)
+        let rates = [
+            (right - left) * length(a, d).max(length(b, c)) / area,
+            (bottom - top) * length(a, b).max(length(d, c)) / area,
+        ];
+        // 画像の横の向きと縦の向きに当たる、画面の軸。
+        let is_quarter_turned = (b[0] - a[0]).abs() < (b[1] - a[1]).abs();
+        let axes = if is_quarter_turned { [1, 0] } else { [0, 1] };
+        [0, 1].map(|i| {
+            let margin = rates[i] * SHIFT;
+            let margin = if margin.is_finite() {
+                margin.max(MIN)
             } else {
                 MIN
-            }
+            };
+            let is_clear = self.is_upright() && {
+                let values = self.corners.map(|corner| corner[axes[i]]);
+                let near_integer = |value: f64| (value - value.round()).abs() < EPSILON;
+                // 縁から最も近い画素の中心までの距離。縁がずれても、`margin`より内側を読むならよい。
+                let far_from_center = |value: f64| {
+                    let distance = (value - value.floor() - 0.5).abs();
+                    (distance - SHIFT) * rates[i] >= margin
+                };
+                values.into_iter().all(near_integer)
+                    || !repeated && values.into_iter().all(far_from_center)
+            };
+            if is_clear { 0.0 } else { margin }
         })
     }
 }
@@ -711,23 +723,73 @@ mod tests {
     }
 
     #[test]
-    fn 画素の境に合う四角形だけ縁から離さない() {
-        assert_eq!(
-            Quad::upright([1.0, 2.0], [41.0, 7.0], SIZE).margin(),
-            [0.0; 2]
-        );
-        // 拡大すると、計算の誤差の分だけになる。
-        let quad = Quad::upright([1.25, 2.0], [41.25, 32.0], SIZE);
-        assert_eq!(quad.margin(), [1.0 / 256.0; 2]);
+    fn 画素の中心が縁に近いときだけ縁から離す() {
+        const MIN: f64 = 1.0 / 256.0;
+        let upright = |left_top, right_bottom| Quad::upright(left_top, right_bottom, SIZE);
+        // 縁が画素の境に合えば、拡大率によらず、並べても離さない。
+        for end in [[41.0, 7.0], [40001.0, 40002.0]] {
+            let quad = upright([1.0, 2.0], end);
+            assert_eq!(quad.margin(false), [0.0; 2]);
+            assert_eq!(quad.margin(true), [0.0; 2]);
+        }
+        // 縁が画素の中心から離れていれば、離さない。並べると、離れない場所もある。
+        // 拡大すると、離す距離は、計算の誤差の分だけになる。
+        let quad = upright([1.25, 2.25], [41.25, 32.25]);
+        assert_eq!(quad.margin(false), [0.0; 2]);
+        assert_eq!(quad.margin(true), [MIN; 2]);
         // 横を1/4、縦を1/2に縮めると、画面の1/256画素の分は、画像の4/256と2/256画素になる。
-        let quad = Quad::upright([1.25, 2.0], [6.25, 7.0], SIZE);
-        assert_near(quad.margin(), [4.0 / 256.0, 2.0 / 256.0]);
+        let quad = upright([1.25, 2.25], [6.25, 7.25]);
+        assert_eq!(quad.margin(false), [0.0; 2]);
+        assert_near(quad.margin(true), [4.0 * MIN, 2.0 * MIN]);
+        // 4辺のどれか1つでも、画素の中心までが2/256画素より近ければ、その向きだけ離す。
+        for (near, far) in [(0.5, 0.51), (0.507, 0.508), (0.493, 0.492)] {
+            for (quad, expected) in [
+                (
+                    upright([1.0 + near, 2.25], [6.0 + far, 7.25]),
+                    [true, false],
+                ),
+                (
+                    upright([1.0 + far, 2.25], [6.0 + near, 7.25]),
+                    [true, false],
+                ),
+                (
+                    upright([1.25, 2.0 + near], [6.25, 7.0 + far]),
+                    [false, true],
+                ),
+                (
+                    upright([1.25, 2.0 + far], [6.25, 7.0 + near]),
+                    [false, true],
+                ),
+                (
+                    upright([1.0 + far, 2.0 + far], [6.0 + far, 7.0 + far]),
+                    [false; 2],
+                ),
+            ] {
+                assert_eq!(quad.margin(false).map(|margin| margin > 0.0), expected);
+                // 画像を1/4回転しても、画像の縦と横の向きで決まる。
+
+                let turned = Quad {
+                    corners: quad.corners.map(|[x, y]| [-y, x]),
+                    ..quad
+                };
+                assert_eq!(turned.margin(false).map(|margin| margin > 0.0), expected);
+            }
+        }
+        // 大きく拡大すると、画素の中心が離れていても、画像の座標では縁に近い。
+        let quad = upright([1.25, 2.25], [2001.25, 1002.25]);
+        assert_eq!(quad.margin(false), [MIN; 2]);
+        // 傾いていれば、必ず離す。
         let quad = Quad::rotated([1.0, 2.0], SIZE, (0.0, 0.0), (0.25, 0.5), 0.6);
-        assert_near(quad.margin(), [4.0 / 256.0, 2.0 / 256.0]);
+        assert_near(quad.margin(false), [4.0 * MIN, 2.0 * MIN]);
         // 面積がなくても、無限大や非数にならない。
         for end in [[1.25, 9.0], [1.25, 2.0]] {
-            let quad = Quad::upright([1.25, 2.0], end, SIZE);
-            assert_eq!(quad.margin(), [1.0 / 256.0; 2]);
+            assert_eq!(upright([1.25, 2.0], end).margin(true)[0], MIN);
+            assert!(
+                upright([1.5, 2.0], end)
+                    .margin(false)
+                    .iter()
+                    .all(|value| value.is_finite())
+            );
         }
         assert_eq!(
             inset([0.0, 0.0, 8.0, 2.0], [1.0, 5.0]),

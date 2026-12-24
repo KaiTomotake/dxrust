@@ -229,7 +229,7 @@ impl Sprite<'_> {
         };
         let blend = self.blend_texture(origin);
         let vertices = |cell: &Quad| -> Result<[Vertex; 6], CoreError> {
-            let bounds = self.sampling_bounds(cell, quad.image);
+            let bounds = self.sampling_bounds(cell, quad.image, false);
             let mut vertices = [Vertex::new([0.0; 2], [0.0; 2], self.diffuse); 6];
             for (vertex, point) in vertices.iter_mut().zip(cell.triangles()) {
                 *vertex = self.vertex(name, point, bounds)?;
@@ -258,8 +258,9 @@ impl Sprite<'_> {
     }
 
     /// `quad`に貼る画像の、読んでよい範囲。`image`は、`quad`を含む画像の範囲。
-    fn sampling_bounds(&self, quad: &Quad, image: Bounds) -> Bounds {
-        quad::inset(image, quad.transformed(&self.matrix()).margin())
+    /// `repeated`は、`quad`を繰り返し並べるか。
+    fn sampling_bounds(&self, quad: &Quad, image: Bounds, repeated: bool) -> Bounds {
+        quad::inset(image, quad.transformed(&self.matrix()).margin(repeated))
     }
 
     /// `quad`を、大きさが`(width, height)`の画面の`area`の内側に、繰り返し並べる。
@@ -285,7 +286,7 @@ impl Sprite<'_> {
             return Err(CoreError::invalid_argument(name, reason).into());
         };
         let blend = self.blend_texture([0.0; 2]);
-        let bounds = self.sampling_bounds(quad, quad.image);
+        let bounds = self.sampling_bounds(quad, quad.image, true);
         let mut vertices = Vec::with_capacity(TILE_VERTEX_NUM);
         for row in rows {
             for column in columns.clone() {
@@ -1099,7 +1100,7 @@ impl Dx {
             .into_iter()
             .map(|image| quad.point_at(image))
             .collect();
-        let bounds = sprite.sampling_bounds(&quad, quad.image);
+        let bounds = sprite.sampling_bounds(&quad, quad.image, false);
         let vertices = quad::fan(&points)
             .map(|point| sprite.vertex(NAME, point, bounds))
             .collect::<Result<Vec<_>, _>>()?;
