@@ -922,6 +922,34 @@ fn カメラを残して描画先を変えても使える() {
 }
 
 #[test]
+fn カメラの位置と向きとワールド行列に左右されない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let (colors, normals) = (pixels(colored), pixels(normal));
+    let run = |moved: bool| {
+        let graph = depth_screen(&dx, ZBufferBitDepth::Bit32, &colors);
+        fill_scene(&dx, ZBufferBitDepth::Bit32, PERSPECTIVE);
+        PERSPECTIVE.set(&dx);
+        if moved {
+            dx.set_camera_position_and_target_up_vec_y(v(30.0, 40.0, -50.0), v(-10.0, 5.0, 20.0))
+                .unwrap();
+            let mut world = MatrixD::default();
+            world.m[3] = [5.0, -3.0, 7.0, 1.0];
+            dx.set_transform_to_world(world).unwrap();
+        }
+        let dest = dest(&dx);
+        let source = make_graph(&dx, &normals);
+        dx.graph_filter_blt(&source, &dest, &SETTING.filter(&graph))
+            .unwrap();
+        pixels(read(&dx, &dest))
+    };
+    // 法線と位置はビュー座標で扱うので、Zバッファと射影が同じなら、結果も同じになる。
+    let expected = run(false);
+    assert_ne!(expected, colors, "遮られる画素がある");
+    assert_eq!(run(true), expected);
+}
+
+#[test]
 fn 右手座標系のカメラでも使える() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();
