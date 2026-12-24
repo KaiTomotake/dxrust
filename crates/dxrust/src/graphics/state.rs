@@ -351,14 +351,19 @@ impl DrawSetting {
 
     /// 字形の画像に、`shape_color`の色を付けて描くときの状態。`integer`の意味は、`graph_state`と同じ。
     ///
-    /// `premul`は、画像の色にアルファが掛けてあるか。掛けていなければ、画像の色は白とみなす。
+    /// `DrawMode::Anisotropic`は、`DrawMode::Bilinear`とみなす。`premul`は、画像の色にアルファが掛けてあるか。掛けていなければ、画像の色は白とみなす。
     pub(crate) fn glyph_state(
         &self,
         transparency: Transparency,
         integer: bool,
         premul: bool,
     ) -> DrawState {
-        let state = self.graph_state(Some(transparency), integer);
+        let mut setting = *self;
+        if setting.draw_mode == DrawMode::Anisotropic {
+            // 異方性フィルターは、遠くの画素も読むため、隣の字形が混ざる。
+            setting.draw_mode = DrawMode::Bilinear;
+        }
+        let state = setting.graph_state(Some(transparency), integer);
         DrawState {
             ignore_graph_color: state.ignore_graph_color || !premul,
             // 反転は、`shape_color`で済んでいる。

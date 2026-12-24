@@ -559,6 +559,16 @@ fn 滑らかに変形する() {
     });
     check_bilinear_image(&image, &placed, vertical);
 
+    // 等倍でも、小数の座標では補間する。
+    let image = draw(&dx, || {
+        dx.draw_extend_string_f_to_handle(x, y, (1.0, 1.0), text, c, &font)
+    });
+    check_bilinear_image(&image, &placed, |px, py| [px - 40.25, py - 30.25]);
+    let image = draw(&dx, || {
+        dx.draw_extend_v_string_f_to_handle(x, y, (1.0, 1.0), text, c, &font)
+    });
+    check_bilinear_image(&image, &placed, |px, py| [py - 30.25, right - (px - 40.25)]);
+
     // 半回転して、右下を起点にする。
     let options = RotaStringOptions {
         ex_rate: rate,
@@ -609,6 +619,32 @@ fn 変換行列で滑らかに拡大する() {
         });
         dx.reset_transform_to_2d();
         check_bilinear_image(&image, &placed, to_local);
+    }
+}
+
+/// 異方性フィルターでは、縦横の一方だけを縮小すると、隣の字形まで読む。線形補間に替えて、混ざるのを防ぐ。
+#[test]
+fn 異方性フィルターでも隣の字形が混ざらない() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_max_anisotropy(16);
+    for font in [plain_font(&dx, 60), edge_font(&dx, 60)] {
+        // 字形を、描く文字の周りに並べる。
+        dx.draw_string_to_handle(1000, 0, "鬱驚麟M鷹麗響籠龍", colors(), &font)
+            .unwrap();
+        let [actual, expected] = [DrawMode::Anisotropic, DrawMode::Bilinear].map(|draw_mode| {
+            dx.set_draw_mode(draw_mode);
+            draw(&dx, || {
+                for step in 0..10_u8 {
+                    let y = 20.03 + f32::from(step) * 20.1;
+                    dx.draw_extend_string_f_to_handle(20.0, y, (1.0, 0.05), "M", colors(), &font)?;
+                    dx.draw_extend_string_f_to_handle(120.0, y, (2.0, 0.3), "M", colors(), &font)?;
+                }
+                Ok(())
+            })
+        });
+        dx.set_draw_mode(DrawMode::Nearest);
+        assert_same(&actual, &expected, "異方性フィルター");
     }
 }
 
@@ -702,6 +738,30 @@ fn 平行四辺形に変形する() {
         dx.draw_modi_string_f_to_handle(points, text, colors(), &font, true)
     });
     assert_same(&image_f, &image, "小数の座標");
+}
+
+/// 行間が負なら、縦書きの行は右に進む。最初の行の左端からを、四角形に合わせる。
+#[test]
+fn 負の行間の縦書きを変形する() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = plain_font(&dx, 24);
+    let right = line_right(&dx, &font);
+    dx.set_font_line_space_to_handle(&font, -40).unwrap();
+    let placed = place(&dx, &font, "MM\nMM");
+    let top = placed.iter().map(|glyph| glyph.y).min().unwrap() as f64;
+    let (width, height) = ((right - top) as i32, extent(&placed).0 as i32);
+    let points = [
+        (50, 20),
+        (50 + width, 20),
+        (50 + width, 20 + height),
+        (50, 20 + height),
+    ];
+    let image = draw(&dx, || {
+        dx.draw_modi_string_to_handle(points, "MM\nMM", colors(), &font, true)
+    });
+    let to_local = |x: f64, y: f64| [y - 20.0, right - (x - 50.0)];
+    check_image(&image, &placed, to_local, (BODY, EDGE));
 }
 
 #[test]
