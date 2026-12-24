@@ -46,7 +46,8 @@ impl DerefMut for GraphLock<'_> {
 impl GraphLock<'_> {
     /// 画素を画像に書き込みます。`GraphUnLock`に当たります。
     ///
-    /// ミップマップがあれば、作り直します。キューブマップでは、最初の面だけに書き込みます。
+    /// ミップマップがあれば、作り直します。ただし、小さいミップマップを描画先にした画像では変わりません
+    /// ([`ScreenOptions::mip_levels`](crate::ScreenOptions::mip_levels))。キューブマップでは、最初の面だけに書き込みます。
     /// 透過色は適用しません。先に描いた内容は変わりません。
     ///
     /// # Errors

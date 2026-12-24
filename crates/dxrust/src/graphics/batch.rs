@@ -1,5 +1,7 @@
 //! 同じ状態で描く図形(三角形、線分、点)をまとめて、GPUに渡す処理。
 
+mod user_shader;
+
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -8,81 +10,85 @@ use std::{
 
 use dxrust_core::{ColorU8, math::VectorD};
 use windows::{
-    Win32::Graphics::{
-        Direct3D::{
-            D3D_PRIMITIVE_TOPOLOGY,
-            D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
-            D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
-            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-        },
-        Direct3D11::{
-            D3D11_BIND_CONSTANT_BUFFER,
-            D3D11_BIND_FLAG,
-            D3D11_BIND_SHADER_RESOURCE,
-            D3D11_BIND_VERTEX_BUFFER,
-            D3D11_BLEND_DESC,
-            D3D11_BUFFER_DESC,
-            D3D11_COMPARISON_ALWAYS,
-            D3D11_COMPARISON_EQUAL,
-            D3D11_COMPARISON_FUNC,
-            D3D11_COMPARISON_GREATER,
-            D3D11_COMPARISON_GREATER_EQUAL,
-            D3D11_COMPARISON_LESS,
-            D3D11_COMPARISON_LESS_EQUAL,
-            D3D11_COMPARISON_NEVER,
-            D3D11_COMPARISON_NOT_EQUAL,
-            D3D11_CPU_ACCESS_WRITE,
-            D3D11_CULL_BACK,
-            D3D11_CULL_FRONT,
-            D3D11_CULL_NONE,
-            D3D11_DEPTH_STENCIL_DESC,
-            D3D11_DEPTH_WRITE_MASK_ALL,
-            D3D11_DEPTH_WRITE_MASK_ZERO,
-            D3D11_FILL_SOLID,
-            D3D11_FILTER_ANISOTROPIC,
-            D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            D3D11_FILTER_MIN_MAG_MIP_POINT,
-            D3D11_FLOAT32_MAX,
-            D3D11_INPUT_ELEMENT_DESC,
-            D3D11_INPUT_PER_VERTEX_DATA,
-            D3D11_MAP_WRITE_DISCARD,
-            D3D11_MAP_WRITE_NO_OVERWRITE,
-            D3D11_MAPPED_SUBRESOURCE,
-            D3D11_MIP_LOD_BIAS_MIN,
-            D3D11_RASTERIZER_DESC,
-            D3D11_SAMPLER_DESC,
-            D3D11_SUBRESOURCE_DATA,
-            D3D11_TEXTURE_ADDRESS_BORDER,
-            D3D11_TEXTURE_ADDRESS_CLAMP,
-            D3D11_TEXTURE_ADDRESS_MIRROR,
-            D3D11_TEXTURE_ADDRESS_WRAP,
-            D3D11_TEXTURE2D_DESC,
-            D3D11_USAGE_DEFAULT,
-            D3D11_USAGE_DYNAMIC,
-            D3D11_USAGE_IMMUTABLE,
-            D3D11_VIEWPORT,
-            ID3D11BlendState,
-            ID3D11Buffer,
-            ID3D11DepthStencilState,
-            ID3D11InputLayout,
-            ID3D11PixelShader,
-            ID3D11RasterizerState,
-            ID3D11RenderTargetView,
-            ID3D11SamplerState,
-            ID3D11ShaderResourceView,
-            ID3D11VertexShader,
-        },
-        Dxgi::Common::{
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_FORMAT_R32G32_FLOAT,
-            DXGI_FORMAT_R32G32B32_FLOAT,
-            DXGI_FORMAT_R32G32B32A32_FLOAT,
-            DXGI_SAMPLE_DESC,
+    Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Direct3D::{
+                D3D_PRIMITIVE_TOPOLOGY,
+                D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+                D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
+                D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            },
+            Direct3D11::{
+                D3D11_BIND_CONSTANT_BUFFER,
+                D3D11_BIND_FLAG,
+                D3D11_BIND_SHADER_RESOURCE,
+                D3D11_BIND_VERTEX_BUFFER,
+                D3D11_BLEND_DESC,
+                D3D11_BUFFER_DESC,
+                D3D11_COMPARISON_ALWAYS,
+                D3D11_COMPARISON_EQUAL,
+                D3D11_COMPARISON_FUNC,
+                D3D11_COMPARISON_GREATER,
+                D3D11_COMPARISON_GREATER_EQUAL,
+                D3D11_COMPARISON_LESS,
+                D3D11_COMPARISON_LESS_EQUAL,
+                D3D11_COMPARISON_NEVER,
+                D3D11_COMPARISON_NOT_EQUAL,
+                D3D11_CPU_ACCESS_WRITE,
+                D3D11_CULL_BACK,
+                D3D11_CULL_FRONT,
+                D3D11_CULL_NONE,
+                D3D11_DEPTH_STENCIL_DESC,
+                D3D11_DEPTH_WRITE_MASK_ALL,
+                D3D11_DEPTH_WRITE_MASK_ZERO,
+                D3D11_FILL_SOLID,
+                D3D11_FILTER_ANISOTROPIC,
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                D3D11_FILTER_MIN_MAG_MIP_POINT,
+                D3D11_FLOAT32_MAX,
+                D3D11_INPUT_ELEMENT_DESC,
+                D3D11_INPUT_PER_VERTEX_DATA,
+                D3D11_MAP_WRITE_DISCARD,
+                D3D11_MAP_WRITE_NO_OVERWRITE,
+                D3D11_MAPPED_SUBRESOURCE,
+                D3D11_MIP_LOD_BIAS_MIN,
+                D3D11_RASTERIZER_DESC,
+                D3D11_SAMPLER_DESC,
+                D3D11_SUBRESOURCE_DATA,
+                D3D11_TEXTURE_ADDRESS_BORDER,
+                D3D11_TEXTURE_ADDRESS_CLAMP,
+                D3D11_TEXTURE_ADDRESS_MIRROR,
+                D3D11_TEXTURE_ADDRESS_WRAP,
+                D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC,
+                D3D11_USAGE_IMMUTABLE,
+                D3D11_VIEWPORT,
+                ID3D11BlendState,
+                ID3D11Buffer,
+                ID3D11DepthStencilState,
+                ID3D11InputLayout,
+                ID3D11PixelShader,
+                ID3D11RasterizerState,
+                ID3D11RenderTargetView,
+                ID3D11SamplerState,
+                ID3D11ShaderResourceView,
+                ID3D11VertexShader,
+            },
+            Dxgi::Common::{
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R32G32_FLOAT,
+                DXGI_FORMAT_R32G32B32_FLOAT,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                DXGI_SAMPLE_DESC,
+            },
         },
     },
     core::s,
 };
 
+pub(super) use self::user_shader::{ConstantBuffers, ShaderOutput, ShaderSet};
 use super::{
     blend::CustomBlend,
     depth_fog::{Culling, DepthKey, FogMode, RasterizerKey, TextureAddressMode},
@@ -810,15 +816,8 @@ impl Batch {
         };
         let start = self.write_vertices(device, vertices)?;
 
-        let (width, height) = output.size;
         let constants = constants(state, output.size, device.reversed_z);
-        let area = state.area_in(output.size);
-        let scissor = windows::Win32::Foundation::RECT {
-            left: area.left,
-            top: area.top,
-            right: area.right,
-            bottom: area.bottom,
-        };
+        let scissor = scissor_rect(state.area_in(output.size));
         let context = &device.context;
         // SAFETY: 資源はすべて同じデバイスで作った。配列と定数は、呼び出しの間有効である。
         // `constants`と`effect.constants`は、それぞれの定数バッファと同じ大きさである。描く頂点は、`write_vertices`が書き込んだ。
@@ -857,14 +856,7 @@ impl Batch {
             context.PSSetShaderResources(0, Some(&[Some(texture), sub_texture]));
             context.PSSetSamplers(0, Some(&[Some(sampler)]));
             context.RSSetState(&rasterizer);
-            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]));
+            context.RSSetViewports(Some(&[viewport(output.size)]));
             context.RSSetScissorRects(Some(&[scissor]));
             context.OMSetBlendState(&blend_state, None, u32::MAX);
             context.OMSetDepthStencilState(z_state.as_ref(), 0);
@@ -905,6 +897,27 @@ impl Batch {
     }
 }
 
+/// `size`の描画先の全体。
+fn viewport((width, height): (u32, u32)) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: width as f32,
+        Height: height as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }
+}
+
+fn scissor_rect(area: Rect) -> RECT {
+    RECT {
+        left: area.left,
+        top: area.top,
+        right: area.right,
+        bottom: area.bottom,
+    }
+}
+
 /// 1つのキャッシュに残す状態やシェーダーの数の上限。
 ///
 /// Direct3D 11は、同時に持てる状態の数を種類ごとに4096個に制限する。Z値をずらす量などは値の種類が多く、
@@ -933,9 +946,12 @@ fn cached<K: Copy + Eq + Hash, V: Clone>(
     Ok(value)
 }
 
-fn create_pixel_shader(device: &Device, code: &[u8]) -> Result<ID3D11PixelShader, GraphicsError> {
+pub(super) fn create_pixel_shader(
+    device: &Device,
+    code: &[u8],
+) -> Result<ID3D11PixelShader, GraphicsError> {
     let mut shader = None;
-    // SAFETY: `code`は、コンパイルしたピクセルシェーダーで、呼び出しの間有効である。`shader`は書き込み可能である。
+    // SAFETY: `code`は、呼び出しの間有効である。内容は、Direct3D 11が検査する。`shader`は書き込み可能である。
     unsafe {
         device
             .device
@@ -987,7 +1003,7 @@ fn create_white(device: &Device) -> Result<ID3D11ShaderResourceView, GraphicsErr
 }
 
 /// バッファを作る。`dynamic`なら、CPUから`Map`で書き込めるようにする。
-fn create_buffer(
+pub(super) fn create_buffer(
     device: &Device,
     bytes: usize,
     bind: D3D11_BIND_FLAG,

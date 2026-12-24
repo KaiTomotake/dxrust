@@ -23,6 +23,7 @@ use super::{
     graph::{Graph, GraphResource, GraphTexture, image_error},
     graph_options::{GraphColorBitDepth, GraphOptions},
     screen::{CLEAR_DEPTH, Screen, ZBuffer, quality_levels},
+    shader_target::GraphSurface,
     surfaces,
 };
 use crate::{Dx, Error, FeatureLevel, GraphicsError, Rect, app::Inner};
@@ -46,13 +47,30 @@ pub enum DrawScreen {
     Front,
     /// 画像。[`Dx::make_screen`]か、[`GraphOptions::draw_valid`]を設定して作ったものに限ります。
     ///
-    /// キューブマップでは、最初の面に描きます。
+    /// 最も大きいミップマップに描きます。キューブマップでは、最初の面に描きます。
     Graph(Graph),
+    /// 画像の、指定した面の、指定したミップマップ。
+    ///
+    /// 最初の面の、最も大きいミップマップを指定することは、[`Graph`](Self::Graph)を指定することと同じです。
+    /// [`Dx::draw_screen`]は[`Graph`](Self::Graph)を返します。
+    GraphSurface(GraphSurface),
 }
 
 impl DrawScreen {
+    /// 画像の最初の面の、最も大きいミップマップを、`Graph`にそろえる。
+    pub(super) fn normalized(self) -> Self {
+        match self {
+            Self::GraphSurface(GraphSurface {
+                graph,
+                surface: 0,
+                mip_level: 0,
+            }) => Self::Graph(graph),
+            draw_screen => draw_screen,
+        }
+    }
+
     pub(super) fn is_graph(&self) -> bool {
-        matches!(self, Self::Graph(_))
+        matches!(self, Self::Graph(_) | Self::GraphSurface(_))
     }
 }
 
@@ -65,6 +83,12 @@ impl From<Graph> for DrawScreen {
 impl From<&Graph> for DrawScreen {
     fn from(graph: &Graph) -> Self {
         Self::Graph(graph.clone())
+    }
+}
+
+impl From<GraphSurface> for DrawScreen {
+    fn from(surface: GraphSurface) -> Self {
+        Self::GraphSurface(surface)
     }
 }
 
@@ -154,7 +178,9 @@ pub struct ScreenOptions {
     pub z_buffer: Option<ZBufferBitDepth>,
     /// ミップマップの数。最も大きい画像も数えます。既定値は1です。
     ///
-    /// 小さいミップマップは、描画先を替えたときと、画像を書き換える関数を呼んだときに作り直します。
+    /// 小さいミップマップは、描画先を替えたときと、画像を書き換える関数を呼んだときに、最も大きい画像から作り直します。
+    /// ただし、[`GraphSurface::mip_level`]で小さいミップマップを一度でも描画先にすると、その後は作り直しません。
+    /// 必要なミップマップを、すべて描いてください。
     #[doc(alias = "SetCreateDrawValidGraphMipLevels")]
     #[doc(alias = "GetCreateDrawValidGraphMipLevels")]
     pub mip_levels: u32,
@@ -273,25 +299,28 @@ impl Graphics {
         result
     }
 
-    /// まだ描いていないものを描き、現在の描画先の内容を、読み取るテクスチャに反映する。
+    /// まだ描いていないものを描き、現在の描画先と、シェーダーの描画先の内容を、読み取るテクスチャに反映する。
     pub(crate) fn resolve_target(&self) -> Result<(), GraphicsError> {
         self.screen()?.resolve(&self.device);
+        for screen in self.shader_target_screens() {
+            screen.resolve(&self.device);
+        }
         Ok(())
     }
 
-    /// `texture`が現在の描画先なら`Error`を返す。画像を入力に使う前に呼ぶ。
+    /// `texture`が現在の描画先か、シェーダーの描画先なら`Error`を返す。画像を入力に使う前に呼ぶ。
     ///
     /// Direct3D 11は、描画先のテクスチャを同時に入力に使うと、入力を黙って外す。
     pub(super) fn check_not_draw_screen(
         &self,
         texture: &GraphTexture,
     ) -> Result<(), GraphicsError> {
-        match &texture.screen {
-            Some(screen) if screen.texture == self.target.borrow().screen.texture => {
-                Err(GraphicsError::DrawScreenInUse)
-            }
-            _ => Ok(()),
+        if texture.texture == self.target.borrow().screen.texture
+            || self.shader_targets.borrow().contains(texture)
+        {
+            return Err(GraphicsError::DrawScreenInUse);
         }
+        Ok(())
     }
 
     /// 現在の描画先と一緒に使うZバッファ。原典の`Graphics_Hardware_D3D11_SetupUseZBuffer_PF`に当たる。
@@ -313,6 +342,8 @@ impl Graphics {
     }
 
     /// 描画先の`rect`を`color`で塗り、Zバッファの同じ範囲のZ値を`depth`(手前が0、奥が1)にする。`color`が`None`なら、色は変えない。
+    ///
+    /// シェーダーの描画先の、同じ範囲も塗る。
     pub(crate) fn fill_target(
         &self,
         rect: Rect,
@@ -320,18 +351,25 @@ impl Graphics {
         depth: f32,
     ) -> Result<(), GraphicsError> {
         let screen = self.screen()?;
-        let (width, height) = screen.size();
         let z_buffer = self.z_buffer();
-        match rect.intersect(Rect::new(0, 0, width as i32, height as i32)) {
-            Some(rect) if color.is_some() || z_buffer.is_some() => self.batch.fill(
-                &self.device,
-                &screen,
-                rect,
-                color,
-                z_buffer.as_ref().map(|z_buffer| (z_buffer, depth)),
-            ),
-            _ => Ok(()),
+        let fill = |screen: &Screen, z_buffer: Option<&ZBuffer>| {
+            let (width, height) = screen.size();
+            match rect.intersect(Rect::new(0, 0, width as i32, height as i32)) {
+                Some(rect) if color.is_some() || z_buffer.is_some() => self.batch.fill(
+                    &self.device,
+                    screen,
+                    rect,
+                    color,
+                    z_buffer.map(|z_buffer| (z_buffer, depth)),
+                ),
+                _ => Ok(()),
+            }
+        };
+        fill(&screen, z_buffer.as_ref())?;
+        for screen in self.shader_target_screens() {
+            fill(&screen, None)?;
         }
+        Ok(())
     }
 
     /// `source`の`rect`を、`dest`の`(x, y)`に写す。範囲は、どちらのテクスチャにも収まっていなければならない。
@@ -388,7 +426,7 @@ impl Inner {
     }
 }
 
-fn not_screen(name: &'static str) -> Error {
+pub(super) fn not_screen(name: &'static str) -> Error {
     CoreError::invalid_argument(name, "描画先にできる画像ではありません").into()
 }
 
@@ -446,25 +484,31 @@ impl Dx {
     /// 描画先にしている画像は、[`Dx::draw_graph`]などで描けません。先に描画先を替えてください。
     /// [`Dx::derivation_graph`]などで作った、テクスチャの一部だけを使う画像は、描画先にできません。
     ///
+    /// キューブマップの面と、小さいミップマップに描くときは、[`GraphSurface`]を渡します。小さいミップマップでは、
+    /// マルチサンプルを使いません。画像が専用のZバッファを持つなら、小さいミップマップも、それぞれ専用のZバッファを持ちます。
+    ///
     /// 描画先にしている画像の[`Graph`]をすべて破棄しても、描画先を替えるまで画像は残ります。
     ///
     /// 表画面から替えるときは、先に画面を表示します。
     ///
     /// # Errors
     ///
-    /// - 描画先にできない画像のとき: [`CoreError::InvalidArgument`]
+    /// - 描画先にできない画像か、画像にない面かミップマップのとき: [`CoreError::InvalidArgument`]
     /// - 終了した[`Dx`]か別の[`Dx`]の画像のとき: [`Error::HandleOwnerMismatch`]
-    /// - 描画を使わない設定のときと、先に呼んだ描画に失敗したとき: [`Error::Graphics`]
+    /// - 描画を使わない設定のとき、先に呼んだ描画に失敗したとき、描画先のビューを作れないとき: [`Error::Graphics`]
     /// - 表画面から替えるときに、画面を表示できないとき: [`Dx::screen_flip`]と同じエラー
     ///
     /// 失敗したときは、描画先を変えません。
     pub fn set_draw_screen(&self, draw_screen: impl Into<DrawScreen>) -> Result<(), Error> {
-        let draw_screen = draw_screen.into();
+        let draw_screen = draw_screen.into().normalized();
         let graphics = self.enter().graphics.get()?;
         let screen = match &draw_screen {
             DrawScreen::Graph(graph) => {
                 let screen = graph.screen(self.enter())?;
                 Some(screen.ok_or_else(|| not_screen("draw_screen"))?.clone())
+            }
+            DrawScreen::GraphSurface(surface) => {
+                Some(surface.screen(self.enter(), &graphics, "draw_screen")?)
             }
             DrawScreen::Back | DrawScreen::Front => None,
         };
@@ -484,6 +528,9 @@ impl Dx {
             }
         })?;
         graphics.front_copied_at.set(Instant::now());
+        if let DrawScreen::GraphSurface(surface) = &draw_screen {
+            surface.keep_mip_maps(&screen);
+        }
         let old = graphics.target.replace(Target {
             draw_screen,
             screen,
@@ -544,6 +591,7 @@ impl Dx {
     /// `source`の`rect`の画素を、`dest`の左上が`(dest_x, dest_y)`の範囲に写します。`BltDrawValidGraph`に当たります。
     ///
     /// アルファも写します。描画の設定は使いません。`dest`にミップマップがあれば、作り直します。
+    /// ただし、小さいミップマップを描画先にした画像では変わりません([`ScreenOptions::mip_levels`])。
     /// `source`は、描画先にできない画像でもかまいません。
     ///
     /// 形式が違えば変換します。`source`にない色の成分は0、アルファは最大値になります。
@@ -552,7 +600,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - `source`が現在の描画先のとき: [`GraphicsError::DrawScreenInUse`]
+    /// - `source`が現在の描画先か、[`Dx::set_render_target_to_shader`]の描画先のとき: [`GraphicsError::DrawScreenInUse`]
     /// - `source`と`dest`が同じテクスチャを使うときと、どちらかがキューブマップのとき: [`CoreError::InvalidArgument`]
     /// - `rect`が空か、`source`からはみ出すとき: 値が`rect`の[`ImageError::InvalidRect`]
     /// - 写す先が`dest`からはみ出すとき: 値が写す先の範囲の[`ImageError::InvalidRect`]
@@ -641,7 +689,7 @@ impl Dx {
         Ok(graphics.fill_target(rect, None, CLEAR_DEPTH)?)
     }
 
-    /// 描画に使うZバッファを、`graph`のものにします。`SetDrawZBuffer`に当たります。
+    /// 描画に使うZバッファを、`graph`の最も大きいミップマップのものにします。`SetDrawZBuffer`に当たります。
     ///
     /// `None`(既定値)なら、描画先に合わせて選びます。画像では専用のZバッファを、なければ画面のものを使います。
     /// `graph`のZバッファと、大きさかマルチサンプルの設定が違う描画先では、`None`と同じように選びます。
@@ -668,6 +716,7 @@ impl Dx {
     }
 
     /// 描画先にできる画像の、専用のZバッファを設定します。`SetUseGraphZBuffer`に当たります。
+    /// すべてのミップマップに適用します。
     ///
     /// `None`なら、Zバッファを解放します。`Some`なら、指定したビット数のZバッファを作り、最も遠い値(1.0)にします。
     /// すでに同じビット数のZバッファがあれば、何もしません。画像の色は変わりません。
@@ -690,6 +739,8 @@ impl Dx {
     }
 
     /// `source`のZバッファの内容を、`dest`のZバッファに複製します。`CopyGraphZBufferImage`に当たります。
+    ///
+    /// 最も大きいミップマップのZバッファだけを複製します。
     ///
     /// # Errors
     ///

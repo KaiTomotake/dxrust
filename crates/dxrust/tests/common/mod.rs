@@ -7,6 +7,7 @@
 pub mod font;
 pub mod graph;
 pub mod scene;
+pub mod shader;
 
 use std::{
     fs,
