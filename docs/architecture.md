@@ -384,6 +384,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
   `movie/open.rs`の`open_movie`で選びます。`movie_image_size_file`と`movie_image_size_mem`でも選びます。
   `read`が返す画像は、映像の全体で、1画素を32ビットとします。
 - Media Foundation: DLLは、初めて動画を開くときに読み込みます。Windowsに機能がなければ`MovieError::Unavailable`になります。
+  復号に失敗した後は、OSの文書に従って`IMFSourceReader`を使い続けず、次に位置を合わせるときに開き直します。
   ファイルは、`FileRead`を包んだ`IStream`(`movie/stream.rs`)を通して読みます。OSのスレッドから呼ばれるので、
   利用者の`Stream`で起きたpanicと読み込みの失敗は記録しておき、OSの関数から戻った後に伝えます。
   音声のスレッドで起きたものは、次に動画を更新するときに、panicは再開し、失敗はログに出力します。

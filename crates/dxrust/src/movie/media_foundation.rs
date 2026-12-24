@@ -48,7 +48,7 @@ use windows::{
             MFVideoFormat_RGB32,
         },
         System::{
-            Com::StructuredStorage::PROPVARIANT,
+            Com::{IStream, STREAM_SEEK_SET, StructuredStorage::PROPVARIANT},
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         },
     },
@@ -180,8 +180,14 @@ struct Reader {
     // フィールドは宣言順に破棄される。オブジェクトを、Media Foundationの終了より先に解放する。
     reader: IMFSourceReader,
     platform: Platform,
+    /// 失敗した後に開き直すための、ファイルと名前、復号した結果の形式。
+    file: IStream,
+    name: Option<HSTRING>,
+    output: Option<IMFMediaType>,
     stream: u32,
     failure: StreamFailure,
+    /// 失敗した後か。OSの文書は、`MF_SOURCE_READERF_ERROR`の後に、同じ`reader`を使わないよう求めている。
+    is_broken: bool,
 }
 
 /// 読んだ標本。
@@ -202,37 +208,66 @@ impl Reader {
     ) -> Result<Option<Self>, MovieError> {
         let platform = Platform::start().map_err(MovieError::Unavailable)?;
         let failure = StreamFailure::default();
-        let reader = failure.check(Self::create(&platform, file, name, &failure));
+        let file = create_stream(file, failure.clone());
+        let name = name.map(HSTRING::from);
+        let reader = match Self::create(&platform, &file, name.as_ref()) {
+            Ok(reader) => reader,
+            Err(error) => {
+                // ファイルの破棄で起きたpanicも、`check`で再開する。
+                drop(file);
+                return failure.check(Err(error)).map_err(MovieError::Open);
+            }
+        };
+        failure.resume_panic();
         let reader = Self {
-            reader: reader.map_err(MovieError::Open)?,
+            reader,
             platform,
+            file,
+            name,
+            output: None,
             stream: stream.0 as u32,
             failure,
+            is_broken: false,
         };
-        // SAFETY: ストリームの番号は、どれも文書で定められた値である。
-        let result = unsafe {
-            reader
-                .reader
-                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-                .and_then(|()| reader.reader.SetStreamSelection(reader.stream, true))
-        };
-        match result {
-            Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER => Ok(None),
+        match reader.select_stream() {
+            Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER.0 => Ok(None),
             result => {
-                let result = reader.failure.check(result.os("SetStreamSelection"));
+                let result = reader.failure.check(result);
                 result.map_err(MovieError::Open)?;
                 Ok(Some(reader))
             }
         }
     }
 
+    /// 失敗した`reader`を、新しいものに替える。
+    fn reopen(&mut self) -> Result<(), OsError> {
+        let reader = Self::create(&self.platform, &self.file, self.name.as_ref());
+        self.reader = self.failure.check(reader)?;
+        self.failure.check(self.select_stream())?;
+        self.apply_output()
+    }
+
+    /// `stream`だけを読むようにする。
+    fn select_stream(&self) -> Result<(), OsError> {
+        // SAFETY: ストリームの番号は、どれも文書で定められた値である。
+        unsafe {
+            (self.reader)
+                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
+                .and_then(|()| self.reader.SetStreamSelection(self.stream, true))
+        }
+        .os("SetStreamSelection")
+    }
+
     fn create(
         platform: &Platform,
-        file: FileRead,
-        name: Option<&str>,
-        failure: &StreamFailure,
+        file: &IStream,
+        name: Option<&HSTRING>,
     ) -> Result<IMFSourceReader, OsError> {
-        let stream = create_stream(file, failure.clone());
+        // 前のリーダーの処理がOSのスレッドに残っていても影響しないように、位置を共有しないストリームを渡す。
+        // SAFETY: 前提条件はない。
+        let stream = unsafe { file.Clone() }.os("Clone")?;
+        // SAFETY: 位置を受け取らないことは、認められている。
+        unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.os("Seek")?;
         let mut bytes = None;
         // SAFETY: `stream`は有効なストリームで、`bytes`は書き込み可能である。
         unsafe { (platform.0.create_byte_stream)(stream.as_raw(), &mut bytes) }
@@ -242,8 +277,7 @@ impl Reader {
         // 中身から形式が分からないときに、拡張子で判定できるようにする。名前がなくても、中身だけで判定できる。
         if let (Some(name), Ok(attributes)) = (name, bytes.cast::<IMFAttributes>()) {
             // SAFETY: 文字列は、呼び出しの間有効である。
-            unsafe { attributes.SetString(&MF_BYTESTREAM_ORIGIN_NAME, &HSTRING::from(name)) }
-                .os("SetString")?;
+            unsafe { attributes.SetString(&MF_BYTESTREAM_ORIGIN_NAME, name) }.os("SetString")?;
         }
         let attributes = platform.attributes()?;
         // SAFETY: 渡す参照は有効である。
@@ -269,13 +303,15 @@ impl Reader {
         unsafe { self.reader.GetCurrentMediaType(self.stream) }.os("GetCurrentMediaType")
     }
 
-    fn set_type(&self, major: &GUID, subtype: &GUID) -> Result<(), OsError> {
-        let media_type = self.platform.media_type(major, subtype)?;
+    fn set_type(&mut self, major: &GUID, subtype: &GUID) -> Result<(), OsError> {
+        self.output = Some(self.platform.media_type(major, subtype)?);
+        self.apply_output()
+    }
+
+    fn apply_output(&self) -> Result<(), OsError> {
         // SAFETY: ストリームの番号と形式は有効である。
-        let result = unsafe {
-            self.reader
-                .SetCurrentMediaType(self.stream, None, &media_type)
-        };
+        let result =
+            unsafe { (self.reader).SetCurrentMediaType(self.stream, None, self.output.as_ref()) };
         self.failure.check(result.os("SetCurrentMediaType"))
     }
 
@@ -292,7 +328,16 @@ impl Reader {
     }
 
     /// 次の標本を読む。終わりに達していれば`None`を返す。
-    fn read(&self) -> Result<Option<Sample>, OsError> {
+    ///
+    /// 失敗した後は、`seek`に成功するまで呼ばない。
+    fn read(&mut self) -> Result<Option<Sample>, OsError> {
+        self.is_broken = true;
+        let sample = self.read_sample()?;
+        self.is_broken = false;
+        Ok(sample)
+    }
+
+    fn read_sample(&self) -> Result<Option<Sample>, OsError> {
         let mut format_changed = false;
         loop {
             let mut flags = 0;
@@ -331,12 +376,20 @@ impl Reader {
     }
 
     /// `time`(100ナノ秒)か、それより前の、復号を始められる位置に移る。
-    fn seek(&self, time: u64) -> Result<(), OsError> {
-        let position = PROPVARIANT::from(i64::try_from(time).unwrap_or(i64::MAX));
+    ///
+    /// 失敗した後なら開き直す。開き直したかを返す。
+    fn seek(&mut self, time: u64) -> Result<bool, OsError> {
         self.failure.clear_error();
+        let reopens = std::mem::replace(&mut self.is_broken, true);
+        if reopens {
+            self.reopen()?;
+        }
+        let position = PROPVARIANT::from(i64::try_from(time).unwrap_or(i64::MAX));
         // SAFETY: 渡す参照は有効である。時刻の形式のヌルのGUIDは、100ナノ秒の単位を表す。
         let result = unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &position) };
-        self.failure.check(result.os("SetCurrentPosition"))
+        self.failure.check(result.os("SetCurrentPosition"))?;
+        self.is_broken = false;
+        Ok(reopens)
     }
 }
 
@@ -626,7 +679,7 @@ impl VideoDecoder {
         self.info
     }
 
-    fn with_reader(reader: Reader, keep_alpha: bool) -> Result<Self, OsError> {
+    fn with_reader(mut reader: Reader, keep_alpha: bool) -> Result<Self, OsError> {
         let native = reader.native_type()?;
         // SAFETY: 渡す参照は有効である。
         let subtype = unsafe { native.GetGUID(&MF_MT_SUBTYPE) }.os("GetGUID")?;
@@ -689,7 +742,10 @@ impl MovieDecoder for VideoDecoder {
     fn seek(&mut self, frame: u64) -> Result<(), OsError> {
         self.pending = None;
         self.fresh = true;
-        self.reader.seek(self.info.rate.time_of(frame))
+        if self.reader.seek(self.info.rate.time_of(frame))? {
+            self.layout = Layout::new(&self.reader.current_type()?)?;
+        }
+        Ok(())
     }
 
     fn read(&mut self, frame: u64) -> Result<Option<BaseImage>, OsError> {
@@ -764,7 +820,7 @@ impl AudioDecoder {
             .map_err(MovieError::Open)
     }
 
-    fn with_reader(reader: Reader) -> Result<Self, OsError> {
+    fn with_reader(mut reader: Reader) -> Result<Self, OsError> {
         reader.set_type(&MFMediaType_Audio, &MFAudioFormat_Float)?;
         // AACの拡張(SBRとPS)のように、復号して初めて、周波数とチャンネルの数が分かる形式がある。
         let first = reader.read()?;
@@ -781,10 +837,10 @@ impl AudioDecoder {
     /// `time`(100ナノ秒)か、それより前の位置に移る。
     pub(super) fn seek(&mut self, time: u64) -> Result<(), OsError> {
         self.first = None;
-        self.reader.seek(time)
+        self.reader.seek(time).map(|_| ())
     }
 
-    /// 続きの標本を返す。終わりに達していれば`None`を返す。
+    /// 続きの標本を返す。終わりに達していれば`None`を返す。失敗した後は、`seek`に成功するまで呼ばない。
     ///
     /// 開いたときと形式が変わると、失敗する。
     pub(super) fn read(&mut self) -> Result<Option<AudioChunk>, OsError> {

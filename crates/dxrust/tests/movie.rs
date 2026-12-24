@@ -1281,7 +1281,7 @@ fn 映像より短い音声は途中で終わる() {
 }
 
 #[test]
-fn 映像より長い音声は映像の長さで終わる() {
+fn 映像より長い音声は動画の長さで終わる() {
     let _lock = common::lock();
     let (dx, output) = manual();
     let sound = Sound {

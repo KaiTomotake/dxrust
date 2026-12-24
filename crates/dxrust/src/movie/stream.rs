@@ -113,24 +113,17 @@ impl StreamFailure {
     }
 }
 
-/// 読み取り専用のストリーム。OSの複数のスレッドから呼ばれる。
-#[implement(IStream)]
-struct ReadStream {
+/// 複製したストリームが共有するファイル。
+struct SharedFile {
     /// `Drop`で取り出すまで、必ず`Some`である。
     file: Mutex<Option<FileRead>>,
     failure: StreamFailure,
 }
 
-// `#[implement]`は確かめないので、ここで確かめる。
-const _: () = {
-    const fn assert_shared<T: Send + Sync>() {}
-    assert_shared::<ReadStream>();
-};
-
-impl Drop for ReadStream {
+impl Drop for SharedFile {
     fn drop(&mut self) {
-        // OSが`Release`を呼んだときに破棄されるので、利用者の`Stream`の破棄で起きたpanicも、FFI境界を越えないように
-        // 捕捉する。開く途中ならその後に再開し、動画を閉じるときは捨てる。
+        // OSが`Release`を呼んだときに破棄されることがあるので、利用者の`Stream`の破棄で起きたpanicも、
+        // FFI境界を越えないように捕捉する。開く途中ならその後に再開し、動画を閉じるときは捨てる。
         let file = (self.file.get_mut().unwrap_or_else(PoisonError::into_inner)).take();
         let _ = self.failure.catch(|| {
             drop(file);
@@ -139,20 +132,40 @@ impl Drop for ReadStream {
     }
 }
 
+/// 読み取り専用のストリーム。OSの複数のスレッドから呼ばれる。
+#[implement(IStream)]
+struct ReadStream {
+    file: Arc<SharedFile>,
+    /// 複製したストリームが互いに影響しないように、別々に持つ位置。
+    position: Mutex<u64>,
+}
+
+// `#[implement]`は確かめないので、ここで確かめる。
+const _: () = {
+    const fn assert_shared<T: Send + Sync>() {}
+    assert_shared::<ReadStream>();
+};
+
 /// `file`を読むストリームを作る。
 pub(super) fn create_stream(file: FileRead, failure: StreamFailure) -> IStream {
+    let file = Mutex::new(Some(file));
     ReadStream {
-        file: Mutex::new(Some(file)),
-        failure,
+        file: Arc::new(SharedFile { file, failure }),
+        position: Mutex::new(0),
     }
     .into()
 }
 
 impl ReadStream {
     fn with_file<T>(&self, action: impl FnOnce(&mut FileRead) -> Result<T>) -> Result<T> {
-        self.failure.catch(|| {
-            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            action(file.as_mut().ok_or(E_FAIL)?)
+        self.file.failure.catch(|| {
+            let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut file = (self.file.file.lock()).unwrap_or_else(PoisonError::into_inner);
+            let file = file.as_mut().ok_or(E_FAIL)?;
+            file.seek(SeekFrom::Start(*position));
+            let result = action(file);
+            *position = file.tell();
+            result
         })
     }
 }
@@ -170,7 +183,7 @@ impl ISequentialStream_Impl for ReadStream_Impl {
             std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len)
         };
         let result = self.with_file(|file| {
-            io::Read::read(file, bytes).map_err(|error| self.failure.record(&error))
+            io::Read::read(file, bytes).map_err(|error| self.file.failure.record(&error))
         });
         if !read.is_null() {
             let count = result.as_ref().map_or(0, |count| *count);
@@ -249,7 +262,12 @@ impl IStream_Impl for ReadStream_Impl {
     }
 
     fn Clone(&self) -> Result<IStream> {
-        Err(E_NOTIMPL.into())
+        let position = self.with_file(|file| Ok(file.tell()))?;
+        Ok(ReadStream {
+            file: Arc::clone(&self.file),
+            position: Mutex::new(position),
+        }
+        .into())
     }
 }
 
@@ -333,7 +351,6 @@ mod tests {
         unsafe {
             let code = |result: Result<()>| result.unwrap_err().code();
             assert_eq!(code(stream.CopyTo(&stream, 1, None, None)), E_NOTIMPL);
-            assert_eq!(code(stream.Clone().map(drop)), E_NOTIMPL);
             assert_eq!(code(stream.Revert()), E_NOTIMPL);
             let lock = LOCKTYPE(1);
             assert_eq!(code(stream.LockRegion(0, 1, lock)), STG_E_INVALIDFUNCTION);
@@ -384,6 +401,32 @@ mod tests {
         drop(stream);
         let payload = resume().unwrap_err();
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"破棄でのpanic"));
+    }
+
+    #[test]
+    fn 複製したストリームは別の位置を読む() {
+        let stream = stream(b"0123456789");
+        assert_eq!(read(&stream, 3), (S_OK, b"012".to_vec()));
+        // SAFETY: 前提条件はない。
+        let clone = unsafe { stream.Clone() }.unwrap();
+        assert_eq!(read(&clone, 2), (S_OK, b"34".to_vec()));
+        assert_eq!(read(&stream, 1), (S_OK, b"3".to_vec()));
+        assert_eq!(seek(&stream, 8, STREAM_SEEK_SET), Ok(8));
+        assert_eq!(read(&clone, 1), (S_OK, b"5".to_vec()));
+        // 元のストリームを破棄しても、ファイルは開いたままになる。
+        drop(stream);
+        assert_eq!(read(&clone, 2), (S_OK, b"67".to_vec()));
+    }
+
+    #[test]
+    fn 読み込みの失敗を原因として優先する() {
+        let failure = StreamFailure::default();
+        let other = OsError::new("ReadSample", E_NOTIMPL);
+        assert_eq!(failure.check::<()>(Err(other.clone())), Err(other.clone()));
+        failure.record(&io::Error::from_raw_os_error(ERROR_DISK_FULL.0 as i32));
+        let cause = OsError::new("動画ファイルの読み込み", ERROR_DISK_FULL.to_hresult());
+        assert_eq!(failure.check::<()>(Err(other)), Err(cause));
+        assert_eq!(failure.check(Ok(1)), Ok(1));
     }
 
     #[test]

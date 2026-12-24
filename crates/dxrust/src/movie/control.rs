@@ -26,7 +26,8 @@ impl Movie {
 /// どの関数も、別の[`Dx`]で作った動画を渡したときは[`Error::HandleOwnerMismatch`]を返します。
 ///
 /// 再生、停止、位置の変更、フレームの加算、更新は、同じ動画を復号している途中のコールバックから呼ぶと、
-/// 状態を変えずに[`MovieError::Busy`](crate::MovieError::Busy)を返します。
+/// 状態を変えずに[`MovieError::Busy`](crate::MovieError::Busy)を返します。再生中のフレームの加算は、
+/// 復号の途中でも[`MovieError::Playing`](crate::MovieError::Playing)です。
 impl Dx {
     /// 動画を、今の位置から再生します。`PlayMovieToGraph`に当たります。
     ///
@@ -178,7 +179,7 @@ impl Dx {
 
     /// 動画のフレームの数を返します。`GetMovieTotalFrameToGraph`に当たります。
     ///
-    /// ファイルに記録された長さとフレームレートから求めます。
+    /// ファイルに記録された長さとフレームレートから求めます。音声のほうが長いファイルでは、音声の分も含むことがあります。
     pub fn movie_total_frame_to_graph(&self, movie: &Movie) -> Result<u64, Error> {
         movie.read(self, |player| player.timeline.total())
     }
