@@ -317,21 +317,33 @@ impl GdiFont {
             font.lfFaceName = to_face_name(name).ok_or(super::options::INVALID_NAME)?;
         }
 
-        let mut font_type = options.font_type;
-        let (selected, add_height, outline) = loop {
-            let (selected, add_height) = select_font(
+        let mut select = |font_type: FontType| {
+            select_font(
                 &mut font,
                 options.size,
                 font_type.scale(),
                 options.adjust_size,
-            )?;
-            let outline = selected.has_outline();
-            if outline || font_type == FontType::Normal {
-                break (selected, add_height, outline);
+            )
+        };
+        let mut font_type = options.font_type;
+        if font_type.scale().size() > 1
+            && let Some(name) = name
+        {
+            // 画像でできたフォントは、拡大した大きさを指定すると、別のフォントで代用されることがある。
+            // 指定した大きさで、名前のとおりのものが見つかれば、それを使う。
+            let (normal, _) = select(FontType::Normal)?;
+            if !normal.has_outline() && normal.face_name().eq_ignore_ascii_case(name) {
+                font_type = FontType::Normal;
             }
+        }
+        let (mut selected, mut add_height) = select(font_type)?;
+        let mut outline = selected.has_outline();
+        if !outline && font_type != FontType::Normal {
             // 画像でできたフォントには中間の濃さがないため、拡大せずに作り直す。
             font_type = FontType::Normal;
-        };
+            (selected, add_height) = select(font_type)?;
+            outline = selected.has_outline();
+        }
 
         let scale = font_type.scale();
         let size = scale.size() as i32;
