@@ -570,6 +570,18 @@ fn 画像の一部を小数で指定する() {
     });
     let corners = rota_corners((20.0, 20.0), size, (3.75, 2.5), (3.0, 3.0), 0.3);
     assert_mapped(&image, |x, y| in_source(parallelogram(corners, size, x, y)));
+    let corners = [(4.375, 3.25), (33.0, 6.0), (39.125, 31.5), (10.5, 28.75)];
+    let image = draw(&dx, || {
+        dx.draw_rect_modi_graph_f(corners, source, &graph, false)
+    });
+    let corners = corners.map(|(x, y): (f32, f32)| (x.into(), y.into()));
+    assert_mapped(&image, |x, y| in_source(parallelogram(corners, size, x, y)));
+    let reverse = (true, true);
+    let image = draw(&dx, || {
+        dx.draw_rect_reverse_graph_f(3.1, 4.3, source, reverse, &graph, false)
+    });
+    let corners = [(10.6, 9.3), (3.1, 9.3), (3.1, 4.3), (10.6, 4.3)];
+    assert_mapped(&image, |x, y| in_source(parallelogram(corners, size, x, y)));
 }
 
 #[test]
@@ -1119,7 +1131,19 @@ fn 分割した画像を縮小しても隣の画素が混ざらない() {
         let tiled = draw(&dx, || {
             dx.draw_tile(whole, (i, i), scale, shift, &part, false)
         });
-        for pixel in image.pixels.into_iter().chain(tiled.pixels) {
+        let gauge = draw(&dx, || {
+            let style = CircleGaugeStyle {
+                scale,
+                ..Default::default()
+            };
+            for x in 0..12 {
+                let x = 2.0 + x as f32 * 3.31;
+                dx.draw_circle_gauge_f(x, x, 90.0, &style, &part)?;
+            }
+            Ok(())
+        });
+        let pixels = image.pixels.into_iter().chain(gauge.pixels);
+        for pixel in pixels.chain(tiled.pixels) {
             assert!(pixel == BACK || pixel == green, "{i}: {pixel:?}");
             drawn += i32::from(pixel != BACK);
         }
@@ -1173,6 +1197,16 @@ fn 整数の座標で一部を描いても画素を補間しない() {
         dx.draw_chip_map(1, 1, &map, std::slice::from_ref(&graph), true)
     });
     assert_eq!(image.pixels, expected.pixels);
+    // 小数の座標と、変形する関数では補間する。
     let half = draw(&dx, || dx.draw_graph_f(1.0, 1.0, &graph, true));
     assert_ne!(half.pixels, expected.pixels);
+    let rect = Rect::new(1, 1, 3, 3);
+    let draws: [Draw; 3] = [
+        Box::new(|| dx.draw_rect_graph_f(1.0, 1.0, source, &graph, true)),
+        Box::new(|| dx.draw_extend_graph(rect, &graph, true)),
+        Box::new(|| dx.draw_circle_gauge(2, 2, 99.999, &CircleGaugeStyle::default(), &graph)),
+    ];
+    for function in draws {
+        assert_eq!(draw(&dx, function).pixel(2, 2), half.pixel(2, 2));
+    }
 }

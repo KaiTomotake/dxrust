@@ -150,7 +150,7 @@ impl Quad {
             || near(0, 1, 0) && near(2, 3, 0) && near(1, 2, 1) && near(3, 0, 1)
     }
 
-    /// 縦か横の辺が画素の中心を通るとき、画素の境に合うように、右と下に半画素ずらす。
+    /// 左右か上下の辺が両方とも画素の中心を通るとき、画素の境に合うように、右と下に半画素ずらす。
     ///
     /// 画像の画素の境を画面の画素の中心に置くと、どちら側の画素になるかがはっきりしない。
     pub(super) fn aligned(mut self) -> Self {
@@ -172,6 +172,13 @@ impl Quad {
     fn twist(&self) -> f64 {
         let [a, b, c, d] = self.corners;
         (a[0] - b[0] + c[0] - d[0]).hypot(a[1] - b[1] + c[1] - d[1])
+    }
+
+    /// 平行四辺形か。`f32`の座標の丸めの誤差は無視する。
+    pub(super) fn is_parallelogram(&self) -> bool {
+        let values = self.corners.as_flattened().iter();
+        let largest = values.fold(0.0, |max: f64, value| max.max(value.abs()));
+        self.twist() <= largest * f64::from(f32::EPSILON) * 4.0
     }
 
     /// 三角形の中では画像を一次式で貼るため、平行四辺形でない四角形では1辺を分ける数。
@@ -302,7 +309,7 @@ impl Lattice {
         ]
     }
 
-    /// 画面の`area`を覆うタイルの、列と行の範囲。数が`MAX_TILE_NUM`を超えるか、求められなければ`None`。
+    /// 画面の空でない`area`を覆うタイルの、列と行の範囲。数が`MAX_TILE_NUM`を超えるか、求められなければ`None`。
     pub(super) fn covering(
         &self,
         [left, top, right, bottom]: Bounds,
@@ -325,6 +332,10 @@ impl Lattice {
             )
         };
         let (columns, rows) = (range(0), range(1));
+        // 拡大率が大きすぎると、桁落ちで空になることがある。
+        if columns.0 >= columns.1 || rows.0 >= rows.1 {
+            return None;
+        }
         let num = (columns.1 - columns.0) * (rows.1 - rows.0);
         let to_i64 = |(start, end): (f64, f64)| start as i64..end as i64;
         (num <= MAX_TILE_NUM).then(|| (to_i64(columns), to_i64(rows)))
@@ -532,6 +543,13 @@ mod tests {
     fn 分けた三角形の中の位置のずれは四分の一画素以下になる() {
         let parallelogram = Quad::rotated([3.0, 4.0], SIZE, (1.0, 2.0), (30.0, 40.0), 0.7);
         assert_eq!(parallelogram.divisions(), 1);
+        assert!(parallelogram.is_parallelogram());
+        // 変換する行列で拡大することがあるので、小さい四角形のずれも見分ける。
+        let mut tiny = Quad::upright([500.0, 0.0], [500.5, 0.5], SIZE);
+        assert!(tiny.is_parallelogram());
+        tiny.corners[2][0] += 0.01;
+        assert!(!tiny.is_parallelogram());
+        assert_eq!(tiny.divisions(), 1);
         for corners in [
             [[10.0, 0.0], [20.0, 0.0], [30.0, 40.0], [0.0, 40.0]],
             [[300.0, 0.0], [310.0, 5.0], [700.0, 600.0], [0.0, 500.0]],
@@ -636,6 +654,10 @@ mod tests {
                 assert_eq!(lattice(size, 1e-15, angle).covering(area), None);
             }
         }
+        // 桁落ちで、範囲の両端が同じになる。
+        let huge = Quad::rotated([8.0, 8.0], (2.0, 2.0), (2.0, 2.0), (1e18, 1e18), 0.0);
+        let covering = Lattice::new(&huge).covering([0.0, 0.0, 16.0, 16.0]);
+        assert_eq!(covering, None);
     }
 
     #[test]

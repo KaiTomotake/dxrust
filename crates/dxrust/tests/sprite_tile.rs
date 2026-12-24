@@ -11,6 +11,8 @@ use common::{
     sprite::{BACK, Position, assert_mapped, assert_texels, parallelogram, sheet, texel},
 };
 use dxrust::{
+    BlendGraph,
+    BlendGraphType,
     BlendMode,
     ChipMap,
     CircleGaugeStyle,
@@ -586,12 +588,38 @@ fn 円グラフの三角形の間で重ならない() {
     };
     let image = draw(&dx, || dx.draw_circle_gauge(23, 19, 105.9, &style, &graph));
     let inside = image.pixel(30, 25);
-    assert_ne!(inside, BACK);
+    for (actual, (color, back)) in inside.into_iter().zip(color.into_iter().zip(BACK)) {
+        let alpha = 128.0 / 255.0;
+        let expected = f64::from(color) * alpha + f64::from(back) * (1.0 - alpha);
+        assert!((f64::from(actual) - expected).abs() <= 1.5, "{inside:?}");
+    }
     common::assert_pixels(&image, |x, y| {
         match gauge_position((23.0, 19.0), 105.9, &style, x, y) {
             Some(_) => inside,
             None => BACK,
         }
+    });
+}
+
+#[test]
+fn 円グラフの一部にもブレンド画像を合成する() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let graph = opaque_graph(&dx, 30, &[[0, 0, 0, 255]; 30 * 22]);
+    // 描く画像の左上を、ブレンド画像の(3, 2)に合わせる。
+    let blend = BlendGraph {
+        position: (3, 2),
+        ..BlendGraph::new(&sheet(&dx, 40, 30), BlendGraphType::Normal { ratio: 255 })
+    };
+    dx.set_blend_graph(Some(&blend)).unwrap();
+    let style = CircleGaugeStyle {
+        start_percent: 20.6,
+        reverse_x: true,
+        ..Default::default()
+    };
+    let image = draw(&dx, || dx.draw_circle_gauge(23, 19, 86.8, &style, &graph));
+    assert_mapped(&image, |x, y| {
+        gauge_position((23.0, 19.0), 86.8, &style, x, y).map(|(u, v)| (u + 3.0, v + 2.0))
     });
 }
 

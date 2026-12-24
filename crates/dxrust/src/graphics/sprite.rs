@@ -236,7 +236,8 @@ impl Sprite<'_> {
             }
             Ok(vertices)
         };
-        let divisions = if self.divides {
+        // 変換する前が平行四辺形なら、遠近の付く行列でも、2つの三角形で正しく貼れる。
+        let divisions = if self.divides && !quad.is_parallelogram() {
             self.transformed(&quad).divisions()
         } else {
             1
@@ -270,9 +271,8 @@ impl Sprite<'_> {
 
     /// `quad`を、大きさが`(width, height)`の画面の`area`の内側に、繰り返し並べる。
     ///
-    /// `quad`は、画像を1つ置く位置。
+    /// `quad`は、画像を1つ置く位置。`area`の左右と上下は、逆であってはならない。
     fn draw_tiles(&self, name: &'static str, quad: &Quad, area: Rect) -> Result<(), Error> {
-        let area = area.adjust();
         let area = if self.state.transform_2d == IDENTITY_2D {
             // 画面の外のタイルを並べない。
             let (width, height) = self.graphics.target.borrow().screen.size();
@@ -288,7 +288,7 @@ impl Sprite<'_> {
         let area = [area.left, area.top, area.right, area.bottom].map(f64::from);
         let lattice = Lattice::new(quad);
         let Some((columns, rows)) = lattice.covering(area) else {
-            let reason = "並べるタイルの数を減らしてください";
+            let reason = "拡大率を、並べるタイルの数が多すぎず、計算できる値にしてください";
             return Err(CoreError::invalid_argument(name, reason).into());
         };
         let blend = self.blend_texture([0.0; 2]);
@@ -568,7 +568,7 @@ impl Dx {
     /// `DrawRotaGraph`、`DrawRotaGraph2`、`DrawRotaGraph3`と、それぞれの`Fast`が付く関数に当たります。
     ///
     /// 画像の[`RotaGraphStyle::center`]の位置を、画素`(x, y)`の左上の角に置きます。ただし、描く四角形が傾いておらず、
-    /// 縦か横の辺が画素の中心を通るときは、画素の境に合うように、右か下に半画素ずらします。
+    /// 左右か上下の辺が両方とも画素の中心を通るときは、画素の境に合うように、右か下に半画素ずらします。
     /// 幅や高さが奇数の画像を拡大せずに描くと、画像の中央の画素が、画素`(x, y)`に重なります。
     ///
     /// ```no_run
@@ -992,7 +992,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - `rate`が0以下か、並べる画像が多すぎるとき: [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
+    /// - `rate`が0以下のときと、大きすぎるか、並べる画像が多すぎるとき: [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
     /// - ほかは、[`Dx::draw_graph`]と同じです。
     pub fn draw_tile(
         &self,
