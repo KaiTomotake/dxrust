@@ -241,6 +241,56 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 
 `GetGraphSize`に`DX_SCREEN_BACK`を渡して画面の大きさを得る使い方と、裏画面以外への描画は、`u24-render-target`で扱います。
 
+## カメラと座標変換
+
+`f32`版と`f64`版(末尾が`D`の関数)は、1つの関数にまとめています。同じ行列を扱う次の関数も、1つにまとめています。
+
+| DxLib | dxrust |
+|---|---|
+| `SetTransformToView`、`SetCameraViewMatrix` | `set_transform_to_view` |
+| `GetTransformToViewMatrix`、`GetCameraViewMatrix` | `transform_to_view_matrix` |
+| `SetTransformToProjection`、`SetupCamera_ProjectionMatrix` | `set_transform_to_projection` |
+| `GetTransformToProjectionMatrix`、`GetCameraProjectionMatrix` | `transform_to_projection_matrix` |
+| `GetTransformToViewportMatrix`、`GetCameraViewportMatrix` | `transform_to_viewport_matrix` |
+| `GetTransformToAPIViewportMatrix`、`GetCameraAPIViewportMatrix` | `transform_to_api_viewport_matrix` |
+
+### カメラ
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| 射影行列やビュー行列を作れない値を設定しても、成功を返す | `Error`を返し、何も変えない | 不正な値を含む行列が、描画まで伝わるのを防ぐため |
+| `SetCameraPositionAndTarget_UpVecY`で真上や真下を向くと、使えない行列を設定して成功を返す | `Error`を返す。真上や真下を向くには`set_camera_position_and_target_and_up_vec`を使う | 画面の上の向きが決まらないため |
+| `SetCameraViewMatrix`と`SetTransformToView`で設定すると、`GetCameraPosition`や`GetCameraFrontVector`などは以前の値を返す | 設定した行列から求めた値を返す。注視点は、視点から正面に1だけ離れた位置にする | 取得する値と、実際の視点を一致させるため |
+| `SetCameraViewMatrix`と`SetTransformToView`は、4列目が(0, 0, 0, 1)でない行列も受け取る | `Error`を返す | 視点を原点とする座標への変換にならず、視点の位置が決まらないことがあるため |
+| `SetCameraDotAspect`に負の値を渡すと、設定した値の代わりに画面の縦横比だけを使う | 0以下は`Error`にする | 指定した値と違う値を、黙って使わないため |
+| `SetTransformToViewport`で設定しても、`GetCameraScreenCenter`は以前の値を返す | 設定した行列から求めた値を返す | 同上 |
+| 既定のカメラの視点からz = 0の面までの距離は、画面の高さの半分を整数に切り捨てて求める | 切り捨てない | 高さが奇数の画面でも、z = 0の面の座標と画素の位置を一致させるため |
+| `GetCameraBillboardMatrix`は、4行4列目が0の行列を返す | 4行4列目を1にする | 平行移動の行列を掛けて、そのまま使えるようにするため |
+| `SetDefTransformMatrix`で戻したカメラは、初期化直後のカメラと少し違う | 初期化直後と同じ状態に戻す | 既定の状態を1つにするため |
+
+### 座標の変換
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `ConvWorldPosToScreenPos`、`ConvWorldPosToScreenPosPlusW`、`ConvScreenPosToWorldPos`、`ConvScreenPosToWorldPos_ZLinear`、`CheckCameraViewClip`とその派生、`GetBillboardPixelSize`は、`SetTransformToWorld`の行列も掛ける | 掛けない。ローカル座標を変換するには`transform_position`を使う | 名前どおりにワールド座標を扱い、`ConvWorldPosToViewPos`と揃えるため |
+| 変換できないとき、全成分が-1の座標や、無限大を含む座標を返す | `None`を返す | 失敗と正しい結果を区別するため |
+| `GetTransformPosition`は、視点の後ろの座標にも成功を返し、上下左右が反転した位置を求める | `None`を返す | 映らないものを、画面の中にあるように扱わないようにするため |
+| `ConvScreenPosToWorldPos_ZLinear`は、奥行きを二分探索で近似する | 式で求める | 誤差をなくし、`set_transform_to_projection`で設定した射影行列でも使えるようにするため |
+| `ConvScreenPosToWorldPos_ZLinear`は、Z座標を0から1に収める | 収めず、クリップ面の外側の位置を返す | `ConvScreenPosToWorldPos`と揃えるため |
+| `SetUseRightHandClippingProcess`と`GetUseRightHandClippingProcess`で、視界の判定を右手座標系に対応させる | 設けない。常に、左手座標系と右手座標系のどちらでも正しく判定する | GPUと同じ計算で判定すると、区別がいらないため。原典では、設定しても、右手座標系で映る位置の多くを視界の外と判定する |
+| 描く範囲を変えても、カメラを設定し直すまで視界の判定に反映しない | すぐに反映する | 描かれる範囲と判定を一致させるため |
+| 描く範囲が空のときにカメラを設定すると、すべての座標を視界の中と判定する | 視界の外と判定する。範囲の縁に重なる座標だけは、中と判定する | 何も描かれないため |
+| 描く範囲を空にすると、`GetTransformToAPIViewportMatrix`は以前の範囲の行列を返す | 空の範囲の行列を返す | 描かれる範囲と一致させるため |
+| `CheckCameraViewClip`と`CheckCameraViewClip_Dir`は、非数を含む座標を視界の中と判定する | 視界の外と判定する | 描かれないため |
+| `SetUseLarge3DPositionSupport`で、3D描画の座標の計算を`f64`に切り替える | 設けない。座標変換は常に`f64`で計算する | 設定し忘れによる誤差をなくすため。3D描画での扱いは、`u37-primitive3d`と`u58-model-draw`で実装する |
+| `SetDraw3DScale`は、0に近い値を1とみなす | 0と有限でない値を`Error`にし、ほかはそのまま使う | 指定した値と違う値を、黙って使わないため |
+
+### 2D描画の変換行列
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `SetTransformTo2D`の行列の3行目と3列目も使う。`SetDrawZ`の値と合わせた結果が0から1の外になると、描かれない | 3行目と3列目は使わない | 2D描画が、見えないZ座標のために消えるのを防ぐため |
+
 ## 色情報
 
 | DxLib | dxrust | 理由 |
