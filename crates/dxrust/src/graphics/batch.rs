@@ -82,10 +82,11 @@ use windows::{
 };
 
 use super::{
+    blend::CustomBlend,
     depth_fog::{Culling, DepthKey, FogMode, RasterizerKey, TextureAddressMode},
     device::{Device, FeatureLevel},
     screen::{Screen, ZBuffer},
-    shader::{self, Stage},
+    shader::{self, EffectShader, Stage},
     state::{BlendKey, CmpType, DrawMode, DrawState, SamplerKey},
 };
 use crate::{
@@ -298,6 +299,18 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
     constants
 }
 
+/// `EffectShader`の定数バッファの内容。使わない部分は0にする。
+pub(super) type EffectConstants = [[f32; 4]; 8];
+
+/// 画像を、決まった計算で加工しながら写す方法。
+pub(super) struct Effect<'a> {
+    pub(super) shader: EffectShader,
+    pub(super) constants: EffectConstants,
+    /// 2つ目に読む画像。シェーダーの`t1`になる。
+    pub(super) sub_texture: Option<&'a ID3D11ShaderResourceView>,
+    pub(super) blend: CustomBlend,
+}
+
 /// まだGPUに渡していない図形。
 #[derive(Default)]
 struct Pending {
@@ -321,12 +334,15 @@ pub(super) struct Batch {
     /// 1画素の白い画像。
     white: ID3D11ShaderResourceView,
     constants: ID3D11Buffer,
+    effect_constants: ID3D11Buffer,
     /// `VERTEX_NUM`個の頂点が入る。
     vertices: ID3D11Buffer,
     /// `vertices`のうち、最後に捨ててから書き込んだ頂点の数。
     used_vertices: Cell<usize>,
     blend_states: RefCell<HashMap<BlendKey, ID3D11BlendState>>,
     samplers: RefCell<HashMap<SamplerKey, ID3D11SamplerState>>,
+    /// 最初に使うときに作る。
+    effect_shaders: RefCell<HashMap<EffectShader, ID3D11PixelShader>>,
     rasterizers: RefCell<HashMap<RasterizerKey, ID3D11RasterizerState>>,
     depth_states: RefCell<HashMap<DepthKey, ID3D11DepthStencilState>>,
     pending: RefCell<Pending>,
@@ -363,7 +379,6 @@ impl Shaders {
             ..Default::default()
         });
         let mut vertex = None;
-        let mut pixel = None;
         let mut input_layout = None;
         // SAFETY: 設定の構造体と、それが指すデータは、呼び出しの間有効である。
         // 入力レイアウトは、コンパイルした頂点シェーダーの入力と一致する。
@@ -373,15 +388,12 @@ impl Shaders {
                 .CreateVertexShader(&vertex_code, None, Some(&mut vertex))
                 .os("CreateVertexShader")?;
             device
-                .CreatePixelShader(&pixel_code, None, Some(&mut pixel))
-                .os("CreatePixelShader")?;
-            device
                 .CreateInputLayout(&elements, &vertex_code, Some(&mut input_layout))
                 .os("CreateInputLayout")?;
         }
         Ok(Self {
             vertex: required(vertex, "CreateVertexShader")?,
-            pixel: required(pixel, "CreatePixelShader")?,
+            pixel: create_pixel_shader(device, &pixel_code)?,
             input_layout: required(input_layout, "CreateInputLayout")?,
         })
     }
@@ -399,6 +411,12 @@ impl Batch {
                 D3D11_BIND_CONSTANT_BUFFER,
                 false,
             )?,
+            effect_constants: create_buffer(
+                device,
+                size_of::<EffectConstants>(),
+                D3D11_BIND_CONSTANT_BUFFER,
+                false,
+            )?,
             vertices: create_buffer(
                 device,
                 size_of::<Vertex>() * VERTEX_NUM,
@@ -409,6 +427,7 @@ impl Batch {
             used_vertices: Cell::new(VERTEX_NUM),
             blend_states: RefCell::default(),
             samplers: RefCell::default(),
+            effect_shaders: RefCell::default(),
             rasterizers: RefCell::default(),
             depth_states: RefCell::default(),
             pending: RefCell::default(),
@@ -487,6 +506,7 @@ impl Batch {
             &output,
             &state,
             texture,
+            None,
             &pending.vertices,
         );
         pending.vertices.clear();
@@ -504,10 +524,25 @@ impl Batch {
         &self,
         device: &Device,
         screen: &Screen,
+        position: (i32, i32),
+        texture: &ID3D11ShaderResourceView,
+        size: (u32, u32),
+        source: Rect,
+    ) -> Result<(), GraphicsError> {
+        self.copy_with(device, screen, position, texture, size, source, None)
+    }
+
+    /// `texture`の画素を、`effect`で加工して`screen`に写す。引数と注意は、`copy`と同じ。
+    #[expect(clippy::too_many_arguments, reason = "`copy`と引数を揃えるため")]
+    pub(super) fn copy_with(
+        &self,
+        device: &Device,
+        screen: &Screen,
         (x, y): (i32, i32),
         texture: &ID3D11ShaderResourceView,
         (width, height): (u32, u32),
         source: Rect,
+        effect: Option<&Effect<'_>>,
     ) -> Result<(), GraphicsError> {
         let [left, top, right, bottom] =
             [source.left, source.top, source.right, source.bottom].map(|value| value as f32);
@@ -518,14 +553,12 @@ impl Batch {
             [left / width, top / height, right / width, bottom / height],
             ColorU8::new(255, 255, 255, 255),
         );
+        let mut state = DrawState::copy();
+        if let Some(effect) = effect {
+            state.blend.blend = effect.blend;
+        }
         let output = Output::color(screen);
-        self.draw(
-            device,
-            &output,
-            &DrawState::copy(),
-            texture.clone(),
-            &vertices,
-        )
+        self.draw(device, &output, &state, texture.clone(), effect, &vertices)
     }
 
     /// `screen`の`rect`を`color`にし、`z_buffer`の同じ範囲を、組になっているZ値(手前が0、奥が1)にする。
@@ -556,7 +589,7 @@ impl Batch {
             cmp_type: CmpType::Always,
             write: true,
         });
-        self.draw(device, &output, &state, self.white.clone(), &vertices)
+        self.draw(device, &output, &state, self.white.clone(), None, &vertices)
     }
 
     /// `vertices`のZバッファの値は、そのまま使う。
@@ -566,8 +599,17 @@ impl Batch {
         output: &Output<'_>,
         state: &DrawState,
         texture: ID3D11ShaderResourceView,
+        effect: Option<&Effect<'_>>,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
+        let effect_shader = effect
+            .map(|effect| {
+                cached(device, &self.effect_shaders, effect.shader, |shader| {
+                    create_pixel_shader(device, &shader.compile(device.feature_level)?)
+                })
+            })
+            .transpose()?;
+        let sub_texture = effect.and_then(|effect| effect.sub_texture.cloned());
         let blend_state = cached(device, &self.blend_states, state.blend, |key| {
             create_blend_state(device, key)
         })?;
@@ -590,6 +632,10 @@ impl Batch {
             Some(_) => &self.shaders_3d,
             None => &self.shaders_2d,
         };
+        let (pixel_shader, pixel_constants) = match &effect_shader {
+            Some(shader) => (shader, &self.effect_constants),
+            None => (&shaders.pixel, &self.constants),
+        };
         let start = self.write_vertices(device, vertices)?;
 
         let (width, height) = output.size;
@@ -602,10 +648,14 @@ impl Batch {
             bottom: area.bottom,
         };
         let context = &device.context;
-        // SAFETY: 資源はすべて同じデバイスで作った。配列と`constants`は、呼び出しの間有効である。
-        // `constants`は、定数バッファと同じ大きさである。描く頂点は、`write_vertices`が書き込んだ。
+        // SAFETY: 資源はすべて同じデバイスで作った。配列と定数は、呼び出しの間有効である。
+        // `constants`と`effect.constants`は、それぞれの定数バッファと同じ大きさである。描く頂点は、`write_vertices`が書き込んだ。
         unsafe {
             context.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
+            if let Some(effect) = effect {
+                let data = effect.constants.as_ptr().cast();
+                context.UpdateSubresource(&self.effect_constants, 0, None, data, 0, 0);
+            }
             context.IASetInputLayout(&shaders.input_layout);
             context.IASetPrimitiveTopology(state.topology.to_d3d11());
             context.IASetVertexBuffers(
@@ -617,15 +667,15 @@ impl Batch {
             );
             context.VSSetShader(&shaders.vertex, None);
             context.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            context.PSSetShader(&shaders.pixel, None);
-            context.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            context.PSSetShader(pixel_shader, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(pixel_constants.clone())]));
             // 使わない段のシェーダーを、残っていれば外す。
             context.HSSetShader(None, None);
             context.DSSetShader(None, None);
             context.GSSetShader(None, None);
             // 以前の描画先を画像として使えるように、画像より先に描画先を替える。
             context.OMSetRenderTargets(Some(&[output.target_view.cloned()]), z_view);
-            context.PSSetShaderResources(0, Some(&[Some(texture)]));
+            context.PSSetShaderResources(0, Some(&[Some(texture), sub_texture]));
             context.PSSetSamplers(0, Some(&[Some(sampler)]));
             context.RSSetState(&rasterizer);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -641,7 +691,7 @@ impl Batch {
             context.OMSetDepthStencilState(z_state.as_ref(), 0);
             context.Draw(vertices.len() as u32, start as u32);
             // 画像を描画先にする処理のために、画像の結び付きを残さない。
-            context.PSSetShaderResources(0, Some(&[None]));
+            context.PSSetShaderResources(0, Some(&[None, None]));
         }
         Ok(())
     }
@@ -702,6 +752,18 @@ fn cached<K: Copy + Eq + Hash, V: Clone>(
     let value = create(key)?;
     cache.insert(key, value.clone());
     Ok(value)
+}
+
+fn create_pixel_shader(device: &Device, code: &[u8]) -> Result<ID3D11PixelShader, GraphicsError> {
+    let mut shader = None;
+    // SAFETY: `code`は、コンパイルしたピクセルシェーダーで、呼び出しの間有効である。`shader`は書き込み可能である。
+    unsafe {
+        device
+            .device
+            .CreatePixelShader(code, None, Some(&mut shader))
+    }
+    .os("CreatePixelShader")?;
+    Ok(required(shader, "CreatePixelShader")?)
 }
 
 /// 1画素の白い画像を作る。
