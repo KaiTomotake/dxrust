@@ -243,7 +243,9 @@ impl Reader {
 
     /// 失敗した`reader`を、新しいものに替える。
     fn reopen(&mut self) -> Result<(), OsError> {
+        diag(self.stream, "reopen>");
         let reader = Self::create(&self.platform, &self.file, self.name.as_ref());
+        diag(self.stream, "reopen created");
         self.reader = self.failure.check(reader)?;
         self.failure.check(self.select_stream())?;
         self.apply_output()
@@ -367,6 +369,7 @@ impl Reader {
             let mut flags = 0;
             let mut timestamp = 0;
             let mut sample = None;
+            diag(self.stream, "ReadSample>");
             // SAFETY: ストリームの番号は有効で、渡すポインターはどれも書き込み可能である。
             let result = unsafe {
                 self.reader.ReadSample(
@@ -378,6 +381,14 @@ impl Reader {
                     Some(&mut sample),
                 )
             };
+            diag(
+                self.stream,
+                &format!(
+                    "ReadSample< {result:?} flags={flags:x} t={timestamp} sample={} err={:?}",
+                    sample.is_some(),
+                    self.failure.error()
+                ),
+            );
             self.failure.check(result.os("ReadSample"))?;
             let is_set = |flag: i32| flags & flag as u32 != 0;
             if is_set(MF_SOURCE_READERF_ERROR.0) {
@@ -403,6 +414,14 @@ impl Reader {
     ///
     /// 失敗した後なら開き直す。OSの先読みだけが失敗したときも、その後の呼び出しは失敗するので、同じく開き直す。
     fn seek(&mut self, time: u64) -> Result<(), OsError> {
+        diag(
+            self.stream,
+            &format!(
+                "seek> {time} err={:?} broken={}",
+                self.failure.error(),
+                self.is_broken
+            ),
+        );
         let is_broken = self.failure.clear_error() || self.is_broken;
         self.is_broken = true;
         if is_broken {
@@ -411,6 +430,7 @@ impl Reader {
         let position = PROPVARIANT::from(i64::try_from(time).unwrap_or(i64::MAX));
         // SAFETY: 渡す参照は有効である。時刻の形式のヌルのGUIDは、100ナノ秒の単位を表す。
         let result = unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &position) };
+        diag(self.stream, &format!("SetCurrentPosition< {result:?}"));
         self.failure.check(result.os("SetCurrentPosition"))?;
         self.is_broken = false;
         Ok(())
@@ -1209,5 +1229,16 @@ mod tests {
         let function = unsafe { load::<ShutdownFn>(w!("kernel32.dll"), s!("MFShutdown")) };
         // HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND)
         assert_eq!(function.unwrap_err().code() as u32, 0x8007_007F);
+    }
+}
+
+fn diag(stream: u32, text: &str) {
+    use std::io::Write as _;
+    if std::env::var_os("DXRUST_DIAG").is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "DIAG   {:?} {stream:x} {text}",
+            std::thread::current().id()
+        );
     }
 }
