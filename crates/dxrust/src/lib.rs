@@ -177,13 +177,20 @@ pub use graphics::{
     BlendOp,
     CmpType,
     CustomBlend,
+    DisplayInfo,
+    DisplayMode,
     DrawMode,
     FeatureLevel,
+    FullScreenResolutionMode,
+    FullScreenScalingMode,
     Graph,
     GraphColorBitDepth,
     GraphOptions,
+    ScreenState,
     SwapEffect,
     TransColor,
+    UseDisplay,
+    VideoMemorySize,
 };
 pub use handle::HandleType;
 pub use input::{

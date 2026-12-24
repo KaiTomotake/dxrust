@@ -28,6 +28,7 @@ use super::{MAX_SCREEN_SIZE, WindowStyleMode};
 use crate::{
     Rect,
     error::{OsError, OsResultExt as _},
+    graphics::visible_area,
 };
 
 /// 枠をつかんで変えられる最小の大きさ。原典と同じ。
@@ -40,12 +41,16 @@ pub(super) struct Layout {
     pub(super) window_mode: bool,
     /// 描画画面の大きさ。
     pub(super) screen_size: (u32, u32),
+    /// 320×240の描画画面を、640×480として表示するか。
+    pub(super) emulation_320x240: bool,
+    /// 描画画面のうち、表示する範囲。`None`なら全体。
+    pub(super) display_area: Option<Rect>,
     pub(super) style: WindowStyleMode,
     /// 枠をつかんで大きさを変えられるか。
     pub(super) resizable: bool,
     /// クライアント領域の大きさに合わせて、画面を拡大するか。
     pub(super) fit_screen: bool,
-    /// 描画画面に対する、表示する画像の比率。
+    /// `base_size`に対する、表示する画像の比率。
     pub(super) extend_rate: (f64, f64),
     /// `fit_screen`が`false`のときの、クライアント領域の大きさ。
     pub(super) client_size: (u32, u32),
@@ -56,13 +61,28 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    /// 比率が1のときの、表示する画像の大きさを返す。
+    pub(super) fn base_size(&self) -> (u32, u32) {
+        let (width, height) = self.screen_size;
+        if self.emulation_320x240 {
+            (width * 2, height * 2)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// 描画画面のうち、表示する範囲を返す。設定した範囲が画面と重ならなければ`None`を返す。
+    pub(super) fn visible_area(&self) -> Option<Rect> {
+        visible_area(self.screen_size, self.display_area)
+    }
+
     /// クライアント領域を`size`にする。画面を合わせるときは、比率を変える。
     pub(super) fn resize(&mut self, size: (u32, u32)) {
         self.client_size = size;
         if self.fit_screen {
             self.extend_rate = (
-                f64::from(size.0) / f64::from(self.screen_size.0),
-                f64::from(size.1) / f64::from(self.screen_size.1),
+                f64::from(size.0) / f64::from(self.base_size().0),
+                f64::from(size.1) / f64::from(self.base_size().1),
             );
         }
     }
@@ -74,7 +94,7 @@ impl Layout {
 
     /// 比率を掛けた、表示する画像の大きさを返す。
     pub(super) fn image_size(&self) -> (u32, u32) {
-        let (width, height) = self.screen_size;
+        let (width, height) = self.base_size();
         (
             scale(width, self.extend_rate.0),
             scale(height, self.extend_rate.1),
@@ -166,7 +186,7 @@ impl Layout {
                 desktop.1.saturating_sub(frame.1).max(1),
             );
             let rate = self.drag_rate(edge, wanted, limit);
-            let (width, height) = self.screen_size;
+            let (width, height) = self.base_size();
             ((scale(width, rate), scale(height, rate)), Some(rate))
         } else {
             let resized = Self {
@@ -198,8 +218,8 @@ impl Layout {
     fn drag_rate(&self, edge: u32, wanted: (u32, u32), limit: (u32, u32)) -> f64 {
         let ratio = |size: (u32, u32)| {
             (
-                f64::from(size.0) / f64::from(self.screen_size.0),
-                f64::from(size.1) / f64::from(self.screen_size.1),
+                f64::from(size.0) / f64::from(self.base_size().0),
+                f64::from(size.1) / f64::from(self.base_size().1),
             )
         };
         let (horizontal, vertical) = ratio(wanted);
@@ -438,6 +458,8 @@ mod tests {
         Layout {
             window_mode: true,
             screen_size: (640, 480),
+            emulation_320x240: false,
+            display_area: None,
             style: WindowStyleMode::Default,
             resizable: false,
             fit_screen: true,
@@ -672,6 +694,18 @@ mod tests {
             result(Rect::new(-220, 100, 760, 700), 7),
             Rect::new(-220, 100, 760, 870)
         );
+    }
+
+    #[test]
+    fn 画面を2倍で表示するときも縦横比を保って大きさを変える() {
+        let layout = Layout {
+            screen_size: (320, 240),
+            emulation_320x240: true,
+            ..layout()
+        };
+        // 比率は、画面の2倍の640×480に対する値である。
+        let drag = drag(layout, WMSZ_RIGHT, Rect::new(100, 100, 1080, 630));
+        assert_eq!((drag.client, drag.rate), ((960, 720), Some(1.5)));
     }
 
     #[test]

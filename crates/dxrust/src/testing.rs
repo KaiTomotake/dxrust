@@ -49,7 +49,7 @@ use crate::{
     TextureFormat,
     app::Inner,
     error::{OsResultExt as _, required},
-    graphics::{Graphics, Screen, compile_all_shaders},
+    graphics::{Composition, Graphics, Screen, compile_all_shaders},
     handle::{Handle, HandleType, Resource},
     window::Message,
 };
@@ -164,13 +164,38 @@ pub fn compose(dx: &Dx, width: u32, height: u32, window_mode: bool) -> Result<Im
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
     let target = Screen::new(&graphics.device, width, height)?;
-    let image = if window_mode {
-        Some(graphics.screen()?.size())
-    } else {
-        None
+    let screen = graphics.screen()?;
+    let view = Composition {
+        image: window_mode.then(|| screen.size()),
+        ..inner.composition((width, height))
     };
-    graphics.compose(&target, image, &inner.graphics.background_color())?;
+    graphics.compose(&screen, &target, &view, &inner.graphics.background_color())?;
     Ok(read_back(&graphics, &target.texture, 0)?)
+}
+
+thread_local! {
+    static DISPLAY_MODE_FAILURES: Cell<u32> = const { Cell::new(0) };
+    static DISPLAY_RESTORE_FAILURES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// このスレッドで次に画面モードを変えるときから、`count`回だけ失敗させます。元に戻す処理は失敗させません。
+pub fn fail_display_mode_changes(count: u32) {
+    DISPLAY_MODE_FAILURES.set(count);
+}
+
+/// このスレッドで次に元の画面モードに戻すときから、`count`回だけ失敗させます。
+pub fn fail_display_mode_restores(count: u32) {
+    DISPLAY_RESTORE_FAILURES.set(count);
+}
+
+/// 画面モードの変更を失敗させるなら`true`を返す。`restore`は、元に戻す処理か。
+pub(crate) fn take_display_mode_failure(restore: bool) -> bool {
+    let failures = if restore {
+        &DISPLAY_RESTORE_FAILURES
+    } else {
+        &DISPLAY_MODE_FAILURES
+    };
+    failures.replace(failures.get().saturating_sub(1)) > 0
 }
 
 /// すべてのシェーダーを、指定した機能レベル向けにコンパイルします。
