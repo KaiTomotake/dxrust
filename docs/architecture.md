@@ -79,6 +79,7 @@
 | `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
+| `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
 `Dx`は`Rc<Inner>`を持ちます。`Inner`は機能ごとの状態(`WindowState`、`GraphicsState`など)を持ち、
@@ -370,6 +371,18 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
   `SampleSource`を使います。
 - 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundConfig::backend`に設定します。
   機器の探し直しと、機器がない間の再生位置の更新は、`Shared::run`が共通に行います。
+
+### 通信
+
+待たない設定のソケットを、`Inner::process_net_message`のたびに調べます。`process_message`のループと、接続を待つ関数などが呼びます。
+接続を渡す関数は、その接続の`Connection::pump`だけを呼びます。
+ウィンドウへの通知(`WSAAsyncSelect`)や、別のスレッドは使いません。ソケットは標準ライブラリの型で持ち、標準ライブラリにない
+待たない接続、Unicodeの名前の解決、UDPの設定だけを、`socket.rs`でWinSockを呼んで行います。
+
+1つの接続の送受信は、`Connection::pump`にまとめます。届いたデータはすべて`RecvBuffer`に移すので、切断もここで分かります。
+`Connection`は`Inner`を参照せず、使う関数はどれも利用者のコードを呼びません。
+
+`Dx`が終了するときは、`NetworkState::shut_down`がすべてのソケットを閉じます。残っているハンドルは、ソケットを持ちません。
 
 ## 試験
 

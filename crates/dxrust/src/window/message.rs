@@ -70,6 +70,7 @@ const HANDLERS: &[Handler] = &[
 impl Inner {
     pub(super) fn process_message(&self) -> Result<bool, WindowError> {
         if self.window.not_win {
+            self.process_net_message();
             return Ok(true);
         }
         let result = self.wait_until_active();
@@ -82,6 +83,7 @@ impl Inner {
     fn wait_until_active(&self) -> Result<bool, WindowError> {
         loop {
             self.pump_messages();
+            self.process_net_message();
             self.update_display_mode()?;
             self.update_clip();
             if self.window.quit.get() {
