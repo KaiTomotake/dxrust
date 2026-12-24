@@ -203,7 +203,7 @@ impl Quad {
     /// 三角形の中では画像を一次式で貼るため、平行四辺形でない四角形では1辺を分ける数。
     ///
     /// 1辺を`n`個に分けると、`matrix`で変換する前の本来の位置とのずれは、最大で`twist / (4 * n^2)`になる。
-    /// これを、変換した後の画面で0.25画素以下にする。
+    /// これを、変換した後の画面で0.25画素以下にする。遠近が極端に強いと、少し超えることがある。
     pub(super) fn divisions(&self, matrix: &Matrix) -> usize {
         // 遠近の付く行列でも、変換する前が平行四辺形なら正しく貼れる。逆に、変換した後だけが平行四辺形なら貼れない。
         if self.is_parallelogram() {
@@ -212,7 +212,7 @@ impl Quad {
         let twist = self.twist();
         let [a, b, c, d] = self.corners;
         let center = [0, 1].map(|axis| (a[axis] + b[axis] + c[axis] + d[axis]) / 4.0);
-        // 点の位置が`twist`だけ動いたときに、画面で動く長さ。場所によって変わるので、最も長いものを使う。
+        // 点の位置が`twist`だけ動いたときに、画面で動く長さ。場所によって変わるので、角と中心のうち最も長いものを使う。
         let lengths = [a, b, c, d, center].map(|point| {
             let [x, y, w] = transform(matrix, point);
             if w <= 0.0 {
@@ -641,28 +641,46 @@ mod tests {
                     ],
                     image: [0.0, 0.0, SIZE.0, SIZE.1],
                 };
-                let matrix = [
+                // 台形がずれる向き(横)に垂直な遠近と、平行な遠近。
+                let kx = k * 0.6;
+                let vertical = [
                     [1.0, 0.0, 0.0],
                     [150.0 * k, 1.0 + 10.0 * k, k],
                     [150.0, 10.0, 1.0],
                 ];
-                let divisions = quad.divisions(&matrix);
-                assert!((2..MAX_DIVISIONS).contains(&divisions), "{divisions}");
-                let screen = |position: [f64; 2]| {
-                    let [x, y, w] = transform(&matrix, position);
-                    [x / w, y / w]
-                };
-                for (x, y) in (0..divisions).flat_map(|x| (0..divisions).map(move |y| (x, y))) {
-                    // 2つの三角形が共有する辺の中点で、ずれが最も大きくなる。
-                    let [_, b, c, ..] = quad.cell(x, y, divisions).triangles();
-                    let middle = |a: [f64; 2], b: [f64; 2]| lerp2(a, b, 0.5);
-                    let actual = screen(middle(b.position, c.position));
-                    let expected = screen(quad.point_at(middle(b.image, c.image)).position);
-                    let error = (actual[0] - expected[0]).hypot(actual[1] - expected[1]);
-                    assert!(error <= 0.25 + 1e-9, "{k}, {half_width}: {error}");
+                let horizontal = [
+                    [1.0 + 150.0 * kx, 10.0 * kx, kx],
+                    [0.0, 1.0, 0.0],
+                    [150.0, 10.0, 1.0],
+                ];
+                for matrix in [vertical, horizontal] {
+                    let divisions = quad.divisions(&matrix);
+                    assert!((2..MAX_DIVISIONS).contains(&divisions), "{divisions}");
+                    let screen = |position: [f64; 2]| {
+                        let [x, y, w] = transform(&matrix, position);
+                        [x / w, y / w]
+                    };
+                    for (x, y) in (0..divisions).flat_map(|x| (0..divisions).map(move |y| (x, y))) {
+                        // 2つの三角形が共有する辺の中点で、ずれが最も大きくなる。
+                        let [_, b, c, ..] = quad.cell(x, y, divisions).triangles();
+                        let middle = |a: [f64; 2], b: [f64; 2]| lerp2(a, b, 0.5);
+                        let actual = screen(middle(b.position, c.position));
+                        let expected = screen(quad.point_at(middle(b.image, c.image)).position);
+                        let error = (actual[0] - expected[0]).hypot(actual[1] - expected[1]);
+                        assert!(error <= 0.25 + 1e-9, "{k}, {half_width}: {error}");
+                    }
                 }
             }
         }
+        // 分ける数の期待値。`twist`は横に100で、画面で動く長さは、遠近がなければ100、
+        // `w = 1 + x / 1000`なら、左上の角(`w = 0.9`)での100 / 0.9^2 = 123.5が最も長い。
+        let quad = Quad {
+            corners: [[-100.0, 0.0], [100.0, 0.0], [50.0, 200.0], [-50.0, 200.0]],
+            image: [0.0, 0.0, SIZE.0, SIZE.1],
+        };
+        assert_eq!(quad.divisions(&IDENTITY), 10);
+        let matrix = [[1.0, 0.0, 0.001], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert_eq!(quad.divisions(&matrix), 12);
         // 視点の後ろに回る行列と、計算できない行列では、上限にする。
         let trapezoid = Quad {
             corners: [[10.0, 0.0], [20.0, 0.0], [30.0, 40.0], [0.0, 40.0]],
