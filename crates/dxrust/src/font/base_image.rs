@@ -181,7 +181,7 @@ impl Dx {
     ///
     /// `clip`があれば、その内側だけに描きます。
     ///
-    /// 描いた文字列の幅と高さを返します。文字の並ぶ向きは、最も長い行の、字間を含む長さです。行の並ぶ向きは、
+    /// 描いた文字列の幅と高さを返します。文字の並ぶ向きは、[`Dx::draw_string_width_to_handle`]と同じ長さです(上限は`u32`の最大値)。行の並ぶ向きは、
     /// 横書きでは`y`から最も下の画素まで、縦書きでは最後の行の左端から最も右の画素までの長さです。
     /// `clip`とイメージの大きさは、この値に影響しません。
     ///
@@ -256,9 +256,9 @@ impl Dx {
         // `u32`に収まらない大きさは、上限にする。
         let size = |value: i64| value.clamp(0, u32::MAX.into()) as u32;
         Ok(if vertical {
-            (size(end.line.max(0) + edge_position), size(end.position))
+            (size(end.line.max(0) + edge_position), size(end.length))
         } else {
-            (size(end.position), size(end.line.max(edge_position)))
+            (size(end.length), size(end.line.max(edge_position)))
         })
     }
 }
