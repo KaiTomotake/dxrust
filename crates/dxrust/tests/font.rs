@@ -1723,3 +1723,60 @@ fn gdiの資源を解放する() {
         dx.clear_font_cache_to_handle(&font).unwrap();
     }
 }
+
+#[test]
+fn 一時的な診断() {
+    let _lock = common::lock();
+    for (name, set) in [
+        (ARIAL, CharSet::WesternEuropean),
+        (GOTHIC, CharSet::ShiftJis),
+        (COURIER, CharSet::WesternEuropean),
+        ("Yu Gothic", CharSet::ShiftJis),
+    ] {
+        for height in [
+            8192, 16384, 20000, 24000, 28000, 30000, 32000, 32767, 32768, 33000, 36000, 40000,
+            50000, 65535, 65536, 70000,
+        ] {
+            let mut font = LOGFONTW {
+                lfHeight: height,
+                lfWeight: 600,
+                lfCharSet: if set == CharSet::ShiftJis {
+                    SHIFTJIS_CHARSET
+                } else {
+                    ANSI_CHARSET
+                },
+                lfQuality: NONANTIALIASED_QUALITY,
+                lfPitchAndFamily: FIXED_PITCH.0,
+                ..Default::default()
+            };
+            for (dest, unit) in font.lfFaceName.iter_mut().zip(name.encode_utf16()) {
+                *dest = unit;
+            }
+            unsafe {
+                let dc = CreateCompatibleDC(None);
+                let handle = CreateFontIndirectW(&font);
+                let old = SelectObject(dc, handle.into());
+                let mut metrics = TEXTMETRICW::default();
+                let ok = GetTextMetricsW(dc, &mut metrics).as_bool();
+                let mat = MAT2 {
+                    eM11: FIXED { fract: 0, value: 1 },
+                    eM22: FIXED { fract: 0, value: 1 },
+                    ..Default::default()
+                };
+                let mut gm = GLYPHMETRICS::default();
+                let size = GetGlyphOutlineW(dc, 0x2014, GGO_BITMAP, &mut gm, 0, None, &mat);
+                let w = GetGlyphOutlineW(dc, 0x57, GGO_BITMAP, &mut gm, 0, None, &mat);
+                let mut width = 0;
+                let wide = GetCharWidth32W(dc, 0x57, 0x57, &mut width).as_bool();
+                println!(
+                    "診断 {name} {height}: select={} metrics={ok} tmHeight={} lead={} dash={size:x} W={w:x} box={}x{} inc={} width={wide}:{width}",
+                    !old.is_invalid(), metrics.tmHeight, metrics.tmInternalLeading,
+                    gm.gmBlackBoxX, gm.gmBlackBoxY, gm.gmCellIncX
+                );
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(handle.into());
+            }
+        }
+    }
+    println!("診断 {:?}", enum_font_name(false).unwrap());
+}
