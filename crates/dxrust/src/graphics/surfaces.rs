@@ -232,6 +232,19 @@ impl Surfaces {
         })
     }
 
+    /// 面が1つでミップマップのない、`color_data`の形式の画像に、すべての成分が0のミップマップを、最も小さいものまで加える。
+    pub(super) fn add_empty_mip_maps(&mut self, color_data: ColorData) -> Result<(), ImageError> {
+        self.mip_map_count = self.width.max(self.height).ilog2() + 1;
+        for mip_map in 1..self.mip_map_count {
+            let width = (self.width >> mip_map).max(1);
+            let height = (self.height >> mip_map).max(1);
+            let image = BaseImage::new(width, height, color_data)?;
+            let pitch = image.pitch();
+            self.levels.push((image.into_data(), pitch));
+        }
+        Ok(())
+    }
+
     /// すべての画素が0の画像。
     pub(super) fn empty(
         width: u32,

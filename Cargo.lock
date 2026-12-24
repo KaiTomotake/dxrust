@@ -42,6 +42,7 @@ dependencies = [
  "dxrust",
  "dxrust-codec",
  "dxrust-core",
+ "dxrust-model",
  "thiserror",
  "windows",
 ]
@@ -65,6 +66,14 @@ name = "dxrust-core"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "thiserror",
+]
+
+[[package]]
+name = "dxrust-model"
+version = "0.1.0"
+dependencies = [
+ "dxrust-core",
  "thiserror",
 ]
 
