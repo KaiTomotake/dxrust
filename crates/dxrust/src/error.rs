@@ -68,6 +68,9 @@ pub enum Error {
     /// 3Dモデルのエラーです。
     #[error(transparent)]
     Model(#[from] dxrust_model::ModelError),
+    /// 動画のエラーです。
+    #[error(transparent)]
+    Movie(#[from] crate::MovieError),
     /// 通信のエラーです。
     #[error(transparent)]
     Network(#[from] NetworkError),
