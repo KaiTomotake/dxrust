@@ -6,21 +6,20 @@
 
 mod common;
 
-use std::f64::consts::FRAC_PI_2;
-
 use common::{
     assert_pixels,
     graph::{Rgba, alpha_graph, clear, color, opaque_graph, screen},
+    scene::{HEIGHT, WIDTH, builder, ortho, set_ortho_camera, set_perspective_camera, v},
 };
 use dxrust::{
     BlendMode,
     CmpType,
+    ColorU8,
     CoreError,
     Culling,
     DrawMode,
     DrawScreen,
     Dx,
-    DxBuilder,
     Error,
     FogMode,
     Graph,
@@ -33,13 +32,11 @@ use dxrust::{
     TextureAddressMode,
     Vector,
     VectorD,
+    Vertex3d,
     ZBufferBitDepth,
     math::Float2,
-    testing::{draw_polygon_3d, fill_z_buffer, read_back_graph, read_back_z_buffer},
+    testing::{fill_z_buffer, read_back_graph, read_back_z_buffer},
 };
-
-const WIDTH: u32 = 64;
-const HEIGHT: u32 = 48;
 
 const BACK: Rgba = [9, 8, 7, 255];
 const RED: Rgba = [255, 0, 0, 255];
@@ -62,35 +59,22 @@ const CMP_TYPES: [CmpType; 8] = [
 /// 実数を8ビットに変換するときの、Direct3D 11の仕様の誤差(0.6段階)に、`f32`の計算の誤差を足したもの。
 const COLOR_TOLERANCE: f64 = 0.65;
 
-fn builder() -> DxBuilder {
-    common::builder().graph_mode(WIDTH, HEIGHT)
-}
-
-fn v(x: f64, y: f64, z: f64) -> VectorD {
-    VectorD::new(x, y, z)
-}
-
-/// ワールド座標の1が1画素で、画面の中心が原点、奥行きの0から100までが映るカメラにする。
-fn set_ortho_camera(dx: &Dx) {
-    dx.set_camera_position_and_target_up_vec_y(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0))
-        .unwrap();
-    dx.setup_camera_ortho(f64::from(HEIGHT)).unwrap();
-    dx.set_camera_near_far(0.0, 100.0).unwrap();
-}
-
-/// 原点からZ軸の正の向きを向く、縦の視野角が90度のカメラにする。
-///
-/// 画面の座標は`(32 + 24 * x / z, 24 - 24 * y / z)`になる。
-fn set_perspective_camera(dx: &Dx, near: f64, far: f64) {
-    dx.set_camera_position_and_target_up_vec_y(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0))
-        .unwrap();
-    dx.set_camera_near_far(near, far).unwrap();
-    dx.setup_camera_perspective(FRAC_PI_2).unwrap();
-}
-
-/// `set_ortho_camera`のときの、画面の座標に映るワールド座標。
-fn ortho(x: f64, y: f64, z: f64) -> VectorD {
-    v(x - f64::from(WIDTH) / 2.0, f64::from(HEIGHT) / 2.0 - y, z)
+/// ワールド座標、画像の座標、色を組にした頂点で、三角形を描く。
+fn draw_polygon_3d(
+    dx: &Dx,
+    vertices: &[(VectorD, [f32; 2], ColorU8)],
+    graph: &Graph,
+    trans: bool,
+) -> Result<(), Error> {
+    let vertices: Vec<_> = vertices
+        .iter()
+        .map(|&(position, uv, diffuse)| Vertex3d {
+            position,
+            uv: uv.into(),
+            diffuse,
+        })
+        .collect();
+    dx.draw_polygon_3d(&vertices, Some(graph), trans)
 }
 
 /// 左上、右上、左下、右下の座標に、画像の`(left, top)`から`(right, bottom)`までを貼る四角形を描く。
