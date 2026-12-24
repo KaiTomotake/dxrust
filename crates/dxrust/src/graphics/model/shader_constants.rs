@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_CONSTANT_BUFFER, ID3D11Buf
 use super::super::{
     MaterialParam,
     batch::{BONE_NUM, BoneRows, ConstantBuffers, create_buffer, to_clip},
-    depth_fog::{FogMode, ShaderFog},
+    depth_fog::{FogMode, ShaderFog, TextureTransform},
     device::Device,
     light::{LightState, LightType},
     lighting::Shadow,
@@ -98,7 +98,7 @@ pub(super) struct ShaderInput<'a> {
     pub(super) mul_alpha: bool,
     pub(super) alpha_test: Option<AlphaTest>,
     pub(super) outline_width: f32,
-    pub(super) texture_scale: [f32; 2],
+    pub(super) texture_transform: TextureTransform,
     /// 頂点を、ビュー座標にする行列。
     pub(super) local_view: BoneRows,
     /// ボーンごとの、頂点をビュー座標にする行列。
@@ -270,8 +270,8 @@ impl ShaderInput<'_> {
             };
             rows.extend([x, y, z, IDENTITY[3]]);
         }
-        let [u, v] = self.texture_scale;
-        rows.extend([[u, 0.0, 0.0, 0.0], [0.0, v, 0.0, 0.0]]);
+        // 頂点の座標の3番目と4番目はどちらも1なので、平行移動の量は、3番目にまとめて渡す。
+        rows.extend((self.texture_transform).map(|[u, v, offset]| [u, v, offset, 0.0]));
         rows.extend([IDENTITY[0], IDENTITY[1]].repeat(SHADOW_MAP_NUM - 1));
         rows
     }
