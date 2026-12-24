@@ -638,6 +638,19 @@ fn すべてのアドレスで受け付ける() {
     let socket = dx.make_udp_socket(Some(0)).unwrap();
     dx.net_work_send_udp(&socket, other, None, b"abc").unwrap();
     wait_until(|| dx.check_net_work_recv_udp(&socket).unwrap());
+
+    // IPv6では、このPCの、ループバックでないアドレスを使う。なければ、確かめられない。
+    dx.stop_listen_net_work().unwrap();
+    for other in my_ip_address_ipv6().unwrap() {
+        let port = dx.preparation_listen_net_work_ipv6(0, &raw()).unwrap();
+        let _client = dx.connect_net_work(other, port, &raw()).unwrap();
+        accept(&dx);
+        dx.stop_listen_net_work().unwrap();
+
+        let socket = dx.make_udp_socket_ipv6(Some(0)).unwrap();
+        dx.net_work_send_udp(&socket, other, None, b"abc").unwrap();
+        wait_until(|| dx.check_net_work_recv_udp(&socket).unwrap());
+    }
 }
 
 #[test]
@@ -700,6 +713,13 @@ fn 制限時間までに接続できなければエラーを返す() {
     assert_eq!(network_error(result), NetworkError::ConnectTimeOut);
     assert!(elapsed >= options.connect_time_out);
     assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+
+    let options = NetWorkOptions {
+        connect_time_out: Duration::ZERO,
+        ..Default::default()
+    };
+    let result = dx.connect_net_work(LOCALHOST, closed_port(), &options);
+    assert_eq!(network_error(result), NetworkError::ConnectTimeOut);
     assert_eq!(dx.handle_num(HandleType::Network), 0);
 }
 
@@ -1238,9 +1258,12 @@ fn udpの不達の通知を受信の失敗にしない() {
     }
     dx.net_work_send_udp(&socket, LOCALHOST, None, b"abc")
         .unwrap();
-    // 通知が残っていても、1回呼べば受信できる。
+    // 通知が残っていても、どの関数も、1回呼べばデータが見つかる。
     std::thread::sleep(Duration::from_millis(200));
+    assert!(dx.check_net_work_recv_udp(&socket).unwrap());
     let mut buffer = [0; 10];
+    let peeked = dx.net_work_recv_udp_to_peek(&socket, &mut buffer).unwrap();
+    assert_eq!(peeked.unwrap().length, 3);
     let received = dx.net_work_recv_udp(&socket, &mut buffer).unwrap().unwrap();
     assert_eq!(&buffer[..received.length], b"abc");
 }
