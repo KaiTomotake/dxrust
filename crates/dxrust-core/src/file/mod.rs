@@ -8,12 +8,13 @@ mod path;
 mod read;
 mod scanf;
 mod task;
+mod worker;
 
 use std::{
     ffi::OsString,
     io::{self, Read, Seek},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub use error::{FileError, FileIoError};
@@ -21,6 +22,7 @@ pub use path::convert_full_path;
 pub use read::FileRead;
 pub use scanf::ScanfArg;
 pub use task::FileReadTask;
+pub(crate) use worker::Worker;
 
 /// 読み込み元のデータです。DxLibの`STREAMDATASHRED`に当たります。
 ///
@@ -78,6 +80,22 @@ pub struct FileInfo {
     pub creation_time: Option<SystemTime>,
     /// 最後に書き込んだ日時。記録されていなければ`None`です。
     pub last_write_time: Option<SystemTime>,
+}
+
+/// Windowsの`FILETIME`の値を変換します。0は、日時が記録されていないことを表します。
+///
+/// `ticks`は、1601年1月1日から数えた、100ナノ秒単位の時間です。
+pub fn system_time_from_file_time(ticks: u64) -> Option<SystemTime> {
+    /// 1601年1月1日から1970年1月1日までの秒数。
+    const UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
+    if ticks == 0 {
+        return None;
+    }
+    let since_1601 =
+        Duration::from_secs(ticks / 10_000_000) + Duration::from_nanos(ticks % 10_000_000 * 100);
+    UNIX_EPOCH
+        .checked_sub(Duration::from_secs(UNIX_EPOCH_SECONDS))?
+        .checked_add(since_1601)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
-use std::{any::Any, fmt, thread::JoinHandle};
+use std::fmt;
 
-use super::{FileError, FileRead, read::read_error};
+use super::{FileError, FileRead, read::read_error, worker::Worker};
 
 type Outcome = Result<(FileRead, Vec<u8>), FileError>;
 
@@ -9,8 +9,7 @@ type Outcome = Result<(FileRead, Vec<u8>), FileError>;
 /// 破棄すると、読み込みが終わるのを待ってからファイルを閉じます。このとき、読んだデータもエラーも失われます。
 #[must_use = "`wait`を呼ぶまで、読んだデータを受け取れません"]
 pub struct FileReadTask {
-    /// `wait`か破棄で取り出すまで`Some`。
-    thread: Option<JoinHandle<Outcome>>,
+    worker: Worker<Outcome>,
 }
 
 impl FileRead {
@@ -37,16 +36,11 @@ impl FileRead {
     ///
     /// スレッドを作れないときは[`FileError::Io`]を返します。このときファイルは閉じます。
     pub fn read_async(mut self, size: usize) -> Result<FileReadTask, FileError> {
-        let thread = std::thread::Builder::new()
-            .name("dxrust-file-read".to_owned())
-            .spawn(move || {
-                let data = self.read_vec(size as u64).map_err(read_error)?;
-                Ok((self, data))
-            })
-            .map_err(|error| FileError::io("読み込み用のスレッドの作成", error))?;
-        Ok(FileReadTask {
-            thread: Some(thread),
-        })
+        let worker = Worker::spawn("dxrust-file-read", move || {
+            let data = self.read_vec(size as u64).map_err(read_error)?;
+            Ok((self, data))
+        })?;
+        Ok(FileReadTask { worker })
     }
 }
 
@@ -55,7 +49,7 @@ impl FileReadTask {
     ///
     /// 失敗して終わった場合も`true`です。
     pub fn idle_chk(&self) -> bool {
-        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+        self.worker.is_finished()
     }
 
     /// 読み込みが終わるのを待ち、ファイルと、読んだデータを返します。
@@ -68,24 +62,8 @@ impl FileReadTask {
     /// - 利用者が定義した読み込み元がpanicしたときは[`FileError::Panicked`]。
     ///
     /// どちらの場合も、ファイルは閉じます。
-    pub fn wait(mut self) -> Result<(FileRead, Vec<u8>), FileError> {
-        let Some(thread) = self.thread.take() else {
-            unreachable!("`thread`を取り出すのは、値を消費する`wait`と`drop`だけ");
-        };
-        thread.join().unwrap_or_else(|payload| {
-            let message = message(payload.as_ref());
-            // ペイロードの`Drop`がpanicしても巻き込まれないように、破棄せずに手放す。
-            std::mem::forget(payload);
-            Err(FileError::Panicked { message })
-        })
-    }
-}
-
-impl Drop for FileReadTask {
-    fn drop(&mut self) {
-        if let Some(Err(payload)) = self.thread.take().map(JoinHandle::join) {
-            std::mem::forget(payload);
-        }
+    pub fn wait(self) -> Result<(FileRead, Vec<u8>), FileError> {
+        self.worker.join()?
     }
 }
 
@@ -94,15 +72,5 @@ impl fmt::Debug for FileReadTask {
         f.debug_struct("FileReadTask")
             .field("idle", &self.idle_chk())
             .finish_non_exhaustive()
-    }
-}
-
-fn message(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "文字列でないpanic".to_owned()
     }
 }

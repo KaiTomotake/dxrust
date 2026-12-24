@@ -11,6 +11,7 @@
 | `crates/dxrust-core/src/image/` | 画素を操作できる`BaseImage`と、圧縮形式などの`TextureImage` |
 | `crates/dxrust-core/src/sound/` | 音のデータの読み取りと、音を混ぜる`Mixer` |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
+| `crates/dxrust-core/src/archive/` | DXアーカイブの解析と展開。`stream_function.rs`の`ArchiveStreamFunction`が、書庫をフォルダーに見立てる |
 | `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
@@ -21,6 +22,7 @@
 | `crates/dxrust/src/error.rs` | `Error`と、OSのエラーを包む`OsError` |
 | `crates/dxrust/src/log.rs` | ログファイルとデバッガーへの出力 |
 | `crates/dxrust/src/file.rs` | OSのファイルを開く処理と検索、読み込み方法の変更 |
+| `crates/dxrust/src/archive.rs` | DXアーカイブの設定と、書庫の操作 |
 | `crates/dxrust/src/image.rs` | 画像ファイルの読み込みと保存、読み込み関数の登録 |
 | `crates/dxrust/src/image_wic.rs` | 組み込みの処理が対応しない画像の、OSの画像コーデック(WIC)による読み込み |
 | `crates/dxrust/src/soft_image.rs` | ソフトウェア画像。`BaseImage`の別名`SoftImage`だけを置き、処理は`dxrust-core`に書く |
@@ -104,7 +106,7 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 ### ファイルの読み込み
 
 ファイルを読む機能は、`std::fs`ではなく、`Dx::file_read_open`か`Dx::file_read_fully_load`を使います。
-利用者が`change_stream_function`で変えた読み込み方法を、すべての機能に適用するためです。
+DXアーカイブと、利用者が`change_stream_function`で変えた読み込み方法を、すべての機能に適用するためです。
 別のスレッドで開くときは、`Dx::stream_function`が返す`Arc<dyn StreamFunction>`を渡します。
 OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け取ります。
 

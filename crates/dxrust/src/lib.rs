@@ -39,6 +39,7 @@
 #![cfg(windows)]
 
 mod app;
+mod archive;
 mod callback;
 mod com;
 mod date;
@@ -82,6 +83,7 @@ pub use dxrust_codec::image::{
 pub use dxrust_core::Error as CoreError;
 pub use dxrust_core::{
     AlphaSource,
+    ArchiveError,
     BaseImage,
     BaseImageMut,
     BaseImageRef,
@@ -94,6 +96,8 @@ pub use dxrust_core::{
     ColorMatchBltOptions,
     ColorU8,
     CompressedFormat,
+    DxArchivePreLoadTask,
+    DxArchivePriority,
     FileError,
     FileInfo,
     FileIoError,
@@ -124,6 +128,7 @@ pub use dxrust_core::{
     convert_string_char_code_format,
     geometry,
     get_color,
+    hash_crc32,
     math::{
         self,
         Double4,
