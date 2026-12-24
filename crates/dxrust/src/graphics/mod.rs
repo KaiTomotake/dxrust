@@ -7,6 +7,7 @@
 mod batch;
 mod billboard;
 mod blend;
+mod blend_graph;
 mod camera;
 mod constant_buffer;
 mod depth_fog;
@@ -34,6 +35,7 @@ mod shader_code;
 mod shader_target;
 mod shape2d;
 mod shape3d;
+mod sprite;
 mod state;
 mod surfaces;
 mod swap_chain;
@@ -51,7 +53,7 @@ use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
 use self::{
-    batch::{Batch, BufferConstants, Destination, Vertex},
+    batch::{Batch, BlendTexture, BufferConstants, Destination, Vertex},
     device::Device,
     frame::FrameInfo,
     graph::GraphTexture,
@@ -75,6 +77,7 @@ pub(crate) use self::{
 pub use self::{
     billboard::{BillboardStyle, RotaGraph3dStyle},
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
+    blend_graph::{BlendGraph, BlendGraphPosMode, BlendGraphType},
     camera::CameraClip,
     constant_buffer::{ShaderConstant, ShaderConstantBuffer},
     depth_fog::{Culling, FogMode, TextureAddressMode, WriteZMode},
@@ -108,6 +111,7 @@ pub use self::{
     shader_target::GraphSurface,
     shape2d::{LineData, PointData, RectData, ShapeStyle},
     shape3d::{CubeData, SurfaceColor},
+    sprite::{ChipMap, CircleGaugeStyle, RotaGraphStyle},
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
     user_shader::{GeometryShader, PixelShader, ShaderModel, ShaderType, VertexShader},
@@ -314,6 +318,8 @@ pub(crate) struct Graphics {
     user_shader: RefCell<UserShaderSetting>,
     /// Zバッファを使う画像。`None`なら、描画先に合わせて選ぶ。
     z_buffer_graph: RefCell<Option<Graph>>,
+    /// 画像に合成する画像。
+    blend_graph: RefCell<Option<BlendGraph>>,
     /// 表画面に描いているときに、最後に表示した時刻。
     front_copied_at: Cell<Instant>,
     /// 描画画面の代わりに表示する、利用者の画像。最初に使うときに、画面と同じ大きさで作る。
@@ -355,7 +361,21 @@ impl Graphics {
         texture: &ID3D11ShaderResourceView,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
-        self.with_destination(|destination| self.batch.push(destination, state, texture, vertices))
+        self.draw_blended_vertices(state, texture, None, vertices)
+    }
+
+    /// `blend`の画像を合成して、`draw_vertices`と同じように描く。3D描画では、`blend`は`None`でなければならない。
+    fn draw_blended_vertices(
+        &self,
+        state: &DrawState,
+        texture: &ID3D11ShaderResourceView,
+        blend: Option<&BlendTexture>,
+        vertices: &[Vertex],
+    ) -> Result<(), GraphicsError> {
+        self.with_destination(|destination| {
+            self.batch
+                .push(destination, state, texture, blend, vertices)
+        })
     }
 
     /// 頂点バッファの図形を、3D描画の`state`で描画先に描く。
@@ -460,6 +480,7 @@ impl Inner {
             main: RefCell::new(main),
             main_desc,
             z_buffer_graph: RefCell::default(),
+            blend_graph: RefCell::default(),
             front_copied_at: Cell::new(Instant::now()),
             user_image: RefCell::new(None),
             filter_works: RefCell::default(),

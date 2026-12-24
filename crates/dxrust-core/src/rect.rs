@@ -97,6 +97,44 @@ impl Rect {
     }
 }
 
+/// 小数座標の矩形です。画像の一部を指定するときに使います。
+///
+/// [`Rect`]からも変換できます。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RectF {
+    /// 左端のX座標。
+    pub left: f32,
+    /// 上端のY座標。
+    pub top: f32,
+    /// 右端のX座標。
+    pub right: f32,
+    /// 下端のY座標。
+    pub bottom: f32,
+}
+
+impl RectF {
+    /// 4辺の座標から矩形を作ります。
+    pub const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}
+
+impl From<Rect> for RectF {
+    fn from(rect: Rect) -> Self {
+        Self::new(
+            rect.left as f32,
+            rect.top as f32,
+            rect.right as f32,
+            rect.bottom as f32,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +208,14 @@ mod tests {
         }
         assert!(!Rect::new(3, 0, 3, 5).contains_point((3, 0)));
         assert!(!Rect::new(5, 0, 1, 5).contains_point((3, 1)));
+    }
+
+    #[test]
+    fn 整数の矩形を小数の矩形にする() {
+        assert_eq!(
+            RectF::from(Rect::new(-1, 2, 3, 40)),
+            RectF::new(-1.0, 2.0, 3.0, 40.0)
+        );
     }
 
     #[test]
