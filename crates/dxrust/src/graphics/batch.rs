@@ -807,7 +807,7 @@ impl Batch {
         self.draw(device, &output, &state, self.white.clone(), None, &vertices)
     }
 
-    /// `vertices`のZバッファの値は、そのまま使う。`effect`は、2D描画の`state`とだけ組み合わせる。
+    /// `vertices`のZバッファの値は、そのまま使う。`extra`は、2D描画の`state`とだけ組み合わせる。
     fn draw(
         &self,
         device: &Device,

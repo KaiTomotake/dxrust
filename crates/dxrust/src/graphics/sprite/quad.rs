@@ -681,6 +681,15 @@ mod tests {
         assert_eq!(quad.divisions(&IDENTITY), 10);
         let matrix = [[1.0, 0.0, 0.001], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         assert_eq!(quad.divisions(&matrix), 12);
+        // 縦と横を入れ替えて、縦にずれる四角形にしたもの。
+        let swap = |[x, y]: [f64; 2]| [y, x];
+        let quad = Quad {
+            corners: quad.corners.map(swap),
+            image: quad.image,
+        };
+        assert_eq!(quad.divisions(&IDENTITY), 10);
+        let matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.001], [0.0, 0.0, 1.0]];
+        assert_eq!(quad.divisions(&matrix), 12);
         // 視点の後ろに回る行列と、計算できない行列では、上限にする。
         let trapezoid = Quad {
             corners: [[10.0, 0.0], [20.0, 0.0], [30.0, 40.0], [0.0, 40.0]],
