@@ -79,7 +79,7 @@
 | `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
-| `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始と名前の解決は`socket.rs` |
+| `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
 `Dx`は`Rc<Inner>`を持ちます。`Inner`は機能ごとの状態(`WindowState`、`GraphicsState`など)を持ち、

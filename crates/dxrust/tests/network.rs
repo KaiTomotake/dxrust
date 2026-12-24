@@ -1247,6 +1247,8 @@ fn udpで送れないデータと相手を拒む() {
 fn udpの不達の通知を受信の失敗にしない() {
     let _lock = common::lock();
     let dx = start();
+    let sockets = [(); 3].map(|()| dx.make_udp_socket(Some(0)).unwrap());
+    // `sockets`と同じ番号にならないように、後で決める。
     let closed = {
         let closed = net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         closed.local_addr().unwrap().port()
@@ -1260,22 +1262,21 @@ fn udpの不達の通知を受信の失敗にしない() {
     };
     let mut buffer = [0; 10];
     // どの関数も、不達の後に1回呼ぶだけで、届いたデータを見つける。
-    for function in 0..3 {
-        let socket = dx.make_udp_socket(Some(0)).unwrap();
-        send_to_closed(&socket);
+    for (function, socket) in sockets.iter().enumerate() {
+        send_to_closed(socket);
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!dx.check_net_work_recv_udp(&socket).unwrap());
-        send_to_closed(&socket);
-        dx.net_work_send_udp(&socket, LOCALHOST, None, b"abc")
+        assert!(!dx.check_net_work_recv_udp(socket).unwrap());
+        send_to_closed(socket);
+        dx.net_work_send_udp(socket, LOCALHOST, None, b"abc")
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
         let received = match function {
             0 => {
-                assert!(dx.check_net_work_recv_udp(&socket).unwrap());
+                assert!(dx.check_net_work_recv_udp(socket).unwrap());
                 continue;
             }
-            1 => dx.net_work_recv_udp_to_peek(&socket, &mut buffer),
-            _ => dx.net_work_recv_udp(&socket, &mut buffer),
+            1 => dx.net_work_recv_udp_to_peek(socket, &mut buffer),
+            _ => dx.net_work_recv_udp(socket, &mut buffer),
         };
         let length = received.unwrap().unwrap().length;
         assert_eq!(&buffer[..length], b"abc");
