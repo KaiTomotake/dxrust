@@ -661,6 +661,18 @@ fn 欠けたページの分だけ短くなる() {
     bytes[at + 26] = count;
     // 途中で終わるファイル。
     assert_eq!(decode(&bytes[..last]).len(), 128);
+
+    // 終わりの切り落としは、欠けたページの前ではなく、直前のページの位置から求める。
+    for flags in [LAST, 0] {
+        let mut cut = pages.clone();
+        let page = cut.last_mut().unwrap();
+        page.granule -= 7;
+        // 終わりの印がなくても、位置に従う。
+        page.flags = flags;
+        assert_eq!(decode(&Page::join(&cut)), full[..128 * 7 - 7]);
+        cut.remove(3);
+        assert_eq!(decode(&Page::join(&cut)), actual[..128 * 5 - 7]);
+    }
 }
 
 #[test]
@@ -746,7 +758,7 @@ fn ページをまたぐパケットの一部が欠けたら捨てる() {
 #[test]
 fn ページの間の余分なデータを読み飛ばす() {
     let pages = Page::parse_all(MONO);
-    let garbage = b"OggOggSOggS\0\0Ogg";
+    let garbage = b"OggOggSOggS\0\0OggS";
     let mut bytes = vec![0x55; 65535];
     for page in &pages {
         bytes.extend(page.bytes());
@@ -854,6 +866,19 @@ fn パケットが途中で終わったら残りを0とする() {
     assert_eq!(decode(&Page::join(&config.pages(1, &silent))), [0.0; 256]);
     let unused = vec![(1, config.packet(1, |bits| bits.flag(false))); 3];
     assert_eq!(decode(&Page::join(&config.pages(1, &unused))), [0.0; 256]);
+    // 2つ目のチャンネルの高さの途中で終わる。残りの4ビットを、スペクトルとして読んではならない。
+    let mut stereo = small_config();
+    stereo.channels = 2;
+    stereo.mappings[0].channels = vec![0; 2];
+    let packet = stereo.packet(0, |bits| {
+        bits.flag(true);
+        bits.put(200, 8);
+        bits.put(200, 8);
+        bits.flag(true);
+    });
+    assert_eq!(packet.len(), 3);
+    let bytes = Page::join(&stereo.pages(1, &vec![(0, packet); 3]));
+    assert_eq!(decode(&bytes), [0.0; 32 * 2 * 2]);
     // スペクトルの途中で終わると、読めた分だけが鳴る。
     let partial = vec![(1, full(1)); 3];
     let samples = decode(&Page::join(&config.pages(1, &partial)));
@@ -1161,10 +1186,10 @@ fn 無限大になる標本は0とする() {
     config.books[1].lookup.as_mut().unwrap().delta = packed_float(1, 200);
     let bytes = Page::join(&config.pages(1, &small_packets(&[1, 1, 1])));
     let samples = decode(&bytes);
-    // この値では、変換の途中で無限大どうしを引くため、すべて非数になる。
+    // 符号表の値と、変換の途中の計算が無限大になり、すべての標本が非数になる。
     assert_eq!(samples, [0.0; 256]);
 
-    // `f32`の上限に近い値では、一部の標本だけが無限大になる。
+    // `f32`の上限に近い値では、一部の標本だけが無限大か非数になる。
     let (mut large, mut zeros) = (0, 0);
     for seed in 1..=6 {
         let mut config = small_config();
@@ -1540,7 +1565,7 @@ fn つないだファイル全体で表の大きさを制限する() {
     // 大きな表も、設定ヘッダーがそれに見合う大きさなら読める。
     let mut config = small_config();
     config.books.push(Book {
-        dimensions: 33,
+        dimensions: 60,
         lengths: vec![15; 1 << 15],
         ordered: false,
         lookup: None,
@@ -1836,4 +1861,49 @@ fn 読んでいる間に内容が変わったらエラーを返す() {
     reader.seek(0).unwrap();
     assert_eq!(reader.read(&mut samples), Ok(10000));
     assert_eq!(samples, decode(MONO));
+}
+
+/// 途中で別の内容に変わる読み込み元。
+struct Swapping<'a> {
+    sources: [Cursor<&'a [u8]>; 2],
+    current: Rc<Cell<usize>>,
+}
+
+impl Read for Swapping<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.sources[self.current.get()].read(buffer)
+    }
+}
+
+impl Seek for Swapping<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.sources[self.current.get()].seek(position)
+    }
+}
+
+#[test]
+fn 読んでいる間に別の音に変わっても異常終了しない() {
+    // ページの位置は同じで、ブロックの長さだけが異なる。
+    let [short, long] =
+        [0, 1].map(|mode| Page::join(&small_config().pages(1, &small_packets(&[mode; 40]))));
+    assert_eq!(short.len(), long.len());
+    for files in [[&short, &long], [&long, &short]] {
+        let current = Rc::new(Cell::new(0));
+        let mut reader = VorbisReader::new(Swapping {
+            sources: files.map(|bytes| Cursor::new(bytes.as_slice())),
+            current: current.clone(),
+        })
+        .unwrap();
+        current.set(1);
+        let mut errors = 0;
+        for position in (0..reader.total_samples()).rev().step_by(7) {
+            reader.seek(position).unwrap();
+            let result = reader.read(&mut [0.0; 100]);
+            if result.is_err() {
+                invalid(result);
+                errors += 1;
+            }
+        }
+        assert!(errors > 0);
+    }
 }
