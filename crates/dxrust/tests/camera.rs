@@ -275,6 +275,20 @@ mod 既定の状態 {
             dx.transform_to_projection_matrix(),
             MatrixD::ortho(5.0, 1.0, 2.0, 200.0 / 300.0 * 2.0).unwrap()
         );
+        // 画面に戻しても同じ。
+        let before = state(&dx);
+        dx.set_draw_screen(DrawScreen::Back).unwrap();
+        assert_eq!(state(&dx), before);
+        dx.set_draw_3d_scale(2.0).unwrap();
+        assert_eq!(
+            dx.transform_to_viewport_matrix(),
+            MatrixD::viewport(10.0, 20.0, 1280.0, 960.0)
+        );
+        dx.setup_camera_ortho(5.0).unwrap();
+        assert_eq!(
+            dx.transform_to_projection_matrix(),
+            MatrixD::ortho(5.0, 1.0, 2.0, 480.0 / 640.0 * 2.0).unwrap()
+        );
         dx.end().unwrap();
     }
 

@@ -581,7 +581,8 @@ impl Dx {
     ///
     /// 既定値は`true`です。`false`にすると、[`Dx::set_draw_area`]で設定した範囲のうち、新しい描画先の
     /// 内側にある部分に描きます。元の描画先からはみ出していた部分も、新しい描画先の内側なら含みます。
-    /// カメラの行列は変わりません。その後に設定した射影と画面の中心は、新しい描画先の大きさに合わせます。
+    /// カメラの行列は変わりません。その後に射影、画面の中心、3D描画の拡大率を設定すると、設定した行列を新しい描画先の
+    /// 大きさに合わせます。
     pub fn set_use_set_draw_screen_setting_reset(&self, reset: bool) {
         self.update_draw_setting(|setting| setting.reset_on_set_draw_screen = reset);
     }
