@@ -169,7 +169,7 @@ impl Camera {
     }
 
     /// ビュー座標の向きを、ワールド座標の向きに変換する行列。
-    fn billboard_matrix(&self) -> MatrixD {
+    pub(super) fn billboard_matrix(&self) -> MatrixD {
         self.view.rotation_element().transpose()
     }
 }

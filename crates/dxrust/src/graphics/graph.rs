@@ -1135,7 +1135,7 @@ impl Dx {
         let u2 = (area.x + area.width) / width;
         let v2 = (area.y + area.height) / height;
         let vertices = rectangle([x, y, right, bottom], [u1, v1, u2, v2], diffuse);
-        Ok(graphics.draw_triangles(&state, &texture.view, &vertices)?)
+        Ok(graphics.draw_vertices(&state, &texture.view, &vertices)?)
     }
 }
 
