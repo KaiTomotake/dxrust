@@ -1,10 +1,11 @@
 //! Direct3D 11による描画。
 //!
 //! 描画の機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
-//! デバイスには`Inner::graphics`の`Graphics`から触れる。三角形は`Graphics::draw_triangles`でまとめて描く。
+//! デバイスには`Inner::graphics`の`Graphics`から触れる。図形は`Graphics::draw_vertices`でまとめて描く。
 //! デバイスコンテキストを直接使うときは、先に`Graphics::render_vertex`を呼び、必要な状態をすべて設定する。
 
 mod batch;
+mod billboard;
 mod blend;
 mod camera;
 mod depth_fog;
@@ -20,10 +21,12 @@ mod graph_lock;
 mod graph_options;
 mod graph_source;
 mod layout;
+mod polygon;
 mod presenter;
 mod render_target;
 mod screen;
 mod shader;
+mod shape3d;
 mod state;
 mod surfaces;
 mod swap_chain;
@@ -38,6 +41,8 @@ use std::{
 use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
+#[cfg(feature = "testing")]
+pub(crate) use self::shader::compile_all_shaders;
 use self::{
     batch::{Batch, Destination, Vertex},
     device::Device,
@@ -51,6 +56,7 @@ use self::{
     transform::Transform,
 };
 pub use self::{
+    billboard::{BillboardStyle, RotaGraph3dStyle},
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
     camera::CameraClip,
     depth_fog::{Culling, FogMode, TextureAddressMode, WriteZMode},
@@ -70,12 +76,12 @@ pub use self::{
     graph_lock::GraphLock,
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
     graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
+    polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
+    shape3d::CubeData,
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
-#[cfg(feature = "testing")]
-pub(crate) use self::{depth_fog::Vertex3d, shader::compile_all_shaders};
 pub(crate) use self::{
     display::{
         DeviceName,
@@ -302,10 +308,10 @@ impl Graphics {
         Ok(screen)
     }
 
-    /// 三角形を描画先に描く。同じ状態で続けて呼ぶと、1回にまとめる。
+    /// 図形を描画先に描く。同じ状態で続けて呼ぶと、1回にまとめる。
     ///
-    /// `vertices`には、三角形ごとに3つずつ並べる。
-    pub(crate) fn draw_triangles(
+    /// `vertices`には、`state.topology`の図形ごとに頂点を並べる。
+    pub(crate) fn draw_vertices(
         &self,
         state: &DrawState,
         texture: &ID3D11ShaderResourceView,
@@ -316,7 +322,7 @@ impl Graphics {
 
     /// まだ描いていないものを描く。
     ///
-    /// 描画画面や画像を、`draw_triangles`によらずに読み書きする前に呼ぶ。
+    /// 描画画面や画像を、`draw_vertices`によらずに読み書きする前に呼ぶ。
     pub(crate) fn render_vertex(&self) -> Result<(), GraphicsError> {
         self.with_destination(|destination| self.batch.render(destination))
     }

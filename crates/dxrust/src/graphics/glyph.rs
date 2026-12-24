@@ -64,6 +64,6 @@ impl Graphics {
             left_bottom,
             right_top,
         ];
-        self.draw_triangles(state, &texture.0.view, &vertices)
+        self.draw_vertices(state, &texture.0.view, &vertices)
     }
 }

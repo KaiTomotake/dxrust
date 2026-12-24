@@ -1,4 +1,4 @@
-//! 同じ状態で描く三角形をまとめて、GPUに渡す処理。
+//! 同じ状態で描く図形(三角形、線分、点)をまとめて、GPUに渡す処理。
 
 use std::{
     cell::{Cell, RefCell},
@@ -9,7 +9,12 @@ use std::{
 use dxrust_core::{ColorU8, math::VectorD};
 use windows::{
     Win32::Graphics::{
-        Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        Direct3D::{
+            D3D_PRIMITIVE_TOPOLOGY,
+            D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+            D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
+            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        },
         Direct3D11::{
             D3D11_BIND_CONSTANT_BUFFER,
             D3D11_BIND_FLAG,
@@ -96,14 +101,47 @@ pub(super) const SHADER: &str = include_str!("../../shaders/base.hlsl");
 pub(super) const SHADER_3D: &str =
     concat!("#define DRAW_3D\n", include_str!("../../shaders/base.hlsl"));
 
-/// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。
+/// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。どの[`Topology`]でも、図形の途中で分かれない。
 const VERTEX_NUM: usize = 2048 * 6;
+// どの`Topology`でも、`VERTEX_NUM`個ずつに分けたときに、図形の途中で分かれない。
+const _: () = assert!(VERTEX_NUM.is_multiple_of(6));
+
+/// 並べた頂点から作る図形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Topology {
+    /// 3つずつの頂点で、三角形を作る。
+    Triangles,
+    /// 2つずつの頂点で、太さが1画素の線分を作る。中心からの縦と横の差の和が
+    /// 0.5未満の範囲を、線が出た画素を描く。画素の中心ちょうどで終わる線では、GPUによって結果が変わる。
+    Lines,
+    /// 1つの頂点で、1画素の点を作る。
+    Points,
+}
+
+impl Topology {
+    /// 1つの図形に使う頂点の数。
+    fn vertex_num(self) -> usize {
+        match self {
+            Self::Triangles => 3,
+            Self::Lines => 2,
+            Self::Points => 1,
+        }
+    }
+
+    fn to_d3d11(self) -> D3D_PRIMITIVE_TOPOLOGY {
+        match self {
+            Self::Triangles => D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            Self::Lines => D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+            Self::Points => D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
+        }
+    }
+}
 
 /// `base.hlsl`の`Vertex`と同じ並びの頂点。
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Vertex {
-    /// 2D描画では、画面のX座標、Y座標と、Zバッファの値。画素の左上の角が整数になる。4番目は使わない。
+    /// 2D描画では、画面のX座標、Y座標、Zバッファの値と、視点からの奥行き。画素の左上の角が整数になる。
     ///
     /// 3D描画では、ビュー座標と、ワールド座標のY座標。
     position: [f32; 4],
@@ -116,7 +154,19 @@ pub(crate) struct Vertex {
 impl Vertex {
     /// 2D描画の頂点。Zバッファの値は、描くときに設定する。
     pub(crate) fn new([x, y]: [f32; 2], uv: [f32; 2], diffuse: ColorU8) -> Self {
-        Self::with_position([x, y, 0.0, 0.0], uv, diffuse)
+        Self::with_position([x, y, 0.0, 1.0], uv, diffuse)
+    }
+
+    /// Z値を持つ2D描画の頂点。`w`は、遠近に合わせて画像と色を補間するための、視点からの奥行き。
+    ///
+    /// `DrawState::z`が`None`の状態で描く。
+    pub(super) fn new_2d_with_z(
+        [x, y, z]: [f32; 3],
+        w: f32,
+        uv: [f32; 2],
+        diffuse: ColorU8,
+    ) -> Self {
+        Self::with_position([x, y, z, w], uv, diffuse)
     }
 
     /// 3D描画の頂点。
@@ -162,7 +212,7 @@ pub(super) fn rectangle(position: [f32; 4], uv: [f32; 4], diffuse: ColorU8) -> [
     ]
 }
 
-/// まとめた三角形を描く先。
+/// まとめた図形を描く先。
 pub(super) struct Destination<'a> {
     pub(super) device: &'a Device,
     pub(super) screen: &'a Screen,
@@ -276,12 +326,12 @@ pub(super) struct Effect<'a> {
     pub(super) blend: CustomBlend,
 }
 
-/// まだGPUに渡していない三角形。
+/// まだGPUに渡していない図形。
 #[derive(Default)]
 struct Pending {
     /// 描画の状態と画像。`vertices`が空なら`None`。
     state: Option<(DrawState, ID3D11ShaderResourceView)>,
-    /// 三角形ごとに3つずつ並ぶ。長さは`VERTEX_NUM`以下。
+    /// `DrawState::topology`の図形ごとに並ぶ。長さは`VERTEX_NUM`以下。
     vertices: Vec<Vertex>,
 }
 
@@ -292,7 +342,7 @@ struct Shaders {
     input_layout: ID3D11InputLayout,
 }
 
-/// 三角形をまとめて描くための資源。
+/// 図形をまとめて描くための資源。
 pub(super) struct Batch {
     shaders_2d: Shaders,
     shaders_3d: Shaders,
@@ -365,6 +415,11 @@ impl Shaders {
 }
 
 impl Batch {
+    /// 1画素の白い画像。
+    pub(super) fn white(&self) -> &ID3D11ShaderResourceView {
+        &self.white
+    }
+
     pub(super) fn new(device: &Device) -> Result<Self, GraphicsError> {
         Ok(Self {
             shaders_2d: Shaders::new(device, SHADER)?,
@@ -400,9 +455,9 @@ impl Batch {
         })
     }
 
-    /// 三角形を追加する。状態か画像が直前と違うか、上限に達したら、先にある分を`destination`に描く。
+    /// 図形を追加する。状態か画像が直前と違うか、上限に達したら、先にある分を`destination`に描く。
     ///
-    /// `vertices`には、三角形ごとに3つずつ並べる。
+    /// `vertices`には、`state.topology`の図形ごとに頂点を並べる。
     pub(super) fn push(
         &self,
         destination: &Destination<'_>,
@@ -410,14 +465,13 @@ impl Batch {
         texture: &ID3D11ShaderResourceView,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
-        debug_assert!(vertices.len().is_multiple_of(3));
+        debug_assert!(vertices.len().is_multiple_of(state.topology.vertex_num()));
         if state.area_in(destination.screen.size()).is_empty() {
             return Ok(());
         }
-        let depth = destination.device.depth(state.z);
         // Z値は頂点に書き込むので、違っていてもまとめる。
         let mut state = *state;
-        state.z = 0.0;
+        let z = state.z.take();
         for vertices in vertices.chunks(VERTEX_NUM) {
             let mut pending = self.pending.borrow_mut();
             let same_state = pending
@@ -431,19 +485,22 @@ impl Batch {
             if state.three_d.is_some() {
                 pending.vertices.extend_from_slice(vertices);
             } else {
-                let vertices = vertices.iter().map(|vertex| vertex.with_depth(depth));
+                let vertices = vertices.iter().map(|vertex| {
+                    let z = z.unwrap_or(vertex.position[2]);
+                    vertex.with_depth(destination.device.depth(z))
+                });
                 pending.vertices.extend(vertices);
             }
         }
         Ok(())
     }
 
-    /// 追加された三角形を、`destination`に描く。失敗しても、追加された三角形は残らない。
+    /// 追加された図形を、`destination`に描く。失敗しても、追加された図形は残らない。
     pub(super) fn render(&self, destination: &Destination<'_>) -> Result<(), GraphicsError> {
         self.flush(&mut self.pending.borrow_mut(), destination)
     }
 
-    /// 追加された三角形を、描かずに捨てる。
+    /// 追加された図形を、描かずに捨てる。
     pub(super) fn discard(&self) {
         self.pending.take();
     }
@@ -484,7 +541,7 @@ impl Batch {
     /// `texture`の画素を、アルファも含めてそのまま`screen`に写す。
     ///
     /// `source`は`texture`の大きさの範囲、`(x, y)`は`screen`に写す左上の位置。どちらもはみ出してはならない。
-    /// 追加された三角形より先に描くため、先に`render`を呼ぶ。
+    /// 追加された図形より先に描くため、先に`render`を呼ぶ。
     pub(super) fn copy(
         &self,
         device: &Device,
@@ -529,7 +586,7 @@ impl Batch {
     /// `screen`の`rect`を`color`にし、`z_buffer`の同じ範囲を、組になっているZ値(手前が0、奥が1)にする。
     ///
     /// `rect`は`screen`の内側になければならない。`color`が`None`なら、色は変えない。
-    /// 追加された三角形より先に描くため、先に`render`を呼ぶ。
+    /// 追加された図形より先に描くため、先に`render`を呼ぶ。
     ///
     /// `ClearView`は、対応していないドライバーでは失敗を知らせずに何もしないため、使わない。
     pub(super) fn fill(
@@ -622,7 +679,7 @@ impl Batch {
                 context.UpdateSubresource(&self.effect_constants, 0, None, data, 0, 0);
             }
             context.IASetInputLayout(&shaders.input_layout);
-            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetPrimitiveTopology(state.topology.to_d3d11());
             context.IASetVertexBuffers(
                 0,
                 1,

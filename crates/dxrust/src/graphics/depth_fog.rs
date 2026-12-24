@@ -1,14 +1,11 @@
 //! Zバッファ、カリング、テクスチャ座標、フォグの設定と、それらを使う3D描画の状態。
 
 use dxrust_core::{
-    ColorU8,
     Error as CoreError,
     math::{Float2, MatrixD, VectorD},
 };
 
 use super::{
-    Graph,
-    batch::Vertex,
     state::{CmpType, DrawSetting, DrawState},
     transform::{Transform, check_matrix},
 };
@@ -228,6 +225,13 @@ pub(super) struct DepthFogSetting {
     vertical_fog: FogSetting,
 }
 
+impl DepthFogSetting {
+    /// 3D描画で、ワールド座標のY座標を使うか。
+    pub(super) fn uses_height(&self) -> bool {
+        self.vertical_fog.enable
+    }
+}
+
 impl Default for DepthFogSetting {
     fn default() -> Self {
         let fog = FogSetting {
@@ -320,58 +324,7 @@ impl DrawState {
     }
 }
 
-/// 3D描画の頂点。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Vertex3d {
-    /// ワールド座標。
-    pub(crate) position: VectorD,
-    /// テクスチャの左上を(0, 0)、右下を(1, 1)とする座標。テクスチャの一部を使う画像でも、原典の3D描画と同じく、
-    /// テクスチャの全体を基準にする。
-    pub(crate) uv: [f32; 2],
-    pub(crate) diffuse: ColorU8,
-}
-
 impl Dx {
-    /// ワールド座標の三角形に、画像を貼って描く。
-    ///
-    /// `vertices`には、三角形ごとに3つずつ並べる。
-    #[cfg_attr(
-        not(feature = "testing"),
-        expect(
-            dead_code,
-            reason = "公開する3D描画の関数は、`u37-primitive3d`で追加する"
-        )
-    )]
-    pub(crate) fn draw_polygon_3d(
-        &self,
-        vertices: &[Vertex3d],
-        graph: &Graph,
-        trans: bool,
-    ) -> Result<(), Error> {
-        let inner = self.enter();
-        let texture = &graph.get(inner)?.texture;
-        let graphics = inner.graphics.get()?;
-        texture.check_drawable(&graphics)?;
-        let setting = self.draw_setting();
-        let transparency = texture.transparency.filter(|_| trans);
-        let (state, vertices) = inner.graphics.transform(|transform| {
-            let state = setting
-                .graph_state(transparency, false)
-                .with_culling(&setting)
-                .with_texture_address(&setting)
-                .into_3d(&setting, transform);
-            let vertices: Vec<_> = vertices
-                .iter()
-                .map(|vertex| {
-                    let view_pos = vertex.position.transform(&transform.camera.view);
-                    Vertex::new_3d(view_pos, vertex.position.y, vertex.uv, vertex.diffuse)
-                })
-                .collect();
-            (state, vertices)
-        });
-        Ok(graphics.draw_triangles(&state, &texture.view, &vertices)?)
-    }
-
     fn depth_fog(&self) -> DepthFogSetting {
         self.draw_setting().depth_fog
     }
