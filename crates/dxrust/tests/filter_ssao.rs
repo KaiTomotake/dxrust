@@ -75,6 +75,8 @@ enum Camera {
     Ortho { near: f64, far: f64 },
     /// 手前と奥のクリップ面が0と100の`Ortho`で、Z軸が手前を向く。
     RightHanded,
+    /// `PERSPECTIVE`の、画面の中心を(10, 7)、拡大率を1.5にしたもの。
+    Moved,
 }
 
 const PERSPECTIVE: Camera = Camera::Perspective {
@@ -87,7 +89,26 @@ const ORTHO: Camera = Camera::Ortho {
 };
 
 impl Camera {
+    /// 視点の正面が映る、画面の座標。
+    fn center(self) -> (f64, f64) {
+        match self {
+            Self::Moved => (10.0, 7.0),
+            _ => (f64::from(WIDTH) / 2.0, f64::from(HEIGHT) / 2.0),
+        }
+    }
+
+    /// 透視投影で、X座標やY座標とZ座標の比が1の位置の、画面の中心からの距離。視野角が90度なので、画面の高さの半分になる。
+    fn focal(self) -> f64 {
+        let scale = if matches!(self, Self::Moved) {
+            1.5
+        } else {
+            1.0
+        };
+        f64::from(HEIGHT) / 2.0 * scale
+    }
+
     fn set(self, dx: &Dx) {
+        dx.set_draw_3d_scale(1.0).unwrap();
         dx.set_camera_position_and_target_up_vec_y(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0))
             .unwrap();
         match self {
@@ -98,6 +119,11 @@ impl Camera {
             Self::Ortho { near, far } => {
                 dx.setup_camera_ortho(f64::from(HEIGHT)).unwrap();
                 dx.set_camera_near_far(near, far).unwrap();
+            }
+            Self::Moved => {
+                PERSPECTIVE.set(dx);
+                dx.set_camera_screen_center(10.0, 7.0).unwrap();
+                dx.set_draw_3d_scale(1.5).unwrap();
             }
             Self::RightHanded => {
                 ORTHO.set(dx);
@@ -112,6 +138,7 @@ impl Camera {
     fn range(self) -> f64 {
         match self {
             Self::RightHanded => -100.0,
+            Self::Moved => PERSPECTIVE.range(),
             Self::Perspective { near, far } | Self::Ortho { near, far } => far - near,
         }
     }
@@ -123,16 +150,17 @@ impl Camera {
             Self::Perspective { near, far } => near * far / (far - depth * (far - near)),
             Self::Ortho { near, far } => near + depth * (far - near),
             Self::RightHanded => -100.0 * depth,
+            Self::Moved => PERSPECTIVE.view_z(depth),
         }
     }
 
     /// 画面の座標`(x, y)`で、ビュー座標のZ座標が`z`の位置。
     fn view(self, x: f64, y: f64, z: f64) -> VectorD {
-        let (x, y) = (x - f64::from(WIDTH) / 2.0, f64::from(HEIGHT) / 2.0 - y);
+        let center = self.center();
+        let (x, y) = (x - center.0, center.1 - y);
         match self {
-            // 視野角が90度なので、中心から画面の端までの半分の高さが、奥行きと等しい。
-            Self::Perspective { .. } => {
-                let scale = z / (f64::from(HEIGHT) / 2.0);
+            Self::Perspective { .. } | Self::Moved => {
+                let scale = z / self.focal();
                 v(x * scale, y * scale, z)
             }
             Self::Ortho { .. } | Self::RightHanded => v(x, y, z),
@@ -142,14 +170,12 @@ impl Camera {
     /// `view`の逆。視点より後ろの位置では`None`。
     fn screen(self, position: VectorD) -> Option<(f64, f64)> {
         let scale = match self {
-            Self::Perspective { .. } if position.z <= 0.0 => return None,
-            Self::Perspective { .. } => f64::from(HEIGHT) / 2.0 / position.z,
+            Self::Perspective { .. } | Self::Moved if position.z <= 0.0 => return None,
+            Self::Perspective { .. } | Self::Moved => self.focal() / position.z,
             Self::Ortho { .. } | Self::RightHanded => 1.0,
         };
-        Some((
-            position.x * scale + f64::from(WIDTH) / 2.0,
-            f64::from(HEIGHT) / 2.0 - position.y * scale,
-        ))
+        let center = self.center();
+        Some((position.x * scale + center.0, center.1 - position.y * scale))
     }
 }
 
@@ -410,7 +436,12 @@ fn fill_scene(dx: &Dx, bit_depth: ZBufferBitDepth, camera: Camera) -> Vec<f64> {
         (Rect::new(20, 14, 40, 30), 15.0),
         (Rect::new(0, 30, 7, 36), 12.0),
     ] {
+        let camera = match camera {
+            Camera::Moved => PERSPECTIVE,
+            camera => camera,
+        };
         let depth = match camera {
+            Camera::Moved => unreachable!(),
             Camera::Perspective { near, far } => far / (far - near) * (1.0 - near / z),
             Camera::Ortho { near, far } => (z - near) / (far - near),
             Camera::RightHanded => z / 100.0,
@@ -446,7 +477,7 @@ fn 隅の暗さは遮られた割合になる() {
             ZBufferBitDepth::Bit24,
             ZBufferBitDepth::Bit32,
         ] {
-            for camera in [PERSPECTIVE, ORTHO] {
+            for camera in [PERSPECTIVE, ORTHO, Camera::Moved] {
                 let (colors, normals) = (pixels(colored), pixels(normal));
                 let graph = depth_screen(&dx, bit_depth, &colors);
                 let depths = fill_scene(&dx, bit_depth, camera);
@@ -547,7 +578,7 @@ fn 引数ごとに暗さが変わる() {
     for result in &results[1..] {
         assert_ne!(result, &results[0]);
     }
-    // 次の設定では、暗くならない。指数が0なら、明るさが0でも1とみなす。
+    // 次の設定では、暗くならない。
     for setting in [
         Setting {
             strength: 0.0,
@@ -575,6 +606,37 @@ fn 引数ごとに暗さが変わる() {
         for (i, &[r, g, b, _]) in (0..).zip(&scene.colors) {
             assert_eq!(actual(i % WIDTH, i / WIDTH), [r, g, b, 255], "{setting:?}");
         }
+    }
+}
+
+#[test]
+fn 明るさが0でも指数が0なら元の色になる() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let colors = pixels(colored);
+    let graph = depth_screen(&dx, ZBufferBitDepth::Bit32, &colors);
+    fill_scene(&dx, ZBufferBitDepth::Bit32, PERSPECTIVE);
+    PERSPECTIVE.set(&dx);
+    let front = make_graph(&dx, &pixels(|_, _| [128, 128, 0, 255]));
+    let run = |power| {
+        let dest = dest(&dx);
+        let setting = Setting {
+            strength: 1000.0,
+            power,
+            ..SETTING
+        };
+        dx.graph_filter_blt(&front, &dest, &setting.filter(&graph))
+            .unwrap();
+        pixels(read(&dx, &dest))
+    };
+    // 明るさが0の画素がある。
+    let black = run(1.0)
+        .iter()
+        .filter(|pixel| **pixel == [0, 0, 0, 255])
+        .count();
+    assert!(black > 10, "{black}");
+    for (actual, [r, g, b, _]) in run(0.0).into_iter().zip(colors) {
+        assert_eq!(actual, [r, g, b, 255]);
     }
 }
 
@@ -825,6 +887,34 @@ fn 描画先を変えた後でもカメラを設定し直せば使える() {
     dx.graph_filter_blt(&normal_graph, &dest, &SETTING.filter(&graph))
         .unwrap();
     scene.check(&read(&dx, &dest), ALL, (0, 0), &SETTING, "大きい描画先");
+}
+
+#[test]
+fn カメラを残して描画先を変えても使える() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    dx.set_use_set_draw_screen_setting_reset(false);
+    let (colors, normals) = (pixels(colored), pixels(normal));
+    let graph = depth_screen(&dx, ZBufferBitDepth::Bit32, &colors);
+    let depths = fill_scene(&dx, ZBufferBitDepth::Bit32, PERSPECTIVE);
+    PERSPECTIVE.set(&dx);
+    // カメラを設定したときの描画先を基準にするので、縦横比が違う描画先に変えてもよい。
+    let large = dx
+        .make_screen(WIDTH as u32 * 2, HEIGHT as u32 * 3, true)
+        .unwrap();
+    dx.set_draw_screen(&large).unwrap();
+    let scene = Scene {
+        camera: PERSPECTIVE,
+        depths,
+        normals: normals.clone(),
+        colors,
+        area: ALL,
+    };
+    let dest = dest(&dx);
+    let normal_graph = make_graph(&dx, &normals);
+    dx.graph_filter_blt(&normal_graph, &dest, &SETTING.filter(&graph))
+        .unwrap();
+    scene.check(&read(&dx, &dest), ALL, (0, 0), &SETTING, "残したカメラ");
 }
 
 #[test]

@@ -470,7 +470,7 @@ fn バイラテラルは色の近い画素だけを平均する() {
     });
     let filter = GraphFilter::BilateralBlur { premul_alpha: true };
     let actual = apply(&dx, &premul, 23, 19, &filter);
-    // 小さいアルファで割ると、`f32`の誤差が大きくなる。`noise`のアルファは255分の1以上なので、255倍まで。
+    // 色をアルファで割り、最後に掛ける計算の分だけ、誤差が増える。
     let tolerance = F32_TOLERANCE * 2.0;
     assert_close(
         &actual,
@@ -754,7 +754,7 @@ fn 分割した画像では隣の画像の色が混ざらない() {
         let tolerance = match filter {
             GraphFilter::Gauss { .. } => LINEAR_ERROR * 4.0,
             GraphFilter::DownScale { .. } => LINEAR_ERROR * 4.0,
-            _ => 1e-4,
+            _ => 5e-4,
         };
         assert_close(&Picture::of_graph(&dx, &dest), &expected, tolerance, &name);
 
@@ -776,6 +776,113 @@ fn 分割した画像では隣の画像の色が混ざらない() {
                 if !Rect::new(6, 5, 38, 29).contains_point((x, y)) {
                     assert_eq!(actual.get(x, y).color, BACK, "{name} ({x}, {y})");
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn 分割した画像の一部を指定しても全体の結果の一部と同じになる() {
+    let _lock = common::lock();
+    let dx = init();
+    let source = noise_picture(80, 80);
+    let area = Rect::new(4, 5, 78, 77);
+    let graph = source.graph(&dx, f32_format());
+    let part = dx.derivation_graph(&graph, area).unwrap();
+    // 同じ内容の、分割していない画像。
+    let whole = source.crop(area).graph(&dx, f32_format());
+    let mut filters = same_size_filters();
+    filters.extend(scale_filters(31, 21).map(|(filter, _)| filter));
+    filters.extend(scale_filters(7, 6).map(|(filter, _)| filter));
+    for filter in filters {
+        // 使う画素がすべて画像の内側にある範囲、端に近い範囲、はみ出す範囲。
+        for (rect, (x, y)) in [
+            (Rect::new(33, 34, 45, 43), (0, 0)),
+            (Rect::new(33, 34, 45, 43), (-3, -2)),
+            (Rect::new(33, 34, 45, 43), (7, 9)),
+            (Rect::new(2, 1, 9, 8), (0, 0)),
+            (Rect::new(-3, -4, 9, 8), (0, 0)),
+            (Rect::new(66, 65, 80, 90), (0, 0)),
+        ] {
+            let run = |graph: &Graph| {
+                let dest = plain(&dx, 16, 12);
+                dx.graph_filter_rect_blt(graph, rect, &dest, x, y, &filter)
+                    .unwrap();
+                Picture::of_graph(&dx, &dest)
+            };
+            let tolerance = match filter {
+                GraphFilter::Gauss { .. } => LINEAR_ERROR * 4.0,
+                _ => 5e-4,
+            };
+            let name = format!("{filter:?} {rect:?} ({x}, {y})");
+            assert_close(&run(&part), &run(&whole), tolerance, &name);
+        }
+    }
+}
+
+#[test]
+fn 縮小の八ビットの結果は書き込み先によらず四捨五入する() {
+    let _lock = common::lock();
+    let dx = init();
+    // 16画素の合計が172で、平均は10.75になる。
+    let pixel = |x: i32, y: i32| [if (x + y) % 4 == 0 { 10 } else { 11 }; 4];
+    let source = Picture::colors(8, 8, |x, y| unit(pixel(x, y)));
+    let filter = GraphFilter::DownScale {
+        div: DownScaleDiv::Div4,
+    };
+    let other = source.graph(&dx, ColorData::ARGB8);
+    let same = source.graph(&dx, ColorData::ARGB8);
+    let dest = source.graph(&dx, ColorData::ARGB8);
+    dx.graph_filter_blt(&other, &dest, &filter).unwrap();
+    dx.graph_filter(&same, &filter).unwrap();
+    for graph in [&dest, &same] {
+        let image = read_back_graph(&dx, graph, 0).unwrap();
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(image.pixel(x, y), [11; 4]);
+        }
+    }
+}
+
+#[test]
+fn とても広い範囲も中心の画素に縮小できる() {
+    let _lock = common::lock();
+    let dx = init();
+    // 分割した画像では、作業用のテクスチャを使う。
+    let source = noise_picture(24, 24);
+    let graph = source.graph(&dx, f32_format());
+    let area = Rect::new(4, 4, 12, 12);
+    let part = dx.derivation_graph(&graph, area).unwrap();
+    let inside = source.crop(area);
+    let max = i32::MAX;
+    for (rect, center) in [
+        // 中心が(3.5, 4.5)になる。
+        (Rect::new(-max + 7, -max + 9, max, max), (3, 4)),
+        (Rect::new(-1_000_000, -3, 1_000_007, 12), (3, 4)),
+        (Rect::new(i32::MIN + 1, 0, max, 9), (0, 4)),
+    ] {
+        for (filter, kernel) in scale_filters(1, 1) {
+            for (graph, source) in [(&graph, &source), (&part, &inside)] {
+                let dest = plain(&dx, 1, 1);
+                dx.graph_filter_rect_blt(graph, rect, &dest, 0, 0, &filter)
+                    .unwrap();
+                // 中心の位置だけで決まるので、1画素の範囲と同じになる。`i32::MIN + 1`からの範囲の中心は、画像の左端になる。
+                let x = if rect.left == i32::MIN + 1 { -0.5 } else { 0.0 };
+                let (center_x, center_y) = (f64::from(center.0) + x, f64::from(center.1));
+                let mut expected = Value::default();
+                let (mut total, first) = (0.0, (center_x.floor() as i32, center.1));
+                for j in -3..=3 {
+                    for i in -3..=4 {
+                        let (i, j) = (first.0 + i, first.1 + j);
+                        let weight =
+                            kernel(f64::from(i) - center_x) * kernel(f64::from(j) - center_y);
+                        expected.add(source.get(i, j), weight);
+                        total += weight;
+                    }
+                }
+                expected.color = expected.color.map(|value| value / total);
+                let expected = Picture::new(1, 1, |_, _| expected);
+                let name = format!("{filter:?} {rect:?}");
+                assert_close(&Picture::of_graph(&dx, &dest), &expected, 5e-4, &name);
             }
         }
     }

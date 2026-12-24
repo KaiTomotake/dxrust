@@ -39,6 +39,7 @@ use super::{
     edges,
     image_error,
     offset,
+    work_channel_type,
 };
 use crate::{Error, Rect, app::Inner};
 
@@ -326,6 +327,7 @@ fn depth_graph<'a>(
 /// 1つの軸で、`start`から長さ`length`の範囲を、`position`から長さ`size`の範囲に拡大か縮小をして写すときの、読む範囲と書き込む範囲を返す。
 ///
 /// 書き込むのは、`dest_size`の内側で、画素の中心が`source_size`の内側に当たる画素。なければ`None`を返す。
+/// 1画素だけなら、読む範囲は、その中心の周りの1画素分にする。広い範囲を`f32`で補間して、中心の位置がずれるのを防ぐ。
 fn scale_axis(
     (start, length): (i32, u32),
     source_size: u32,
@@ -351,10 +353,20 @@ fn scale_axis(
     if first >= last {
         return None;
     }
-    let source = |index: i128| start as f64 + (index * length) as f64 / size as f64;
+    // `index + half / 2`番目の画素の位置。
+    let source = |index: i128, half: i128| {
+        (2 * start * size + (2 * index + half) * length) as f64 / (2 * size) as f64
+    };
+    let source = if last - first == 1 {
+        let center = source(first, 1);
+        [center - 0.5, center + 0.5]
+    } else {
+        // 両端の画素の中心が画像の内側にあるので、範囲は画像の3倍の広さに収まる。
+        [source(first, 0), source(last, 0)]
+    };
     // 書き込み先の内側に収まるので、`i32`で表せる。
     Some((
-        [source(first), source(last)],
+        source,
         ((position + first) as i32, (position + last) as i32),
     ))
 }
@@ -510,7 +522,11 @@ impl Graphics {
                     return self.draw_filter(source.texture, region, dest, &pass, blend_mode);
                 };
                 // 結果を書き込む範囲が元の範囲と重なるので、先に結果をすべて求める。
-                let work = self.draw_to_work(Work::First, source.texture, region, &pass)?;
+                // `draw_filter`と同じ丸め方にするため、書き込み先と同じ型にする。
+                let channel_type = work_channel_type(source.texture.format).map_err(image_error)?;
+                let (width, height) = (region.dest.width(), region.dest.height());
+                let work = self.filter_work(Work::Dest, width, height, channel_type)?;
+                self.draw_to_work(&work, source.texture, region, &pass)?;
                 source
                     .texture
                     .fill_rect(self, cleared, ColorU8::new(0, 0, 0, 0))?;
@@ -541,8 +557,8 @@ impl Graphics {
         }
     }
 
-    /// `source`の`region.source`を、`region.dest`の大きさの作業用のテクスチャに描く。
-    fn draw_to_work(
+    /// `source`の`region.source`を、`region.dest`の大きさの、途中の値のための作業用のテクスチャに描く。
+    fn draw_middle(
         &self,
         work: Work,
         source: &GraphTexture,
@@ -551,6 +567,18 @@ impl Graphics {
     ) -> Result<Rc<GraphTexture>, Error> {
         let (width, height) = (region.dest.width(), region.dest.height());
         let work = self.middle_work(work, width, height, source.format)?;
+        self.draw_to_work(&work, source, region, pass)?;
+        Ok(work)
+    }
+
+    /// `source`の`region.source`を、作業用のテクスチャ`work`の全体に描く。
+    fn draw_to_work(
+        &self,
+        work: &GraphTexture,
+        source: &GraphTexture,
+        region: Region,
+        pass: &Pass,
+    ) -> Result<(), Error> {
         let screen = work
             .screen
             .as_ref()
@@ -565,8 +593,7 @@ impl Graphics {
             screen,
             pass,
             GraphFilterBltBlendMode::NoBlend,
-        )?;
-        Ok(work)
+        )
     }
 
     /// `format`の画像の計算の途中の値を入れる、作業用のテクスチャを返す。
@@ -654,7 +681,7 @@ impl Graphics {
         let rect = Rect::new(left as i32, top as i32, right as i32, bottom as i32);
         let used = expand(rect, 0, reach, texture.rect());
         let horizontal = pass([1.0 / texture.width as f32, 0.0]);
-        let work = self.draw_to_work(
+        let work = self.draw_middle(
             Work::First,
             &texture,
             Region::same_size(used, (0, 0)),
@@ -709,7 +736,7 @@ impl Graphics {
             sub_texture: Some(ssao.z_buffer.clone()),
             ..Kind::Ssao.pass(false, &constants)
         };
-        let bright = self.draw_to_work(
+        let bright = self.draw_middle(
             Work::First,
             source.texture,
             Region::same_size(used, (0, 0)),
@@ -717,7 +744,7 @@ impl Graphics {
         )?;
 
         let pass = Kind::SsaoBlur.pass(false, &[texture_size(&bright)]);
-        let blurred = self.draw_to_work(
+        let blurred = self.draw_middle(
             Work::Second,
             &bright,
             Region::same_size(offset(rect, -used.left, -used.top), (0, 0)),
@@ -773,6 +800,15 @@ mod tests {
         assert_eq!(
             scale_axis((0, 10), 10, (-3, 20), 8),
             Some(([1.5, 5.5], (0, 8)))
+        );
+        // 1画素だけなら、中心の周りの1画素分になる。
+        assert_eq!(
+            scale_axis((-1, 12), 10, (0, 1), 50),
+            Some(([4.5, 5.5], (0, 1)))
+        );
+        assert_eq!(
+            scale_axis((i32::MIN + 1, u32::MAX - 1), 10, (3, 1), 8),
+            Some(([-0.5, 0.5], (3, 4)))
         );
         // 残らない。
         for (range, dest) in [

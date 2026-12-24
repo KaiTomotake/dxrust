@@ -217,7 +217,7 @@ Zバッファを直接読み書きする処理では、`Device::depth`で値を�
 `Pass`の結果を書き込み先に書き込みます。書き込み先が、描画先にできない画像か、読む画像と同じテクスチャなら、
 作業用のテクスチャ`Graphics::filter_work`に描いてから写します。描かない画素があるシェーダーでは、`Pass::discards`を`true`にします。
 
-周りの画素を使うフィルターは、`filter/spatial.rs`の`Filter`にします。何回かに分ける計算では、途中の結果を`Graphics::draw_to_work`で
+周りの画素を使うフィルターは、`filter/spatial.rs`の`Filter`にします。何回かに分ける計算では、途中の結果を`Graphics::draw_middle`で
 作業用のテクスチャに描き、最後の計算だけを`Graphics::draw_filter`に渡します。画像の一部を使う画像では、`Graphics::isolate`で、
 画像の外側の画素を読まないテクスチャに写します。作業用のテクスチャは、同時に使うものを`Work`で区別します。
 
