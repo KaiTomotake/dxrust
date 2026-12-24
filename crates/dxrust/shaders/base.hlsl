@@ -24,6 +24,10 @@ cbuffer Constants : register(b0)
     float IgnoreGraphAlpha;
     // 0より大きければ、アルファが小さいほど白に近付ける。
     float MulBlend;
+    // 頂点の座標を変換する行列。1行目にX座標、2行目にY座標を掛け、3行目を足す。結果は、画素の座標にWを掛けたX、Yと、W。
+    float3 TransformX;
+    float3 TransformY;
+    float3 TransformOrigin;
 };
 
 // 等しいとみなすアルファの差。形式の変換の誤差より大きく、8ビットの値の積の最小の差(1/65025)より小さい。
@@ -49,7 +53,8 @@ struct Pixel
 Pixel vs_main(Vertex input)
 {
     Pixel output;
-    output.position = float4(input.position * PositionScale + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+    float3 position = input.position.x * TransformX + input.position.y * TransformY + TransformOrigin;
+    output.position = float4(position.xy * PositionScale + float2(-1.0f, 1.0f) * position.z, 0.0f, position.z);
     output.uv = input.uv;
     output.diffuse = input.diffuse;
     return output;
