@@ -725,14 +725,11 @@ fn 基本多言語面の外の文字と異体字を使える() {
         let index = gdi.glyph_index(text) | 0x8000_0000;
         assert_glyph(&dx, &font, text, &expected(&gdi, add, index, &options));
     }
-    // 異体字の番号の範囲は、U+E0100からU+E01EFまで。ほかの文字は、次の文字とみなす。
     let plain = dx.font_char_info(&font, "葛").unwrap();
     assert_eq!(dx.font_char_info(&font, "葛A").unwrap(), plain);
     let pixels = |text| blt(&dx, &font, text, 0, 0).0.into_data();
     let expected = pixels("葛A");
     assert_eq!(pixels("葛\u{e01ef}A"), expected);
-    assert_ne!(pixels("葛\u{e01f0}A"), expected);
-    assert_ne!(pixels("葛\u{e00ff}A"), expected);
 
     // フォントにない文字も、代わりの字形になる。
     let courier = dx.create_font_to_handle(&FontOptions {
@@ -1706,6 +1703,7 @@ fn ハンドルの寿命と所有者() {
 fn gdiの資源を解放する() {
     let _lock = common::lock();
     let dx = init();
+    // 解放しないと、Windowsでは作れなくなる。上限の異なるWineでは、この試験で解放漏れを見つけられない。
     // 1つのプロセスが同時に持てるGDIのオブジェクトは、既定で1万個である。フォントは、大きさの補正でも作り直す。
     let options = FontOptions {
         char_set: Some(CharSet::WesternEuropean),

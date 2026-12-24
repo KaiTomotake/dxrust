@@ -177,7 +177,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// `size`が1から4096の範囲にないとき、[`CoreError::InvalidArgument`]を返します。設定は変わりません。
+    /// `size`が、[`FontOptions::size`]の説明にある範囲にないとき、[`CoreError::InvalidArgument`]を返します。設定は変わりません。
     pub fn set_font_size(&self, size: u32) -> Result<(), Error> {
         Ok(self.enter().font.change(|options| options.size = size)?)
     }

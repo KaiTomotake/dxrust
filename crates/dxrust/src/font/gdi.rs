@@ -460,19 +460,23 @@ impl GdiFont {
         // `code`は、基本多言語面の文字か、字形の番号なので、16ビットに収まる。
         let code = [code as u16];
         // SAFETY: デバイスコンテキストは有効で、`code`は1要素の配列、`size`は書き込み可能である。
-        let ok = unsafe {
+        let (ok, operation) = unsafe {
             if flags.0 & GGO_GLYPH_INDEX.0 != 0 {
-                GetTextExtentPointI(dc, &code, &mut size)
+                (
+                    GetTextExtentPointI(dc, &code, &mut size),
+                    "GetTextExtentPointI",
+                )
             } else {
-                GetTextExtentPoint32W(dc, &code, &mut size)
+                (
+                    GetTextExtentPoint32W(dc, &code, &mut size),
+                    "GetTextExtentPoint32W",
+                )
             }
         };
         if !ok.as_bool() {
-            return Err(FontError::from(last_error("GetTextExtentPoint32W")).into());
+            return Err(FontError::from(last_error(operation)).into());
         }
-        // 2つの幅は丸め方が異なることがあるので、`low`に65536の倍数を足して、最も近い値にする。
-        let high = (i64::from(size.cx) - i64::from(low) + 0x8000) >> 16;
-        Ok(low.saturating_add(((high << 16) as i32).max(0)))
+        Ok(restore_width(metrics.gmCellIncX, size.cx))
     }
 
     /// 文字列として描いて、字形を得る。画像でできたフォントに使う。画素は、1バイトが0か1になる。
@@ -551,6 +555,16 @@ impl GdiFont {
     pub(super) fn uses_text_out(&self) -> bool {
         !self.outline
     }
+}
+
+/// 16ビットに切り詰められた幅`low`の、元の値を求める。`approximate`は、同じ文字の幅を別の方法で得た値。
+///
+/// 2つの幅は丸め方が異なることがあるので、`low`に65536の倍数を足した値のうち、`approximate`に最も近いものにする。
+fn restore_width(low: i16, approximate: i32) -> i32 {
+    let low = i64::from(low);
+    let high = (i64::from(approximate) - low + 0x8000) >> 16;
+    // `i32`の範囲の端にある幅の文字はない。
+    i32::try_from(low + (high << 16)).unwrap_or(approximate)
 }
 
 /// 大きさの補正をして、フォントを作る。2つ目の値は、補正で増えた高さ。
@@ -639,6 +653,25 @@ fn glyph_index(dc: &MemoryDc, ch: char, variation: Option<char>) -> Result<u16, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 切り詰められた幅を戻す() {
+        // 2つの方法で得た幅が、丸め方の違いで少しずれていても、下の16ビットは変えない。
+        for width in [
+            0, 1, 32767, 32768, 40000, 65535, 65536, 98304, 1_000_000, -5, -40000,
+        ] {
+            for error in [-3, 0, 3] {
+                assert_eq!(restore_width(width as i16, width + error), width);
+            }
+        }
+        // `i32`の端でもあふれない。
+        for approximate in [i32::MIN, i32::MAX] {
+            for low in [i16::MIN, 0, i16::MAX] {
+                let width = restore_width(low, approximate);
+                assert!(width.abs_diff(approximate) <= 0x8000);
+            }
+        }
+    }
 
     #[test]
     fn 既定のフォントは先にあるものから選ぶ() {

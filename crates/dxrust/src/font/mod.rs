@@ -465,3 +465,21 @@ impl Dx {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 異体字の番号の範囲を調べる() {
+        // Unicodeの「Variation Selectors Supplement」の範囲。
+        for (ch, expected) in [
+            ('\u{e00ff}', false),
+            ('\u{e0100}', true),
+            ('\u{e01ef}', true),
+            ('\u{e01f0}', false),
+        ] {
+            assert_eq!(is_variation(ch), expected, "{ch:?}");
+        }
+    }
+}
