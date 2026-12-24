@@ -490,6 +490,7 @@ impl Graphics {
 /// 掛けます。[`BlendMode::NoBlend`](crate::BlendMode::NoBlend)でもアルファブレンドで描きます。
 /// 小数の座標を使えます。画素(x, y)の範囲は、xからx + 1、yからy + 1です。
 /// [`BlendMode::SrcColor`](crate::BlendMode::SrcColor)のように描画先の色を残さない方法では、縁が黒に近付きます。
+/// [`BlendOp::Min`](crate::BlendOp::Min)で混ぜる方法では、縁が滑らかになりません。
 ///
 /// # Errors
 ///

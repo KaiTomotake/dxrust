@@ -4,7 +4,7 @@ use dxrust_core::ColorU8;
 
 use super::{
     batch::Topology,
-    blend::{Blend, BlendMode, CustomBlend, ShaderBlend},
+    blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend, ShaderBlend},
     depth_fog::{DepthFogSetting, DepthKey, RasterizerKey, State3d, TextureAddressMode},
     transform::{IDENTITY_2D, Matrix2d},
 };
@@ -402,7 +402,14 @@ impl DrawSetting {
             blend_mode => blend_mode,
         }
         .preset();
-        !preset.shader.mul && !matches!(preset.blend.rgb.src, Blend::SrcAlpha | Blend::SrcAlphaSat)
+        let BlendDesc { src, op, .. } = preset.blend.rgb;
+        match op {
+            // 係数を使わないので、アルファも掛からない。
+            BlendOp::Max => true,
+            // 色を0に近付けると、縁が図形より濃くなる。縁を滑らかにはできない。
+            BlendOp::Min => false,
+            _ => !preset.shader.mul && !matches!(src, Blend::SrcAlpha | Blend::SrcAlphaSat),
+        }
     }
 }
 

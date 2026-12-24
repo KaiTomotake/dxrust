@@ -973,7 +973,7 @@ fn 縁の滑らかな線() {
     let dx = common::builder().graph_mode(32, 24).init().unwrap();
     // 整数の座標の縦と横の線は、縁を滑らかにしない線と同じになる。
     for (start, end) in [((5, 9), (17, 9)), ((17, 9), (5, 9)), ((8, 3), (8, 20))] {
-        for (smooth, solid) in [(-1.0, 1), (1.0, 1), (3.0, 3)] {
+        for (smooth, solid) in [(-3.0, 1), (0.0, 1), (0.5, 1), (1.0, 1), (3.0, 3)] {
             let expected = drawn(&dx, || dx.draw_line(start, end, ink(), solid));
             let float = |(x, y): Point| (x as f32, y as f32);
             let actual = drawn(&dx, || {
@@ -1890,29 +1890,88 @@ fn 細い矩形はどの方法でも縁と同じように薄くなる() {
             op: BlendOp::Add,
         },
     });
-    for mode in KEEPING_MODES.into_iter().chain([premul_alpha]) {
-        for (ink, param) in [
-            (BLEND_INK, 255),
-            ([200, 90, 30, 255], 255),
-            ([200, 90, 30, 255], 128),
-        ] {
-            dx.set_draw_blend_mode(mode, param);
-            clear(&dx, BLEND_BACK);
-            // 幅が0.25の矩形と、縁が画素の4分の1にかかる矩形。
-            dx.draw_box_aa((6.375, 3.0), (6.625, 9.0), color(ink), Fill)
-                .unwrap();
-            dx.draw_box_aa((9.75, 3.0), (13.0, 9.0), color(ink), Fill)
-                .unwrap();
-            let image = screen(&dx);
-            let (thin, edge) = (image.pixel(6, 6), image.pixel(9, 6));
-            for i in 0..3 {
-                // どちらも、混ぜる前の2つの値と結果の変換で、最大で0.6の3倍ずれる。
-                let error = (f64::from(thin[i]) - f64::from(edge[i])).abs();
-                assert!(
-                    error < 2.0 * 1.8,
-                    "{mode:?}({param})、{ink:?}: {thin:?}と{edge:?}"
-                );
+    for add_color in [
+        (0, 0, 0),
+        (12, -4, 8),
+        (100, 200, -20),
+        (i32::MAX, i32::MIN, 300),
+    ] {
+        dx.set_draw_add_color(add_color.0, add_color.1, add_color.2);
+        for mode in KEEPING_MODES.into_iter().chain([premul_alpha]) {
+            for (ink, param) in [
+                (BLEND_INK, 255),
+                ([200, 90, 30, 255], 255),
+                ([200, 90, 30, 255], 128),
+            ] {
+                dx.set_draw_blend_mode(mode, param);
+                clear(&dx, BLEND_BACK);
+                // 幅が0.25の矩形と、縁が画素の4分の1にかかる矩形。
+                dx.draw_box_aa((6.375, 3.0), (6.625, 9.0), color(ink), Fill)
+                    .unwrap();
+                dx.draw_box_aa((9.75, 3.0), (13.0, 9.0), color(ink), Fill)
+                    .unwrap();
+                let image = screen(&dx);
+                let (thin, edge) = (image.pixel(6, 6), image.pixel(9, 6));
+                for i in 0..3 {
+                    // どちらも、混ぜる前の2つの値と結果の変換で、最大で0.6の3倍ずれる。
+                    let error = (f64::from(thin[i]) - f64::from(edge[i])).abs();
+                    assert!(
+                        error < 2.0 * 1.8,
+                        "{mode:?}({param})、{ink:?}、{add_color:?}: {thin:?}と{edge:?}"
+                    );
+                }
             }
+        }
+    }
+}
+
+#[test]
+fn 自作の混ぜる方法でも縁を滑らかにする() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(16, 16).init().unwrap();
+    let draw = |src, op, back| {
+        let desc = BlendDesc {
+            src,
+            dest: Blend::One,
+            op,
+        };
+        let blend = CustomBlend {
+            rgb: desc,
+            alpha: desc,
+        };
+        dx.set_draw_blend_mode(BlendMode::Custom(blend), 255);
+        clear(&dx, back);
+        let ink = color([200, 90, 30, 255]);
+        dx.draw_box_aa((3.5, 3.0), (9.5, 9.0), ink, Fill).unwrap();
+        dx.draw_box_aa((12.375, 3.0), (12.625, 9.0), ink, Fill)
+            .unwrap();
+        screen(&dx)
+    };
+    // 黒に足すか、黒との大きい方を選ぶので、割合を掛けた色になる。`SrcAlphaSat`は、背景のアルファが0なら
+    // `SrcAlpha`と同じになる。`Max`では、係数を使わない。
+    for (src, op) in [
+        (Blend::SrcAlpha, BlendOp::Add),
+        (Blend::SrcAlphaSat, BlendOp::Add),
+        (Blend::One, BlendOp::Add),
+        (Blend::SrcAlpha, BlendOp::Max),
+        (Blend::SrcAlphaSat, BlendOp::Max),
+        (Blend::One, BlendOp::Max),
+    ] {
+        let image = draw(src, op, [0; 4]);
+        for (x, opacity) in [(2, 0.0), (3, 0.5), (6, 1.0), (9, 0.5), (12, 0.25)] {
+            let actual = image.pixel(x, 6);
+            for (actual, ink) in actual.into_iter().zip([200.0, 90.0, 30.0]) {
+                // 許容誤差の根拠は「どの方法でも縁を滑らかにする」と同じ。
+                let error = (f64::from(actual) - ink * opacity).abs();
+                assert!(error < 1.8, "{src:?}、{op:?}、{x}: {actual}");
+            }
+        }
+    }
+    // `Min`では、縁を滑らかにできない。図形より濃い縁もできない。
+    for src in [Blend::SrcAlpha, Blend::One] {
+        let image = draw(src, BlendOp::Min, [255; 4]);
+        for (x, expected) in [(2, [255; 3]), (3, [200, 90, 30]), (6, [200, 90, 30])] {
+            assert_eq!(image.pixel(x, 6)[..3], expected, "{src:?}、{x}");
         }
     }
 }
