@@ -32,6 +32,7 @@ use windows::{
                 IDXGIDevice1,
             },
         },
+        UI::Input::Touch::TOUCHINPUT,
     },
     core::Interface as _,
 };
@@ -290,6 +291,13 @@ pub(crate) fn handle_message(inner: &Inner, message: &Message) -> Option<LRESULT
         hook(message.id, message.wparam.0);
     }
     None
+}
+
+/// `WM_TOUCH`で`inputs`が届いたときと同じ処理をします。
+///
+/// タッチパネルがなくても試験できるように、OSから情報を取得する部分だけを省きます。
+pub fn record_touch(dx: &Dx, inputs: &[TOUCHINPUT]) {
+    dx.enter().record_touch(inputs);
 }
 
 struct ProbeResource {

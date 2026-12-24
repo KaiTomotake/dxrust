@@ -73,6 +73,18 @@ impl Rect {
             && self.bottom >= other.bottom
     }
 
+    /// 点(x, y)が中にあるかを返します。左上の辺は含み、右下の辺は含みません。
+    ///
+    /// ```
+    /// # use dxrust_core::Rect;
+    /// let rect = Rect::new(10, 20, 30, 40);
+    /// assert!(rect.contains_point((10, 20)));
+    /// assert!(!rect.contains_point((30, 39)));
+    /// ```
+    pub const fn contains_point(self, (x, y): (i32, i32)) -> bool {
+        self.left <= x && x < self.right && self.top <= y && y < self.bottom
+    }
+
     /// 重なる部分を返します。重ならないときは`None`です。
     pub fn intersect(self, other: Self) -> Option<Self> {
         let overlap = Self {
@@ -145,6 +157,19 @@ mod tests {
         assert!(!outer.contains_rect(Rect::new(0, 0, 11, 5)));
         assert!(!outer.contains_rect(Rect::new(0, 0, 5, 11)));
         assert!(!outer.contains_rect(Rect::new(3, 3, 3, 5)));
+    }
+
+    #[test]
+    fn 点は左上の辺を含み右下の辺を含まない() {
+        let rect = Rect::new(-5, 10, 5, 30);
+        for point in [(-5, 10), (4, 29), (-5, 29), (4, 10), (0, 20)] {
+            assert!(rect.contains_point(point), "{point:?}");
+        }
+        for point in [(-6, 20), (5, 20), (0, 9), (0, 30)] {
+            assert!(!rect.contains_point(point), "{point:?}");
+        }
+        assert!(!Rect::new(3, 0, 3, 5).contains_point((3, 0)));
+        assert!(!Rect::new(5, 0, 1, 5).contains_point((3, 1)));
     }
 
     #[test]

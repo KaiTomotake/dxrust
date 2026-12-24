@@ -91,7 +91,7 @@ GetHandleNum,DxLib.h,2145,1,実装,u20-graph-settings
 GetMaxHandleNum,DxLib.h,2146,1,実装,u20-graph-settings
 DumpHandleInfo,DxLib.h,2147,1,実装,u20-graph-settings
 SetMouseDispFlag,DxLib.h,2163,1,実装,u17-input
-SetMouseDispIgnoreMenuFlag,DxLib.h,2164,1,実装,u17-input
+SetMouseDispIgnoreMenuFlag,DxLib.h,2164,1,実装,u14-window-ui
 GetMousePoint,DxLib.h,2166,1,実装,u17-input
 SetMousePoint,DxLib.h,2167,1,実装,u17-input
 GetMouseInput,DxLib.h,2168,1,実装,u17-input
