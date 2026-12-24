@@ -661,6 +661,8 @@ fn draw_plane(dx: &Dx, camera: Camera, rect: Rect, through: VectorD, normal: Vec
         corner(rect.left, rect.bottom),
         corner(rect.right, rect.bottom),
     );
+    // 遮蔽の割合だけを確かめるため、面を白いまま描く。
+    dx.set_use_lighting(false);
     dx.draw_polygon_3d(&[a, b, c, d, c, b], None, false)
         .unwrap();
 }
