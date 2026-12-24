@@ -1,4 +1,4 @@
-//! 通信の試験。どれもループバックだけを使う。
+//! 通信の試験。ブロードキャストを除き、ループバックだけを使う。
 //!
 //! 通信形式の期待値は、原典の`DxNetwork.cpp`の`SendSocket`と`RecvSocket`から決めた。データの前に、
 //! その長さを表す4バイトの整数をリトルエンディアンで付ける。相手には標準ライブラリのソケットを使う。
@@ -220,6 +220,16 @@ fn 独自の形式ではデータの前に長さを付けて送る() {
 }
 
 #[test]
+fn 設定の既定値はdxlibと同じである() {
+    // 原典の`NonUseDXNetWorkProtocolFlag`の初期値は`FALSE`、`WSA_TIMEOUTWAIT`は2000ミリ秒である。
+    let expected = NetWorkOptions {
+        use_dx_protocol: true,
+        connect_time_out: Duration::from_millis(2000),
+    };
+    assert_eq!(NetWorkOptions::default(), expected);
+}
+
+#[test]
 fn 独自の形式を使わなければデータだけを送る() {
     let _lock = common::lock();
     let dx = start();
@@ -303,6 +313,30 @@ fn 受信したデータを捨てる() {
 }
 
 #[test]
+fn 読む関数だけを呼んでも受信が進む() {
+    let _lock = common::lock();
+    let dx = start();
+    let (net_work, mut peer) = connect_to_std(&dx, &dx_protocol());
+    let mut buffer = [0; 3];
+    for i in 0..2 {
+        peer.write_all(&[3, 0, 0, 0, i, 5, 6]).unwrap();
+        let count = wait(|| match i {
+            0 => dx.net_work_recv(&net_work, &mut buffer).unwrap(),
+            _ => dx.net_work_recv_to_peek(&net_work, &mut buffer).unwrap(),
+        });
+        assert_eq!(count, 3);
+        assert_eq!(buffer, [i, 5, 6]);
+    }
+
+    // 捨てる関数は、OSにだけ届いているデータも捨てる。
+    let (net_work, mut peer) = connect_to_std(&dx, &raw());
+    peer.write_all(b"abc").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    dx.net_work_recv_buffer_clear(&net_work).unwrap();
+    assert_eq!(dx.net_work_data_length(&net_work).unwrap(), 0);
+}
+
+#[test]
 fn 負の長さが届くと切断する() {
     let _lock = common::lock();
     let dx = start();
@@ -317,7 +351,16 @@ fn 負の長さが届くと切断する() {
     );
     assert_eq!(network_error(dx.net_work_send(&net_work, b"c")), expected);
     // 相手からも、接続が切れたように見える。
-    assert!(matches!(peer.read(&mut [0]), Ok(0) | Err(_)));
+    match peer.read(&mut [0]) {
+        Ok(count) => assert_eq!(count, 0),
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ),
+            "{error}"
+        ),
+    }
 }
 
 #[test]
@@ -387,6 +430,37 @@ fn リセットされた原因を返す() {
         panic!("原因がありません");
     };
     assert_eq!(win_sock_code(&source), WSAECONNRESET);
+
+    // 送れなかったデータの長さは、切断された後も分かる。
+    let (net_work, peer) = connect_to_std(&dx, &dx_protocol());
+    fill(&dx, &net_work);
+    let waiting = dx.net_work_send_data_length(&net_work).unwrap();
+    reset(peer);
+    assert_eq!(wait(|| dx.lost_net_work()), net_work);
+    assert_eq!(dx.net_work_send_data_length(&net_work).unwrap(), waiting);
+}
+
+#[test]
+fn 受け付ける前に接続が切られても受け付けを続ける() {
+    let _lock = common::lock();
+    let dx = start();
+    let port = dx.preparation_listen_net_work(0, &raw()).unwrap();
+    reset(std_client(port));
+    let mut peer = std_client(port);
+    peer.write_all(b"a").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    // 切られた接続は、得られることも、得られないこともある。
+    let server = wait(|| {
+        let server = dx.new_accept_net_work().unwrap()?;
+        let mut buffer = [0];
+        wait(|| dx.net_work_recv(&server, &mut buffer).transpose())
+            .is_ok()
+            .then_some(server)
+    });
+    assert_eq!(
+        dx.net_work_accept_state(&server).unwrap(),
+        NetWorkState::Connected
+    );
 }
 
 #[test]
@@ -464,6 +538,8 @@ fn 受け付けをやめる() {
     }
 
     let mut peer = std_client(port);
+    // 相手の接続が、受け付けられる状態になるのを待つ。
+    std::thread::sleep(Duration::from_millis(200));
     dx.stop_listen_net_work().unwrap();
     assert_eq!(
         network_error(dx.stop_listen_net_work()),
@@ -722,6 +798,20 @@ fn 破棄するときに待っているデータを送る() {
 }
 
 #[test]
+fn 届いたデータを読まずに破棄しても送ったデータは届く() {
+    let _lock = common::lock();
+    let dx = start();
+    let (net_work, mut peer) = connect_to_std(&dx, &raw());
+    dx.net_work_send(&net_work, b"abc").unwrap();
+    peer.write_all(b"unread").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    drop(net_work);
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"abc");
+}
+
+#[test]
 fn 相手が読まなければ1秒で諦めて閉じる() {
     let _lock = common::lock();
     // 通信を除いた終了処理の時間。
@@ -734,7 +824,8 @@ fn 相手が読まなければ1秒で諦めて閉じる() {
     let (first, _first_peer) = connect_to_std(&dx, &dx_protocol());
     let (second, _second_peer) = connect_to_std(&dx, &dx_protocol());
     let (third, _third_peer) = connect_to_std(&dx, &dx_protocol());
-    for net_work in [&first, &second, &third] {
+    let (fourth, _fourth_peer) = connect_to_std(&dx, &dx_protocol());
+    for net_work in [&first, &second, &third, &fourth] {
         fill(&dx, net_work);
     }
     let start = Instant::now();
@@ -748,12 +839,12 @@ fn 相手が読まなければ1秒で諦めて閉じる() {
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
     assert!(
-        elapsed < base + Duration::from_millis(1900),
+        elapsed < base + Duration::from_millis(2900),
         "{elapsed:?}、{base:?}"
     );
     // 終了処理で閉じているので、待たない。
     let start = Instant::now();
-    drop((second, third));
+    drop((second, third, fourth));
     assert!(start.elapsed() < Duration::from_millis(500));
 }
 
@@ -767,12 +858,18 @@ fn 終了すると接続を閉じる() {
     let mut waiting = std_client(port);
     waiting.set_read_timeout(Some(TIME_OUT)).unwrap();
     let net_work = accept(&dx);
-    let socket = dx.make_udp_socket(Some(0)).unwrap();
+    let udp_port = {
+        let unused = net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        unused.local_addr().unwrap().port()
+    };
+    let socket = dx.make_udp_socket(Some(udp_port)).unwrap();
+    assert!(net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, udp_port)).is_err());
     wait_until(|| {
         dx.process_net_message();
         dx.handle_num(HandleType::Network) == 3
     });
     dx.end().unwrap();
+    net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, udp_port)).unwrap();
     // ハンドルが残っていても、相手には切断が伝わる。
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     assert_eq!(waiting.read(&mut [0]).unwrap(), 0);
@@ -909,6 +1006,13 @@ fn ハンドルの情報に状態を出す() {
     drop(peer);
     wait(|| dx.lost_net_work());
     assert!(dump(&dx, &log).contains("、切断、未読 3バイト"));
+    // 受け付けた接続でも、相手のアドレスを出す。
+    let port = dx.preparation_listen_net_work(0, &raw()).unwrap();
+    let peer = std_client(port);
+    let _server = accept(&dx);
+    let expected = format!("相手 {}、接続済み", peer.local_addr().unwrap());
+    let text = dump(&dx, &log);
+    assert!(text.contains(&expected), "{expected}がありません: {text}");
     assert_eq!(format!("{net_work:?}"), "NetWork { .. }");
     assert_eq!(format!("{sender:?}"), "UdpSocket { .. }");
 }
@@ -978,12 +1082,8 @@ fn udpで送受信する() {
         );
         // 調べるときの内部のバッファーより長いデータも、届いていると分かる。
         wait_until(|| dx.check_net_work_recv_udp(&socket).unwrap());
-        // バッファーが足りなくても、データを失わない。
+        // 取り除かずに読むときは、バッファーが足りなくてもデータを失わない。
         for _ in 0..2 {
-            assert_eq!(
-                network_error(dx.net_work_recv_udp(&socket, &mut buffer[..49])),
-                NetworkError::BufferTooSmall
-            );
             assert_eq!(
                 network_error(dx.net_work_recv_udp_to_peek(&socket, &mut buffer[..49])),
                 NetworkError::BufferTooSmall
@@ -995,6 +1095,18 @@ fn udpで送受信する() {
         );
         assert_eq!(buffer[..50], [7; 50]);
         assert!(!dx.check_net_work_recv_udp(&socket).unwrap());
+
+        // 受信するときにバッファーが足りないと、そのデータだけを失い、次のデータは受信できる。
+        peer.send_to(&[8; 50], address).unwrap();
+        peer.send_to(b"next", address).unwrap();
+        wait_until(|| dx.check_net_work_recv_udp(&socket).unwrap());
+        assert_eq!(
+            network_error(dx.net_work_recv_udp(&socket, &mut buffer[..49])),
+            NetworkError::BufferTooSmall
+        );
+        let next = wait(|| dx.net_work_recv_udp(&socket, &mut buffer).unwrap());
+        assert_eq!(next, received(4));
+        assert_eq!(&buffer[..4], b"next");
 
         // 破棄すると、同じポートをもう一度使える。
         let clone = socket.clone();
@@ -1086,8 +1198,10 @@ fn udpの不達の通知を受信の失敗にしない() {
     }
     dx.net_work_send_udp(&socket, LOCALHOST, None, b"abc")
         .unwrap();
+    // 通知が残っていても、1回呼べば受信できる。
+    std::thread::sleep(Duration::from_millis(200));
     let mut buffer = [0; 10];
-    let received = wait(|| dx.net_work_recv_udp(&socket, &mut buffer).unwrap());
+    let received = dx.net_work_recv_udp(&socket, &mut buffer).unwrap().unwrap();
     assert_eq!(&buffer[..received.length], b"abc");
 }
 
@@ -1127,7 +1241,7 @@ fn ホスト名からアドレスを取得する() {
         NetworkError::AddressNotFound
     );
     // `.invalid`は、存在しないことがRFC 2606で決められている。
-    for name in ["dxrust.invalid", "a\0b"] {
+    for name in ["dxrust.invalid", "日本語.invalid", "a\0b"] {
         assert!(matches!(
             network_error(host_ip_by_name(name)),
             NetworkError::HostNotFound(_)
@@ -1143,6 +1257,7 @@ fn ホスト名からアドレスを取得する() {
 fn 自分のアドレスを取得する() {
     // 得たアドレスは、このPCのものなので、どれも割り当てられる。
     let v4 = my_ip_address().unwrap();
+    assert_eq!(host_ip_by_name("").unwrap(), v4);
     for ip in &v4 {
         net::UdpSocket::bind((*ip, 0)).unwrap();
     }

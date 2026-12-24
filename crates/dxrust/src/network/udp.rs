@@ -128,10 +128,6 @@ impl UdpResource {
     }
 
     fn recv(&self, buffer: &mut [u8]) -> Result<Option<UdpReceived>, NetworkError> {
-        // バッファーが足りないときにデータを失わないように、入ることを確かめてから取り除く。
-        if self.peek(buffer)?.is_none() {
-            return Ok(None);
-        }
         self.read(|socket| socket.recv_from(buffer))
     }
 
@@ -184,7 +180,7 @@ impl Dx {
     /// let socket = dx.make_udp_socket(Some(10001))?;
     /// dx.net_work_send_udp(&socket, [192, 168, 0, 2], None, b"hello")?;
     ///
-    /// let mut buffer = [0; 1024];
+    /// let mut buffer = vec![0; 65535];
     /// while let Some(received) = dx.net_work_recv_udp(&socket, &mut buffer)? {
     ///     println!("{}から{:?}", received.ip, &buffer[..received.length]);
     /// }
@@ -267,8 +263,8 @@ impl Dx {
     /// # Errors
     ///
     /// - 別の[`Dx`]で作ったソケットを渡したときは[`Error::HandleOwnerMismatch`]。
-    /// - データが`buffer`より長いときは[`NetworkError::BufferTooSmall`]。データは失われません。大きな`buffer`で
-    ///   もう一度呼ぶと受信できます。65535バイトあれば、必ず足ります。
+    /// - データが`buffer`より長いときは[`NetworkError::BufferTooSmall`]。そのデータは失われ、次に呼ぶと、
+    ///   その次のデータを受信します。65535バイトあれば、必ず足ります。
     /// - ほかの理由で受信できないときは[`NetworkError::Os`]。
     ///
     /// `Error`のとき、`buffer`の内容は不定です。
@@ -288,7 +284,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// [`Dx::net_work_recv_udp`]と同じです。
+    /// [`Dx::net_work_recv_udp`]と同じです。ただし、[`NetworkError::BufferTooSmall`]を返しても、データは失われません。
     pub fn net_work_recv_udp_to_peek(
         &self,
         socket: &UdpSocket,

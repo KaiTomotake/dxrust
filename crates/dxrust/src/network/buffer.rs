@@ -8,6 +8,8 @@ use std::{collections::VecDeque, io::IoSlice};
 use crate::NetworkError;
 
 const HEADER_SIZE: usize = 4;
+/// 1回にOSに渡す、データの長さの上限。大きすぎると、WinSockはWSAENOBUFSで失敗することがある。
+const MAX_SEND_SIZE: usize = 1 << 20;
 
 fn append(queue: &mut VecDeque<u8>, bytes: &[u8]) -> Result<(), NetworkError> {
     queue
@@ -153,11 +155,12 @@ impl SendBuffer {
             }
         }
         let (front, back) = self.data.as_slices();
-        let middle = self.remaining.min(front.len());
+        let count = self.remaining.min(MAX_SEND_SIZE);
+        let middle = count.min(front.len());
         [
             IoSlice::new(&self.header[self.header_sent..]),
             IoSlice::new(&front[..middle]),
-            IoSlice::new(&back[..self.remaining - middle]),
+            IoSlice::new(&back[..count - middle]),
         ]
     }
 
@@ -287,21 +290,46 @@ mod tests {
         // バッファーの終わりから始めに回り込む場合を含む。
         let mut buffer = RecvBuffer::new(false);
         let (mut written, mut expected) = (0_u32, 0_u32);
-        for step in 0..500 {
+        let mut wrapped = 0;
+        for step in 0..2000 {
             for _ in 0..step % 7 {
-                buffer.feed(&written.to_le_bytes()).unwrap();
+                buffer.feed(&[written as u8]).unwrap();
                 written += 1;
             }
-            for _ in 0..(buffer.len() / 4).min(step % 5) {
-                let mut bytes = [0; 4];
-                assert_eq!(buffer.read(&mut bytes, true), Some(4));
-                assert_eq!(u32::from_le_bytes(bytes), expected);
-                assert_eq!(buffer.read(&mut bytes, false), Some(4));
-                assert_eq!(u32::from_le_bytes(bytes), expected);
-                expected += 1;
+            // 残っているデータが少ないと、回り込みにくい。
+            let count = buffer.len().saturating_sub(20).min(step % 11);
+            if count == 0 {
+                continue;
             }
+            wrapped += u32::from(buffer.data.as_slices().0.len() < count);
+            let next: Vec<u8> = (expected..).take(count).map(|i| i as u8).collect();
+            let mut bytes = vec![0; count];
+            assert_eq!(buffer.read(&mut bytes, true), Some(count));
+            assert_eq!(bytes, next);
+            assert_eq!(read(&mut buffer, count), Some(next));
+            expected += count as u32;
         }
-        assert!(expected > 500);
+        assert!(wrapped > 10, "{wrapped}");
+    }
+
+    #[test]
+    fn 長いデータは分けて渡す() {
+        let data: Vec<u8> = (0..MAX_SEND_SIZE * 2 + 5)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut buffer = SendBuffer::new(true);
+        buffer.push(&data).unwrap();
+        let mut sent = Vec::new();
+        for expected in [4 + MAX_SEND_SIZE, MAX_SEND_SIZE, 5] {
+            let bytes = buffer.next_slices().concat_bytes();
+            assert_eq!(bytes.len(), expected);
+            buffer.advance(expected);
+            sent.extend(bytes);
+        }
+        assert_eq!(buffer.len(), 0);
+        // 分けて渡しても、長さは先頭に1回だけ付ける。
+        assert_eq!(sent[..4], (data.len() as u32).to_le_bytes());
+        assert!(sent[4..] == data);
     }
 
     /// 1回に最大`size`バイトずつ送ったときの、送った内容。

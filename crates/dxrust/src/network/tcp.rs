@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use windows::Win32::Networking::WinSock::WSAENOBUFS;
+
 use super::{
     CLOSE_TIME_OUT,
     IpData,
@@ -55,6 +57,9 @@ pub struct NetWorkOptions {
     ///
     /// DxLibやdxrustを使わない相手と通信するときは、`false`にします。渡したデータだけを送り、
     /// 届いた分からすぐに読めます。
+    ///
+    /// 独自の形式では、1つのデータは2147483647バイトまでです。すべて届くまで、届いた分がメモリに残り、
+    /// その間は読める長さが増えません。信頼できない相手と通信するときは、注意してください。
     #[doc(alias = "SetUseDXNetWorkProtocol")]
     #[doc(alias = "GetUseDXNetWorkProtocol")]
     #[doc(alias = "SetUseDXProtocol")]
@@ -249,6 +254,8 @@ fn write_all(mut stream: &TcpStream, buffer: &mut SendBuffer) -> Result<(), OsEr
             Ok(0) => break,
             Ok(count) => buffer.advance(count),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            // OSのメモリが一時的に足りない。後で送り直す。
+            Err(error) if error.raw_os_error() == Some(WSAENOBUFS.0) => break,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(OsError::from_io("send", &error)),
         }
@@ -320,6 +327,8 @@ fn is_canceled(error: &io::Error) -> bool {
         io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::Interrupted
+            // 相手のアドレスをもう得られないときに、標準ライブラリが返す。
+            | io::ErrorKind::InvalidInput
     )
 }
 
@@ -353,6 +362,25 @@ impl Inner {
             .borrow_mut()
             .push(handle.downgrade());
         handle
+    }
+
+    /// 切断を利用者がまだ確認していない接続を、確認済みにして返す。
+    fn next_lost_net_work(&self) -> Option<Handle<NetWorkResource>> {
+        let accepted = self.network.accepted.borrow();
+        super::live(&self.network.connections)
+            .into_iter()
+            .find(|handle| {
+                let resource = handle.resource();
+                let is_lost = match &resource.connection.borrow().phase {
+                    Phase::Connecting | Phase::Closed(NetworkError::Connect(_)) => false,
+                    Phase::Connected => false,
+                    Phase::Closed(_) => true,
+                };
+                is_lost
+                    && resource.is_lost_unknown.get()
+                    && !accepted.iter().any(|new| new.same_resource(handle))
+                    && resource.is_lost_unknown.replace(false)
+            })
     }
 
     fn start_connect(
@@ -401,6 +429,7 @@ impl Dx {
     ///
     /// - 接続を断られたときや、相手までの経路がないときは[`NetworkError::Connect`]。
     /// - [`NetWorkOptions::connect_time_out`]までに完了しないときは[`NetworkError::ConnectTimeOut`]。
+    ///   Windowsは、断られた接続を約2秒間試し続けるため、既定値では、断られたときもこちらになることがあります。
     #[doc(alias = "ConnectNetWork")]
     #[doc(alias = "ConnectNetWork_IPv6")]
     pub fn connect_net_work(
@@ -552,6 +581,10 @@ impl Dx {
     #[doc(alias = "GetNewAcceptNetWork")]
     pub fn new_accept_net_work(&self) -> Result<Option<NetWork>, Error> {
         let inner = self.enter();
+        // 続けて受け取るときに、毎回すべての接続を調べないように、残っていれば先に返す。
+        if let Some(handle) = inner.network.accepted.borrow_mut().pop_front() {
+            return Ok(Some(NetWork(handle)));
+        }
         inner.process_net_message();
         if let Some(handle) = inner.network.accepted.borrow_mut().pop_front() {
             return Ok(Some(NetWork(handle)));
@@ -577,20 +610,7 @@ impl Dx {
     pub fn lost_net_work(&self) -> Option<NetWork> {
         let inner = self.enter();
         inner.process_net_message();
-        let accepted = inner.network.accepted.borrow();
-        super::live(&inner.network.connections)
-            .into_iter()
-            .find(|handle| {
-                let resource = handle.resource();
-                let is_lost = match &resource.connection.borrow().phase {
-                    Phase::Connecting | Phase::Closed(NetworkError::Connect(_)) => false,
-                    Phase::Connected => false,
-                    Phase::Closed(_) => true,
-                };
-                let is_new = accepted.iter().any(|new| new.same_resource(handle));
-                is_lost && !is_new && resource.is_lost_unknown.replace(false)
-            })
-            .map(NetWork)
+        inner.next_lost_net_work().map(NetWork)
     }
 
     /// 接続の状態を返します。`GetNetWorkAcceptState`に当たります。

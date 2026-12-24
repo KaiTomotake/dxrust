@@ -2,10 +2,11 @@
 
 use std::{
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs as _},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
 };
 
-use crate::{Error, NetworkError, OsError};
+use super::socket;
+use crate::{Error, NetworkError};
 
 /// IPv6のアドレスです。`IPDATA_IPv6`に当たります。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -115,11 +116,9 @@ impl fmt::Display for IpData {
 }
 
 fn look_up(name: &str) -> Result<Vec<IpData>, Error> {
-    let addresses = (name, 0)
-        .to_socket_addrs()
-        .map_err(|error| NetworkError::HostNotFound(OsError::from_io("getaddrinfo", &error)))?;
+    let addresses = socket::look_up(name).map_err(NetworkError::HostNotFound)?;
     let mut found = Vec::new();
-    for address in addresses.map(IpData::from) {
+    for address in addresses.into_iter().map(IpData::from) {
         if !found.contains(&address) {
             found.push(address);
         }

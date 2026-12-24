@@ -1,35 +1,41 @@
-//! 標準ライブラリにない、待たないTCPの接続。
+//! 標準ライブラリにないソケットの処理。待たないTCPの接続と、Unicodeの名前の解決。
 
 use std::{
-    net::{SocketAddr, TcpStream},
+    net::{SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream},
     os::windows::io::{AsRawSocket as _, FromRawSocket as _, RawSocket},
     sync::OnceLock,
 };
 
-use windows::Win32::{
-    Foundation::{E_FAIL, WIN32_ERROR},
-    Networking::WinSock::{
-        AF_INET,
-        AF_INET6,
-        FD_SET,
-        IPPROTO_TCP,
-        SOCK_STREAM,
-        SOCKADDR_IN,
-        SOCKADDR_IN6,
-        SOCKADDR_INET,
-        SOCKET,
-        SOCKET_ERROR,
-        TIMEVAL,
-        WSA_FLAG_NO_HANDLE_INHERIT,
-        WSA_FLAG_OVERLAPPED,
-        WSADATA,
-        WSAEWOULDBLOCK,
-        WSAGetLastError,
-        WSASocketW,
-        WSAStartup,
-        connect,
-        select,
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, E_INVALIDARG, WIN32_ERROR},
+        Networking::WinSock::{
+            ADDRINFOW,
+            AF_INET,
+            AF_INET6,
+            FD_SET,
+            FreeAddrInfoW,
+            GetAddrInfoW,
+            IPPROTO_TCP,
+            SOCK_STREAM,
+            SOCKADDR_IN,
+            SOCKADDR_IN6,
+            SOCKADDR_INET,
+            SOCKET,
+            SOCKET_ERROR,
+            TIMEVAL,
+            WSA_FLAG_NO_HANDLE_INHERIT,
+            WSA_FLAG_OVERLAPPED,
+            WSADATA,
+            WSAEWOULDBLOCK,
+            WSAGetLastError,
+            WSASocketW,
+            WSAStartup,
+            connect,
+            select,
+        },
     },
+    core::{HSTRING, PCWSTR},
 };
 
 use crate::{OsError, error::OsResultExt as _};
@@ -47,6 +53,62 @@ fn start_up() -> Result<(), OsError> {
         return Err(OsError::new("WSAStartup", code));
     }
     Ok(())
+}
+
+/// 名前からアドレスを調べる。ポート番号は0になる。
+///
+/// 標準ライブラリの`ToSocketAddrs`は、ASCII以外の名前を正しく渡せない。
+pub(super) fn look_up(name: &str) -> Result<Vec<SocketAddr>, OsError> {
+    if name.contains('\0') {
+        return Err(OsError::new("GetAddrInfoW", E_INVALIDARG));
+    }
+    start_up()?;
+    let name = HSTRING::from(name);
+    let hints = ADDRINFOW {
+        ai_socktype: SOCK_STREAM.0,
+        ..Default::default()
+    };
+    let mut list = std::ptr::null_mut();
+    // SAFETY: `name`はヌル文字で終わり、`list`は書き込み可能である。
+    let code = unsafe { GetAddrInfoW(&name, PCWSTR::null(), Some(&hints), &mut list) };
+    if code != 0 {
+        let code = WIN32_ERROR(code as u32).to_hresult();
+        return Err(OsError::new("GetAddrInfoW", code));
+    }
+    let mut addresses = Vec::new();
+    let mut next = list.cast_const();
+    // SAFETY: `next`は、`GetAddrInfoW`が作り、まだ解放していない一覧の要素か、終わりを表すヌルである。
+    while let Some(info) = unsafe { next.as_ref() } {
+        // SAFETY: `ai_addr`は、`ai_addrlen`バイトの、読み取り可能なアドレスを指す。
+        addresses.extend(unsafe { read_address(info) });
+        next = info.ai_next;
+    }
+    // SAFETY: `GetAddrInfoW`が作った一覧で、以後は使わない。
+    unsafe { FreeAddrInfoW(Some(list)) };
+    Ok(addresses)
+}
+
+/// IPv4とIPv6のアドレスを読む。ほかの種類なら`None`。
+///
+/// # Safety
+///
+/// `info.ai_addr`は、`info.ai_addrlen`バイトの、読み取り可能なアドレスを指さなければならない。
+unsafe fn read_address(info: &ADDRINFOW) -> Option<SocketAddr> {
+    if info.ai_family == i32::from(AF_INET.0) && info.ai_addrlen >= size_of::<SOCKADDR_IN>() {
+        // SAFETY: 種類と大きさを確かめた。
+        let address = unsafe { info.ai_addr.cast::<SOCKADDR_IN>().read_unaligned() };
+        Some(SocketAddrV4::new(address.sin_addr.into(), 0).into())
+    } else if info.ai_family == i32::from(AF_INET6.0)
+        && info.ai_addrlen >= size_of::<SOCKADDR_IN6>()
+    {
+        // SAFETY: 種類と大きさを確かめた。
+        let address = unsafe { info.ai_addr.cast::<SOCKADDR_IN6>().read_unaligned() };
+        // SAFETY: 共用体のどちらの項目も`u32`で、どの値も有効である。
+        let scope_id = unsafe { address.Anonymous.sin6_scope_id };
+        Some(SocketAddrV6::new(address.sin6_addr.into(), 0, 0, scope_id).into())
+    } else {
+        None
+    }
 }
 
 /// 待たない設定のソケットを作り、接続を始める。完了は`is_connected`で調べる。
