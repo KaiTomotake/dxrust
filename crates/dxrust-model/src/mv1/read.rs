@@ -80,7 +80,7 @@ type Result<T> = std::result::Result<T, ModelError>;
 /// - 先頭の識別子が違うとき: [`ModelError::UnknownFormat`]
 /// - 内容が壊れているとき: [`ModelError::Corrupted`]
 /// - DxLibが読み込みに対応していない種類のキーか、圧縮された頂点があるとき: [`ModelError::Unsupported`]
-/// - 展開したデータか、頂点を置くメモリが足りないとき: [`ModelError::OutOfMemory`]
+/// - 展開したデータか、ファイルから読む頂点を置くメモリが足りないとき: [`ModelError::OutOfMemory`]
 pub fn load_mv1(data: &[u8], name: &str, options: &LoadModelOptions) -> Result<ModelData> {
     let compressed = data.strip_prefix(MAGIC).ok_or(ModelError::UnknownFormat)?;
     let body = dxa_decode(compressed).map_err(|error| match error.kind() {

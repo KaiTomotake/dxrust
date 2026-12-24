@@ -243,6 +243,8 @@ fn 滑らかにする角度で法線を分ける() {
             .build(&options)
             .unwrap();
         assert_eq!(model.frames()[0].smoothing_angle, limit);
+        // 計算し直す設定がなければ、自動生成の印は付けない。
+        assert!(!model.frames()[0].auto_create_normal);
         corners(&model)
     };
     let first = v(0.0, 0.0, -1.0);
@@ -363,6 +365,22 @@ fn 裏表に重ねた面はつなげない() {
         .build(&options)
         .unwrap();
     let front = v(0.0, 0.0, -1.0);
+    assert_eq!(
+        corners(&model).map_normals(),
+        [[front; 3], [front * -1.0; 3]]
+    );
+
+    // 180度折って重ねた、大きさの違う面も同じ。
+    let positions = [
+        v(0.0, 0.0, 0.0),
+        v(0.0, 1.0, 0.0),
+        v(1.0, 0.0, 0.0),
+        v(2.0, 0.0, 0.0),
+    ];
+    let faces = vec![face(0, &[0, 1, 2]), face(0, &[1, 0, 3])];
+    let model = single(mesh(&positions, faces), vec![white()])
+        .build(&options)
+        .unwrap();
     assert_eq!(
         corners(&model).map_normals(),
         [[front; 3], [front * -1.0; 3]]
@@ -522,6 +540,32 @@ fn テクスチャ座標から接線を作る() {
         assert!(normal.tangent.dot(normal.binormal).abs() < 1e-6);
         assert!((normal.tangent.size() - 1.0).abs() < 1e-6);
         assert!((normal.binormal.size() - 1.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn 最大数の層とテクスチャ座標の組を保存して読む() {
+    let layer = MaterialLayer {
+        texture: None,
+        blend_type: LayerBlendType::Translucent,
+    };
+    let mut material = white();
+    material.diffuse_layers = vec![layer; 8];
+    let mut source = mesh(&QUAD, vec![face(0, &[0, 1, 2])]);
+    // 組ごとに違う値にする。
+    source.uv_sets = (0..8).map(|set| vec![[set as f32, 0.5]; 4]).collect();
+    for corner in &mut source.faces[0].corners {
+        corner.uvs = vec![0; 8];
+    }
+    let model = single(source, vec![material]).build(&options()).unwrap();
+    let file = save_mv1(&model, None, &SaveMv1Options::default()).unwrap();
+    let loaded = load_mv1(&file, "", &options()).unwrap();
+    assert_eq!(loaded.materials()[0].diffuse_layers.len(), 8);
+    let mesh = &loaded.meshes()[0];
+    assert_eq!(mesh.uv_set_num, 8);
+    let uvs: Vec<_> = (0..8).map(|set| [set as f32, 0.5]).collect();
+    for vertex in 0..3 {
+        assert_eq!(mesh.vertex_uvs(vertex), uvs);
     }
 }
 

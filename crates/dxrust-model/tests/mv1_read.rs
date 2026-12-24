@@ -563,6 +563,23 @@ fn 最小値と刻みの全ての指数を読む() {
 }
 
 #[test]
+fn 面が使わない頂点の番号も確かめる() {
+    let mut s = sample::sample();
+    // 0番のメッシュの頂点を使うリストを空にして、2番の頂点の位置を、範囲の外にする。
+    let at = s.image.u32(s.meshes[0], "VertexData") as usize;
+    for list in &s.lists[..2] {
+        s.image.set(*list, "IndexNum", 0_u16);
+        s.image.set(*list, "VertexNum", 0_u16);
+    }
+    s.image.data[at + 2] = 4;
+    // シェイプも同じ頂点を使うので、頂点を読むときのエラーであることを確かめる。
+    let Err(ModelError::Corrupted { reason }) = load(&s.image) else {
+        panic!("壊れた頂点を読みました");
+    };
+    assert_eq!(reason, "頂点の位置がありません");
+}
+
+#[test]
 fn 壊れた番号と個数をエラーにする() {
     type Edit = fn(&mut Sample);
     let edits: &[(&str, Edit)] = &[
@@ -703,15 +720,6 @@ fn 壊れた番号と個数をエラーにする() {
             // データが足りていても、材質の層の最大数の8を超えられない。
             s.image.push(&[0; 1000]);
             s.image.set(s.meshes[2], "UVSetUnitNum", 9_u8)
-        }),
-        ("面が使わない頂点の位置の番号", |s| {
-            // 0番のメッシュの2番の頂点は、どのリストも使わないように、リストの番号を変える。
-            let at = s.image.u32(s.meshes[0], "VertexData") as usize;
-            for list in &s.lists[..2] {
-                s.image.set(*list, "IndexNum", 0_u16);
-                s.image.set(*list, "VertexNum", 0_u16);
-            }
-            s.image.data[at + 2] = 4;
         }),
         ("材質の層の個数", |s| {
             s.image.set(s.materials[0], "DiffuseLayerNum", 9_u32)
