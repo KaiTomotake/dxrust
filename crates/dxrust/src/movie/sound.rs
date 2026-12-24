@@ -650,7 +650,8 @@ mod tests {
 
     #[test]
     fn 遅い速度でも音が途切れない() {
-        for frequency in [250, 333, 500, 900, 1000] {
+        // 290では、ブロックの境目で、読み終えた標本に戻る。
+        for frequency in [250, 290, 333, 500, 900, 1000] {
             let source = Source {
                 buffer: Arc::new(filled(0..5000)),
                 format: SoundFormat::new(1000, 2, SampleFormat::F32),

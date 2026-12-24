@@ -559,7 +559,10 @@ pub fn set_movie_clock(dx: &Dx, clock: Option<u64>) {
 
 /// 動画の映像の復号を、`read`に替えます。
 ///
-/// `read`は、表示するフレームの番号を受け取り、動画と同じ大きさの画像を返します。画像が変わらなければ`None`を返します。
-pub fn replace_movie_decoder(movie: &Movie, read: impl FnMut(u64) -> Option<BaseImage> + 'static) {
+/// `read`は、表示するフレームの番号と、直前に位置を合わせ直したかを受け取り、動画と同じ大きさの画像を返します。画像が変わらなければ`None`を返します。
+pub fn replace_movie_decoder(
+    movie: &Movie,
+    read: impl FnMut(u64, bool) -> Option<BaseImage> + 'static,
+) {
     movie.replace_decoder(Box::new(read));
 }

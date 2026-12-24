@@ -24,6 +24,9 @@ impl Movie {
 /// フレームの番号は、最初のフレームを0とします。
 ///
 /// どの関数も、別の[`Dx`]で作った動画を渡したときは[`Error::HandleOwnerMismatch`]を返します。
+///
+/// 再生、停止、位置の変更、フレームの加算、更新は、同じ動画を復号している途中のコールバックから呼ぶと、
+/// 状態を変えずに[`MovieError::Busy`](crate::MovieError::Busy)を返します。
 impl Dx {
     /// 動画を、今の位置から再生します。`PlayMovieToGraph`に当たります。
     ///

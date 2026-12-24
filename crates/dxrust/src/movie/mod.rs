@@ -418,21 +418,25 @@ impl MovieResource {
     }
 }
 
-/// 試験のための、画像を作る関数。フレームの番号を受け取り、画像が変わらなければ`None`を返す。
+/// 試験のための、画像を作る関数。フレームの番号と、直前に位置を合わせ直したかを受け取る。画像が変わらなければ`None`を返す。
 #[cfg(feature = "testing")]
-pub(crate) type FakeRead = Box<dyn FnMut(u64) -> Option<BaseImage>>;
+pub(crate) type FakeRead = Box<dyn FnMut(u64, bool) -> Option<BaseImage>>;
 
 #[cfg(feature = "testing")]
-struct FakeDecoder(FakeRead);
+struct FakeDecoder {
+    read: FakeRead,
+    sought: bool,
+}
 
 #[cfg(feature = "testing")]
 impl MovieDecoder for FakeDecoder {
     fn seek(&mut self, _: u64) -> Result<(), OsError> {
+        self.sought = true;
         Ok(())
     }
 
     fn read(&mut self, frame: u64) -> Result<Option<BaseImage>, OsError> {
-        Ok((self.0)(frame))
+        Ok((self.read)(frame, std::mem::take(&mut self.sought)))
     }
 }
 
@@ -440,7 +444,10 @@ impl MovieDecoder for FakeDecoder {
 impl Movie {
     /// 映像の復号を、`read`に替える。
     pub(crate) fn replace_decoder(&self, read: FakeRead) {
-        *self.0.resource().decoder.borrow_mut() = Box::new(FakeDecoder(read));
+        *self.0.resource().decoder.borrow_mut() = Box::new(FakeDecoder {
+            read,
+            sought: false,
+        });
     }
 }
 

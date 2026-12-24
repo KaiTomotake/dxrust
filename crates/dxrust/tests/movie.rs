@@ -511,20 +511,31 @@ fn 途中で音声だけを読めなくなると原因をログに出力する()
     let movie = dx.open_movie_to_graph("a.avi").unwrap();
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
     reading.set(FAIL);
-    // 音声だけを進めて、溜めた分を使い切る。
-    let silent = (0..700).any(|_| {
+    // 音声だけを進めて溜めた分を使い切り、復号のスレッドの失敗が記録されるのを待つ。
+    let text = "動画`a.avi`の音声を途中から使えません: ";
+    let read_log = || std::fs::read_to_string(dir.0.join("Log.txt")).unwrap();
+    let start = Instant::now();
+    while !read_log().contains(text) {
+        assert!(start.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(2));
-        output.render(1) == [[0.0; 2]; BLOCK]
-    });
-    assert!(silent);
+        output.render(1);
+        assert_eq!(dx.process_message(), Ok(true));
+    }
     for _ in 0..3 {
         assert_eq!(dx.process_message(), Ok(true));
     }
+    // 溜めた1秒分を使い切ると、無音になる。
+    output.render(100);
+    assert_eq!(output.render(1), [[0.0; 2]; BLOCK]);
     assert_eq!(dx.movie_state_to_graph(&movie), Ok(true));
     dx.end().unwrap();
-    let log = std::fs::read_to_string(dir.0.join("Log.txt")).unwrap();
-    let text = "動画`a.avi`の音声を途中から使えません: ";
-    assert_eq!(log.matches(text).count(), 1, "{log}");
+    let log = read_log();
+    let mut lines = log.lines().filter(|line| line.contains(text));
+    // OSの一般的なエラーではなく、読み込みの失敗を出力する。
+    let line = lines.next().unwrap();
+    assert!(line.contains("動画ファイルの読み込み"), "{line}");
+    assert!(line.contains("0x80070070"), "{line}");
+    assert_eq!(lines.next(), None);
 }
 
 #[test]
@@ -1429,7 +1440,9 @@ fn 画像が変わらなければ更新とみなさない() {
     let (dx, _output) = manual();
     let movie = open(&dx, &SILENT);
     // 3フレーム目と4フレーム目は、2フレーム目と同じ画像になる。
-    replace_movie_decoder(&movie, |frame| {
+    // 続けて再生する間は、復号器の位置を合わせ直さない。
+    replace_movie_decoder(&movie, |frame, sought| {
+        assert!(!sought, "{frame}");
         (!(3..=4).contains(&frame)).then(|| plain(frame as u8 + 50))
     });
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
@@ -1463,7 +1476,7 @@ fn 復号の途中で操作すると失敗する() {
     // 動画が自分自身を持ち続けないように、後で取り除く。
     let inner_movie = Rc::new(RefCell::new(Some(movie.clone())));
     let slot = Rc::clone(&inner_movie);
-    replace_movie_decoder(&movie, move |frame| {
+    replace_movie_decoder(&movie, move |frame, _| {
         let dx = inner_dx.upgrade().unwrap();
         let slot = slot.borrow();
         let movie = slot.as_ref().unwrap();
@@ -1496,7 +1509,7 @@ fn 復号の途中で操作すると失敗する() {
     dx.pause_movie_to_graph(&movie).unwrap();
     let (inner_dx, inner_results) = (Rc::downgrade(&dx), Rc::clone(&results));
     let slot = Rc::clone(&inner_movie);
-    replace_movie_decoder(&movie, move |_| {
+    replace_movie_decoder(&movie, move |_, _| {
         let dx = inner_dx.upgrade().unwrap();
         let result = dx.add_movie_frame_to_graph(slot.borrow().as_ref().unwrap(), 1);
         inner_results.borrow_mut().push(result);
