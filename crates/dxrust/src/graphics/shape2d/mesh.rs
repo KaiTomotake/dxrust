@@ -68,6 +68,60 @@ struct ArcPoint {
     quadrant: Point,
 }
 
+/// 多角形の辺を延ばした直線。
+#[derive(Debug, Clone, Copy)]
+struct Edge {
+    point: Point,
+    /// 外側への向き。
+    normal: Point,
+}
+
+impl Edge {
+    /// `start`から`end`への辺。2つの点が同じであってはならない。
+    fn new(start: Point, end: Point) -> Self {
+        let [x, y] = sub(end, start);
+        let length = x.hypot(y);
+        Self {
+            point: start,
+            normal: [y / length, -x / length],
+        }
+    }
+
+    /// 直線から外側への距離。
+    fn distance(&self, point: Point) -> f64 {
+        dot(sub(point, self.point), self.normal)
+    }
+
+    /// 直線からの距離が`to`から`from`までで、長さの半分が`length`の帯。
+    fn strip(&self, from: f64, to: f64, length: f64) -> Vec<Point> {
+        let [x, y] = self.normal;
+        let along = scale([-y, x], length);
+        let at = |distance| add(self.point, scale(self.normal, distance));
+        vec![
+            add(at(from), along),
+            sub(at(from), along),
+            sub(at(to), along),
+            add(at(to), along),
+        ]
+    }
+}
+
+/// へこみのない多角形のうち、`value`が0以上の部分。`value`は座標の1次式でなければならない。
+fn clip(polygon: &[Point], value: impl Fn(Point) -> f64) -> Vec<Point> {
+    let mut result = Vec::with_capacity(polygon.len() + 1);
+    for (i, &point) in polygon.iter().enumerate() {
+        let next = polygon[(i + 1) % polygon.len()];
+        let (a, b) = (value(point), value(next));
+        if a >= 0.0 {
+            result.push(point);
+        }
+        if (a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0) {
+            result.push(add(point, scale(sub(next, point), a / (a - b))));
+        }
+    }
+    result
+}
+
 /// 閉じた縁の線。画面の上で時計回りに並ぶ。
 enum Outline {
     Polygon(Vec<Corner>),
@@ -157,12 +211,19 @@ impl Outline {
                 let next = (i + 1) % corners.len();
                 let edge = sub(corners[next].point, corners[i].point);
                 let moved = sub(self.at(next, offset), self.at(i, offset));
-                dot(moved, edge) >= -TOLERANCE * edge[0].hypot(edge[1])
+                // 座標が大きければ、それに比例した誤差も認める。
+                let [x, y] = corners[i].point;
+                let tolerance = TOLERANCE.max((x.abs() + y.abs()) * 1e-14);
+                dot(moved, edge) >= -tolerance * edge[0].hypot(edge[1])
             }),
             Self::Curve { half_size, .. } => {
                 half_size.iter().all(|size| size + offset >= -TOLERANCE)
             }
         }
+    }
+
+    fn is_rect(&self) -> bool {
+        (0..self.len()).all(|i| self.right_angle(i).is_some())
     }
 
     fn right_angle(&self, index: usize) -> Option<(Point, Point)> {
@@ -271,15 +332,21 @@ impl Mesh {
         Some(mesh)
     }
 
-    /// 塗りつぶすか、枠を描く。枠の内側の穴がなくなるほど線が太ければ、外側の縁の内側を塗りつぶす。
-    /// 小さすぎて縁を滑らかにできなければ`None`。
+    /// 塗りつぶすか、枠を描く。小さすぎて縁を滑らかにできなければ`None`。
     fn new(outline: &Outline, style: Style) -> Option<Self> {
         let Style::Line(half) = style else {
             return Self::fill(outline, 0.0);
         };
         let (outer, inner) = (LINE_CENTER + half, LINE_CENTER - half);
         if !(outline.is_valid(inner - EDGE) && outline.is_valid(outer + EDGE)) {
-            return Self::fill(outline, outer);
+            return match outline {
+                // 一部の辺だけが消えて、穴が残ることがある。
+                Outline::Polygon(corners) if !outline.is_rect() => {
+                    Some(Self::polygon_frame(corners, outer, inner))
+                }
+                // 辺が消えるときは、穴もなくなる。外側の縁の内側を塗りつぶす。
+                _ => Self::fill(outline, outer),
+            };
         }
         let mut mesh = Self::default();
         mesh.push_edge(outline, outer, false);
@@ -295,6 +362,74 @@ impl Mesh {
             }
         }
         Some(mesh)
+    }
+
+    /// 三角形か四角形の枠のうち、縁を動かすと辺が消えるもの。ずれが`outer`の縁から`inner`の縁までを描く。
+    ///
+    /// 角ごとではなく、最も近い辺ごとに分ける。
+    fn polygon_frame(corners: &[Corner], outer: f64, inner: f64) -> Self {
+        let count = corners.len();
+        let edges: Vec<_> = (0..count)
+            .map(|i| Edge::new(corners[i].point, corners[(i + 1) % count].point))
+            .collect();
+        // へこんだ角をはさむ2つの辺。ずれの小さい方が、図形の縁になる。
+        let reflex = (0..count)
+            .map(|i| ((i + count - 1) % count, i))
+            .find(|&(a, b)| cross(edges[a].normal, edges[b].normal) < 0.0);
+        // 辺が縁になる範囲。`(a, b)`は、辺aのずれが辺bのずれ以上であることを表す。
+        let mut faces = Vec::new();
+        for i in 0..count {
+            let others = |i: usize| {
+                (0..count).filter(move |&j| j != i && reflex.is_none_or(|(a, b)| j != a && j != b))
+            };
+            let base: Vec<_> = others(i).map(|j| (i, j)).collect();
+            match reflex {
+                Some((a, b)) if i == a || i == b => {
+                    faces.push((i, [base, vec![(a + b - i, i)]].concat()));
+                }
+                Some((a, b)) => {
+                    faces.push((i, [base.clone(), vec![(b, a), (i, a)]].concat()));
+                    faces.push((i, [base, vec![(a, b), (i, b)]].concat()));
+                }
+                None => faces.push((i, base)),
+            }
+        }
+        // どの辺も、範囲の全体を覆う長さに延ばしておく。
+        let size = corners
+            .iter()
+            .flat_map(|corner| sub(corner.point, corners[0].point))
+            .fold(outer - inner + 1.0, |max, value| max.max(value.abs()));
+        let bands = [
+            [(outer + EDGE, 0.0), (outer - EDGE, 1.0)],
+            [(outer - EDGE, 1.0), (inner + EDGE, 1.0)],
+            [(inner + EDGE, 1.0), (inner - EDGE, 0.0)],
+        ];
+        let mut mesh = Self::default();
+        for (i, conditions) in faces {
+            for [(from, from_coverage), (to, to_coverage)] in bands {
+                if from <= to {
+                    continue;
+                }
+                let mut face = edges[i].strip(from, to, size * 1e4);
+                for &(a, b) in &conditions {
+                    face = clip(&face, |point| {
+                        edges[a].distance(point) - edges[b].distance(point)
+                    });
+                }
+                let vertex = |point: Point| {
+                    let ratio = ((edges[i].distance(point) - to) / (from - to)).clamp(0.0, 1.0);
+                    MeshVertex {
+                        position: point,
+                        coverage: [1.0, to_coverage + (from_coverage - to_coverage) * ratio],
+                        inverse: false,
+                    }
+                };
+                for k in 2..face.len() {
+                    mesh.0.extend([face[0], face[k - 1], face[k]].map(vertex));
+                }
+            }
+        }
+        mesh
     }
 
     /// 角を順に結んだ多角形。小さすぎるときと、辺が交差するときは`None`。
@@ -619,6 +754,62 @@ mod tests {
                 frame(0.5, |offset| fill(p, offset))
             });
         }
+    }
+
+    #[test]
+    fn 短い辺が消えても枠の穴は残る() {
+        // 縁の線は、へこんだ角をはさむ2つの辺では近い方、ほかの辺とは遠い方で決まる。
+        let convex: [Point; 4] = [[14.0, 1.0], [15.5, 1.5], [27.0, 20.0], [3.0, 18.0]];
+        let concave: [Point; 4] = [[1.0, 1.0], [27.0, 4.0], [30.0, 1.0], [25.0, 28.0]];
+        // へこんだ角をはさむ辺が短い。
+        let notch: [Point; 4] = [[1.0, 1.0], [23.0, 23.0], [26.0, 23.0], [4.0, 34.0]];
+        let triangle: [Point; 3] = [[2.0, 2.0], [28.0, 3.0], [5.0, 25.0]];
+        let distance = |points: [Point; 4], reflex: Option<usize>, p| {
+            let distances = distances(points, p);
+            match reflex {
+                Some(i) => {
+                    let (a, b) = ((i + 3) % 4, i);
+                    let near = distances[a].min(distances[b]);
+                    near.max(distances[(i + 1) % 4]).max(distances[(i + 2) % 4])
+                }
+                None => distances.into_iter().fold(f64::NEG_INFINITY, f64::max),
+            }
+        };
+        for (points, reflex) in [(convex, None), (concave, Some(1)), (notch, Some(1))] {
+            for shift in 0..4 {
+                let rotated: [Point; 4] = std::array::from_fn(|i| points[(i + shift) % 4]);
+                let mut reversed = rotated;
+                reversed.reverse();
+                for half in [0.5, 1.0, 1.75, 3.0, 6.0, 20.0] {
+                    for corners in [rotated, reversed] {
+                        let mesh = Mesh::polygon(&corners, Style::Line(half)).unwrap();
+                        assert_opacity(&mesh, [-9.0, -9.0, 39.0, 37.0], |p| {
+                            let distance = distance(points, reflex, p);
+                            frame(half, |offset| ramp(distance, offset))
+                        });
+                    }
+                }
+            }
+        }
+        // 小さい三角形の枠も、同じように決まる。
+        let small = triangle.map(|point| scale(point, 0.1));
+        let mesh = Mesh::polygon(&small, Style::Line(0.75)).unwrap();
+        assert_opacity(&mesh, [-3.0, -3.0, 6.0, 6.0], |p| {
+            let distance = distances(small, p)
+                .into_iter()
+                .fold(f64::NEG_INFINITY, f64::max);
+            frame(0.75, |offset| ramp(distance, offset))
+        });
+    }
+
+    #[test]
+    fn 直角にへこんだ角の縁も辺からの距離で決まる() {
+        let points = [[10.0, 10.0], [30.0, 30.0], [50.0, 10.0], [30.0, 70.0]];
+        let mesh = Mesh::polygon(&points, Style::Fill).unwrap();
+        assert_opacity(&mesh, [0.0, 0.0, 60.0, 80.0], |p| {
+            let [a, b, c, d] = distances(points, p).map(|distance| ramp(distance, 0.0));
+            a.max(b).min(c).min(d)
+        });
     }
 
     #[test]

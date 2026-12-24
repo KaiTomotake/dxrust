@@ -3,7 +3,7 @@
 mod mesh;
 mod raster;
 
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
 
 use dxrust_core::{ColorU8, Error as CoreError};
 use windows::Win32::Graphics::{
@@ -25,7 +25,7 @@ use super::{
     Graphics,
     batch::{Topology, Vertex},
     state::DrawSetting,
-    transform::IDENTITY_2D,
+    transform::{IDENTITY_2D, Matrix2d},
 };
 use crate::{
     Dx,
@@ -274,10 +274,13 @@ impl Painter {
     }
 
     fn draw_rounded(&self, shape: &Rounded, color: ColorU8) -> Result<(), Error> {
-        let rows = self
-            .clip_size()
-            .map_or(i64::MIN / 4..i64::MAX / 4, |(_, height)| 0..height);
-        self.draw_boxes(shape.boxes(rows), color)
+        self.draw_boxes(shape.boxes(self.visible_rows()), color)
+    }
+
+    /// 画面に映りうる行。変換行列があれば、変換する前の座標で表す。
+    fn visible_rows(&self) -> Range<i64> {
+        let size = self.graphics.target.borrow().screen.size();
+        visible_rows(&self.setting.transform_2d, size)
     }
 
     /// 画面の大きさ。変換行列がなければ、この範囲の外を先に切り取る。変換行列があれば`None`。
@@ -289,6 +292,36 @@ impl Painter {
             (width.into(), height.into())
         })
     }
+}
+
+/// `matrix`で変換すると、`size`の画面に映りうる行。求められなければ、すべての行。
+fn visible_rows(matrix: &Matrix2d, (width, height): (u32, u32)) -> Range<i64> {
+    const ALL: Range<i64> = i64::MIN / 4..i64::MAX / 4;
+    // 画面の4つの角を、変換する前の座標に戻す。逆行列の代わりに余因子行列を使う。倍率は、後で割ると消える。
+    let [x, y, origin] = matrix.map(|row| row.map(f64::from));
+    let cross =
+        |[a, b, c]: [f64; 3], [d, e, f]: [f64; 3]| [b * f - c * e, c * d - a * f, a * e - b * d];
+    let (row_y, row_w) = (cross(origin, x), cross(x, y));
+    let [width, height] = [width, height].map(f64::from);
+    let corners = [[0.0, 0.0], [width, 0.0], [0.0, height], [width, height]].map(|[x, y]| {
+        let dot = |[a, b, c]: [f64; 3]| a * x + b * y + c;
+        (dot(row_y), dot(row_w))
+    });
+    // 符号がそろっていなければ、画面の中に、無限に遠い点がある。
+    if !(corners.iter().all(|corner| corner.1 > 0.0) || corners.iter().all(|corner| corner.1 < 0.0))
+    {
+        return ALL;
+    }
+    let rows = corners.map(|(y, w)| y / w);
+    if !rows.iter().all(|row| row.is_finite()) {
+        return ALL;
+    }
+    let start = rows.into_iter().fold(f64::INFINITY, f64::min);
+    let end = rows.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    // 計算の誤差の分だけ広げる。画素の数より小さい誤差なら、結果は変わらない。
+    let margin = 1.0 + (start.abs().max(end.abs())) * 1e-6;
+    let clamp = |row: f64| (row as i64).clamp(ALL.start, ALL.end);
+    clamp((start - margin).floor())..clamp((end + margin).ceil())
 }
 
 /// 矩形を作る2つの三角形の頂点。
@@ -718,8 +751,8 @@ impl Dx {
     ///
     /// 枠の線の中心は、三角形の縁から半画素だけ内側です。
     ///
-    /// 縁を滑らかにできないほど小さいか細い三角形は、座標の小数点以下を切り捨て、[`Dx::draw_triangle`]と
-    /// 同じように描きます。
+    /// 縁を滑らかに塗りつぶせないほど小さいか細い三角形と、点が一直線に並ぶ三角形は、座標の小数点以下を
+    /// 切り捨て、[`Dx::draw_triangle`]と同じように描きます。
     pub fn draw_triangle_aa(
         &self,
         points: [(f32, f32); 3],
@@ -770,8 +803,8 @@ impl Dx {
     /// `points`は、4つの角を、縁に沿った順に並べたものです。
     /// 枠の線の中心は、四角形の縁から半画素だけ内側です。
     ///
-    /// 縁を滑らかにできないほど小さいか細い四角形と、辺が交差する四角形は、座標の小数点以下を切り捨て、
-    /// [`Dx::draw_quadrangle`]と同じように描きます。
+    /// 縁を滑らかに塗りつぶせないほど小さいか細い四角形、点が重なる四角形、辺が交差する四角形は、座標の
+    /// 小数点以下を切り捨て、[`Dx::draw_quadrangle`]と同じように描きます。
     pub fn draw_quadrangle_aa(
         &self,
         points: [(f32, f32); 4],
@@ -821,6 +854,7 @@ impl Dx {
     ///
     /// `corner1`と`corner2`は、囲む矩形の向かい合う2つの角です。幅か高さが0なら、何も描きません。
     /// `radius`は、角の横と縦の半径です。0以下の半径は1に、幅か高さの半分を超える半径は半分にします。
+    /// [`Dx::draw_round_rect`]と形がそろうように、円弧の半径は`radius`より半画素だけ大きくします。
     /// 角ごとに、円弧の両端を含む`posnum`個の点を直線で結びます。`posnum`は、2から64に収めます。
     /// 枠の線の中心は、縁から半画素だけ内側です。
     pub fn draw_round_rect_aa(
@@ -918,4 +952,68 @@ fn ellipse(center: (i32, i32), radius: (i32, i32), style: ShapeStyle) -> Rounded
         ShapeStyle::Line(thickness) => Some(thickness),
     };
     Rounded::ellipse(center, (radius.0.into(), radius.1.into()), thickness)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: Range<i64> = i64::MIN / 4..i64::MAX / 4;
+
+    /// 変換した後の画面の上端と下端に当たる行を、過不足なく含むことを確かめる。
+    #[track_caller]
+    fn assert_rows(matrix: Matrix2d, (first, last): (i64, i64)) {
+        let rows = visible_rows(&matrix, (320, 240));
+        assert!(rows.start <= first && rows.end >= last, "{rows:?}");
+        assert!(
+            rows.start >= first - 3 && rows.end <= last + 3,
+            "{rows:?}が広すぎる"
+        );
+    }
+
+    #[test]
+    fn 画面に映る行を変換する前の座標で求める() {
+        assert_rows(IDENTITY_2D, (0, 240));
+        // 平行移動、拡大、上下の反転。
+        assert_rows(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [7.0, -50.0, 1.0]],
+            (50, 290),
+        );
+        assert_rows(
+            [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]],
+            (0, 120),
+        );
+        assert_rows(
+            [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 100.0, 1.0]],
+            (-140, 100),
+        );
+        // XとYの入れ替え。画面の横幅に当たる。
+        assert_rows(
+            [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            (0, 320),
+        );
+        // Wが一定の変換と、画面の中でWの符号が変わらない変換。
+        assert_rows(
+            [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+            (0, 240),
+        );
+        // Y / (1 + Y / 480)が0から240になる。
+        assert_rows(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0 / 480.0], [0.0, 0.0, 1.0]],
+            (0, 480),
+        );
+    }
+
+    #[test]
+    fn 映る行が決まらなければすべての行にする() {
+        for matrix in [
+            [[0.0; 3]; 3],
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            // Y / (1 + Y / 120)は、120で無限に遠くなる。
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0 / 120.0], [0.0, 0.0, 1.0]],
+            [[f32::MAX; 3]; 3],
+        ] {
+            assert_eq!(visible_rows(&matrix, (320, 240)), ALL, "{matrix:?}");
+        }
+    }
 }

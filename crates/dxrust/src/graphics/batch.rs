@@ -405,7 +405,7 @@ impl Batch {
     /// `texture`の画素を、アルファも含めてそのまま`screen`に写す。
     ///
     /// `source`は`texture`の大きさの範囲、`(x, y)`は`screen`に写す左上の位置。どちらもはみ出してはならない。
-    /// 追加された三角形より先に描くため、先に`render`を呼ぶ。
+    /// 追加された図形より先に描くため、先に`render`を呼ぶ。
     pub(super) fn copy(
         &self,
         device: &Device,
@@ -437,7 +437,7 @@ impl Batch {
     /// `screen`の`rect`を`color`にし、`z_buffer`の同じ範囲を、組になっている値にする。
     ///
     /// `rect`は`screen`の内側になければならない。`color`が`None`なら、色は変えない。
-    /// 追加された三角形より先に描くため、先に`render`を呼ぶ。
+    /// 追加された図形より先に描くため、先に`render`を呼ぶ。
     ///
     /// `ClearView`は、対応していないドライバーでは失敗を知らせずに何もしないため、使わない。
     pub(super) fn fill(

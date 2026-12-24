@@ -859,6 +859,12 @@ fn assert_smooth(
                 assert_eq!(actual, INK, "画素({x}, {y})");
             } else {
                 edge_num += 1;
+                // アルファは、不透明度を2回掛けるため、誤差が2倍になる。
+                let alpha = 255.0 * opacity * opacity + f64::from(BACK[3]) * (1.0 - opacity);
+                assert!(
+                    (f64::from(actual[3]) - alpha).abs() < 2.0 * 255.0 * 0.01 + 0.6,
+                    "画素({x}, {y}): {actual:?}のアルファは{alpha}と違う"
+                );
                 for i in 0..3 {
                     let [ink, back] = [INK[i], BACK[i]].map(f64::from);
                     let expected = back + (ink - back) * opacity;
@@ -1022,9 +1028,9 @@ fn 縁の滑らかな円と楕円() {
                     dx.draw_oval_aa((cx, cy), (a, b), 256, ink(), style)
                 }
             };
-            let opacity = |x: f64, y: f64| {
+            let opacity = |x: f64, y: f64, shift: f64| {
                 let (x, y) = (x - f64::from(cx) - 0.5, y - f64::from(cy) - 0.5);
-                let distance = oval_distance(x, y, (a.into(), b.into()));
+                let distance = oval_distance(x, y, (a.into(), b.into())) + shift;
                 match style {
                     Fill => ramp(distance, 0.5),
                     Line(60.0) => ramp(distance, 30.0),
@@ -1035,12 +1041,21 @@ fn 縁の滑らかな円と楕円() {
                 }
             };
             // 楕円では、縁の線が曲がるため、点の間を結ぶ補間の値が、わずかにずれる。
-            // 不透明度が端の値に近い画素は、完全な一致を求めずに調べる。
+            // 縁からの距離が0.05変わっても縁にかからない画素だけに、完全な一致を求める。
             let image = drawn(&dx, draw);
             for y in 0..image.height {
                 for x in 0..image.width {
-                    let opacity = opacity(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                    let [opacity, near, far] = [0.0, -0.05, 0.05]
+                        .map(|shift| opacity(f64::from(x) + 0.5, f64::from(y) + 0.5, shift));
                     let actual = image.pixel(x, y);
+                    if near == far && (opacity == 0.0 || opacity == 1.0) {
+                        let expected = if opacity == 0.0 { BACK } else { INK };
+                        assert_eq!(
+                            actual, expected,
+                            "半径({a}, {b})、{style:?}、画素({x}, {y})"
+                        );
+                        continue;
+                    }
                     let expected: [f64; 3] = std::array::from_fn(|i| {
                         let [ink, back] = [INK[i], BACK[i]].map(f64::from);
                         back + (ink - back) * opacity
@@ -1205,14 +1220,23 @@ fn 縁を滑らかにできない三角形と四角形は滑らかにせずに�
         for (style, fill) in [(Fill, true), (Line(1.0), false), (Line(4.0), false)] {
             let expected = drawn(&dx, || dx.draw_triangle(points.map(truncated), ink(), fill));
             let actual = drawn(&dx, || dx.draw_triangle_aa(points, ink(), style));
-            // 太い線は、縁の内側を塗りつぶして、滑らかに描けることがある。
-            if style != Line(4.0) || points[0].1 == points[1].1 {
+            // 枠は、点が一直線に並ばなければ、滑らかにできる。
+            if fill || points[0].1 == points[1].1 {
                 assert_pixels(&actual, |x, y| expected.pixel(x, y));
             }
         }
     }
     // 辺が交差する四角形。
     let points = [(3.5, 4.5), (20.5, 15.5), (20.5, 4.5), (3.5, 15.5)];
+    // 点が重なる四角形。
+    let folded = [(3.5, 4.5), (3.5, 4.5), (20.5, 15.5), (3.5, 15.5)];
+    for (style, fill) in [(Fill, true), (Line(1.0), false)] {
+        let expected = drawn(&dx, || {
+            dx.draw_quadrangle(folded.map(truncated), ink(), fill)
+        });
+        let actual = drawn(&dx, || dx.draw_quadrangle_aa(folded, ink(), style));
+        assert_pixels(&actual, |x, y| expected.pixel(x, y));
+    }
     for (style, fill) in [(Fill, true), (Line(1.0), false)] {
         let expected = drawn(&dx, || {
             dx.draw_quadrangle(points.map(truncated), ink(), fill)
@@ -1220,6 +1244,31 @@ fn 縁を滑らかにできない三角形と四角形は滑らかにせずに�
         let actual = drawn(&dx, || dx.draw_quadrangle_aa(points, ink(), style));
         assert_pixels(&actual, |x, y| expected.pixel(x, y));
         assert_eq!(expected.pixel(5, 13) == INK, fill);
+    }
+}
+
+#[test]
+fn 短い辺のある四角形の枠は中を塗らない() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(48, 40).init().unwrap();
+    for width in [1.0, 2.0, 8.0] {
+        let points = [
+            (23.0 - width / 2.0, 3.0),
+            (23.0 + width / 2.0, 3.0),
+            (43.0, 34.0),
+            (3.0, 34.0),
+        ];
+        for thickness in [1.0, 3.0, 8.0] {
+            assert_smooth(
+                &dx,
+                || dx.draw_quadrangle_aa(points, ink(), Line(thickness)),
+                |x, y| {
+                    let distance = convex_distance(points, x, y);
+                    frame(thickness.into(), |offset| ramp(distance, offset))
+                },
+            );
+            assert_eq!(screen(&dx).pixel(23, 24), BACK);
+        }
     }
 }
 
@@ -1259,6 +1308,16 @@ fn 縁の滑らかな角の丸い四角形() {
         assert_nothing(&dx, || {
             dx.draw_round_rect_aa((6.0, 5.0), (30.0, 5.0), (3.0, 3.0), 8, ink(), style)
         });
+        // 半径が0より大きければ、1より小さくてもそのまま使う。
+        let small = drawn(&dx, || {
+            dx.draw_round_rect_aa(min, max, (0.125, 0.125), 8, ink(), style)
+        });
+        let one = drawn(&dx, || {
+            dx.draw_round_rect_aa(min, max, (1.0, 1.0), 8, ink(), style)
+        });
+        // 角の画素の濃さが変わる。太さ3の線では、角が1画素外にある。
+        let corner = if style == Line(3.0) { (5, 5) } else { (6, 5) };
+        assert!(small.pixel(corner.0, corner.1)[0] > one.pixel(corner.0, corner.1)[0]);
         // 0以下の半径は1になる。点の数は、2より少なければ2になる。
         for radius in [(0.0, 0.0), (-3.0, -0.5)] {
             let draw = |radius, posnum| {
@@ -1269,6 +1328,21 @@ fn 縁の滑らかな角の丸い四角形() {
             let expected = draw((1.0, 1.0), 2);
             assert_pixels(&draw(radius, 0), |x, y| expected.pixel(x, y));
         }
+        // 1画素より細ければ、幅の分だけ薄くなる。太さ3の線では、幅2.25の線を3画素に広げる。
+        let (reach, opacity) = if style == Line(3.0) {
+            (1.5, 0.75)
+        } else {
+            (0.5, 0.25)
+        };
+        assert_smooth(
+            &dx,
+            || dx.draw_round_rect_aa((7.375, 4.0), (7.625, 15.0), (1.0, 1e-6), 8, ink(), style),
+            |x, y| {
+                // 両端は、半径が`reach`の半円になる。
+                let beyond = ((y - 9.5).abs() - 5.0).max(0.0);
+                opacity * ramp((x - 7.5).hypot(beyond), reach)
+            },
+        );
         // 半径が大きければ、円になる。
         let expected = drawn(&dx, || {
             dx.draw_circle_aa((19.5, 17.5), 11.5, 124, 0.0, ink(), style)
@@ -1327,6 +1401,22 @@ fn solid_draws(dx: &Dx) -> Vec<(&'static str, Draw<'_>)> {
         (
             "draw_round_rect",
             Box::new(move |c| dx.draw_round_rect(rect(4, 4, 8, 8), (1, 1), c, true)),
+        ),
+        (
+            "円の枠",
+            Box::new(|c| dx.draw_circle((8, 5), 3, c, Line(1))),
+        ),
+        (
+            "楕円の枠",
+            Box::new(|c| dx.draw_oval((8, 5), (3, 2), c, Line(2))),
+        ),
+        (
+            "角の丸い四角形の枠",
+            Box::new(move |c| dx.draw_round_rect(rect(5, 3, 10, 9), (1, 1), c, false)),
+        ),
+        (
+            "四角形の枠",
+            Box::new(|c| dx.draw_quadrangle([(5, 5), (9, 5), (9, 9), (5, 9)], c, false)),
         ),
         ("draw_pixel", Box::new(|c| dx.draw_pixel((5, 5), c))),
         (
@@ -1403,6 +1493,15 @@ fn 色と不透明度と輝度をどの関数にも適用する() {
     let ink = color([100, 250, 50, 153]);
     // 青は200 + (30 - 200) / 5。
     let expected = [100, 50, 166, 214];
+    // 色と輝度の積は、原典と同じく切り捨てる。
+    let truncated = drawn(&dx, || {
+        dx.set_draw_blend_mode(BlendMode::NoBlend, 0);
+        let result = dx.draw_pixel((0, 0), color([9, 9, 9, 255]));
+        dx.set_draw_blend_mode(BlendMode::Alpha, 85);
+        result
+    });
+    // 9 * 51 / 255 = 1.8、9 * 153 / 255 = 5.4。
+    assert_eq!(truncated.pixel(0, 0), [9, 1, 5, 255]);
     for (name, draw) in solid_draws(&dx).into_iter().chain(smooth_draws(&dx)) {
         clear(&dx, back);
         draw(ink).unwrap();
@@ -1542,6 +1641,14 @@ fn どの方法でも縁を滑らかにする() {
                 let image = screen(&dx);
                 let full = image.pixel(6, 6);
                 let context = format!("{mode:?}({param})、{add_color:?}");
+                // 画像の色を無視する設定は、図形の縁に影響しない。
+                dx.set_ignore_draw_graph_color(true);
+                clear(&dx, BLEND_BACK);
+                dx.draw_box_aa((3.5, 3.0), (9.5, 9.0), color(BLEND_INK), Fill)
+                    .unwrap();
+                let ignored = screen(&dx);
+                dx.set_ignore_draw_graph_color(false);
+                assert_eq!(ignored.pixel(3, 6), image.pixel(3, 6), "{context}");
                 for (x, y) in [(2, 6), (10, 6), (6, 2), (6, 9)] {
                     assert_eq!(image.pixel(x, y), BLEND_BACK, "{context}、({x}, {y})");
                 }
@@ -1640,6 +1747,40 @@ fn 変換行列で拡大する() {
             ramp(3.0 - x, 0.0) * ramp(x - 9.0, 0.0) * ramp(4.0 - y, 0.0) * ramp(y - 8.0, 0.0)
         },
     );
+    // 角の丸い四角形は、縁を滑らかにしない。
+    let image = drawn(&dx, || {
+        dx.draw_round_rect(rect(3, 4, 13, 14), (4, 4), ink(), true)
+    });
+    for y in 0..40 {
+        for x in 0..48 {
+            assert!([INK, BACK].contains(&image.pixel(x, y)));
+        }
+    }
+    // 画面よりはるかに大きい図形でも、平行移動だけなら、座標をずらして描くのと同じになる。
+    for r in [5000, 20000, 1_000_000] {
+        // 縁が画面を斜めに横切る。
+        let offset = (f64::from(r) * std::f64::consts::FRAC_1_SQRT_2) as i32;
+        let area = rect(4, 20 - r, 40, 25);
+        for style in [Fill, Line(1), Line(4)] {
+            let fill = style == Fill;
+            dx.set_transform_to_2d(MatrixD::IDENTITY).unwrap();
+            let circle = drawn(&dx, || {
+                dx.draw_circle((24 + offset, 20 + offset), r, ink(), style)
+            });
+            let round = drawn(&dx, || dx.draw_round_rect(area, (16, 30), ink(), fill));
+            dx.set_transform_to_2d(MatrixD::translation(VectorD::new(3.0, -2.0, 0.0)))
+                .unwrap();
+            let moved = drawn(&dx, || {
+                dx.draw_circle((21 + offset, 22 + offset), r, ink(), style)
+            });
+            assert_pixels(&moved, |x, y| circle.pixel(x, y));
+            let moved = drawn(&dx, || {
+                let area = rect(area.left - 3, area.top + 2, area.right - 3, area.bottom + 2);
+                dx.draw_round_rect(area, (16, 30), ink(), fill)
+            });
+            assert_pixels(&moved, |x, y| round.pixel(x, y));
+        }
+    }
     // 縮小すると画面に入る図形も描く。
     dx.set_transform_to_2d(scaling(0.25)).unwrap();
     let image = drawn(&dx, || dx.draw_circle((96, 80), 60, ink(), Fill));
@@ -1668,10 +1809,9 @@ fn 種類の違う図形を呼んだ順に重ねる() {
     }
     let image = screen(&dx);
     let row: [Rgba; 6] = std::array::from_fn(|x| image.pixel(x as u32, 0));
+    // 画素ごとに、最後に描いたものが残る。5番目は画像の色になる。
     let mut expected = colors;
-    // 線は、点より前に描いた。
     expected[4] = [1, 1, 1, 255];
-    // 3番目の画素より右は、後から描いたもので隠れる。
     assert_eq!(row, expected);
 }
 
@@ -1853,6 +1993,10 @@ fn 極端な値でも止まらない() {
                 for style in [Fill, Line(-f32::MAX), Line(1.0), Line(f32::MAX)] {
                     dx.draw_box_aa((a, b), (b, 3.0), c, style).unwrap();
                     dx.draw_circle_aa((a, 1.0), b, 5, 1e300, c, style).unwrap();
+                    dx.draw_oval_aa((1.0, 1.0), (a, b), u32::MAX, c, style)
+                        .unwrap();
+                    dx.draw_round_rect_aa((a, b), (b, 3.0), (a, b), u32::MAX, c, style)
+                        .unwrap();
                     dx.draw_oval_aa((1.0, 1.0), (a, b), 5, c, style).unwrap();
                     dx.draw_triangle_aa([(a, b), (b, a), (0.0, a)], c, style)
                         .unwrap();

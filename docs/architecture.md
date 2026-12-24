@@ -154,7 +154,9 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 画像や図形は、`Graphics::draw_vertices`に頂点を渡して描きます。頂点から三角形、線、点のどれを作るかは、`DrawState::topology`で
 決めます。頂点の座標は描画先の画素です。画像の色は`DrawSetting::diffuse_color`、状態は`DrawSetting::graph_state`から得ます。
-単色の図形の色は`DrawSetting::shape_color`、状態は`DrawSetting::solid_state`から得ます。同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
+単色の図形の色は`DrawSetting::shape_color`、状態は`DrawSetting::solid_state`から得ます。
+縁を滑らかにする図形では、`DrawSetting::smooth_setting`が返す設定から、`shape_color`、`move_add_color`、`smooth_state`の順に得ます。
+同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
 新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。
 
 描く内容はすぐには実行されません。次の場合は、先に`Graphics::render_vertex`を呼びます。
