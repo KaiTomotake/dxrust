@@ -674,7 +674,7 @@ impl Dx {
         Ok(graphics.fill_target(rect, None, CLEAR_DEPTH)?)
     }
 
-    /// 描画に使うZバッファを、`graph`のものにします。`SetDrawZBuffer`に当たります。
+    /// 描画に使うZバッファを、`graph`の最も大きいミップマップのものにします。`SetDrawZBuffer`に当たります。
     ///
     /// `None`(既定値)なら、描画先に合わせて選びます。画像では専用のZバッファを、なければ画面のものを使います。
     /// `graph`のZバッファと、大きさかマルチサンプルの設定が違う描画先では、`None`と同じように選びます。
@@ -724,6 +724,8 @@ impl Dx {
     }
 
     /// `source`のZバッファの内容を、`dest`のZバッファに複製します。`CopyGraphZBufferImage`に当たります。
+    ///
+    /// 最も大きいミップマップのZバッファだけを複製します。
     ///
     /// # Errors
     ///

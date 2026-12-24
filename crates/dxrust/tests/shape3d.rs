@@ -111,7 +111,7 @@ fn all_shapes() -> Vec<(&'static str, Draw)> {
         let cube = CubeData {
             pos1: center - v(10.0, 8.0, 5.0),
             pos2: center + v(10.0, 8.0, 5.0),
-            color: color(rgba),
+            color: color(rgba).into(),
         };
         dx.draw_cube_set_3d(&[cube], fill)
     }));
@@ -346,7 +346,7 @@ fn 直方体をまとめて描く() {
     let cube = |x: f32, y: f32, rgba| CubeData {
         pos1: Vector::new(x, y, 5.0),
         pos2: Vector::new(x + 14.0, y + 9.0, 20.0),
-        color: color(rgba),
+        color: color(rgba).into(),
     };
     // 重なる直方体も、渡した順に描く。
     let cubes = [
@@ -911,7 +911,7 @@ fn 正しくない値を拒む() {
         let cubes = [end, too_far].map(|pos2| CubeData {
             pos1: ok,
             pos2,
-            color: red,
+            color: red.into(),
         });
         assert_invalid(dx.draw_cube_set_3d(&cubes, fill), "cubes");
         let sphere = dx.draw_sphere_3d(ok, 1e39, 0, red, fill);

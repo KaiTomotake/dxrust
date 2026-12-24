@@ -54,12 +54,15 @@
 | `crates/dxrust/src/graphics/shader_target.rs` | 画像の面とミップマップ`GraphSurface`と、シェーダーが同時に描く2つ目以降の描画先 |
 | `crates/dxrust/src/graphics/shape2d.rs` | 2D図形。`shape2d/raster.rs`は画素の並び、`shape2d/mesh.rs`は縁を滑らかにする三角形の計算 |
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
-| `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点の計算は`shape3d/mesh.rs` |
+| `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点と法線の計算は`shape3d/mesh.rs` |
+| `crates/dxrust/src/graphics/light.rs` | ライトハンドル`Light`と、ライトの設定 |
+| `crates/dxrust/src/graphics/material.rs` | マテリアルと、ライトの使い方の設定 |
+| `crates/dxrust/src/graphics/lighting.rs` | ライトとマテリアルの設定からシェーダーに渡す値を求める処理、法線の変換 |
 | `crates/dxrust/src/graphics/billboard.rs` | カメラの方を向く画像の描画 |
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs`、周りの画素を使う種類は`spatial.rs` |
-| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルターに使う |
+| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルターに使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
 | `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
@@ -135,6 +138,7 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 使用には`Handle::get`を使います。`get`は、終了した`Dx`や別の`Dx`のハンドルを`Error`にします。
 資源には`Resource`を実装します。`HANDLE_TYPE`に種類を書くと、`handle_num`と`dump_handle_info`の対象になります。
 解放の処理は、資源の型の`Drop`に書きます。`Dx`より後に呼ばれることがあります。
+利用者が破棄するまでの資源の一覧が必要なら、`Handle::downgrade`で得た`WeakHandle`を持ちます。
 
 ### エラー
 
@@ -205,9 +209,17 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 - `DrawState::into_3d`: 3D描画用のZバッファの設定、射影、画像の座標の変換、フォグ。頂点は`Vertex::new_3d`で作ります。
 
 頂点を渡す描画と3D描画は、`polygon.rs`の`Painter`を使います。`Dx::polygon_painter`で作り、`LocalVertex`(ワールド行列で
-変換する前の頂点)を`Painter::draw_3d`か`Painter::draw_solid_3d`に渡します。原点から遠くても位置がずれないように、
+変換する前の頂点)を`Painter`の関数に渡します。原点から遠くても位置がずれないように、
 ビュー座標までは`f64`で計算します。3D描画のシェーダーは、`base.hlsl`を`DRAW_3D`を定義してコンパイルしたものです。
 フォグは、ビュー座標のZ座標とワールド座標のY座標から、ピクセルシェーダーで計算します。
+
+- `Painter::draw_3d`: ライトとマテリアルの影響を受けない描画。頂点は`LocalVertex::without_light`で作ります。
+- `Painter::draw_surface_3d`、`Painter::draw_solid_surface_3d`: 影響を受ける描画。後のものは、画像を使わない単色の図形です。
+
+ライトの計算は、`lighting.hlsl`を`base.hlsl`の前につなげたシェーダーでします。画素ごとと頂点ごとの2種類があり、
+`MaterialSetting::lighting_mode`で選びます。値は、図形ごとの設定(`Surface`)を1つ目の定数バッファで、ライトの設定
+(`LightState::constants`)を2つ目の定数バッファで渡します。頂点ごとのシェーダーは、機能レベル9.1の命令数の上限
+(256)に収める必要があります。ライトの位置と向きは、CPUで`f64`のままビュー座標に変換します。
 
 描く内容はすぐには実行されません。次の場合は、先に`Graphics::render_vertex`を呼びます。
 

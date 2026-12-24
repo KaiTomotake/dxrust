@@ -12,6 +12,7 @@ use common::{
     assert_pixels,
     graph::{Rgba, alpha_graph, clear, opaque_graph, screen},
     scene::{
+        FACING,
         HEIGHT,
         WIDTH,
         builder,
@@ -367,8 +368,10 @@ fn 自由な形の四角形に画像を描く() {
     ]
     .map(|(position, uv)| Vertex3d {
         position,
+        normal: FACING,
         uv,
         diffuse: ColorU8::new(255, 255, 255, 255),
+        specular: ColorU8::default(),
     });
     let draw = |indices: [u16; 6]| {
         render(&dx, || {

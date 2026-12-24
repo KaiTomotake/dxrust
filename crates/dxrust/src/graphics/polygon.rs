@@ -13,8 +13,10 @@ use super::{
     Graph,
     Graphics,
     GraphicsState,
+    SurfaceColor,
     batch::{Topology, Vertex},
     graph::{GraphArea, GraphTexture},
+    lighting::{NormalTransform, Surface},
     state::{DrawSetting, DrawState, Transparency, without_graph_color},
     transform::to_f64,
 };
@@ -122,16 +124,26 @@ pub struct Vertex2d {
 /// 3D描画の頂点です。DxLibの`VERTEX3D`と`VERTEX_3D`に当たります。
 ///
 /// 原点から遠い座標では、`T`を[`f64`]にすると、位置がずれません。
+///
+/// ライトの計算をするかと、使う色は、[`Dx::set_use_lighting`]などで設定します。
+/// 計算をしなければ、`normal`と`specular`は結果に影響しません。
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[doc(alias = "VERTEX3D")]
 #[doc(alias = "VERTEX_3D")]
 pub struct Vertex3d<T: Real = f32> {
     /// 座標。[`Dx::set_transform_to_world`]の行列で変換します。
     pub position: Vector3<T>,
+    /// 法線。面から垂直に離れる向きです。長さは結果に影響しません。
+    ///
+    /// 面を回転したり拡大したりする[`Dx::set_transform_to_world`]の行列では、面に垂直な向きのまま変わります。
+    /// 長さが0なら、どの向きから照らしても、光が真横から当たるときと同じ明るさになります。
+    pub normal: Vector3<T>,
     /// テクスチャの座標。左上が(0.0, 0.0)、右下が(1.0, 1.0)です。
     pub uv: (f32, f32),
     /// 画像に掛ける色。画像がなければ、そのままの色になります。アルファは不透明度です。
     pub diffuse: ColorU8,
+    /// 鏡面反射光の色。光沢の部分に足します。黒なら光沢がありません。アルファは使いません。
+    pub specular: ColorU8,
 }
 
 /// `values`がすべて有限の値かを確かめる。
@@ -211,8 +223,24 @@ impl Order {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LocalVertex {
     pub(super) position: VectorD,
+    /// 長さは問わない。
+    pub(super) normal: VectorD,
     pub(super) uv: [f32; 2],
     pub(super) diffuse: ColorU8,
+    pub(super) specular: ColorU8,
+}
+
+impl LocalVertex {
+    /// ライトの影響を受けない描画の頂点。
+    pub(super) fn without_light(position: VectorD, uv: [f32; 2], diffuse: ColorU8) -> Self {
+        Self {
+            position,
+            normal: VectorD::new(0.0, 0.0, 0.0),
+            uv,
+            diffuse,
+            specular: ColorU8::default(),
+        }
+    }
 }
 
 /// ポリゴンや3Dの図形を描くために集めたもの。
@@ -289,7 +317,30 @@ impl Painter<'_> {
         self.draw(&state.with_culling(&self.setting), &vertices)
     }
 
-    /// 3D描画の頂点を、`indices`の順に描く。`state`は、2D描画の状態。
+    /// 現在の設定での、面の色の決め方。原典の`VERTEX3D`を使う描画に当たる。
+    fn surface(&self) -> Surface {
+        let material = self.state.lights.material.get();
+        let lighting = material.lighting_mode(self.graphics.device.feature_level);
+        let specular = if lighting.is_none() {
+            None
+        } else if !material.use_specular {
+            Some([0.0; 3])
+        } else if !material.use_vertex_specular {
+            let [r, g, b, _] = (self.setting).material_color(material.param.specular, false);
+            Some([r, g, b])
+        } else {
+            None
+        };
+        let shape = self.texture.is_none();
+        Surface {
+            diffuse: (!material.use_vertex_diffuse)
+                .then(|| (self.setting).material_color(material.param.diffuse, shape)),
+            specular,
+            lighting,
+        }
+    }
+
+    /// 3D描画の頂点を、ライトとマテリアルの設定を使わずに、`indices`の順に描く。`state`は、2D描画の状態。
     ///
     /// `f32`で表せる範囲を超える頂点があれば、何も描かずに、`name`の引数の`Error`を返す。
     pub(super) fn draw_3d(
@@ -299,8 +350,28 @@ impl Painter<'_> {
         vertices: impl IntoIterator<Item = LocalVertex>,
         indices: &[usize],
     ) -> Result<(), Error> {
+        self.draw_surface_3d(name, state, Surface::default(), vertices, indices)
+    }
+
+    /// 3D描画の頂点を、`indices`の順に描く。`state`は、2D描画の状態。
+    ///
+    /// `f32`で表せる範囲を超える頂点があれば、何も描かずに、`name`の引数の`Error`を返す。
+    fn draw_surface_3d(
+        &self,
+        name: &'static str,
+        state: DrawState,
+        surface: Surface,
+        vertices: impl IntoIterator<Item = LocalVertex>,
+        indices: &[usize],
+    ) -> Result<(), Error> {
         let use_height = self.setting.depth_fog.uses_height();
-        let (state, vertices) = self.state.transform(|transform| {
+        let (state, vertices, lighting) = self.state.transform(|transform| {
+            let light = surface.lighting.map(|_| {
+                (
+                    NormalTransform::new(&transform.world, &transform.camera.view),
+                    (self.state.lights).constants(transform, self.setting.bright()),
+                )
+            });
             // 原点から遠くてもずれないように、ビュー座標までは`f64`で計算する。
             let vertices: Option<Vec<_>> = vertices
                 .into_iter()
@@ -312,20 +383,33 @@ impl Painter<'_> {
                     [view_pos.x, view_pos.y, view_pos.z, world_y]
                         .iter()
                         .all(|&value| (value as f32).is_finite())
-                        .then(|| Vertex::new_3d(view_pos, world_y, vertex.uv, vertex.diffuse))
+                        .then(|| {
+                            let drawn =
+                                Vertex::new_3d(view_pos, world_y, vertex.uv, vertex.diffuse);
+                            match &light {
+                                Some((normal, _)) => {
+                                    drawn.with_light(normal.apply(vertex.normal), vertex.specular)
+                                }
+                                None => drawn,
+                            }
+                        })
                 })
                 .collect();
-            (state.into_3d(&self.setting, transform), vertices)
+            let state = state.into_3d(&self.setting, transform, surface);
+            (state, vertices, light.map(|(_, lighting)| lighting))
         });
         let vertices = vertices.ok_or(CoreError::invalid_argument(
             name,
             "カメラから見た位置か、フォグに使う高さが、f32で表せる範囲を超えています",
         ))?;
         let vertices: Vec<_> = indices.iter().map(|&i| vertices[i]).collect();
+        if let Some(lighting) = &lighting {
+            self.graphics.set_lighting(lighting)?;
+        }
         self.draw(&state, &vertices)
     }
 
-    /// 単色の3Dの図形を描く。
+    /// 単色の3Dの点、線、三角形を、ライトとマテリアルの設定を使わずに描く。
     pub(super) fn draw_solid_3d(
         &self,
         name: &'static str,
@@ -338,11 +422,36 @@ impl Painter<'_> {
             self.setting
                 .solid_state(topology)
                 .with_culling(&self.setting),
-            vertices.into_iter().map(|(position, color)| LocalVertex {
-                position,
-                uv: [0.0; 2],
-                diffuse: self.setting.shape_color(color),
+            vertices.into_iter().map(|(position, color)| {
+                LocalVertex::without_light(position, [0.0; 2], self.setting.shape_color(color))
             }),
+            indices,
+        )
+    }
+
+    /// 単色の3Dの立体を描く。`vertices`は、位置、法線、色の順。
+    pub(super) fn draw_solid_surface_3d(
+        &self,
+        name: &'static str,
+        topology: Topology,
+        vertices: impl IntoIterator<Item = (VectorD, VectorD, SurfaceColor)>,
+        indices: &[usize],
+    ) -> Result<(), Error> {
+        self.draw_surface_3d(
+            name,
+            self.setting
+                .solid_state(topology)
+                .with_culling(&self.setting),
+            self.surface(),
+            vertices
+                .into_iter()
+                .map(|(position, normal, color)| LocalVertex {
+                    position,
+                    normal,
+                    uv: [0.0; 2],
+                    diffuse: self.setting.shape_color(color.diffuse),
+                    specular: self.setting.vertex_color(color.specular),
+                }),
             indices,
         )
     }
@@ -431,15 +540,23 @@ impl Dx {
                 check_finite("vertices", [u, v])?;
                 Ok(LocalVertex {
                     position: check_position("vertices", vertex.position)?,
+                    normal: check_position("vertices", vertex.normal)?,
                     uv: [u, v],
                     diffuse: painter.vertex_color(vertex.diffuse),
+                    specular: painter.setting.vertex_color(vertex.specular),
                 })
             })
             .collect::<Result<Vec<_>, CoreError>>()?;
         let state = painter
             .graph_state(order.topology, trans)
             .with_culling(&painter.setting);
-        painter.draw_3d("vertices", state, vertices, &order.indices)
+        painter.draw_surface_3d(
+            "vertices",
+            state,
+            painter.surface(),
+            vertices,
+            &order.indices,
+        )
     }
 }
 
@@ -462,6 +579,8 @@ impl Dx {
 /// 頂点の色とアルファに、輝度と`set_draw_blend_mode`の`param`を掛けます。
 /// 2D描画の関数は[`Dx::set_transform_to_2d`]、名前が`_3d`で終わる関数は、カメラ、[`Dx::set_transform_to_world`]、
 /// [`Dx::set_fog_enable`]などの3D描画の設定も使います。
+/// 名前が`_3d`で終わる関数では、ライトが当たり、頂点の法線の向きによって明るさが変わります。
+/// 頂点の色をそのまま描くには、[`Dx::set_use_lighting`]を`false`にします。
 ///
 /// 線の終点の画素は、終点の位置によって、描かないことがあります。画素の中心ちょうどで終わる線では、
 /// GPUによって結果が変わります。
@@ -471,7 +590,7 @@ impl Dx {
 /// - 頂点か番号の数が、図形を作れる数でないとき: [`CoreError::InvalidArgument`]。三角形なら3の倍数、
 ///   [`PrimitiveType::LineList`]なら2の倍数、続けて描く種類なら、1つ目の図形を作れる数以上が必要です。
 /// - 番号が、負の値か、頂点の数以上のとき: [`CoreError::InvalidArgument`]
-/// - 頂点の座標か画像の座標が、無限大か非数のとき: [`CoreError::InvalidArgument`]
+/// - 頂点の座標、法線、画像の座標が、無限大か非数のとき: [`CoreError::InvalidArgument`]
 /// - 3D描画で、カメラから見た頂点の位置が、`f32`で表せる範囲を超えるとき: [`CoreError::InvalidArgument`]。
 ///   [`Dx::set_vertical_fog_enable`]が有効なら、ワールド座標のY座標が範囲を超えるときも同じです。
 /// - ほかは、[`Dx::draw_graph`]と同じです。
@@ -632,8 +751,10 @@ impl Dx {
     ///
     /// let vertex = |x, y, u, v| Vertex3d {
     ///     position: Vector::new(x, y, 0.0),
+    ///     normal: Vector::new(0.0, 0.0, -1.0),
     ///     uv: (u, v),
     ///     diffuse: ColorU8::new(255, 255, 255, 255),
+    ///     specular: ColorU8::new(0, 0, 0, 255),
     /// };
     /// let vertices = [
     ///     vertex(0.0, 100.0, 0.0, 0.0),

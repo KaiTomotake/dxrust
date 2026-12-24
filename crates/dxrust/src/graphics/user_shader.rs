@@ -16,6 +16,7 @@ use super::{
     depth_fog::STAGE_NUM,
     device::FeatureLevel,
     graph::Graph,
+    lighting::Surface,
     shader_code::ShaderCode,
 };
 use crate::{
@@ -227,7 +228,9 @@ impl Inner {
         let setting = self.graphics.draw_setting.get();
         let mut state = setting.graph_state(None, true).with_culling(&setting);
         if three_d {
-            state = state.into_3d(&setting, &self.graphics.transform.borrow());
+            // 面の色は、利用者のシェーダーが決める。
+            let surface = Surface::default();
+            state = state.into_3d(&setting, &self.graphics.transform.borrow(), surface);
         }
         state.topology = topology;
 

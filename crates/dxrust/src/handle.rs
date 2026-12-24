@@ -42,6 +42,11 @@ pub enum HandleType {
     /// シェーダーに値を渡す定数バッファ([`ShaderConstantBuffer`](crate::ShaderConstantBuffer))。
     #[doc(alias = "DX_HANDLETYPE_SHADER_CONSTANT_BUFFER")]
     ShaderConstantBuffer,
+    /// ライト([`Light`](crate::Light))。
+    ///
+    /// 初めからある既定のライトは数えません。
+    #[doc(alias = "DX_HANDLETYPE_LIGHT")]
+    Light,
 }
 
 /// ハンドルが持つ資源。
@@ -127,10 +132,19 @@ struct Shared<T> {
 impl<T: Resource> Handle<T> {
     /// `inner`が所有者となるハンドルを作る。
     pub(crate) fn new(inner: &Inner, resource: T) -> Self {
+        Self::with_type(inner, resource, T::HANDLE_TYPE)
+    }
+
+    /// 利用者が作ったものではないため、`handle_num`などで数えないハンドルを作る。
+    pub(crate) fn new_builtin(inner: &Inner, resource: T) -> Self {
+        Self::with_type(inner, resource, None)
+    }
+
+    fn with_type(inner: &Inner, resource: T, handle_type: Option<HandleType>) -> Self {
         Self {
             shared: Rc::new_cyclic(|shared: &Weak<Shared<T>>| Shared {
                 resource,
-                _entry: T::HANDLE_TYPE.map(|handle_type| {
+                _entry: handle_type.map(|handle_type| {
                     let resource = shared.clone();
                     HandleEntry::new(
                         &inner.handles,
@@ -158,6 +172,31 @@ impl<T: Resource> Handle<T> {
         } else {
             Err(Error::HandleOwnerMismatch)
         }
+    }
+
+    /// 同じ資源のハンドルか。
+    pub(crate) fn same_resource(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// 資源の解放を妨げずに、後からハンドルを得られる値を作る。
+    pub(crate) fn downgrade(&self) -> WeakHandle<T> {
+        WeakHandle {
+            shared: Rc::downgrade(&self.shared),
+        }
+    }
+}
+
+/// 資源を持たないハンドル。
+pub(crate) struct WeakHandle<T> {
+    shared: Weak<Shared<T>>,
+}
+
+impl<T> WeakHandle<T> {
+    /// ハンドルを返す。資源が解放されていれば`None`。
+    pub(crate) fn upgrade(&self) -> Option<Handle<T>> {
+        let shared = self.shared.upgrade()?;
+        Some(Handle { shared })
     }
 }
 

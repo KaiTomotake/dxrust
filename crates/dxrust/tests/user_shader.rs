@@ -48,6 +48,7 @@ use dxrust::{
     TextureAddressMode,
     ZBufferBitDepth,
     testing::{
+        draw_screen_multi_sample,
         draw_with_user_shader,
         fill_z_buffer,
         read_back_graph,
@@ -1461,4 +1462,108 @@ fn 小さいミップマップを設定する前に描いた内容を反映す�
     for mip in 0..3 {
         assert_surface(&dx, &graph, (0, mip), RED);
     }
+}
+
+#[test]
+fn キューブマップの面に描くとすべてのミップマップに反映する() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let cube = cube_map(&dx, 4, 3);
+    let face_color = |face: u32| [face as u8 * 40, 255 - face as u8 * 40, 7, 255];
+    for face in 0..6 {
+        fill_target(&dx, surface(&cube, face, 0), face_color(face));
+    }
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    for face in 0..6 {
+        for mip in 0..3 {
+            assert_surface(&dx, &cube, (face, mip), face_color(face));
+        }
+    }
+}
+
+#[test]
+fn マルチサンプルの画像の小さいミップマップに描く() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let graph = screen_with(
+        &dx,
+        8,
+        8,
+        ScreenOptions {
+            alpha_channel: true,
+            mip_levels: 2,
+            multi_sample: MultiSample {
+                samples: 4,
+                quality: 0,
+            },
+            ..Default::default()
+        },
+    );
+    dx.set_draw_screen(&graph).unwrap();
+    assert_eq!(draw_screen_multi_sample(&dx).unwrap().samples, 4);
+    clear(&dx, GREEN);
+    use_fill(&dx, RED);
+    dx.set_use_z_buffer_flag(true);
+
+    // 小さいミップマップと、そのZバッファは、マルチサンプルを使わない。
+    dx.set_draw_screen(surface(&graph, 0, 1)).unwrap();
+    assert_eq!(
+        draw_screen_multi_sample(&dx).unwrap(),
+        MultiSample::default()
+    );
+    let (_, z_buffer_sample) = z_buffer_settings(&dx).unwrap().unwrap();
+    assert_eq!(z_buffer_sample, MultiSample::default());
+    clear(&dx, BACK);
+    fill_z_buffer(&dx, Rect::new(0, 0, 1, 4), 0.25).unwrap();
+    draw(&dx);
+    assert_surface(&dx, &graph, (0, 0), GREEN);
+    assert_pixels(&read_back_graph(&dx, &graph, 1).unwrap(), |x, _| {
+        if x < 1 { BACK } else { RED }
+    });
+
+    dx.set_draw_screen(&graph).unwrap();
+    assert_eq!(draw_screen_multi_sample(&dx).unwrap().samples, 4);
+    let (_, z_buffer_sample) = z_buffer_settings(&dx).unwrap().unwrap();
+    assert_eq!(z_buffer_sample.samples, 4);
+}
+
+#[test]
+fn すべての番号の描画先を画像として使えない() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let targets = [0; 8].map(|_| dx.make_screen(4, 4, true).unwrap());
+    dx.set_draw_screen(&targets[0]).unwrap();
+    for (index, target) in targets.iter().enumerate().skip(1) {
+        dx.set_render_target_to_shader(index, Some(target.into()))
+            .unwrap();
+    }
+    use_pixel_shader(&dx, EIGHT_TARGETS);
+    for target in &targets {
+        assert_eq!(
+            dx.draw_graph(0, 0, target, true),
+            graphics_error(GraphicsError::DrawScreenInUse)
+        );
+        dx.set_use_texture_to_shader(0, Some(target)).unwrap();
+        assert_eq!(
+            try_draw(&dx),
+            graphics_error(GraphicsError::DrawScreenInUse)
+        );
+    }
+}
+
+#[test]
+fn 選んだ画像のzバッファを使う() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let [target, other] = [0; 2].map(|_| dx.make_screen(8, 8, true).unwrap());
+    dx.set_draw_screen(&target).unwrap();
+    dx.set_draw_z_buffer(Some(&other)).unwrap();
+    clear(&dx, BACK);
+    fill_z_buffer(&dx, Rect::new(0, 0, 3, 8), 0.25).unwrap();
+    use_fill(&dx, RED);
+    dx.set_use_z_buffer_flag(true);
+    draw(&dx);
+    assert_pixels(&read_back_graph(&dx, &target, 0).unwrap(), |x, _| {
+        if x < 3 { BACK } else { RED }
+    });
 }

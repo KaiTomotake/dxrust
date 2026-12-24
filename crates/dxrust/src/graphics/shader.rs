@@ -9,6 +9,8 @@ use windows::{
 };
 
 use super::device::FeatureLevel;
+#[cfg(feature = "testing")]
+use super::lighting::LightingMode;
 use crate::{
     GraphicsError,
     error::{OsError, required},
@@ -146,11 +148,15 @@ impl EffectShader {
 /// `level`で使うすべてのシェーダーを`level`向けにコンパイルできるかを調べる。
 #[cfg(feature = "testing")]
 pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsError> {
-    for source in [
+    // 機能レベル10.0未満では、画素ごとにライトを計算しない。
+    let pixel_lighting = (level >= FeatureLevel::Level10_0).then_some(LightingMode::Pixel.shader());
+    let sources = [
         super::batch::SHADER,
         super::batch::SHADER_3D,
+        LightingMode::Vertex.shader(),
         super::presenter::SHADER,
-    ] {
+    ];
+    for source in sources.into_iter().chain(pixel_lighting) {
         for stage in [Stage::Vertex, Stage::Pixel] {
             compile(source, stage, level)?;
         }
