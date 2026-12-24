@@ -19,7 +19,7 @@ use dxrust::{
     Rect,
     ScreenOptions,
     ShapeStyle,
-    ZWriteMode,
+    WriteZMode,
     get_color,
     testing::{read_back_graph, read_back_z_buffer},
 };
@@ -62,7 +62,7 @@ fn 描いた形の値だけを書き込む() {
         // 左の列が不透明、中央が最も薄い半透明、右が透明。
         let graph = alpha_graph(&dx, 3, &[[200, 0, 0, 255], [200, 0, 0, 1], [200, 0, 0, 0]]);
         clear(&dx, BACK);
-        for (y, mode) in [(1, ZWriteMode::Mask), (2, ZWriteMode::Clear)] {
+        for (y, mode) in [(1, WriteZMode::Mask), (2, WriteZMode::Clear)] {
             dx.draw_to_z_buffer(mode, || dx.draw_graph(0, y, &graph, true))
                 .unwrap();
             // 透過しなければ、四角形の全体に書き込む。
@@ -78,9 +78,9 @@ fn 描いた形の値だけを書き込む() {
             });
             assert_eq!(result, Ok(7));
         };
-        fill(Rect::new(8, 0, 14, 4), ZWriteMode::Mask);
-        fill(Rect::new(10, 1, 12, 3), ZWriteMode::Clear);
-        fill(Rect::new(11, 2, 12, 3), ZWriteMode::Mask);
+        fill(Rect::new(8, 0, 14, 4), WriteZMode::Mask);
+        fill(Rect::new(10, 1, 12, 3), WriteZMode::Clear);
+        fill(Rect::new(11, 2, 12, 3), WriteZMode::Mask);
         assert_z(&dx, reversed, |x, y| {
             let drawn = x < 2 || (4..7).contains(&x);
             match (x, y) {
@@ -112,10 +112,10 @@ fn 書き込んだ形で描く範囲を制限する() {
     let hole = Rect::new(3, 2, 9, 7);
     for (mode, rect) in [
         (
-            ZWriteMode::Mask,
+            WriteZMode::Mask,
             Rect::new(0, 0, WIDTH as i32, HEIGHT as i32),
         ),
-        (ZWriteMode::Clear, hole),
+        (WriteZMode::Clear, hole),
     ] {
         dx.draw_to_z_buffer(mode, || dx.draw_box(rect, white, ShapeStyle::Fill))
             .unwrap();
@@ -168,10 +168,10 @@ fn 終わると設定を元に戻す() {
         dx.set_z_bias(9);
         dx.set_draw_z(0.5)
     };
-    dx.draw_to_z_buffer(ZWriteMode::Mask, change).unwrap();
+    dx.draw_to_z_buffer(WriteZMode::Mask, change).unwrap();
     assert_eq!(settings(), before);
 
-    let error = dx.draw_to_z_buffer(ZWriteMode::Mask, || {
+    let error = dx.draw_to_z_buffer(WriteZMode::Mask, || {
         change()?;
         dx.draw_graph_f(f32::NAN, 0.0, &graph, false)
     });
@@ -179,7 +179,7 @@ fn 終わると設定を元に戻す() {
     assert_eq!(settings(), before);
 
     let panicked = catch_unwind(AssertUnwindSafe(|| {
-        dx.draw_to_z_buffer::<()>(ZWriteMode::Mask, || {
+        dx.draw_to_z_buffer::<()>(WriteZMode::Mask, || {
             change()?;
             panic!("試験のためのパニック")
         })
@@ -187,7 +187,7 @@ fn 終わると設定を元に戻す() {
     assert!(panicked.is_err());
     assert_eq!(settings(), before);
     // 関係のない設定は、`draw`の中で変えた値が残る。
-    dx.draw_to_z_buffer(ZWriteMode::Mask, || {
+    dx.draw_to_z_buffer(WriteZMode::Mask, || {
         dx.set_draw_bright(1, 2, 3);
         Ok(())
     })
@@ -209,7 +209,7 @@ fn 不透明度や描く範囲とブレンド画像の設定も効く() {
     clear(&dx, BACK);
     let border = 150;
     let wipe = BlendGraph::new(&blend, BlendGraphType::Wipe { border, range: 1 });
-    dx.draw_to_z_buffer(ZWriteMode::Mask, || {
+    dx.draw_to_z_buffer(WriteZMode::Mask, || {
         dx.draw_graph(1, 1, &graph, false)?;
         dx.draw_blend_graph(8, 5, &graph, false, &wipe)
     })
@@ -237,11 +237,31 @@ fn zバッファのない描画先には何も書き込まない() {
     dx.set_draw_screen(&target).unwrap();
     clear(&dx, BACK);
     let white = get_color(255, 255, 255);
-    dx.draw_to_z_buffer(ZWriteMode::Mask, || {
+    dx.draw_to_z_buffer(WriteZMode::Mask, || {
         dx.draw_box(Rect::new(0, 0, 5, 5), white, ShapeStyle::Fill)
     })
     .unwrap();
     dx.set_draw_screen(DrawScreen::Back).unwrap();
     let image = read_back_graph(&dx, &target, 0).unwrap();
     assert!(image.pixels.iter().all(|pixel| pixel[..3] == BACK[..3]));
+}
+
+#[test]
+fn 文字列は専用の関数と同じ形に書き込む() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let written = |draw: &dyn Fn() -> Result<(), Error>| {
+        clear(&dx, BACK);
+        draw().unwrap();
+        assert!(screen(&dx).pixels.iter().all(|color| *color == BACK));
+        z_values(&dx)
+    };
+    let untouched = written(&|| Ok(()));
+    let white = get_color(255, 255, 255);
+    for mode in [WriteZMode::Mask, WriteZMode::Clear] {
+        let expected = written(&|| dx.draw_string_to_z_buffer(1, -2, "A", mode));
+        assert_ne!(expected, untouched);
+        let actual = written(&|| dx.draw_to_z_buffer(mode, || dx.draw_string(1, -2, "A", white)));
+        assert_eq!(actual, expected);
+    }
 }

@@ -31,7 +31,7 @@ use dxrust::{
     Rect,
     RectF,
     RotaGraphStyle,
-    ZWriteMode,
+    WriteZMode,
     testing::Image,
 };
 
@@ -1001,7 +1001,7 @@ fn すべての関数がブレンド画像とzバッファの設定に従う() {
     dx.set_use_z_buffer_flag(true);
     for (_, function) in all_functions(&dx, &graph, false) {
         clear(&dx, BACK);
-        dx.draw_to_z_buffer(ZWriteMode::Mask, function).unwrap();
+        dx.draw_to_z_buffer(WriteZMode::Mask, function).unwrap();
         let whole = Rect::new(0, 0, WIDTH as i32, HEIGHT as i32);
         dx.draw_extend_graph(whole, &graph, false).unwrap();
         common::assert_pixels(&screen(&dx), |x, y| {

@@ -64,13 +64,17 @@ pub enum FogMode {
     Linear,
 }
 
-/// [`Dx::draw_to_z_buffer`]で書き込む値です。DxLibの`DX_ZWRITE_…`に当たります。
+/// [`Dx::draw_to_z_buffer`]と`…_to_z_buffer`の関数で、Zバッファに書き込む値の種類です。DxLibの`DX_ZWRITE_…`に当たります。
+///
+/// 後から[`Dx::set_use_z_buffer_flag`]を`true`にして描くものが、書き込んだ部分に描かれるかを決めます。
+/// 描くもののZ値([`Dx::set_draw_z`]、既定値は0.2)と、比べ方([`Dx::set_z_buffer_cmp_type`])は、
+/// 既定のままとします。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ZWriteMode {
-    /// 描いた形の部分に、後から描けなくします。最も手前の値(0.0)を書き込みます。
+pub enum WriteZMode {
+    /// 最も手前の0.0を書き込みます。書き込んだ部分には、描かれなくなります。
     #[doc(alias = "DX_ZWRITE_MASK")]
     Mask,
-    /// 描いた形の部分に、後から描けるようにします。奥の値(0.9)を書き込みます。
+    /// 奥に近い0.9を書き込みます。[`WriteZMode::Mask`]で覆った部分のうち、書き込んだ部分だけに描けるようになります。
     #[doc(alias = "DX_ZWRITE_CLEAR")]
     Clear,
 }
@@ -112,14 +116,6 @@ pub(super) struct RasterizerKey {
 }
 
 impl ZSetting {
-    /// どの値とも比べずに、必ず書き込む設定。
-    const WRITE_ALWAYS: Self = Self {
-        use_buffer: true,
-        write: true,
-        cmp_type: CmpType::Always,
-        bias: 0,
-    };
-
     pub(super) fn depth(&self) -> Option<DepthKey> {
         self.use_buffer.then_some(DepthKey {
             cmp_type: self.cmp_type,
@@ -261,6 +257,26 @@ impl Default for DepthFogSetting {
     }
 }
 
+impl DepthFogSetting {
+    /// 2D描画で、Zバッファの内容によらずに、`mode`の値を書き込む設定にする。
+    pub(super) fn write_only(self, mode: WriteZMode) -> Self {
+        Self {
+            z_2d: ZSetting {
+                use_buffer: true,
+                write: true,
+                cmp_type: CmpType::Always,
+                bias: 0,
+            },
+            // 奥の値は原典と同じ。`clear_draw_screen`の値(1.0)より手前にする。
+            draw_z: match mode {
+                WriteZMode::Mask => 0.0,
+                WriteZMode::Clear => 0.9,
+            },
+            ..self
+        }
+    }
+}
+
 /// 画像の座標を変えない`TextureTransform`。
 const IDENTITY_TEXTURE_TRANSFORM: TextureTransform = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
 
@@ -391,6 +407,7 @@ impl Dx {
     ///
     /// 描く範囲を、好きな形に制限するために使います。描画先の色とアルファは変わりません。
     /// アルファが0の画素には書き込みません。画像の形に書き込むなら、`trans`を`true`にします。
+    /// 文字列の形に書き込むには、[`Dx::draw_string_to_z_buffer`]なども使えます。
     ///
     /// `draw`の間は、[`Dx::set_use_z_buffer_flag`]などの2D描画用のZバッファの設定、[`Dx::set_draw_z`]、
     /// [`Dx::set_draw_blend_mode`]、[`Dx::set_draw_alpha_test`]の設定を変えます。これらと、3D描画用のZバッファの設定は、
@@ -400,14 +417,14 @@ impl Dx {
     ///
     /// ```no_run
     /// # fn example(dx: &dxrust::Dx, hole: &dxrust::Graph, scene: &dxrust::Graph) -> Result<(), dxrust::Error> {
-    /// use dxrust::{Rect, ShapeStyle, ZWriteMode, get_color};
+    /// use dxrust::{Rect, ShapeStyle, WriteZMode, get_color};
     ///
     /// // 画面の全体に描けないようにしてから、`hole`の形の部分だけに描けるようにする。
     /// let white = get_color(255, 255, 255);
-    /// dx.draw_to_z_buffer(ZWriteMode::Mask, || {
+    /// dx.draw_to_z_buffer(WriteZMode::Mask, || {
     ///     dx.draw_box(Rect::new(0, 0, 640, 480), white, ShapeStyle::Fill)
     /// })?;
-    /// dx.draw_to_z_buffer(ZWriteMode::Clear, || dx.draw_graph(100, 100, hole, true))?;
+    /// dx.draw_to_z_buffer(WriteZMode::Clear, || dx.draw_graph(100, 100, hole, true))?;
     ///
     /// dx.set_use_z_buffer_flag(true);
     /// dx.draw_graph(0, 0, scene, true)?;
@@ -437,7 +454,7 @@ impl Dx {
     #[doc(alias = "DrawRoundRectToZBuffer")]
     pub fn draw_to_z_buffer<R>(
         &self,
-        mode: ZWriteMode,
+        mode: WriteZMode,
         draw: impl FnOnce() -> Result<R, Error>,
     ) -> Result<R, Error> {
         /// `draw`がパニックしても、設定を戻す。
@@ -457,15 +474,7 @@ impl Dx {
         }
 
         let _restore = Restore(self, self.draw_setting());
-        self.update_draw_setting(|setting| {
-            setting.draw_only_z();
-            // 奥の値は原典と同じ。`clear_draw_screen`の値(1.0)より手前にする。
-            setting.depth_fog.draw_z = match mode {
-                ZWriteMode::Mask => 0.0,
-                ZWriteMode::Clear => 0.9,
-            };
-            setting.depth_fog.z_2d = ZSetting::WRITE_ALWAYS;
-        });
+        self.update_draw_setting(|setting| *setting = setting.to_z_buffer(mode));
         draw()
     }
 
