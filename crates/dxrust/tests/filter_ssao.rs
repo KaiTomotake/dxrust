@@ -933,8 +933,13 @@ fn カメラの位置と向きとワールド行列に左右されない() {
         if moved {
             dx.set_camera_position_and_target_up_vec_y(v(30.0, 40.0, -50.0), v(-10.0, 5.0, 20.0))
                 .unwrap();
-            let mut world = MatrixD::default();
-            world.m[3] = [5.0, -3.0, 7.0, 1.0];
+            // 平行移動だけでは、誤って使っても打ち消し合うので、X軸の周りの回転も加える。
+            let world = MatrixD::new([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [5.0, -3.0, 7.0, 1.0],
+            ]);
             dx.set_transform_to_world(world).unwrap();
         }
         let dest = dest(&dx);
