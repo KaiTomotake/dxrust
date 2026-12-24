@@ -1152,3 +1152,362 @@ fn 強さに応じて頂点を動かす() {
     let sum = offsets[&0].iter().map(|offset| offset.position.x);
     assert_near(sum.sum(), 0.75);
 }
+
+#[test]
+fn 値の変わらないキーは次のキーまで同じ値を使う() {
+    let flat = || AnimKeys::Flat(vec![2.0, 5.0, 9.0]);
+    assert_eq!(flat().key_type(), AnimKeyType::Flat);
+    let keys = AnimKeySet {
+        target: AnimTarget::TranslateX,
+        times: AnimTimes::Keys(vec![0.0, 1.0, 3.0]),
+        keys: flat(),
+    };
+    let key = |value| Some(AnimKey::Flat(value));
+    assert_eq!([keys.key(1), keys.key(3)], [key(5.0), None]);
+    for (time, index, value) in [
+        (-1.0, 0, 2.0),
+        (0.0, 0, 2.0),
+        (0.9, 0, 2.0),
+        (1.0, 1, 5.0),
+        (2.9, 1, 5.0),
+        (3.0, 2, 9.0),
+        (9.0, 2, 9.0),
+    ] {
+        assert_eq!(keys.key_index(time), Some(index), "{time}");
+        assert_eq!(keys.key_from_time(time), key(value), "{time}");
+    }
+    // 再生でも、同じ値を使う。
+    let set = anim_set(vec![anim(
+        0,
+        vec![keys, key_set(AnimTarget::Shape(0), flat())],
+    )]);
+    let model = build(vec![with_shapes(frame("", None), &["a"])], vec![set]);
+    let playback = play(&model, 0, 1.5);
+    let anims = [(&playback, &model)];
+    assert_eq!(model.anim_local_matrices(&anims)[0].m[3][0], 5.0);
+    let rates = model.shape_apply_rates(&[ShapeRate::default()], &anims);
+    assert_eq!(rates, [5.0]);
+}
+
+#[test]
+fn 壊れた時刻でも値はキーの範囲に収まる() {
+    let nan = f32::NAN;
+    for times in [
+        [0.0, 2.0, -1.0, 5.0],
+        [0.0, nan, 1.0, 2.0],
+        [nan; 4],
+        [f32::NEG_INFINITY, 0.0, 1.0, f32::INFINITY],
+        [3.0, 2.0, 1.0, 0.0],
+        [0.0, f32::MAX, f32::INFINITY, nan],
+    ] {
+        let keys = AnimKeySet {
+            target: AnimTarget::Other,
+            times: AnimTimes::Keys(times.to_vec()),
+            keys: AnimKeys::Linear(vec![1.0, 4.0, 2.0, 3.0]),
+        };
+        for time in [f32::MIN, -1.0, 0.0, 0.5, 1.5, 3.0, 9.0, f32::MAX] {
+            let Some(AnimKey::Linear(value)) = keys.key_from_time(time) else {
+                panic!("種類が違う");
+            };
+            assert!((1.0..=4.0).contains(&value), "{times:?} {time} {value}");
+        }
+    }
+}
+
+#[test]
+fn どの軸のクォータニオンも一定の速さで補間する() {
+    let turn = |axis: usize, angle: f64| {
+        let mut values = [0.0; 4];
+        values[axis] = (angle / 2.0).sin() as f32;
+        values[3] = (angle / 2.0).cos() as f32;
+        let [x, y, z, w] = values;
+        Quaternion::new(x, y, z, w)
+    };
+    let at = |now, next, time| {
+        let keys = key_set(AnimTarget::Rotate, AnimKeys::QuaternionVmd(vec![now, next]));
+        let Some(AnimKey::Quaternion(value)) = keys.key_from_time(time) else {
+            panic!("種類が違う");
+        };
+        [value.x, value.y, value.z, value.w].map(f64::from)
+    };
+    let assert_same = |actual: [f64; 4], expected: Quaternion| {
+        let expected = [expected.x, expected.y, expected.z, expected.w];
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert_near(actual, expected.into());
+        }
+    };
+    for axis in 0..3 {
+        assert_same(at(turn(axis, 0.3), turn(axis, 1.5), 0.25), turn(axis, 0.6));
+    }
+    // 向きがちょうど同じときと、長さが1をわずかに超えるときは、割り算ができない。
+    let same = Quaternion::new(0.0, 0.0, 0.0, 1.0);
+    assert_same(at(same, same, 0.5), same);
+    let long = Quaternion::new(0.6001, 0.0, 0.0, 0.8001);
+    assert_same(at(long, long, 0.5), long);
+}
+
+#[test]
+fn フレームごとの初期状態と回転の設定を使う() {
+    // 0番は大きく変わる回転、1番は小さく変わる回転を、違う順序で記録する。
+    let first = Anim {
+        rotate_order: RotationOrder::Zyx,
+        ..anim(
+            0,
+            vec![key_set(
+                AnimTarget::Rotate,
+                AnimKeys::Vector(vec![f(0.0, 0.0, 0.0), f(3.0, 0.5, 0.0)]),
+            )],
+        )
+    };
+    let angle = std::f32::consts::FRAC_PI_4;
+    let second = anim(
+        1,
+        vec![key_set(
+            AnimTarget::Rotate,
+            AnimKeys::Vector(vec![f(0.0, 0.0, 0.0), f(angle, angle, 0.0)]),
+        )],
+    );
+    let moved = SourceFrame {
+        translate: f(1.0, 2.0, 3.0),
+        scale: f(2.0, 3.0, 4.0),
+        pre_rotate: Some(f(0.2, 0.6, 1.0)),
+        ..frame("b", Some(0))
+    };
+    let model = build(
+        vec![frame("a", None), moved],
+        vec![anim_set(vec![first, second])],
+    );
+    let playback = play(&model, 0, 0.5);
+    let matrices = model.anim_local_matrices(&[(&playback, &model)]);
+    let zyx = [2, 1, 0];
+    assert_matrix(
+        &matrices[0],
+        &orthonormalize(mix(MatrixD::IDENTITY, rotate(zyx, [3.0, 0.5, 0.0]), 0.5)),
+    );
+    let xyz = [0, 1, 2];
+    let half = f64::from(angle) / 2.0;
+    let pre = rotate(xyz, [0.2, 0.6, 1.0].map(|a: f32| f64::from(a)));
+    assert_matrix(
+        &matrices[1],
+        &(MatrixD::scaling(v(2.0, 3.0, 4.0))
+            * rotate(xyz, [half, half, 0.0])
+            * pre
+            * MatrixD::translation(v(1.0, 2.0, 3.0))),
+    );
+}
+
+#[test]
+fn 反対の向きを同じ割合で混ぜたら片方の向きにする() {
+    let angles = |values: &[f32]| AnimKeys::Linear(values.to_vec());
+    let half = std::f32::consts::PI;
+    let quarter = std::f32::consts::FRAC_PI_2;
+    for (now, next) in [(-quarter, quarter), (0.0, half), (half, 0.0)] {
+        // キーの間では、時刻が近い方のキー。ちょうど中間では、次のキー。
+        let set = anim_set(vec![anim(
+            0,
+            vec![key_set(AnimTarget::RotateX, angles(&[now, next]))],
+        )]);
+        let next_matrix = MatrixD::rotation_x(next.into());
+        assert_matrix(&local_matrix(frame("", None), set, 0.5), &next_matrix);
+        let vector = AnimKeys::Vector(vec![f(now, 0.0, 0.0), f(next, 0.0, 0.0)]);
+        let set = anim_set(vec![anim(0, vec![key_set(AnimTarget::Rotate, vector)])]);
+        assert_matrix(&local_matrix(frame("", None), set, 0.5), &next_matrix);
+
+        // 合成では、最も強いもの。強さが同じなら、どちらか。
+        let sets = [now, next].map(|angle| (0.5, vec![(AnimTarget::RotateX, angles(&[angle]))]));
+        let actual = blend(frame("", None), &sets);
+        let near = |angle: f32| {
+            let expected = MatrixD::rotation_x(angle.into());
+            let pairs = (actual.m.as_flattened().iter()).zip(expected.m.as_flattened());
+            pairs.into_iter().all(|(a, e)| (a - e).abs() < 1e-6)
+        };
+        assert!(near(now) || near(next), "{now} {next} {actual:?}");
+    }
+    // ちょうど反対でなければ、中間の向きが決まる。
+    let almost = half - 0.001;
+    let set = anim_set(vec![anim(
+        0,
+        vec![key_set(AnimTarget::RotateX, angles(&[0.0, almost]))],
+    )]);
+    let actual = local_matrix(frame("", None), set, 0.5);
+    let expected = MatrixD::rotation_x(f64::from(almost) / 2.0);
+    assert_matrix(&actual, &expected);
+}
+
+#[test]
+fn 裏返す行列とつぶれた行列でも向きを保って混ぜる() {
+    let rotation = MatrixD::rotation_y(0.5_f32.into()) * MatrixD::rotation_z(1.0_f32.into());
+    let blended = |scale| {
+        let target = SourceFrame {
+            rotate: f(0.0, 0.5, 1.0),
+            ..Default::default()
+        };
+        let matrix = MatrixD::scaling(scale) * rotation;
+        let keys = AnimKeys::Matrix4x4(vec![matrix.to_f32()]);
+        blend(target, &[(0.5, vec![(AnimTarget::Matrix, keys)])])
+    };
+    assert_matrix(
+        &blended(v(-3.0, 1.0, 1.0)),
+        &(MatrixD::scaling(v(-1.0, 1.0, 1.0)) * rotation),
+    );
+    assert_matrix(
+        &blended(v(3.0, 0.0, 1.0)),
+        &(MatrixD::scaling(v(2.0, 0.5, 1.0)) * rotation),
+    );
+}
+
+#[test]
+fn 同じ名前のものが多くても対応を調べられる() {
+    // 名前が同じフレームは、どれも最初のものに対応する。対応したフレームごとに子を写すと、数GBになる。
+    const NUM: usize = 20_000;
+    let children = (0..NUM).map(|_| frame("a", Some(0)));
+    let tops = (0..NUM).map(|_| frame("a", None));
+    let frames: Vec<_> = [frame("a", None)]
+        .into_iter()
+        .chain(children)
+        .chain(tops)
+        .collect();
+    let model = build(
+        frames,
+        vec![anim_set(vec![
+            hold(0, f(1.0, 0.0, 0.0)),
+            hold(1, f(2.0, 0.0, 0.0)),
+            hold(2, f(3.0, 0.0, 0.0)),
+            hold(NUM + 1, f(4.0, 0.0, 0.0)),
+        ])],
+    );
+    let named = matched(&model, &model, true);
+    assert_eq!(named[0], Some(1.0));
+    assert!(named[1..=NUM].iter().all(|&x| x == Some(2.0)));
+    assert!(named[NUM + 1..].iter().all(|&x| x == Some(1.0)));
+    let ordered = matched(&model, &model, false);
+    assert_eq!(ordered[..4], [Some(1.0), Some(2.0), Some(3.0), None]);
+    assert_eq!(ordered[NUM..NUM + 3], [None, Some(4.0), None]);
+}
+
+#[test]
+fn 同じシェイプを動かすキーが多くても取り付けられる() {
+    // フレームとキーの組み合わせごとに番号を持つと、数GBになる。
+    const FRAMES: usize = 1_000;
+    const KEYS: usize = 100_000;
+    let frames = (0..FRAMES).map(|_| with_shapes(frame("", None), &["a", "a"]));
+    let rates: Vec<_> = (0..KEYS).map(|index| (0, index as f32)).collect();
+    let mut set = shape_anim(0, &rates);
+    // 値のないキーと、強さに使えない形式のキーは、最後にあっても使わない。
+    set.key_sets.extend([
+        key_set(AnimTarget::Shape(0), AnimKeys::Linear(Vec::new())),
+        key_set(
+            AnimTarget::Shape(0),
+            AnimKeys::Vector(vec![f(1.0, 1.0, 1.0)]),
+        ),
+    ]);
+    let model = build(frames.collect(), vec![anim_set(vec![set])]);
+    let mut playback = AnimPlayback::new(&model, &model, 0, true);
+    playback.set_time(1.0);
+    let settings = vec![ShapeRate::default(); FRAMES * 2];
+    let rates = model.shape_apply_rates(&settings, &[(&playback, &model)]);
+    // 名前が同じシェイプは、最初のものだけを動かす。
+    let last = (KEYS - 1) as f64;
+    assert!(rates.chunks(2).all(|pair| pair == [last, 0.0]));
+}
+
+#[test]
+fn 複数のキーが1つのフレームを動かす() {
+    let linear = |target, value| key_set(target, AnimKeys::Linear(vec![value]));
+    let moved = |sets: Vec<AnimKeySet>| {
+        let set = anim_set(vec![anim(0, sets)]);
+        local_matrix(frame("", None), set, 0.0)
+    };
+    // 使えないキーがあっても、後のキーを使う。
+    let actual = moved(vec![
+        key_set(AnimTarget::TranslateX, AnimKeys::Linear(Vec::new())),
+        linear(AnimTarget::Other, 9.0),
+        linear(AnimTarget::TranslateY, 2.0),
+    ]);
+    assert_matrix(&actual, &MatrixD::translation(v(0.0, 2.0, 0.0)));
+
+    // 行列のキーは、ほかのキーより優先する。クォータニオンのキーは、角度のキーより優先する。
+    let quaternion = || {
+        key_set(
+            AnimTarget::Rotate,
+            AnimKeys::QuaternionVmd(vec![turn_z(1.0)]),
+        )
+    };
+    let matrix = MatrixD::translation(v(7.0, 8.0, 9.0));
+    let matrix_keys = key_set(
+        AnimTarget::Matrix,
+        AnimKeys::Matrix4x4(vec![matrix.to_f32()]),
+    );
+    let angle = linear(AnimTarget::RotateX, 0.5);
+    for reversed in [false, true] {
+        let mut sets = vec![quaternion(), angle.clone()];
+        let mut with_matrix = vec![matrix_keys.clone(), quaternion()];
+        if reversed {
+            sets.reverse();
+            with_matrix.reverse();
+        }
+        assert_matrix(&moved(sets), &MatrixD::rotation_z(1.0));
+        assert_matrix(&moved(with_matrix), &matrix);
+    }
+
+    // 同じ値を動かすキーが複数あれば、最後のもの。
+    let vector = key_set(
+        AnimTarget::Rotate,
+        AnimKeys::Vector(vec![f(0.25, 0.5, 0.0)]),
+    );
+    assert_matrix(
+        &moved(vec![angle.clone(), vector.clone()]),
+        &rotate([0, 1, 2], [0.25, 0.5, 0.0]),
+    );
+    assert_matrix(
+        &moved(vec![vector, angle]),
+        &rotate([0, 1, 2], [0.5, 0.5, 0.0]),
+    );
+}
+
+#[test]
+fn 一つだけの姿勢も合成率に応じて混ぜる() {
+    let target = SourceFrame {
+        translate: f(10.0, 0.0, 0.0),
+        ..Default::default()
+    };
+    // 初期状態の10に、差の-6を掛けて足す。
+    for (rate, x) in [(2.0, -2.0), (0.5, 7.0), (-1.0, 16.0)] {
+        let keys = AnimKeys::Linear(vec![4.0]);
+        let actual = blend(
+            target.clone(),
+            &[(rate, vec![(AnimTarget::TranslateX, keys)])],
+        );
+        assert_matrix(&actual, &MatrixD::translation(v(x, 0.0, 0.0)));
+    }
+}
+
+#[test]
+fn 時間の範囲はアニメーション全体の時間で決まる() {
+    let mut set = anim_set(vec![hold(0, f(1.0, 0.0, 0.0))]);
+    set.max_time = 3.0;
+    let model = build(vec![frame("", None)], vec![set]);
+    let playback = play(&model, 0, 5.0);
+    assert_eq!([playback.max_time(), playback.time()], [3.0, 3.0]);
+}
+
+#[test]
+fn 負の時刻から始まるキーの番号を求める() {
+    for interval in [0.1, 0.3, 0.7, 1.0 / 3.0] {
+        let keys = AnimKeySet {
+            target: AnimTarget::Other,
+            times: AnimTimes::Unit {
+                start: -100.0,
+                unit: interval,
+            },
+            keys: AnimKeys::Linear(vec![0.0; 1000]),
+        };
+        for index in 1..1000 {
+            let time = keys.time(index).unwrap();
+            assert_eq!(keys.key_index(time), Some(index), "{interval}");
+            assert_eq!(keys.key_index(time.next_down()), Some(index - 1));
+        }
+        assert_eq!(keys.key_index(f32::MAX), Some(999));
+        assert_eq!(keys.key_index(f32::MIN), Some(0));
+    }
+}

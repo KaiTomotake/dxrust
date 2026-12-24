@@ -276,6 +276,73 @@ fn 位置を変えずに法線だけを変形する() {
 }
 
 #[test]
+fn ボーンの数で分かれたメッシュをすべて変形する() {
+    let _lock = common::lock();
+    let dx = init();
+    // 1つのメッシュに、1個のボーンで動く面と、9個のボーンで動く面を作る。
+    let left = SMALL.map(|point| point + v(-20.0, 0.0, 0.0));
+    let mut mesh = polygon(0, &left);
+    let right = polygon(0, &SMALL);
+    mesh.positions.extend(right.positions);
+    mesh.normals.extend(right.normals);
+    let (position_num, normal_num) = (3, mesh.normals.len() / 2);
+    mesh.faces.extend(right.faces.into_iter().map(|mut face| {
+        for corner in &mut face.corners {
+            corner.position += position_num;
+            corner.normal += normal_num;
+        }
+        face
+    }));
+    mesh.bones = vec![bone(0, Matrix::IDENTITY); 9];
+    for (index, bone) in mesh.bones.iter_mut().enumerate() {
+        // 同じ内容のボーンはまとめられるので、打ち消し合うずれを付ける。
+        let y = (index as f32 - 4.0) * 0.5;
+        bone.model_local_matrix = Matrix::translation(Vector::new(0.0, y, 0.0));
+    }
+    let nine: Vec<_> = (0..9).map(|bone| (bone, 1.0 / 9.0)).collect();
+    let one = [(4, 1.0)];
+    set_weights(&mut mesh, &[&one[..], &one, &one, &nine, &nine, &nine]);
+    let shape = |name: &str, positions: std::ops::Range<usize>, delta| SourceShape {
+        name: name.to_owned(),
+        vertices: positions
+            .map(|position_index| SourceShapeVertex {
+                position_index,
+                position: f(delta),
+                normal: f(v(0.0, 0.0, 0.0)),
+            })
+            .collect(),
+    };
+    mesh.shapes = vec![shape("", 0..6, v(8.0, 12.0, 0.0))];
+    let frame = SourceFrame {
+        meshes: vec![mesh],
+        ..Default::default()
+    };
+    let source = SourceModel {
+        frames: vec![frame],
+        materials: vec![red()],
+        ..Default::default()
+    };
+    let model = load(&dx, source);
+    assert_eq!(dx.model_shape_target_mesh_num(&model, 0), Ok(1));
+    for rate in [0.0, 1.0, 0.5] {
+        set_rate(&dx, &model, 0, rate as f32);
+        let polygons = [-20.0, 0.0].map(|x| {
+            SMALL.map(|point| {
+                (
+                    f64::from(WIDTH) / 2.0 + point.x + x + 8.0 * rate,
+                    f64::from(HEIGHT) / 2.0 - point.y - 12.0 * rate,
+                )
+            })
+        });
+        let is_red = |x, y| polygons.iter().any(|points| in_polygon(points, x, y));
+        assert_pixels(&render(&dx, || dx.draw_model(&model)), |x, y| {
+            if is_red(x, y) { RED } else { BACK }
+        });
+    }
+    dx.end().unwrap();
+}
+
+#[test]
 fn 変形した頂点を線と利用者のシェーダーで描く() {
     let _lock = common::lock();
     let dx = init();

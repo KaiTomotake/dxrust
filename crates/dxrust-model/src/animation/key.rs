@@ -14,6 +14,9 @@ pub enum AnimKeyType {
     /// 1つの値。
     #[doc(alias = "MV1_ANIMKEY_TYPE_LINEAR")]
     Linear,
+    /// 次のキーの時刻まで変わらない、1つの値。
+    #[doc(alias = "MV1_ANIMKEY_TYPE_FLAT")]
+    Flat,
     /// ベクトル。
     #[doc(alias = "MV1_ANIMKEY_TYPE_VECTOR")]
     Vector,
@@ -45,6 +48,8 @@ pub enum AnimKeyTimeType {
 pub enum AnimKey {
     /// 1つの値。
     Linear(f32),
+    /// 次のキーの時刻まで変わらない、1つの値。
+    Flat(f32),
     /// ベクトル。
     Vector(Vector),
     /// クォータニオン。回転の向きは、[`AnimKeyType`]で決まります。
@@ -58,6 +63,7 @@ impl AnimKeys {
     pub const fn key_type(&self) -> AnimKeyType {
         match self {
             Self::Linear(_) => AnimKeyType::Linear,
+            Self::Flat(_) => AnimKeyType::Flat,
             Self::Vector(_) => AnimKeyType::Vector,
             Self::QuaternionX(_) => AnimKeyType::QuaternionX,
             Self::QuaternionVmd(_) => AnimKeyType::QuaternionVmd,
@@ -81,7 +87,7 @@ impl AnimTimes {
 pub(super) struct KeySpan {
     /// 時刻以前の最後のキー。
     pub now: usize,
-    /// 次のキー。`now`が最後のキーなら、`now`と同じ。
+    /// 補間する次のキー。`now`が最後のキーか、値の変わらないキーなら、`now`と同じ。
     pub next: usize,
     /// `now`から`next`までのうち、時刻が進んだ割合。0から1。
     pub rate: f64,
@@ -127,7 +133,11 @@ impl AnimKeySet {
             }
         }
         .min(last);
-        let next = (now + 1).min(last);
+        // 値の変わらないキーは、次のキーと補間しない。
+        let next = match self.keys {
+            AnimKeys::Flat(_) => now,
+            _ => (now + 1).min(last),
+        };
         let key_time = |index| self.time(index).map_or(f64::NAN, f64::from);
         let rate = (f64::from(time) - key_time(now)) / (key_time(next) - key_time(now));
         Some(KeySpan {
@@ -145,6 +155,7 @@ impl AnimKeySet {
     pub fn key(&self, index: usize) -> Option<AnimKey> {
         match &self.keys {
             AnimKeys::Linear(keys) => keys.get(index).copied().map(AnimKey::Linear),
+            AnimKeys::Flat(keys) => keys.get(index).copied().map(AnimKey::Flat),
             AnimKeys::Vector(keys) => keys.get(index).copied().map(AnimKey::Vector),
             AnimKeys::QuaternionX(keys) | AnimKeys::QuaternionVmd(keys) => {
                 keys.get(index).copied().map(AnimKey::Quaternion)
@@ -155,12 +166,13 @@ impl AnimKeySet {
 
     /// `time`の値を、前後のキーを補間して返します。
     ///
-    /// クォータニオンは球面線形補間、ほかは線形補間です。最初のキーより前と最後のキーより後では、それぞれのキーの値になります。
+    /// クォータニオンは球面線形補間、[`AnimKeys::Flat`]は補間なし、ほかは線形補間です。最初のキーより前と最後のキーより後では、それぞれのキーの値になります。
     /// キーがなければ`None`を返します。
     pub fn key_from_time(&self, time: f32) -> Option<AnimKey> {
         let KeySpan { now, next, rate } = self.span(time)?;
         Some(match &self.keys {
             AnimKeys::Linear(keys) => AnimKey::Linear(lerp_f32(keys[now], keys[next], rate)),
+            AnimKeys::Flat(keys) => AnimKey::Flat(keys[now]),
             AnimKeys::Vector(keys) => {
                 let (now, next) = (keys[now], keys[next]);
                 AnimKey::Vector(Vector::new(

@@ -44,6 +44,11 @@ impl ModelData {
     /// すべてのシェイプの、設定とアニメーションを合わせた強さを返します。
     ///
     /// `settings`は、シェイプごとの設定です。`anims`は、取り付けたアニメーションと、そのキーを持つモデルの組です。
+    ///
+    /// # Panics
+    ///
+    /// `settings`の数がシェイプの数より少ないとき。別のモデルに取り付けたものか、[`AnimPlayback::new`]に渡したものと
+    /// 違うモデルを`anims`に渡して、番号の表すものがないとき。
     pub fn shape_apply_rates(
         &self,
         settings: &[ShapeRate],

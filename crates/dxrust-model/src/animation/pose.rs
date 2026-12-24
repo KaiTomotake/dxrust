@@ -8,6 +8,11 @@ use crate::{Anim, AnimKeys, AnimSet, AnimTarget, Frame};
 /// 行列で補間する角度の差の境界。ちょうどの差を角度で補間するように、原典と同じ精度の値にする。
 const STEEP_ANGLE: f64 = std::f32::consts::FRAC_PI_2 as f64;
 
+/// 混ぜた回転の軸の向きが決まらないとみなす、軸の長さの上限。
+///
+/// 反対の向きを同じ割合で混ぜると長さは0になるが、`f32`の角度の誤差の分だけ残る。
+const MIN_AXIS_SIZE: f64 = 0.000_001;
+
 /// ある時刻の、フレームの位置、回転、拡大率です。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FramePose {
@@ -38,6 +43,11 @@ impl Span {
 
     fn value(self) -> f64 {
         lerp(self.now, self.next, self.rate)
+    }
+
+    /// 時刻が近い方のキーの値。
+    fn nearest(self) -> f64 {
+        if self.rate < 0.5 { self.now } else { self.next }
     }
 
     /// 前後の値に`base`を足す。
@@ -132,13 +142,15 @@ impl FramePose {
                 AnimKeys::Matrix4x4(keys) => {
                     matrix = Some(lerp_matrix(&keys[now].into(), &keys[next].into(), rate));
                 }
-                AnimKeys::Linear(_) | AnimKeys::Vector(_) => {
+                AnimKeys::Linear(_) | AnimKeys::Flat(_) | AnimKeys::Vector(_) => {
                     let Some((part, key_axis)) = part(key_set.target) else {
                         continue;
                     };
                     for axis in 0..3 {
                         let values = match (&key_set.keys, key_axis) {
-                            (AnimKeys::Linear(keys), Some(key_axis)) if key_axis == axis => {
+                            (AnimKeys::Linear(keys) | AnimKeys::Flat(keys), Some(key_axis))
+                                if key_axis == axis =>
+                            {
                                 [now, next].map(|index| f64::from(keys[index]))
                             }
                             (AnimKeys::Vector(keys), None) => {
@@ -295,7 +307,7 @@ impl EulerSpan {
             let [first, second, third] = order.axes().map(axis_matrix);
             first * second * third
         };
-        orthonormalize(&with_fixed(blended)).unwrap_or_else(|| with_fixed(to_matrix(Span::value)))
+        orthonormalize(&with_fixed(blended)).unwrap_or_else(|| with_fixed(to_matrix(Span::nearest)))
     }
 }
 
@@ -338,12 +350,13 @@ pub fn blend_poses(default: &FramePose, poses: &[(f32, FramePose)]) -> MatrixD {
 
 /// 回転の行列どうしを混ぜたものの軸を、互いに垂直な、長さ1の軸に直す。平行移動は取り除く。
 ///
-/// 軸を決められなければ`None`。
+/// 軸の長さが`MIN_AXIS_SIZE`以下で、向きを決められなければ`None`。
 fn orthonormalize(matrix: &MatrixD) -> Option<MatrixD> {
     // 原典は、行列の列を軸として、Z、Y、Xの順に優先する。
     let [_, y, z, _] = (matrix.transpose().m).map(|[x, y, z, _]| VectorD::new(x, y, z));
-    let z = z.normalize()?;
-    let x = y.cross(z).normalize()?;
+    let axis = |axis: VectorD| axis.normalize().filter(|_| axis.size() > MIN_AXIS_SIZE);
+    let z = axis(z)?;
+    let x = axis(y.cross(z))?;
     let y = z.cross(x);
     Some(MatrixD::from_axes(x, y, z, VectorD::new(0.0, 0.0, 0.0)).transpose())
 }

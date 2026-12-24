@@ -52,7 +52,11 @@ impl ModelResource {
             Vec::new()
         };
         let generation = self.base.buffers.generation();
-        if shapes.deformed.rates != rates || shapes.deformed.generation != generation {
+        // 壊れたファイルの非数でも、毎回作り直さないように、ビットで比べる。
+        let is_same_rate = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
+        let is_same = shapes.deformed.rates.len() == rates.len()
+            && shapes.deformed.rates.iter().zip(&rates).all(is_same_rate);
+        if !is_same || shapes.deformed.generation != generation {
             shapes.deformed = Rc::new(DeformedMeshes {
                 offsets: data.shape_offsets(&rates),
                 rates,

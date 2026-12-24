@@ -347,6 +347,46 @@ fn 別のモデルのアニメーションを使う() {
 }
 
 #[test]
+fn 取り付けた直後の姿勢は動かさない値を初期状態にする() {
+    let _lock = common::lock();
+    let dx = init();
+    let moved = SourceFrame {
+        translate: Vector::new(1.0, 2.0, 3.0),
+        rotate: Vector::new(0.0, 0.0, 0.5),
+        scale: Vector::new(2.0, 3.0, 4.0),
+        ..frame("b", Some(0))
+    };
+    let model = load_model(&dx, vec![frame("a", None), moved], Vec::new());
+    let source = load_model(
+        &dx,
+        vec![frame("a", None), frame("b", Some(0))],
+        vec![anim_set("", 1.0, vec![(1, move_x(&[5.0]))])],
+    );
+    let expected = |x: f64| {
+        MatrixD::scaling(v(2.0, 3.0, 4.0))
+            * MatrixD::rotation_z(0.5)
+            * MatrixD::translation(v(x, 2.0, 3.0))
+    };
+    let assert_near = |actual: MatrixD, expected: MatrixD| {
+        for (a, e) in (actual.m.as_flattened().iter()).zip(expected.m.as_flattened()) {
+            assert!((a - e).abs() < 1e-6, "{actual:?}");
+        }
+    };
+    // 一度求めた行列を、取り付けたときに作り直す。
+    let local = || dx.model_frame_local_matrix(&model, 1).unwrap();
+    assert_near(local(), expected(1.0));
+    let anim = dx
+        .attach_model_anim(&model, 0, Some(&source), true)
+        .unwrap();
+    assert_near(local(), expected(5.0));
+    let matrix = dx.model_attached_anim_frame_local_matrix(&model, anim, 1);
+    assert_near(matrix.unwrap().unwrap(), expected(5.0));
+    let position = dx.model_attached_anim_frame_local_position(&model, anim, 1);
+    assert_eq!(position, Ok(Some(v(5.0, 2.0, 3.0))));
+    dx.end().unwrap();
+}
+
+#[test]
 fn 複製したモデルには取り付けない() {
     let _lock = common::lock();
     let dx = init();

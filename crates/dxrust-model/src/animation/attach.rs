@@ -1,6 +1,6 @@
 //! モデルに取り付けたアニメーション。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dxrust_core::math::MatrixD;
 
@@ -9,7 +9,7 @@ use super::{
     blend_poses,
     key::{KeySpan, lerp},
 };
-use crate::{Anim, AnimKeys, AnimSet, AnimTarget, Frame, ModelData};
+use crate::{Anim, AnimKeySet, AnimKeys, AnimSet, AnimTarget, Frame, ModelData, Shape};
 
 /// モデルに取り付けたアニメーションの、対応するフレームと、再生する時間や合成率です。DxLibの`MV1_MODEL_ANIMSET`に当たります。
 ///
@@ -59,6 +59,8 @@ impl AnimPlayback {
         for (index, anim) in set.anims.iter().enumerate() {
             anims[anim.frame] = Some(index);
         }
+        // 同じフレームに対応するフレームが多くても、1回だけ調べる。
+        let mut shape_key_sets = HashMap::new();
         let frames = match_frames(target, source, name_check)
             .into_iter()
             .zip(&target.frames)
@@ -67,7 +69,16 @@ impl AnimPlayback {
                 FramePlayback {
                     anim,
                     shapes: anim.map_or_else(Vec::new, |anim| {
-                        match_shapes(target, frame, source, &set.anims[anim], name_check)
+                        let shapes = &target.shapes[frame.shapes.clone()];
+                        if shapes.is_empty() {
+                            return Vec::new();
+                        }
+                        shape_key_sets
+                            .entry(anim)
+                            .or_insert_with(|| {
+                                ShapeKeySets::new(source, &set.anims[anim], name_check)
+                            })
+                            .matches(shapes, name_check)
                     }),
                     blend_rate: 1.0,
                     time: None,
@@ -212,19 +223,14 @@ impl AnimPlayback {
         let frame = &self.frames[index];
         let anim = frame.anim.map(|anim| &self.anim_set(source).anims[anim]);
         let time = self.frame_time(index);
-        let mut rates = HashMap::new();
-        for &(key_set, shape) in &frame.shapes {
-            let Some(key_set) = anim.map(|anim| &anim.key_sets[key_set]) else {
-                continue;
-            };
-            if let (AnimKeys::Linear(keys), Some(span)) = (&key_set.keys, key_set.span(time)) {
-                let KeySpan { now, next, rate } = span;
-                // 同じシェイプを動かすキーが複数あれば、最後のものを使う。
-                rates.insert(shape, lerp(keys[now].into(), keys[next].into(), rate));
-            }
-        }
         let blend_rate = f64::from(frame.blend_rate);
-        (rates.into_iter()).map(move |(shape, rate)| (shape, rate * blend_rate))
+        frame.shapes.iter().filter_map(move |&(key_set, shape)| {
+            let key_set = &anim?.key_sets[key_set];
+            let KeySpan { now, next, rate } = key_set.span(time)?;
+            let keys = shape_keys(key_set)?;
+            let value = lerp(keys[now].into(), keys[next].into(), rate);
+            Some((shape, value * blend_rate))
+        })
     }
 
     fn anim_set<'a>(&self, source: &'a ModelData) -> &'a AnimSet {
@@ -236,6 +242,10 @@ impl ModelData {
     /// 取り付けたすべてのアニメーションを合成した、フレームごとの、フレームの座標を親の座標に変える行列を返します。
     ///
     /// `anims`は、取り付けたアニメーションと、そのキーを持つモデルの組です。
+    ///
+    /// # Panics
+    ///
+    /// 別のモデルに取り付けたものか、[`AnimPlayback::new`]に渡したものと違うモデルを渡して、番号の表すものがないとき。
     pub fn anim_local_matrices(&self, anims: &[(&AnimPlayback, &ModelData)]) -> Vec<MatrixD> {
         let mut poses = Vec::with_capacity(anims.len());
         let frames = self.frames.iter().enumerate();
@@ -255,66 +265,98 @@ impl ModelData {
     }
 }
 
+/// 対応するものを探すための、名前か順番。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MatchKey<'a> {
+    Name(&'a str),
+    Order(usize),
+}
+
+impl<'a> MatchKey<'a> {
+    const fn new(name_check: bool, name: &'a str, order: usize) -> Self {
+        if name_check {
+            Self::Name(name)
+        } else {
+            Self::Order(order)
+        }
+    }
+}
+
 /// `target`のフレームごとに、対応する`source`のフレームの番号を返す。
 fn match_frames(target: &ModelData, source: &ModelData, name_check: bool) -> Vec<Option<usize>> {
-    let mut matches = vec![None; target.frames.len()];
-    // 対応を調べる兄弟の組。深い階層でもスタックがあふれないように、再帰しない。
-    let mut siblings: Vec<(Vec<usize>, Vec<usize>)> =
-        vec![(target.top_frames().collect(), source.top_frames().collect())];
-    while let Some((targets, sources)) = siblings.pop() {
-        let mut names = HashMap::new();
-        if name_check {
-            for &index in &sources {
-                let name = source.frames[index].name.as_str();
-                names.entry(name).or_insert(index);
-            }
-        }
-        for (order, index) in targets.into_iter().enumerate() {
-            let matched = if name_check {
-                names.get(target.frames[index].name.as_str())
-            } else {
-                sources.get(order)
-            };
-            let Some(&matched) = matched else {
-                continue;
-            };
-            matches[index] = Some(matched);
-            siblings.push((
-                target.children(index).collect(),
-                source.children(matched).collect(),
-            ));
-        }
+    // 親と、兄弟の中での名前か順番から、`source`のフレームの番号を引く表。同じ名前なら、最初のもの。
+    let mut sources = HashMap::new();
+    for (index, key) in sibling_keys(source, name_check).enumerate() {
+        sources
+            .entry((source.frames[index].parent, key))
+            .or_insert(index);
+    }
+    let mut matches: Vec<Option<usize>> = Vec::with_capacity(target.frames.len());
+    for (frame, key) in target.frames.iter().zip(sibling_keys(target, name_check)) {
+        // 親は必ず子より前にある。親に対応するものがなければ、子も対応しない。
+        let matched = match frame.parent.map(|parent| matches[parent]) {
+            None => sources.get(&(None, key)),
+            Some(Some(parent)) => sources.get(&(Some(parent), key)),
+            Some(None) => None,
+        };
+        matches.push(matched.copied());
     }
     matches
 }
 
-/// `frame`に対応するアニメーション`anim`の、シェイプのキーと、`frame`の中でのシェイプの番号を返す。
-fn match_shapes(
-    target: &ModelData,
-    frame: &Frame,
-    source: &ModelData,
-    anim: &Anim,
-    name_check: bool,
-) -> Vec<(usize, usize)> {
-    let shapes = &target.shapes[frame.shapes.clone()];
-    let source_shapes = &source.shapes[source.frames[anim.frame].shapes.clone()];
-    let mut names = HashMap::new();
-    if name_check {
-        for (index, shape) in shapes.iter().enumerate() {
-            names.entry(shape.name.as_str()).or_insert(index);
-        }
+/// フレームごとに、同じ親を持つフレームの中で対応を調べるための値を返す。
+fn sibling_keys(model: &ModelData, name_check: bool) -> impl Iterator<Item = MatchKey<'_>> {
+    let mut child_nums = HashMap::new();
+    model.frames.iter().map(move |frame| {
+        let order = child_nums.entry(frame.parent).or_insert(0);
+        let key = MatchKey::new(name_check, &frame.name, *order);
+        *order += 1;
+        key
+    })
+}
+
+/// 1つのフレームの動きのうち、シェイプを動かすキー。`Anim::key_sets`の番号を、シェイプの名前か順番から引く。
+struct ShapeKeySets<'a>(HashMap<MatchKey<'a>, usize>);
+
+impl<'a> ShapeKeySets<'a> {
+    fn new(source: &'a ModelData, anim: &Anim, name_check: bool) -> Self {
+        let shapes = &source.shapes[source.frames[anim.frame].shapes.clone()];
+        let key_sets = anim.key_sets.iter().enumerate();
+        // 同じシェイプを動かすキーが複数あれば、最後のものを使う。
+        Self(
+            key_sets
+                .filter_map(|(index, key_set)| {
+                    let AnimTarget::Shape(shape) = key_set.target else {
+                        return None;
+                    };
+                    shape_keys(key_set).filter(|keys| !keys.is_empty())?;
+                    let key = MatchKey::new(name_check, &shapes[shape].name, shape);
+                    Some((key, index))
+                })
+                .collect(),
+        )
     }
-    (anim.key_sets.iter().enumerate())
-        .filter_map(|(index, key_set)| {
-            let AnimTarget::Shape(shape) = key_set.target else {
-                return None;
-            };
-            let shape = if name_check {
-                *names.get(source_shapes[shape].name.as_str())?
-            } else {
-                shape
-            };
-            (shape < shapes.len()).then_some((index, shape))
-        })
-        .collect()
+
+    /// `shapes`を動かすキーの番号と、`shapes`の中での番号の組を返す。同じ名前のシェイプは、最初のものだけを動かす。
+    fn matches(&self, shapes: &[Shape], name_check: bool) -> Vec<(usize, usize)> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let mut used = HashSet::new();
+        (shapes.iter().enumerate())
+            .filter_map(|(index, shape)| {
+                let key = MatchKey::new(name_check, &shape.name, index);
+                let key_set = *self.0.get(&key)?;
+                used.insert(key).then_some((key_set, index))
+            })
+            .collect()
+    }
+}
+
+/// シェイプの強さのキー。
+const fn shape_keys(key_set: &AnimKeySet) -> Option<&Vec<f32>> {
+    match &key_set.keys {
+        AnimKeys::Linear(keys) | AnimKeys::Flat(keys) => Some(keys),
+        _ => None,
+    }
 }
