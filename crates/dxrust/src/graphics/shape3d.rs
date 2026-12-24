@@ -15,6 +15,26 @@ use super::{
 };
 use crate::{Dx, Error};
 
+/// 光を受ける図形の色です。DxLibの図形の関数の`DifColor`と`SpcColor`に当たります。
+///
+/// 光沢を付けないなら、[`ColorU8`]をそのまま渡せます。`specular`は黒になります。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceColor {
+    /// 図形の色と不透明度。
+    pub diffuse: ColorU8,
+    /// 鏡面反射光の色。光沢の部分に足します。黒なら光沢がありません。アルファは使いません。
+    pub specular: ColorU8,
+}
+
+impl From<ColorU8> for SurfaceColor {
+    fn from(diffuse: ColorU8) -> Self {
+        Self {
+            diffuse,
+            specular: ColorU8::new(0, 0, 0, 255),
+        }
+    }
+}
+
 /// [`Dx::draw_cube_set_3d`]で描く直方体です。DxLibの`CUBEDATA`に当たります。
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[doc(alias = "CUBEDATA")]
@@ -24,7 +44,7 @@ pub struct CubeData<T: Real = f32> {
     /// `pos1`と向かい合う頂点の座標。
     pub pos2: Vector3<T>,
     /// 色と不透明度。
-    pub color: ColorU8,
+    pub color: SurfaceColor,
 }
 
 /// 半径を確かめて、`f64`にする。
@@ -39,6 +59,9 @@ fn check_radius<T: Real>(name: &'static str, radius: T) -> Result<f64, CoreError
 /// どの関数も、カメラ、[`Dx::set_transform_to_world`]、[`Dx::set_use_z_buffer_3d`]、[`Dx::set_fog_enable`]などの
 /// 3D描画の設定と、[`Dx::set_draw_blend_mode`]、[`Dx::set_draw_bright`]などの設定に従います。
 /// 点と線のほかは、[`Dx::set_use_back_culling`]の設定にも従います。
+///
+/// 点、線、三角形のほかの図形には、線だけを描くときも、ライトが当たります。[`Dx::set_use_lighting`]を`false`にすると、
+/// `color`をそのまま描きます。光沢を付けるには、`color`に[`SurfaceColor`]を渡します。
 ///
 /// `color`のアルファは不透明度で、[`Dx::set_draw_blend_mode`]の`param`と掛け合わせます。
 /// [`BlendMode::NoBlend`](crate::BlendMode::NoBlend)(既定値)では、混ぜずに、色とアルファを書き込みます。
@@ -147,7 +170,7 @@ impl Dx {
         &self,
         pos1: Vector3<T>,
         pos2: Vector3<T>,
-        color: ColorU8,
+        color: impl Into<SurfaceColor>,
         fill: bool,
     ) -> Result<(), Error> {
         self.enter();
@@ -179,13 +202,15 @@ impl Dx {
             let start = vertices.len();
             indices.extend(mesh.indices.iter().map(|index| start + index));
             vertices.extend(
-                mesh.positions
-                    .iter()
-                    .map(|&position| (position, cube.color)),
+                (mesh.vertices.iter()).map(|vertex| (vertex.position, vertex.normal, cube.color)),
             );
         }
-        self.polygon_painter(None)?
-            .draw_solid_3d("cubes", mesh_topology(fill), vertices, &indices)
+        self.polygon_painter(None)?.draw_solid_surface_3d(
+            "cubes",
+            mesh_topology(fill),
+            vertices,
+            &indices,
+        )
     }
 
     /// 球を描きます。`DrawSphere3D`と`DrawSphere3DD`に当たります。
@@ -198,7 +223,7 @@ impl Dx {
         center: Vector3<T>,
         radius: T,
         div_num: u8,
-        color: ColorU8,
+        color: impl Into<SurfaceColor>,
         fill: bool,
     ) -> Result<(), Error> {
         self.enter();
@@ -224,7 +249,7 @@ impl Dx {
         pos2: Vector3<T>,
         radius: T,
         div_num: u8,
-        color: ColorU8,
+        color: impl Into<SurfaceColor>,
         fill: bool,
     ) -> Result<(), Error> {
         self.enter();
@@ -250,7 +275,7 @@ impl Dx {
         pos2: Vector3<T>,
         radius: T,
         div_num: u8,
-        color: ColorU8,
+        color: impl Into<SurfaceColor>,
         fill: bool,
     ) -> Result<(), Error> {
         self.enter();
@@ -278,7 +303,7 @@ impl Dx {
         pos2: Vector3<T>,
         radii: (T, T),
         div_num: u8,
-        color: ColorU8,
+        color: impl Into<SurfaceColor>,
         fill: bool,
     ) -> Result<(), Error> {
         self.enter();
@@ -306,7 +331,7 @@ impl Dx {
         bottom: Vector3<T>,
         radius: T,
         div_num: u8,
-        color: ColorU8,
+        color: impl Into<SurfaceColor>,
         fill: bool,
     ) -> Result<(), Error> {
         self.enter();
@@ -326,14 +351,15 @@ impl Dx {
         &self,
         name: &'static str,
         mesh: &Mesh,
-        color: ColorU8,
+        color: impl Into<SurfaceColor>,
         fill: bool,
     ) -> Result<(), Error> {
-        self.draw_shape_3d(
+        let color = color.into();
+        let vertices = (mesh.vertices.iter()).map(|vertex| (vertex.position, vertex.normal, color));
+        self.polygon_painter(None)?.draw_solid_surface_3d(
             name,
             mesh_topology(fill),
-            &mesh.positions,
-            color,
+            vertices,
             &mesh.indices,
         )
     }

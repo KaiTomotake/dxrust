@@ -20,6 +20,9 @@ mod graph_lock;
 mod graph_options;
 mod graph_source;
 mod layout;
+mod light;
+mod lighting;
+mod material;
 mod polygon;
 mod presenter;
 mod render_target;
@@ -48,6 +51,8 @@ use self::{
     device::Device,
     frame::FrameInfo,
     graph::GraphTexture,
+    light::LightState,
+    lighting::LightingConstants,
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
@@ -84,10 +89,12 @@ pub use self::{
     graph_lock::GraphLock,
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
     graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
+    light::{Light, LightRangeAtten, LightType},
+    material::MaterialParam,
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
     shape2d::{LineData, PointData, RectData, ShapeStyle},
-    shape3d::CubeData,
+    shape3d::{CubeData, SurfaceColor},
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
@@ -181,6 +188,7 @@ pub(crate) struct GraphicsState {
     scaling: Cell<FullScreenScalingMode>,
     draw_setting: Cell<DrawSetting>,
     transform: RefCell<Transform>,
+    lights: LightState,
     filter_blend_mode: Cell<GraphFilterBltBlendMode>,
     frame: Cell<FrameInfo>,
 }
@@ -194,6 +202,7 @@ impl GraphicsState {
             scaling: Cell::new(config.scaling()),
             draw_setting: Cell::default(),
             transform: RefCell::new(Transform::new(screen_size)?),
+            lights: LightState::default(),
             filter_blend_mode: Cell::default(),
             frame: Cell::default(),
         })
@@ -326,6 +335,11 @@ impl Graphics {
         self.with_destination(|destination| self.batch.push(destination, state, texture, vertices))
     }
 
+    /// `Surface::lighting`を使う図形の、ライトの計算の値を設定する。
+    fn set_lighting(&self, constants: &LightingConstants) -> Result<(), GraphicsError> {
+        self.with_destination(|destination| self.batch.set_lighting(destination, constants))
+    }
+
     /// まだ描いていないものを描く。
     ///
     /// 描画画面や画像を、`draw_vertices`によらずに読み書きする前に呼ぶ。
@@ -383,6 +397,8 @@ impl Inner {
         window: &WindowConfig,
         config: &GraphicsConfig,
     ) -> Result<(), Error> {
+        // 初めからあるライトとして、利用者のライトより先に作る。
+        let _ = self.graphics.lights.default_light(self);
         if config.not_draw || window.not_win {
             return Ok(());
         }
