@@ -534,7 +534,9 @@ fn 図形と同じように影を落として影を受ける() {
         let mesh = with_bones(polygon(0, &back), num);
         let model = load(&dx, source(vec![mesh], vec![material(WHITE)]));
         let depths = read_back_shadow_map(&dx, &map(&|| dx.draw_model(&model))).unwrap();
-        assert!(depths == plain, "{num}");
+        // 頂点の順序が違うと、深度の補間の丸めが変わる。上と同じように、16ビットの小数の間隔だけを許す。
+        let is_same = |(a, b): (&f32, &f32)| (a - b).abs() <= 1.0 / 2048.0;
+        assert!(depths.iter().zip(&plain).all(is_same), "{num}");
     }
     for (rate, is_drawn) in [(0.49, false), (0.51, true)] {
         dx.set_model_opacity_rate(&model, rate).unwrap();

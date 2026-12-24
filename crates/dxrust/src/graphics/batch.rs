@@ -1560,9 +1560,9 @@ fn create_rasterizer(
         },
         DepthClipEnable: true.into(),
         ScissorEnable: true.into(),
-        // 線では、真にすると、幅が1.4画素の四角形になる。サンプルが1つの描画先でも同じ。
+        // 線と、三角形の辺だけを描くときは、真にすると、幅が1.4画素の四角形になる。サンプルが1つの描画先でも同じ。
         // 線のほかでは、機能レベル10.0以下で偽にすると、サンプルごとに判定しない。
-        MultisampleEnable: (topology != Topology::Lines).into(),
+        MultisampleEnable: (topology != Topology::Lines && !key.wire_frame).into(),
         ..Default::default()
     };
     let mut state = None;
