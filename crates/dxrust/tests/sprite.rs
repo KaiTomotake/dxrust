@@ -1177,6 +1177,45 @@ fn 大きく拡大する行列でも自由変形の画像が折れ曲がらな�
 }
 
 #[test]
+fn 遠近の付く行列で正方形に見える台形でも画像が折れ曲がらない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let size = (16, 16);
+    let graph = sheet(&dx, size.0, size.1);
+    // 下の辺ほど遠くなり、台形が正方形に見える行列。
+    let (k, x, y) = (1.0 / 32.0, 20.0, 4.0);
+    dx.set_transform_to_2d(MatrixD::new([
+        [1.0, 0.0, 0.0, 0.0],
+        [x * k, 1.0 + y * k, 0.0, k],
+        [0.0, 0.0, 1.0, 0.0],
+        [x, y, 0.0, 1.0],
+    ]))
+    .unwrap();
+    let corners = [(-16.0, 0.0), (16.0, 0.0), (32.0, 32.0), (-32.0, 32.0)];
+    let image = draw(&dx, || dx.draw_modi_graph_f(corners, &graph, false));
+    let mut drawn = 0;
+    for (px, py) in (0..WIDTH).flat_map(|px| (0..HEIGHT).map(move |py| (px, py))) {
+        // 画面の座標から、変換する前の座標と、画像の中の割合を求める。
+        let (sx, sy) = (f64::from(px) + 0.5 - x, f64::from(py) + 0.5 - y);
+        let w = 1.0 / (1.0 - sy * k);
+        let t = sy * w / 32.0;
+        let s = (sx * w / (16.0 + 16.0 * t) + 1.0) / 2.0;
+        let actual = image.pixel(px, py);
+        if !(0.0..1.0).contains(&s) || !(0.0..1.0).contains(&t) {
+            assert_eq!(actual, BACK, "画素({px}, {py})");
+            continue;
+        }
+        drawn += 1;
+        for (value, rate) in [(actual[0], s), (actual[1], t)] {
+            // 画面の1画素は、下の端で、縦が画像の約2画素になる。許すのは、画素の半分と、分割の誤差の0.25画素。
+            let error = (f64::from(value) - 20.0 + 0.5 - rate * 16.0).abs();
+            assert!(error <= 0.5 + 0.25 * 2.0, "画素({px}, {py}): {error}");
+        }
+    }
+    assert!(drawn > 400, "{drawn}");
+}
+
+#[test]
 fn 整数の座標で一部を描いても画素を補間しない() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();

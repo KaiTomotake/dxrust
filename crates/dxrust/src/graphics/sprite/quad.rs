@@ -12,6 +12,15 @@ pub(super) struct Point {
 /// 左、上、右、下の座標。
 pub(super) type Bounds = [f64; 4];
 
+/// 2D描画の変換行列。`[x, y, 1]`の行ベクトルに右から掛ける。
+pub(super) type Matrix = [[f64; 3]; 3];
+
+/// `matrix`で変換した、同次座標。
+fn transform(matrix: &Matrix, [x, y]: [f64; 2]) -> [f64; 3] {
+    let [row_x, row_y, origin] = matrix;
+    [0, 1, 2].map(|i| x * row_x[i] + y * row_y[i] + origin[i])
+}
+
 /// 画像の`image`の範囲を貼る四角形。
 ///
 /// 中の点は、向かい合う辺の同じ割合の点を結んで決める。
@@ -168,24 +177,59 @@ impl Quad {
         self
     }
 
+    /// 角を`matrix`で変換した四角形。遠近が付く行列では、角が無限大や非数になることがある。
+    pub(super) fn transformed(&self, matrix: &Matrix) -> Self {
+        let corners = self.corners.map(|corner| {
+            let [x, y, w] = transform(matrix, corner);
+            [x / w, y / w]
+        });
+        Self { corners, ..*self }
+    }
+
     /// 平行四辺形からのずれ。平行四辺形なら0になる。
-    fn twist(&self) -> f64 {
+    fn twist(&self) -> [f64; 2] {
         let [a, b, c, d] = self.corners;
-        (a[0] - b[0] + c[0] - d[0]).hypot(a[1] - b[1] + c[1] - d[1])
+        [0, 1].map(|axis| a[axis] - b[axis] + c[axis] - d[axis])
     }
 
     /// 平行四辺形か。`f32`の座標の丸めの誤差は無視する。
-    pub(super) fn is_parallelogram(&self) -> bool {
+    fn is_parallelogram(&self) -> bool {
         let values = self.corners.as_flattened().iter();
         let largest = values.fold(0.0, |max: f64, value| max.max(value.abs()));
-        self.twist() <= largest * f64::from(f32::EPSILON) * 4.0
+        let [x, y] = self.twist();
+        x.hypot(y) <= largest * f64::from(f32::EPSILON) * 4.0
     }
 
     /// 三角形の中では画像を一次式で貼るため、平行四辺形でない四角形では1辺を分ける数。
     ///
-    /// 1辺を`n`個に分けると、本来の位置とのずれは、最大で`twist / (4 * n^2)`になる。これを0.25画素以下にする。
-    pub(super) fn divisions(&self) -> usize {
-        (self.twist().sqrt().ceil() as usize).clamp(1, MAX_DIVISIONS)
+    /// 1辺を`n`個に分けると、`matrix`で変換する前の本来の位置とのずれは、最大で`twist / (4 * n^2)`になる。
+    /// これを、変換した後の画面で0.25画素以下にする。
+    pub(super) fn divisions(&self, matrix: &Matrix) -> usize {
+        // 遠近の付く行列でも、変換する前が平行四辺形なら正しく貼れる。逆に、変換した後だけが平行四辺形なら貼れない。
+        if self.is_parallelogram() {
+            return 1;
+        }
+        let twist = self.twist();
+        let [a, b, c, d] = self.corners;
+        let center = [0, 1].map(|axis| (a[axis] + b[axis] + c[axis] + d[axis]) / 4.0);
+        // 点の位置が`twist`だけ動いたときに、画面で動く長さ。場所によって変わるので、最も長いものを使う。
+        let lengths = [a, b, c, d, center].map(|point| {
+            let [x, y, w] = transform(matrix, point);
+            if w <= 0.0 {
+                return f64::INFINITY;
+            }
+            let [dx, dy, dw] = [0, 1, 2].map(|i| twist[0] * matrix[0][i] + twist[1] * matrix[1][i]);
+            ((dx - x / w * dw) / w).hypot((dy - y / w * dw) / w)
+        });
+        // 計算できない値は、上限にする。
+        let length = lengths.into_iter().fold(0.0, |max: f64, length| {
+            if length.is_nan() {
+                f64::INFINITY
+            } else {
+                max.max(length)
+            }
+        });
+        (length.sqrt().ceil() as usize).clamp(1, MAX_DIVISIONS)
     }
 
     /// 1辺を`divisions`個に分けた、左から`x`番目、上から`y`番目の部分。
@@ -439,6 +483,7 @@ mod tests {
     use super::*;
 
     const SIZE: (f64, f64) = (20.0, 10.0);
+    const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
     #[track_caller]
     fn assert_near(actual: impl IntoIterator<Item = f64>, expected: impl IntoIterator<Item = f64>) {
@@ -542,14 +587,14 @@ mod tests {
     #[test]
     fn 分けた三角形の中の位置のずれは四分の一画素以下になる() {
         let parallelogram = Quad::rotated([3.0, 4.0], SIZE, (1.0, 2.0), (30.0, 40.0), 0.7);
-        assert_eq!(parallelogram.divisions(), 1);
+        assert_eq!(parallelogram.divisions(&IDENTITY), 1);
         assert!(parallelogram.is_parallelogram());
         // 変換する行列で拡大することがあるので、小さい四角形のずれも見分ける。
         let mut tiny = Quad::upright([500.0, 0.0], [500.5, 0.5], SIZE);
         assert!(tiny.is_parallelogram());
         tiny.corners[2][0] += 0.01;
         assert!(!tiny.is_parallelogram());
-        assert_eq!(tiny.divisions(), 1);
+        assert_eq!(tiny.divisions(&IDENTITY), 1);
         for corners in [
             [[10.0, 0.0], [20.0, 0.0], [30.0, 40.0], [0.0, 40.0]],
             [[300.0, 0.0], [310.0, 5.0], [700.0, 600.0], [0.0, 500.0]],
@@ -559,7 +604,7 @@ mod tests {
                 corners,
                 image: [0.0, 0.0, SIZE.0, SIZE.1],
             };
-            let divisions = quad.divisions();
+            let divisions = quad.divisions(&IDENTITY);
             assert!((2..=MAX_DIVISIONS).contains(&divisions));
             for (x, y) in (0..divisions).flat_map(|x| (0..divisions).map(move |y| (x, y))) {
                 for triangle in quad.cell(x, y, divisions).triangles().as_chunks::<3>().0 {
@@ -584,12 +629,58 @@ mod tests {
                 }
             }
         }
+        // 遠近の付く行列でも、画面でのずれは変わらない。`k`が0.005で幅が200なら、画面では正方形になる。
+        for k in [0.0, 0.001, 0.005, -0.002] {
+            for half_width in [50.0, 110.0, 120.0, 150.0, 200.0] {
+                let quad = Quad {
+                    corners: [
+                        [-100.0, 0.0],
+                        [100.0, 0.0],
+                        [half_width, 200.0],
+                        [-half_width, 200.0],
+                    ],
+                    image: [0.0, 0.0, SIZE.0, SIZE.1],
+                };
+                let matrix = [
+                    [1.0, 0.0, 0.0],
+                    [150.0 * k, 1.0 + 10.0 * k, k],
+                    [150.0, 10.0, 1.0],
+                ];
+                let divisions = quad.divisions(&matrix);
+                assert!((2..MAX_DIVISIONS).contains(&divisions), "{divisions}");
+                let screen = |position: [f64; 2]| {
+                    let [x, y, w] = transform(&matrix, position);
+                    [x / w, y / w]
+                };
+                for (x, y) in (0..divisions).flat_map(|x| (0..divisions).map(move |y| (x, y))) {
+                    // 2つの三角形が共有する辺の中点で、ずれが最も大きくなる。
+                    let [_, b, c, ..] = quad.cell(x, y, divisions).triangles();
+                    let middle = |a: [f64; 2], b: [f64; 2]| lerp2(a, b, 0.5);
+                    let actual = screen(middle(b.position, c.position));
+                    let expected = screen(quad.point_at(middle(b.image, c.image)).position);
+                    let error = (actual[0] - expected[0]).hypot(actual[1] - expected[1]);
+                    assert!(error <= 0.25 + 1e-9, "{k}, {half_width}: {error}");
+                }
+            }
+        }
+        // 視点の後ろに回る行列と、計算できない行列では、上限にする。
+        let trapezoid = Quad {
+            corners: [[10.0, 0.0], [20.0, 0.0], [30.0, 40.0], [0.0, 40.0]],
+            image: [0.0, 0.0, SIZE.0, SIZE.1],
+        };
+        for matrix in [
+            [[1.0, 0.0, 0.0], [0.0, 1.0, -0.03], [0.0, 0.0, 1.0]],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]],
+            [[f64::MAX, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        ] {
+            assert_eq!(trapezoid.divisions(&matrix), MAX_DIVISIONS);
+        }
         // 極端な形でも、数を抑える。
         let huge = Quad {
             corners: [[0.0, 0.0], [1e30, 0.0], [0.0, 1e30], [1e30, 1e30]],
             image: [0.0, 0.0, 1.0, 1.0],
         };
-        assert_eq!(huge.divisions(), MAX_DIVISIONS);
+        assert_eq!(huge.divisions(&IDENTITY), MAX_DIVISIONS);
     }
 
     #[test]
@@ -658,6 +749,11 @@ mod tests {
         let huge = Quad::rotated([8.0, 8.0], (2.0, 2.0), (2.0, 2.0), (1e18, 1e18), 0.0);
         let covering = Lattice::new(&huge).covering([0.0, 0.0, 16.0, 16.0]);
         assert_eq!(covering, None);
+        for rate in [(1e18, 1.0), (1.0, 1e18)] {
+            let huge = Quad::rotated([8.0, 8.0], (2.0, 2.0), (2.0, 2.0), rate, 0.0);
+            let covering = Lattice::new(&huge).covering([0.0, 0.0, 16.0, 16.0]);
+            assert_eq!(covering, None);
+        }
     }
 
     #[test]

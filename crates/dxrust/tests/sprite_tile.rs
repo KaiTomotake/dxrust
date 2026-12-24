@@ -581,16 +581,18 @@ fn 円グラフの三角形の間で重ならない() {
     let dx = builder().init().unwrap();
     let color: Rgba = [200, 100, 50, 128];
     let graph = alpha_graph(&dx, 30, &[color; 30 * 22]);
-    dx.set_draw_blend_mode(BlendMode::Alpha, 255);
+    dx.set_draw_blend_mode(BlendMode::Alpha, 204);
     let style = CircleGaugeStyle {
         start_percent: 20.6,
         ..Default::default()
     };
     let image = draw(&dx, || dx.draw_circle_gauge(23, 19, 105.9, &style, &graph));
     let inside = image.pixel(30, 25);
-    for (actual, (color, back)) in inside.into_iter().zip(color.into_iter().zip(BACK)) {
-        let alpha = 128.0 / 255.0;
-        let expected = f64::from(color) * alpha + f64::from(back) * (1.0 - alpha);
+    // 不透明度の設定の204は、0.8倍に当たる。
+    let alpha = 128.0 / 255.0 * 0.8;
+    let source = [200.0, 100.0, 50.0, alpha * 255.0];
+    for (actual, (source, back)) in inside.into_iter().zip(source.into_iter().zip(BACK)) {
+        let expected = source * alpha + f64::from(back) * (1.0 - alpha);
         assert!((f64::from(actual) - expected).abs() <= 1.5, "{inside:?}");
     }
     common::assert_pixels(&image, |x, y| {

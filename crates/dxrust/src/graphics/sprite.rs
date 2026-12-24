@@ -6,7 +6,7 @@ use std::{path::Path, rc::Rc};
 
 use dxrust_core::{ColorU8, Error as CoreError, ImageError};
 
-use self::quad::{Bounds, Lattice, Point, Quad};
+use self::quad::{Bounds, Lattice, Matrix, Point, Quad};
 use super::{
     Graph,
     Graphics,
@@ -236,9 +236,8 @@ impl Sprite<'_> {
             }
             Ok(vertices)
         };
-        // 変換する前が平行四辺形なら、遠近の付く行列でも、2つの三角形で正しく貼れる。
-        let divisions = if self.divides && !quad.is_parallelogram() {
-            self.transformed(&quad).divisions()
+        let divisions = if self.divides {
+            quad.divisions(&self.matrix())
         } else {
             1
         };
@@ -254,19 +253,13 @@ impl Sprite<'_> {
         self.draw_vertices(blend.as_ref(), &all)
     }
 
-    /// `quad`の角を、2D描画の変換行列で変換する。遠近が付く行列では、角が無限大や非数になることがある。
-    fn transformed(&self, quad: &Quad) -> Quad {
-        let [row_x, row_y, origin] = self.state.transform_2d.map(|row| row.map(f64::from));
-        let corners = quad.corners.map(|[x, y]| {
-            let [x, y, w] = [0, 1, 2].map(|i| x * row_x[i] + y * row_y[i] + origin[i]);
-            [x / w, y / w]
-        });
-        Quad { corners, ..*quad }
+    fn matrix(&self) -> Matrix {
+        self.state.transform_2d.map(|row| row.map(f64::from))
     }
 
     /// `quad`に貼る画像の、読んでよい範囲。`image`は、`quad`を含む画像の範囲。
     fn sampling_bounds(&self, quad: &Quad, image: Bounds) -> Bounds {
-        quad::inset(image, self.transformed(quad).margin())
+        quad::inset(image, quad.transformed(&self.matrix()).margin())
     }
 
     /// `quad`を、大きさが`(width, height)`の画面の`area`の内側に、繰り返し並べる。
