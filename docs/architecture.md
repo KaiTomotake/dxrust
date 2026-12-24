@@ -54,6 +54,7 @@
 | `crates/dxrust/src/graphics/batch/user_shader.rs` | 利用者のシェーダーで描く命令 |
 | `crates/dxrust/src/graphics/user_shader.rs` | 利用者のシェーダーの読み込みと、シェーダーを使う描画の設定。データの検査は`shader_code.rs` |
 | `crates/dxrust/src/graphics/constant_buffer.rs` | 利用者のシェーダーに値を渡す定数バッファ |
+| `crates/dxrust/src/graphics/readback.rs` | 描いた内容の読み取りと保存、イメージの描画、領域の塗りつぶし。塗る範囲の計算は`paint.rs` |
 | `crates/dxrust/src/graphics/shader_target.rs` | 画像の面とミップマップ`GraphSurface`と、シェーダーが同時に描く2つ目以降の描画先 |
 | `crates/dxrust/src/graphics/shape2d.rs` | 2D図形。`shape2d/raster.rs`は画素の並び、`shape2d/mesh.rs`は縁を滑らかにする三角形の計算 |
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
@@ -300,12 +301,13 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 マルチサンプルの描画先と、ミップマップを持つ描画先では、`Screen::resolve`を呼ぶまで、読むためのテクスチャに
 描いた内容が反映されません。`set_draw_screen`が、描画先を替えるときに呼びます。
 
-- 現在の描画先を読むときは、先に`Graphics::resolve_target`を呼びます。
+- 現在の描画先を読むときは、先に`Graphics::resolve_target`を呼びます。画素をCPUで読むなら、`Graphics::read_draw_screen`を使います。
 - `GraphTexture::read`は、描いた内容を反映してから読みます。`GraphTexture::write`は、マルチサンプルの描画先にも書き込みます。
 - `Batch::copy`と`Batch::fill`で画像に描いたら、`Screen::resolve`を呼びます。描く前には`render_vertex`が必要です。
 
 描画先は、`Screen::surface`で、画像のほかの面や小さいミップマップにもできます。`Screen::texture`は、どの部分でも
-画像の全体のテクスチャです。描画先そのものの画素を読む処理では、面とミップマップの番号を考えます。
+画像の全体のテクスチャです。描画先そのものの画素を読む処理では、`Screen::subresource`の番号の部分を読みます。
+シェーダーで読むなら、`Screen::is_first_part`が`false`のときは、`Screen::copy_part_to`で別のテクスチャに写します。
 小さいミップマップを描画先にした画像では、`Screen::resolve`はミップマップを作り直しません。
 
 シェーダーが同時に描く2つ目以降の描画先は、`Graphics::shader_targets`にあります。`draw_vertices`では使いません。

@@ -28,8 +28,10 @@ mod lighting;
 mod mask;
 mod material;
 mod model;
+mod paint;
 mod polygon;
 mod presenter;
+mod readback;
 mod render_target;
 mod screen;
 mod shader;
@@ -118,6 +120,7 @@ pub use self::{
     material::MaterialParam,
     model::ModelDrawMode,
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
+    readback::ImageSaveType,
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
     shader_target::GraphSurface,
     shadow_map::ShadowMap,
