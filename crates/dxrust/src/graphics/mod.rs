@@ -1,7 +1,7 @@
 //! Direct3D 11による描画。
 //!
 //! 描画の機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
-//! デバイスには`Inner::graphics`の`Graphics`から触れる。三角形は`Graphics::draw_triangles`でまとめて描く。
+//! デバイスには`Inner::graphics`の`Graphics`から触れる。図形は`Graphics::draw_vertices`でまとめて描く。
 //! デバイスコンテキストを直接使うときは、先に`Graphics::render_vertex`を呼び、必要な状態をすべて設定する。
 
 mod batch;
@@ -17,6 +17,7 @@ mod presenter;
 mod render_target;
 mod screen;
 mod shader;
+mod shape2d;
 mod state;
 mod surfaces;
 mod swap_chain;
@@ -40,6 +41,7 @@ use self::{
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
+    shape2d::ShapeTextures,
     state::{DrawSetting, DrawState},
     swap_chain::SwapChain,
     transform::Transform,
@@ -60,6 +62,7 @@ pub use self::{
     graph::Graph,
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
+    shape2d::{LineData, PointData, RectData, ShapeStyle},
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
@@ -255,6 +258,8 @@ pub(crate) struct Graphics {
     /// 描画画面の代わりに表示する、利用者の画像。最初に使うときに、画面と同じ大きさで作る。
     user_image: RefCell<Option<Screen>>,
     batch: Batch,
+    /// 図形の描画に使う画像。最初に使うときに作る。
+    shape_textures: RefCell<Option<ShapeTextures>>,
     presenter: Presenter,
     swap_chain: SwapChain,
 }
@@ -278,10 +283,10 @@ impl Graphics {
         Ok(screen)
     }
 
-    /// 三角形を描画先に描く。同じ状態で続けて呼ぶと、1回にまとめる。
+    /// 図形を描画先に描く。同じ状態で続けて呼ぶと、1回にまとめる。
     ///
-    /// `vertices`には、三角形ごとに3つずつ並べる。
-    pub(crate) fn draw_triangles(
+    /// `vertices`には、`state.topology`の図形ごとに頂点を並べる。
+    pub(crate) fn draw_vertices(
         &self,
         state: &DrawState,
         texture: &ID3D11ShaderResourceView,
@@ -298,7 +303,7 @@ impl Graphics {
 
     /// まだ描いていないものを描く。
     ///
-    /// 描画画面や画像を、`draw_triangles`によらずに読み書きする前に呼ぶ。
+    /// 描画画面や画像を、`draw_vertices`によらずに読み書きする前に呼ぶ。
     pub(crate) fn render_vertex(&self) -> Result<(), GraphicsError> {
         self.batch
             .render(&self.device, &self.target.borrow().screen)
@@ -367,6 +372,7 @@ impl Inner {
             front_copied_at: Cell::new(Instant::now()),
             user_image: RefCell::new(None),
             batch,
+            shape_textures: RefCell::new(None),
             presenter,
             swap_chain,
         }));

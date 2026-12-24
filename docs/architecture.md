@@ -38,7 +38,8 @@
 | `crates/dxrust/src/graphics/surfaces.rs` | 画像を、設定に従ってテクスチャの画素に変換する処理 |
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
-| `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/batch.rs` | 三角形、線、点をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/shape2d.rs` | 2D図形。`shape2d/raster.rs`は画素の並び、`shape2d/mesh.rs`は縁を滑らかにする三角形の計算 |
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示に使う |
@@ -151,8 +152,9 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 `Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::device`がデバイスとコンテキストです。
 
-画像や図形は、`Graphics::draw_triangles`に三角形の頂点を渡して描きます。頂点の座標は描画先の画素で、色は`DrawSetting::diffuse_color`、
-状態は`DrawSetting::graph_state`から得ます。同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
+画像や図形は、`Graphics::draw_vertices`に頂点を渡して描きます。頂点から三角形、線、点のどれを作るかは、`DrawState::topology`で
+決めます。頂点の座標は描画先の画素です。画像の色は`DrawSetting::diffuse_color`、状態は`DrawSetting::graph_state`から得ます。
+単色の図形の色は`DrawSetting::shape_color`、状態は`DrawSetting::solid_state`から得ます。同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
 新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。
 
 描く内容はすぐには実行されません。次の場合は、先に`Graphics::render_vertex`を呼びます。

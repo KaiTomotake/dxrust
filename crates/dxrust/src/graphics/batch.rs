@@ -1,4 +1,4 @@
-//! 同じ状態で描く三角形をまとめて、GPUに渡す処理。
+//! 同じ状態で描く図形(三角形、線分、点)をまとめて、GPUに渡す処理。
 
 use std::{
     cell::{Cell, RefCell},
@@ -9,7 +9,12 @@ use std::{
 use dxrust_core::ColorU8;
 use windows::{
     Win32::Graphics::{
-        Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        Direct3D::{
+            D3D_PRIMITIVE_TOPOLOGY,
+            D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+            D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
+            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        },
         Direct3D11::{
             D3D11_BIND_CONSTANT_BUFFER,
             D3D11_BIND_FLAG,
@@ -72,8 +77,38 @@ use crate::{
 
 pub(super) const SHADER: &str = include_str!("../../shaders/base.hlsl");
 
-/// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。
+/// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。どの[`Topology`]でも、図形の途中で分かれない。
 const VERTEX_NUM: usize = 2048 * 6;
+
+/// 並べた頂点から作る図形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Topology {
+    /// 3つずつの頂点で、三角形を作る。
+    Triangles,
+    /// 2つずつの頂点で、太さが1画素の線分を作る。終点の画素は描かない。
+    Lines,
+    /// 1つの頂点で、1画素の点を作る。
+    Points,
+}
+
+impl Topology {
+    /// 1つの図形に使う頂点の数。
+    fn vertex_num(self) -> usize {
+        match self {
+            Self::Triangles => 3,
+            Self::Lines => 2,
+            Self::Points => 1,
+        }
+    }
+
+    fn to_d3d11(self) -> D3D_PRIMITIVE_TOPOLOGY {
+        match self {
+            Self::Triangles => D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            Self::Lines => D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
+            Self::Points => D3D11_PRIMITIVE_TOPOLOGY_POINTLIST,
+        }
+    }
+}
 
 /// `base.hlsl`の`Vertex`と同じ並びの頂点。
 #[derive(Debug, Clone, Copy)]
@@ -177,16 +212,16 @@ fn constants(state: &DrawState, (width, height): (u32, u32)) -> Constants {
     ]
 }
 
-/// まだGPUに渡していない三角形。
+/// まだGPUに渡していない図形。
 #[derive(Default)]
 struct Pending {
     /// 描画の状態と画像。`vertices`が空なら`None`。
     state: Option<(DrawState, ID3D11ShaderResourceView)>,
-    /// 三角形ごとに3つずつ並ぶ。長さは`VERTEX_NUM`以下。
+    /// `DrawState::topology`の図形ごとに並ぶ。長さは`VERTEX_NUM`以下。
     vertices: Vec<Vertex>,
 }
 
-/// 三角形をまとめて描くための資源。
+/// 図形をまとめて描くための資源。
 pub(super) struct Batch {
     vertex_shader: ID3D11VertexShader,
     pixel_shader: ID3D11PixelShader,
@@ -304,9 +339,9 @@ impl Batch {
         })
     }
 
-    /// 三角形を追加する。状態か画像が直前と違うか、上限に達したら、先にある分を`screen`に描く。
+    /// 図形を追加する。状態か画像が直前と違うか、上限に達したら、先にある分を`screen`に描く。
     ///
-    /// `vertices`には、三角形ごとに3つずつ並べる。
+    /// `vertices`には、`state.topology`の図形ごとに頂点を並べる。
     pub(super) fn push(
         &self,
         device: &Device,
@@ -315,7 +350,7 @@ impl Batch {
         texture: &ID3D11ShaderResourceView,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
-        debug_assert!(vertices.len().is_multiple_of(3));
+        debug_assert!(vertices.len().is_multiple_of(state.topology.vertex_num()));
         if state.area_in(screen.size()).is_empty() {
             return Ok(());
         }
@@ -334,12 +369,12 @@ impl Batch {
         Ok(())
     }
 
-    /// 追加された三角形を、`screen`に描く。失敗しても、追加された三角形は残らない。
+    /// 追加された図形を、`screen`に描く。失敗しても、追加された図形は残らない。
     pub(super) fn render(&self, device: &Device, screen: &Screen) -> Result<(), GraphicsError> {
         self.flush(&mut self.pending.borrow_mut(), device, screen)
     }
 
-    /// 追加された三角形を、描かずに捨てる。
+    /// 追加された図形を、描かずに捨てる。
     pub(super) fn discard(&self) {
         self.pending.take();
     }
@@ -465,7 +500,7 @@ impl Batch {
         unsafe {
             context.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
             context.IASetInputLayout(&self.input_layout);
-            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetPrimitiveTopology(state.topology.to_d3d11());
             context.IASetVertexBuffers(
                 0,
                 1,

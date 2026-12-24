@@ -3,7 +3,8 @@
 use dxrust_core::ColorU8;
 
 use super::{
-    blend::{BlendMode, CustomBlend, ShaderBlend},
+    batch::Topology,
+    blend::{Blend, BlendMode, CustomBlend, ShaderBlend},
     transform::{IDENTITY_2D, Matrix2d},
 };
 use crate::{Dx, Error, Rect};
@@ -124,6 +125,7 @@ impl Default for DrawSetting {
 /// 同時に描けるかを決める、描画の状態。シェーダーとデバイスの設定がすべて決まる。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DrawState {
+    pub(super) topology: Topology,
     pub(super) sampler: SamplerKey,
     pub(super) blend: BlendKey,
     pub(super) shader: ShaderBlend,
@@ -142,6 +144,7 @@ impl DrawState {
     pub(super) fn copy() -> Self {
         let preset = BlendMode::NoBlend.preset();
         Self {
+            topology: Topology::Triangles,
             sampler: SamplerKey {
                 draw_mode: DrawMode::Nearest,
                 max_anisotropy: 1,
@@ -242,6 +245,7 @@ impl DrawSetting {
             (None, _) => (CmpType::Always, 0),
         };
         DrawState {
+            topology: Topology::Triangles,
             sampler: SamplerKey {
                 draw_mode: self.draw_mode,
                 max_anisotropy: match self.draw_mode {
@@ -261,6 +265,99 @@ impl DrawSetting {
             area: self.area,
             transform_2d: self.transform_2d,
         }
+    }
+
+    /// 単色の図形の頂点の色。輝度を掛け、不透明度に`color`のアルファを掛ける。
+    ///
+    /// 色を反転するブレンドモードでは、反転しておく。原典の`SETUP32BITCOLOR`に当たる。
+    pub(super) fn shape_color(&self, color: ColorU8) -> ColorU8 {
+        let multiply = |a: u8, b: u8| (u16::from(a) * u16::from(b) / 255) as u8;
+        let diffuse = self.diffuse_color();
+        let inverse = self.blend_mode.preset().shader.inverse;
+        let channel = |value, bright| {
+            let value = multiply(value, bright);
+            if inverse { 255 - value } else { value }
+        };
+        ColorU8::new(
+            channel(color.r, diffuse.r),
+            channel(color.g, diffuse.g),
+            channel(color.b, diffuse.b),
+            multiply(color.a, diffuse.a),
+        )
+    }
+
+    /// 縁を滑らかにしない、単色の図形を描くときの状態。画像の白い部分を使う。
+    pub(super) fn solid_state(&self, topology: Topology) -> DrawState {
+        let state = self.graph_state(None, true);
+        DrawState {
+            topology,
+            ..without_graph_color(state)
+        }
+    }
+
+    /// 縁を滑らかにする図形を描くための設定。アルファを使わない乗算を、使うものに替える。
+    ///
+    /// 原典の`AA_DRAW_BEGIN`に当たる。
+    pub(super) fn smooth_setting(&self) -> Self {
+        let mut setting = Self {
+            draw_mode: DrawMode::Bilinear,
+            ..*self
+        };
+        if self.blend_mode == BlendMode::Mul {
+            setting.blend_mode = BlendMode::MulAlpha;
+            setting.blend_param = 255;
+        }
+        setting
+    }
+
+    /// `smooth_setting`の設定で、縁を滑らかにする図形を描くときの状態。
+    pub(super) fn smooth_state(&self) -> DrawState {
+        without_graph_color(self.graph_state(Some(Transparency::AlphaChannel), false))
+    }
+
+    /// 縁を滑らかにする図形で、縁の外側にも色が足されるブレンドモードでは、足す色を頂点の色に足しておく。
+    ///
+    /// シェーダーで足す色には、縁の不透明度が掛からない。
+    pub(super) fn move_add_color(&mut self, mut color: ColorU8) -> ColorU8 {
+        let shader = self.blend_mode.preset().shader;
+        // 乗算済みの方法では、シェーダーが、足す色にも画像のアルファを掛ける。
+        if shader.premul_alpha || !(shader.mul || self.needs_premul_edge()) {
+            return color;
+        }
+        let [red, green, blue] = std::mem::take(&mut self.add_color);
+        for (channel, value) in [
+            (&mut color.r, red),
+            (&mut color.g, green),
+            (&mut color.b, blue),
+        ] {
+            *channel = i32::from(*channel).saturating_add(value).clamp(0, 255) as u8;
+        }
+        color
+    }
+
+    /// 縁を滑らかにする図形で、縁の不透明度を画像の色にも掛けておくか。
+    ///
+    /// 混ぜるときに、描画する色にアルファを掛けないブレンドモードでは`true`になる。
+    pub(super) fn needs_premul_edge(&self) -> bool {
+        let preset = match self.blend_mode {
+            // 滑らかな縁は、アルファブレンドで描く。
+            BlendMode::NoBlend => BlendMode::Alpha,
+            blend_mode => blend_mode,
+        }
+        .preset();
+        !preset.shader.mul && !matches!(preset.blend.rgb.src, Blend::SrcAlpha | Blend::SrcAlphaSat)
+    }
+}
+
+/// 画像の色に関わる設定を無効にする。単色の図形では、画像の色に意味がない。
+fn without_graph_color(state: DrawState) -> DrawState {
+    DrawState {
+        ignore_graph_color: false,
+        shader: ShaderBlend {
+            inverse: false,
+            ..state.shader
+        },
+        ..state
     }
 }
 

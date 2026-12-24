@@ -898,7 +898,7 @@ impl Dx {
         let diffuse = setting.diffuse_color();
         let (right, bottom) = (x + resource.width as f32, y + resource.height as f32);
         let vertices = rectangle([x, y, right, bottom], [0.0, 0.0, 1.0, 1.0], diffuse);
-        Ok(graphics.draw_triangles(&state, &resource.view, &vertices)?)
+        Ok(graphics.draw_vertices(&state, &resource.view, &vertices)?)
     }
 }
 
