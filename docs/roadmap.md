@@ -635,7 +635,7 @@ MIDI再生
 
 - 対象機能: `PlayMovie`、`GetMovieImageSize_File`、`GetMovieImageSize_Mem`、`OpenMovieToGraph`、`PlayMovieToGraph`、`PauseMovieToGraph`など。全体は割り当て表の`u52-movie`を参照
 - 原典: `DxMovie.cpp`、`DxGraphics.cpp`、`Windows/DxMovieWin.cpp`
-- 主なファイル: `crates/dxrust/src/movie/{mod,media_foundation}.rs`
+- 主なファイル: `crates/dxrust/src/movie/`
 - 完了条件: Media Foundationで動画を画像として再生する。再生、一時停止、位置、速度、音量、フレーム取得を試験する。試験用の動画は、既知の色と時刻のフレームからOSの符号化器で作り、手順を記録する。
 
 ### u53-theora
@@ -834,6 +834,7 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 | クレート | 版 | ライセンス | 開発元 | DL | 最終公開 | 用途 |
 |---|---|---|---|---:|---|---|
 | `windows` | 0.101 | MIT OR Apache-2.0 | Microsoft | 1.46億 | 2026-11 | Win32、COM、Direct3D 11、Media Foundation |
+| `windows-core` | 0.101 | MIT OR Apache-2.0 | Microsoft | 2.15億 | 2026-11 | COMのインターフェイスの実装。`windows`の一部で、下の個別の判断を参照 |
 | `thiserror` | 2 | MIT OR Apache-2.0 | dtolnay | 6.96億 | 2026-12 | エラー型の導出 |
 | `bitflags` | 2 | MIT OR Apache-2.0 | bitflags | 7.52億 | 2026-09 | 組み合わせられるフラグ |
 | `bytemuck` | 1 | Zlib OR Apache-2.0 OR MIT | Lokathor | 1.93億 | 2026-07 | 頂点や画素とバイト列の安全な変換 |
@@ -857,6 +858,7 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 
 ### 個別の判断
 
+- **windows-core**: `windows`が再公開しているクレートで、もともと間接的な依存に含まれます。動画のファイルをOSに渡すには、COMの`IStream`を実装する必要があり、そのための`#[implement]`マクロが展開するコードは、`::windows_core`という名前で参照します。このため、直接の依存に加えました。版は`windows`と揃えます。
 - **encoding_rs**: 0.8.44を使います。間接的な依存は、同じ作者の`multiversion_no_op`(何もしない属性マクロ、43行)、`cfg-if`、`core_detect`、`rustversion`、`scopeguard`、`simdutf8`で、すべて`MIT OR Apache-2.0`です。`multiversion_no_op`は2026年7月の公開と新しいものの、作者が`encoding_rs`と同じで、内容も確認しました。`core_detect`は2021年から新しい版がありませんが、CPUの機能を調べるだけの小さなクレートで、勧告もないため許容します。`encoding_rs`はWebの規格に従うため、外字領域やBig5の拡張文字がWindowsと異なります。違いは`dxrust-core`で補い、Windowsの変換と全文字を比べて確かめます。
 - **rapier3d**: 間接的な依存の`heapless` 0.8に、健全性の勧告が9件あります(RUSTSEC-2026-0574から0582)。`cargo audit`は警告として扱い、失敗にはしません。経路は`parry3d`→`rstar`→`heapless`で、`parry3d` 0.31.1が`rstar`を使う箇所はメッシュ同士の切断処理だけです。剛体の計算では使いません。`rstar` 0.14は修正済みの`heapless`に移行していますが、`parry3d`がまだ対応していません。`deny.toml`は間接的な依存の健全性の勧告も失敗にするため、採用する場合は、影響がない根拠を付けて例外に登録します。`u68-physics`の着手時に、修正版を含む新しい版があるかを確認し、残っていれば採用をやめて自作するかを改めて判断します。
 - **PNG**: `png` 0.18.1を使います。間接的な依存は`bitflags`、`crc32fast`、`fdeflate`、`flate2`、`miniz_oxide`、`simd-adler32`、`adler2`で、どれも広く使われています。`Cargo.lock`にある`zlib-rs`は`flate2`の任意の依存で、ビルドには使いません。`simd-adler32`だけがMIT単独で、ほかは`MIT OR Apache-2.0`を選べます。
