@@ -28,6 +28,7 @@ use dxrust::{
     GraphFilter,
     GraphFilterBltBlendMode,
     GraphOptions,
+    GraphSurface,
     GraphicsError,
     HueType,
     ImageError,
@@ -1005,4 +1006,31 @@ fn 描画を使わない設定ではフィルターを使えない() {
         dx.graph_filter_blt_blend_mode(),
         GraphFilterBltBlendMode::Alpha
     );
+}
+
+/// 最初の面の最も大きいミップマップだけを、書き込み先にできる。
+#[test]
+fn 書き込み先の面とミップマップを確かめる() {
+    let _lock = common::lock();
+    let dx = init(8, 8);
+    let source = graph_of(&dx, 4, 4, pattern);
+    let options = draw_valid(ScreenOptions {
+        alpha_channel: true,
+        mip_levels: 2,
+        ..Default::default()
+    });
+    let dest = dx.make_graph_with_options(4, 4, &options).unwrap();
+    let blt = |surface, mip_level| {
+        let target = GraphSurface {
+            graph: dest.clone(),
+            surface,
+            mip_level,
+        };
+        dx.graph_filter_rect_blt(&source, Rect::new(0, 0, 4, 4), target, 0, 0, &INVERT)
+    };
+    assert_invalid(blt(0, 1), "dest");
+    assert_invalid(blt(1, 0), "dest");
+    assert_texture(&dx, &dest, |_, _| [0; 4]);
+    blt(0, 0).unwrap();
+    assert_texture(&dx, &dest, |x, y| inverted(pattern(x, y)));
 }

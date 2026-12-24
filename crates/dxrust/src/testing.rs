@@ -57,7 +57,7 @@ use crate::{
     ZBufferBitDepth,
     app::Inner,
     error::{OsResultExt as _, required},
-    graphics::{Composition, Graphics, Screen, compile_all_shaders},
+    graphics::{Composition, Graphics, Screen, Topology, compile_all_shaders},
     handle::{Handle, HandleType, Resource},
     window::Message,
 };
@@ -237,6 +237,14 @@ pub fn bound_sampler(dx: &Dx) -> Result<(i32, u32), Error> {
             .GetDesc(&mut desc);
     }
     Ok((desc.Filter.0, desc.MaxAnisotropy))
+}
+
+/// 設定した利用者のシェーダーで、頂点のデータを渡さずに、三角形のリストとして`vertex_num`個の頂点を描きます。
+///
+/// `three_d`なら、3D描画用のZバッファの設定を使います。
+pub fn draw_with_user_shader(dx: &Dx, vertex_num: u32, three_d: bool) -> Result<(), Error> {
+    dx.enter()
+        .draw_with_user_shader(Topology::Triangles, vertex_num, three_d)
 }
 
 /// 裏画面を、`width`×`height`のウィンドウに表示するときの画像にします。

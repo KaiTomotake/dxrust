@@ -1,6 +1,9 @@
 //! 描画画面(裏画面)や描画先にする画像などの、描画先になるテクスチャとZバッファ。
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use windows::Win32::Graphics::{
     Direct3D::D3D_SRV_DIMENSION_TEXTURECUBE,
@@ -91,12 +94,12 @@ impl Default for ScreenDesc {
 
 /// 描画先のテクスチャとZバッファ。複製すると同じものを共有する。
 ///
-/// キューブマップでは、最初の面が描画先になる。
+/// 最初の面の、最も大きいミップマップが描画先になる。ほかの部分には、`surface`で作ったものを使う。
 #[derive(Clone)]
 pub(crate) struct Screen {
     /// 読み取りに使うテクスチャ。マルチサンプルでは、`resolve`で内容を合わせる。
     pub(crate) texture: ID3D11Texture2D,
-    /// 最も大きいミップマップに描くためのビュー。
+    /// 描画先の部分に描くためのビュー。
     pub(super) target_view: ID3D11RenderTargetView,
     /// スワップチェインのバッファでは`None`。
     pub(super) shader_view: Option<ID3D11ShaderResourceView>,
@@ -104,6 +107,11 @@ pub(crate) struct Screen {
     multi_sample: Option<ID3D11Texture2D>,
     format: DXGI_FORMAT,
     mip_map_count: u32,
+    /// 小さいミップマップを、利用者が描くか。`true`なら、自動で作り直さない。
+    keeps_mip_maps: Rc<Cell<bool>>,
+    cube_map: bool,
+    /// 描画先の部分の、面とミップマップの番号。
+    part: (u32, u32),
     /// 実際に使う設定。
     sample: DXGI_SAMPLE_DESC,
     z_buffer: Rc<RefCell<Option<ZBuffer>>>,
@@ -189,6 +197,9 @@ impl Screen {
             multi_sample,
             format: desc.format,
             mip_map_count: desc.mip_map_count,
+            keeps_mip_maps: Rc::default(),
+            cube_map: desc.cube_map,
+            part: (0, 0),
             sample,
             z_buffer: Rc::new(RefCell::new(z_buffer)),
             width,
@@ -215,11 +226,76 @@ impl Screen {
             multi_sample: None,
             format: SCREEN_FORMAT,
             mip_map_count: 1,
+            keeps_mip_maps: Rc::default(),
+            cube_map: false,
+            part: (0, 0),
             sample: SINGLE_SAMPLE,
             z_buffer: Rc::default(),
             width,
             height,
         })
+    }
+
+    /// 同じテクスチャの、`surface`番目の面の`mip_level`番目のミップマップに描く描画先を作る。
+    ///
+    /// `self`は、画像が持つ描画先で、面とミップマップはテクスチャになければならない。
+    /// 小さいミップマップは、マルチサンプルでもZバッファもない描画先になる。
+    pub(super) fn surface(
+        &self,
+        device: &Device,
+        surface: u32,
+        mip_level: u32,
+    ) -> Result<Self, GraphicsError> {
+        assert!(surface < self.surface_num() && mip_level < self.mip_map_count);
+        if (surface, mip_level) == (0, 0) {
+            return Ok(self.clone());
+        }
+        let desc = ScreenDesc {
+            format: self.format,
+            cube_map: self.cube_map,
+            ..Default::default()
+        };
+        // 最初のものでない面は、マルチサンプルを使わないキューブマップだけにある。
+        Ok(Self {
+            target_view: create_target_view(device, &self.texture, &desc, surface, mip_level)?,
+            multi_sample: None,
+            part: (surface, mip_level),
+            sample: SINGLE_SAMPLE,
+            z_buffer: if mip_level == 0 {
+                Rc::clone(&self.z_buffer)
+            } else {
+                Rc::default()
+            },
+            width: (self.width >> mip_level).max(1),
+            height: (self.height >> mip_level).max(1),
+            ..self.clone()
+        })
+    }
+
+    pub(super) fn surface_num(&self) -> u32 {
+        if self.cube_map {
+            CUBE_MAP_SURFACE_NUM
+        } else {
+            1
+        }
+    }
+
+    pub(super) fn mip_map_count(&self) -> u32 {
+        self.mip_map_count
+    }
+
+    /// 同じテクスチャを使うすべての描画先で、小さいミップマップを、自動で作り直さないようにする。
+    pub(super) fn keep_mip_maps(&self) {
+        self.keeps_mip_maps.set(true);
+    }
+
+    /// `other`と同時に描画先にできるか。
+    ///
+    /// Direct3D 11は、大きさとマルチサンプルの設定が同じで、テクスチャの別々の部分であることを求める。
+    pub(super) fn can_draw_with(&self, other: &Self) -> bool {
+        self.size() == other.size()
+            && self.sample == other.sample
+            && (self.texture != other.texture || self.part != other.part)
     }
 
     pub(crate) fn size(&self) -> (u32, u32) {
@@ -231,6 +307,8 @@ impl Screen {
     }
 
     /// 描いた内容を、`texture`のすべてのミップマップに反映する。
+    ///
+    /// 利用者が小さいミップマップを描く画像では、最も大きいものだけに反映する。
     pub(super) fn resolve(&self, device: &Device) {
         let context = &device.context;
         // SAFETY: 2つのテクスチャは同じデバイスで作り、大きさと形式が等しい。形式は、サンプルをまとめられる。
@@ -242,6 +320,7 @@ impl Screen {
                 context.ResolveSubresource(&self.texture, 0, multi_sample, 0, self.format);
             }
             if self.mip_map_count > 1
+                && !self.keeps_mip_maps.get()
                 && let Some(view) = &self.shader_view
             {
                 context.GenerateMips(view);

@@ -133,7 +133,8 @@ pub enum GraphicsError {
     OutputNotFound,
     /// 現在の描画先の画像を、描く画像や写す元の画像として使いました。
     ///
-    /// 先に、[`Dx::set_draw_screen`](crate::Dx::set_draw_screen)で描画先を替えてください。
+    /// 先に、[`Dx::set_draw_screen`](crate::Dx::set_draw_screen)で描画先を替えるか、
+    /// [`Dx::set_render_target_to_shader`](crate::Dx::set_render_target_to_shader)で描画先から外してください。
     #[error("描画先にしている画像は、描く画像や写す元の画像として使えません")]
     DrawScreenInUse,
     /// 使っているDirect3D 11の機能レベルでは、この機能を使えません。
@@ -151,6 +152,27 @@ pub enum GraphicsError {
         /// コンパイラーのメッセージ。
         message: String,
     },
+    /// コンパイルしたシェーダーのデータではないか、データが壊れています。
+    #[error("シェーダーのデータを読めません: {reason}")]
+    InvalidShader {
+        /// 理由。
+        reason: &'static str,
+    },
+    /// 読み込む関数と、シェーダーの種類が違います。
+    #[error("シェーダーの種類が違います(必要な種類: {expected:?}、データの種類: {actual:?})")]
+    ShaderTypeMismatch {
+        /// 読み込もうとした種類。
+        expected: crate::ShaderType,
+        /// データの種類。
+        actual: crate::ShaderType,
+    },
+    /// 同時に使えない描画先の組み合わせで、利用者のシェーダーを使って描きました。
+    ///
+    /// 条件は、[`Dx::set_render_target_to_shader`](crate::Dx::set_render_target_to_shader)にあります。
+    #[error(
+        "描画先の、大きさかマルチサンプルの設定が違うか、同じ面とミップマップを重ねて使っています"
+    )]
+    RenderTargetMismatch,
     /// OSの機能が失敗しました。
     #[error(transparent)]
     Os(OsError),

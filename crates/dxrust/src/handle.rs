@@ -35,6 +35,13 @@ pub enum HandleType {
     /// ハンドルではないため、数えません。
     #[doc(alias = "DX_HANDLETYPE_SOFTSOUND")]
     SoftSoundPlayer,
+    /// 利用者のシェーダー([`VertexShader`](crate::VertexShader)、[`GeometryShader`](crate::GeometryShader)、
+    /// [`PixelShader`](crate::PixelShader))。
+    #[doc(alias = "DX_HANDLETYPE_SHADER")]
+    Shader,
+    /// シェーダーに値を渡す定数バッファ([`ShaderConstantBuffer`](crate::ShaderConstantBuffer))。
+    #[doc(alias = "DX_HANDLETYPE_SHADER_CONSTANT_BUFFER")]
+    ShaderConstantBuffer,
 }
 
 /// ハンドルが持つ資源。

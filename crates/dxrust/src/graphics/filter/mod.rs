@@ -506,7 +506,7 @@ impl Dx {
     /// どの場合も、画像は変わりません。書き込む部分がなくても、引数は確かめます。
     ///
     /// - `filter`の引数が、説明した範囲にないとき: [`CoreError::InvalidArgument`]
-    /// - 渡した画像がキューブマップのとき: [`CoreError::InvalidArgument`]
+    /// - 渡した画像がキューブマップのときと、`dest`がほかの面か小さいミップマップのとき: [`CoreError::InvalidArgument`]
     /// - `rect`が空のとき: [`ImageError::InvalidRect`]
     /// - `dest`が圧縮形式のときと、`dest`の形式の計算にデバイスが対応していないとき: [`ImageError::UnsupportedFormat`]
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
@@ -527,7 +527,11 @@ impl Dx {
         let source = source.get(inner)?;
         check_not_cube_map("source", source)?;
         let mut blend_mode = inner.graphics.filter_blend_mode.get();
-        let (dest, dest_area) = match dest.into() {
+        let (dest, dest_area) = match dest.into().normalized() {
+            DrawScreen::GraphSurface(_) => {
+                let reason = "最初の面の、最も大きいミップマップのほかは指定できません";
+                return Err(CoreError::invalid_argument("dest", reason).into());
+            }
             DrawScreen::Graph(dest) => {
                 let dest = dest.get(inner)?;
                 check_not_cube_map("dest", dest)?;
