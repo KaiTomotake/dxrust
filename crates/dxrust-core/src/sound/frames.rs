@@ -166,6 +166,13 @@ mod tests {
             frames.append(count_up(index, 1)).unwrap();
         }
         assert!(frames.chunks.len() <= 3);
+        // 塊は大きくなり続けず、鳴らし終えた分から解放できる。
+        assert!(
+            frames
+                .chunks
+                .iter()
+                .all(|chunk| chunk.len() < 2 * CHUNK_FRAMES)
+        );
         assert_eq!(frames.len(), 3 * CHUNK_FRAMES);
     }
 }
