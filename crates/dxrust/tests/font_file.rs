@@ -776,9 +776,9 @@ fn 書き出した項目を定義と照合する() {
                     .collect();
                 assert_eq!(data.levels, levels, "{ch}");
             }
-            // 大きい字形は圧縮する。同じ字形は、画像を共有する。
+            // 同じ字形は、画像を共有する。圧縮で小さくなるかどうかは、インストールされたフォントの字形によるので、
+            // `小さくなる画像だけを圧縮する`で確かめる。
             let place = |ch| places[find(&actual, ch)];
-            assert!(place('A').1);
             assert_eq!(place('A'), place('Α'));
             assert_ne!(place('A'), place('V'));
 
@@ -805,7 +805,7 @@ fn 書き出した項目を定義と照合する() {
 }
 
 #[test]
-fn 小さくならない画像は圧縮しない() {
+fn 小さくなる画像だけを圧縮する() {
     let _lock = common::lock();
     let dx = init();
     let name = "Dxrust Small";
@@ -824,6 +824,23 @@ fn 小さくならない画像は圧縮しない() {
     assert_eq!((font.chars[0].width, font.chars[0].height), (4, 5));
     assert_eq!(font.chars[0].levels, [1; 20]);
     assert_eq!(places, [(0, false)]);
+
+    // 大きくすると、同じ値が続く長方形の画像になり、どのビット数でも、圧縮で小さくなる。
+    for (bit_depth, max) in [
+        (FontImageBitDepth::Bit1, 1),
+        (FontImageBitDepth::Bit4, 15),
+        (FontImageBitDepth::Bit8, 255),
+    ] {
+        let options = FontDataFileOptions {
+            size: 100,
+            bit_depth,
+            ..options.clone()
+        };
+        let (font, places) = DataFont::parse(&create(&dx, &options, Some("A")));
+        assert_eq!((font.chars[0].width, font.chars[0].height), (40, 50));
+        assert_eq!(font.chars[0].levels, [max; 2000], "{bit_depth:?}");
+        assert_eq!(places, [(0, true)], "{bit_depth:?}");
+    }
 }
 
 #[test]
