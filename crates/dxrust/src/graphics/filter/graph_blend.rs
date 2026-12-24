@@ -25,6 +25,9 @@ use super::{
 };
 use crate::{Dx, Error, Rect};
 
+/// 最も近い画素を選ぶときに、読む位置をずらす画素の数。サンプラーの位置の精度(1/256画素)と、計算の誤差より大きくする。
+const NEAREST_BIAS: f64 = 1.0 / 128.0;
+
 /// 2つの画像を合成する方法です。[`Dx::graph_blend`]などに渡します。DxLibの`DX_GRAPH_BLEND_…`に当たります。
 ///
 /// 元の画像の色を`S`、ブレンド画像の色を`B`とし、赤、緑、青を別々に計算します。どちらも、0が最も暗く、1が最も明るい値です。
@@ -243,7 +246,7 @@ pub enum RgbaSelect {
 /// [`Dx::graph_blend`]などで、ブレンド画像を拡大か縮小するときの、画素の選び方です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GraphBlendScalingFilterMode {
-    /// 最も近い画素を使います。
+    /// 最も近い画素を使います。2つの画素の境界に当たるときは、右か下の画素を使います。
     Nearest,
     /// 周りの画素から線形に補間します。
     #[default]
@@ -412,8 +415,26 @@ fn pass(
         (area.top, texture.height),
         (blend_area.top, blend_texture.height),
     );
+    // 等倍なら、いつも画素の中心を読む。補間の誤差で色が変わらないように、補間しない。
+    let same_size = [horizontal, vertical]
+        .iter()
+        .all(|axis| axis.scale().abs() == 1.0);
+    let draw_mode = match scaling_filter_mode {
+        GraphBlendScalingFilterMode::Bilinear if !same_size => DrawMode::Bilinear,
+        _ => DrawMode::Nearest,
+    };
+    // 2つの画素の境界に当たったとき、計算の誤差によらず右下の画素を選ぶように、わずかにずらす。
+    let bias = |size: u32| match draw_mode {
+        DrawMode::Nearest => (NEAREST_BIAS / f64::from(size)) as f32,
+        _ => 0.0,
+    };
     let mut constants = EffectConstants::default();
-    constants[0] = [scale_x, scale_y, offset_x, offset_y];
+    constants[0] = [
+        scale_x,
+        scale_y,
+        offset_x + bias(blend_texture.width),
+        offset_y + bias(blend_texture.height),
+    ];
     constants[1] = [
         (blend_area.left, 0.5, blend_texture.width),
         (blend_area.top, 0.5, blend_texture.height),
@@ -423,19 +444,12 @@ fn pass(
     .map(|(edge, center, size)| ((f64::from(edge) + center) / f64::from(size)) as f32);
     blend.write_constants(blend_ratio, &mut constants);
 
-    // 等倍なら、いつも画素の中心を読む。補間の誤差で色が変わらないように、補間しない。
-    let same_size = [horizontal, vertical]
-        .iter()
-        .all(|axis| axis.scale().abs() == 1.0);
     Pass {
         shader: blend.shader(),
         constants,
         sub_texture: Some(SubTexture::Graph(Rc::clone(blend_texture))),
         sub_sampler: Some(SamplerKey {
-            draw_mode: match scaling_filter_mode {
-                GraphBlendScalingFilterMode::Bilinear if !same_size => DrawMode::Bilinear,
-                _ => DrawMode::Nearest,
-            },
+            draw_mode,
             // 小さいミップマップでは、画像の一部を使う画像に、隣の画像の色が混ざる。
             largest_mip_map: blend_area != blend_texture.rect(),
             ..DrawState::copy().sampler
@@ -455,6 +469,10 @@ enum BlendArea {
     Rect(Rect),
 }
 
+/// # 画像の合成
+///
+/// 描画を使わない設定([`DxBuilder::not_draw`](crate::DxBuilder::not_draw))では、
+/// [`GraphicsError::Disabled`](crate::GraphicsError::Disabled)を返します。
 impl Dx {
     /// `graph`の画像に、`blend_graph`を合成します。`GraphBlend`に当たります。
     ///
@@ -591,7 +609,7 @@ impl Dx {
     ///
     /// - 渡した画像がキューブマップのときと、`dest`がほかの面か小さいミップマップのとき: [`CoreError::InvalidArgument`]
     /// - `rect`が空のときと、`blend_rect`の幅か高さが0のとき: [`ImageError::InvalidRect`]
-    /// - `dest`が圧縮形式のときと、`source`か`dest`の形式の計算にデバイスが対応していないとき: [`ImageError::UnsupportedFormat`]
+    /// - `dest`が圧縮形式のときと、`dest`の形式の計算にデバイスが対応していないとき: [`ImageError::UnsupportedFormat`]
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     /// - 終了した[`Dx`]か別の[`Dx`]の画像のとき: [`Error::HandleOwnerMismatch`]
     /// - 先に呼んだ描画と、合成の描画に失敗したとき: [`Error::Graphics`]

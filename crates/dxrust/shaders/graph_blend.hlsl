@@ -69,8 +69,8 @@ float4 mix(float4 color, float4 blend)
 #else
     float3 total = color.a * color.rgb + blend_alpha * blend.rgb;
 #endif
-    // どちらの画像も透明なら、色を黒にする。
-    float4 result = float4(alpha > 0.0f ? total / alpha : 0.0f, alpha);
+    // 0で割らず、色を黒にする。
+    float4 result = float4(alpha != 0.0f ? total / alpha : 0.0f, alpha);
 #ifdef ADD_ALPHA_CH
     result = saturate(result);
 #endif
@@ -113,6 +113,10 @@ float4 mix(float4 color, float4 blend)
     float3 mixed = saturate(overlay(b, c, b));
 #elif defined(EXCLUSION)
     float3 mixed = c + b - 2.0f * c * b;
+#endif
+#if defined(OVERLAY) || defined(DODGE) || defined(BURN) || defined(HARD_LIGHT)
+    // 原典に合わせ、これらの種類では、小数の画像のアルファも0から1の範囲に収める。
+    blend.a = saturate(blend.a);
 #endif
     color.rgb = lerp(c, mixed, Ratio.x * blend.a);
     return color;

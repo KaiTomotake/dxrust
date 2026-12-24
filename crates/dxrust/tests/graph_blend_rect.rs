@@ -257,7 +257,7 @@ fn 位置を指定して合成する() {
 ///
 /// 元の画像は12×10画素、ブレンド画像は9×8画素、書き込み先は14×11画素。
 /// 最も近い画素が決まるように、書き込む画素の中心が、ブレンド画像の画素の境界に当たらない組にする。
-fn scaled_cases() -> [(Rect, Rect, (i32, i32), Rect); 9] {
+fn scaled_cases() -> [(Rect, Rect, (i32, i32), Rect); 13] {
     [
         // 横に4倍、縦に2倍の拡大。
         (
@@ -272,6 +272,32 @@ fn scaled_cases() -> [(Rect, Rect, (i32, i32), Rect); 9] {
             Rect::new(1, 0, 9, 4),
             (3, 1),
             Rect::new(3, 1, 11, 9),
+        ),
+        // 横だけの拡大。
+        (
+            Rect::new(0, 0, 8, 6),
+            Rect::new(1, 1, 5, 7),
+            (2, 3),
+            Rect::new(2, 3, 10, 9),
+        ),
+        // 等倍の反転。
+        (
+            Rect::new(0, 0, 6, 5),
+            Rect::new(7, 1, 1, 6),
+            (1, 1),
+            Rect::new(1, 1, 7, 6),
+        ),
+        (
+            Rect::new(0, 0, 6, 5),
+            Rect::new(1, 6, 7, 1),
+            (1, 1),
+            Rect::new(1, 1, 7, 6),
+        ),
+        (
+            Rect::new(0, 0, 6, 5),
+            Rect::new(7, 6, 1, 1),
+            (1, 1),
+            Rect::new(1, 1, 7, 6),
         ),
         // 3分の1への縮小。
         (
@@ -394,6 +420,76 @@ fn 拡大率と反転を指定して合成する() {
             }
         }
     }
+}
+
+/// 読む位置がいつも画素の境界に当たっても、どこでも同じ側の画素を使う。
+#[test]
+fn 最も近い画素で半分に縮小しても間隔が揃う() {
+    let _lock = common::lock();
+    let dx = init(4, 4);
+    dx.set_graph_blend_scaling_filter_mode(GraphBlendScalingFilterMode::Nearest);
+    let position = |x: u32, y: u32| [x as u8, y as u8, 7, 255];
+    for (width, height) in [(50, 5), (100, 33), (7, 120)] {
+        let source = graph_of(&dx, width, height, |_, _| BACK);
+        let blend = graph_of(&dx, width * 2, height * 2, position);
+        let dest = screen_of(&dx, width, height, |_, _| BACK);
+        dx.graph_blend_blt(&source, &blend, &dest, 255, COPY)
+            .unwrap();
+        assert_texture(&dx, &dest, |x, y| position(x * 2 + 1, y * 2 + 1));
+        // 左上を切り取っても、残る部分は変わらない。
+        let (w, h) = (width as i32, height as i32);
+        dx.graph_blend_rect_blt2(
+            &source,
+            Rect::new(-3, -2, w - 3, h - 2),
+            &blend,
+            Rect::new(-6, -4, w * 2 - 6, h * 2 - 4),
+            &dest,
+            -3,
+            -2,
+            255,
+            COPY,
+        )
+        .unwrap();
+        assert_texture(&dx, &dest, |x, y| position(x * 2 + 1, y * 2 + 1));
+        // 反転しても、ブレンド画像の中で右か下の画素を使う。
+        dx.graph_blend_rect_blt2(
+            &source,
+            Rect::new(0, 0, w, h),
+            &blend,
+            Rect::new(w * 2, h * 2, 0, 0),
+            &dest,
+            0,
+            0,
+            255,
+            COPY,
+        )
+        .unwrap();
+        assert_texture(&dx, &dest, |x, y| {
+            position((width - x) * 2 - 1, (height - y) * 2 - 1)
+        });
+    }
+}
+
+#[test]
+fn 範囲を指定しても影響度を使う() {
+    let _lock = common::lock();
+    let dx = init(4, 4);
+    let source = graph_of(&dx, 1, 1, |_, _| [200, 100, 50, 255]);
+    let blend = graph_of(&dx, 1, 1, |_, _| [0, 200, 250, 255]);
+    let rect = Rect::new(0, 0, 1, 1);
+    let normal = GraphBlend::Normal {
+        premul_alpha: false,
+    };
+    // 影響度は51/255で、0.2。
+    let expected = [160, 120, 90, 255];
+    let dest = screen_of(&dx, 1, 1, |_, _| BACK);
+    dx.graph_blend_rect_blt(&source, rect, &blend, 0, 0, &dest, 0, 0, 51, normal)
+        .unwrap();
+    assert_texture(&dx, &dest, |_, _| expected);
+    let dest = screen_of(&dx, 1, 1, |_, _| BACK);
+    dx.graph_blend_rect_blt2(&source, rect, &blend, rect, &dest, 0, 0, 51, normal)
+        .unwrap();
+    assert_texture(&dx, &dest, |_, _| expected);
 }
 
 #[test]
@@ -691,6 +787,13 @@ fn 縮小ではミップマップを使う() {
             .unwrap();
         // 3分の1の縮小なので、画素の中心を読む。
         assert_texture(&dx, &dest, |x, y| blend_pattern(x * 3 + 2, y * 3 + 2));
+        // 左上から始まる画像も同じ。
+        let part = dx
+            .derivation_graph(&mip_map, Rect::new(0, 0, 6, 6))
+            .unwrap();
+        dx.graph_blend_blt(&source, &part, &dest, 255, COPY)
+            .unwrap();
+        assert_texture(&dx, &dest, |x, y| blend_pattern(x * 3 + 1, y * 3 + 1));
     }
     // 書き込み先のミップマップは作り直す。
     let source = graph_of(&dx, 8, 8, |_, _| [40; 4]);

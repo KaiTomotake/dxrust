@@ -94,6 +94,12 @@ fn premul(pixels: &[Rgba]) -> Vec<Rgba> {
         .collect()
 }
 
+/// `channel`と同じ。ブレンド画像のアルファも、0から1の範囲に収める種類で使う。
+fn clamped_channel(f: impl Fn(f64, f64) -> f64) -> impl Fn(Color, Color, f64) -> Color {
+    let blend = channel(f);
+    move |s, [r, g, b, a], ratio| blend(s, [r, g, b, a.clamp(0.0, 1.0)], ratio)
+}
+
 /// `f`を成分ごとに計算し、影響度とブレンド画像のアルファに応じて混ぜる。
 fn channel(f: impl Fn(f64, f64) -> f64) -> impl Fn(Color, Color, f64) -> Color {
     move |s, b, ratio| {
@@ -155,18 +161,19 @@ fn formulas() -> Vec<(Kind, Formula)> {
         ),
         (
             |premul_alpha| GraphBlend::Overlay { premul_alpha },
-            Box::new(channel(|s, b| multiply_or_screen(s < 0.5, s, b))),
+            Box::new(clamped_channel(|s, b| multiply_or_screen(s < 0.5, s, b))),
         ),
         (
             |premul_alpha| GraphBlend::Dodge { premul_alpha },
-            Box::new(channel(|s, b| {
+            Box::new(clamped_channel(|s, b| {
                 clamp(if b > 0.999 { 1.0 } else { s / (1.0 - b) })
             })),
         ),
         (
             |premul_alpha| GraphBlend::Burn { premul_alpha },
-            Box::new(channel(|s, b| {
-                clamp(if b > 0.0001 { (s + b - 1.0) / b } else { b })
+            Box::new(clamped_channel(|s, b| {
+                // 原典は、境界以下で`b`のままにする。dxrustは0にする。
+                clamp(if b > 0.0001 { (s + b - 1.0) / b } else { 0.0 })
             })),
         ),
         (
@@ -185,7 +192,7 @@ fn formulas() -> Vec<(Kind, Formula)> {
         ),
         (
             |premul_alpha| GraphBlend::HardLight { premul_alpha },
-            Box::new(channel(|s, b| multiply_or_screen(b < 0.5, s, b))),
+            Box::new(clamped_channel(|s, b| multiply_or_screen(b < 0.5, s, b))),
         ),
         (
             |premul_alpha| GraphBlend::Exclusion { premul_alpha },
@@ -371,11 +378,19 @@ fn 小数の画像では細かい値と1より大きい値を保つ() {
         [0.300_1, 0.700_2, 0.001_5, 0.8],
         [0.500_01, 0.499_99, 1.0, 0.25],
         [1.5, 3.0, 0.25, 1.0],
+        // `Burn`の境界の両側。
+        [1.0, 1.0, 0.75, 1.0],
+        // ブレンド画像のアルファが、0から1の範囲にない。
+        [0.3, 0.6, 0.9, 0.5],
+        [0.3, 0.6, 0.9, 0.5],
     ];
     let blend = [
         [0.600_3, 0.200_4, 0.450_1, 0.9],
         [0.499_99, 0.500_01, 0.998, 0.5],
         [0.4, 2.0, 1.25, 1.0],
+        [0.001, 0.000_05, 0.000_2, 1.0],
+        [0.8, 0.4, 0.2, 2.0],
+        [0.8, 0.4, 0.2, -0.5],
     ];
     let screen_options = GraphOptions {
         draw_valid: Some(ScreenOptions {
@@ -391,7 +406,9 @@ fn 小数の画像では細かい値と1より大きい値を保つ() {
             let kind = kind(premul_alpha);
             let blend_graph = float_graph(&dx, &blend);
             let graph = float_graph(&dx, &source);
-            let screen = dx.make_graph_with_options(3, 1, &screen_options).unwrap();
+            let screen = dx
+                .make_graph_with_options(source.len() as u32, 1, &screen_options)
+                .unwrap();
             dx.graph_blend_blt(&graph, &blend_graph, &screen, ratio, kind)
                 .unwrap();
             dx.graph_blend(&graph, &blend_graph, ratio, kind).unwrap();
@@ -426,7 +443,7 @@ fn 透明な画素と負の値でも結果は数になる() {
             .unwrap();
         float_pixels(&dx, &graph)[0]
     };
-    // 原典では、0で割って、数でない値になる。
+    // 0で割る計算になる。原典の`NORMAL_ALPHACH`では、数でない値になる。
     for premul_alpha in [false, true] {
         for blend in [
             GraphBlend::NormalAlphaCh { premul_alpha },
