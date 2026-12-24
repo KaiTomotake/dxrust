@@ -1550,3 +1550,25 @@ fn 選んだ画像の最も大きいzバッファを小さいミップマップ�
         if x < 3 { BACK } else { RED }
     });
 }
+
+#[test]
+fn 小さいミップマップのzバッファは画像の設定に従う() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    for z_buffer in [
+        None,
+        Some(ZBufferBitDepth::Bit16),
+        Some(ZBufferBitDepth::Bit32),
+    ] {
+        let options = ScreenOptions {
+            z_buffer,
+            ..mip_maps(2)
+        };
+        // 幅は、1より小さくならない。
+        let graph = screen_with(&dx, 1, 4, options);
+        dx.set_draw_screen(surface(&graph, 0, 1)).unwrap();
+        assert_eq!(dx.draw_screen_size(), (1, 2));
+        let settings = z_buffer_settings(&dx).unwrap();
+        assert_eq!(settings.map(|(bit_depth, _)| bit_depth), z_buffer);
+    }
+}
