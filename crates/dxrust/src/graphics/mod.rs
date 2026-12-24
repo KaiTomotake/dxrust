@@ -28,7 +28,6 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11ShaderResourceView,
 };
 
-pub(crate) use self::screen::Screen;
 #[cfg(feature = "testing")]
 pub(crate) use self::shader::compile_all_shaders;
 use self::{
@@ -46,6 +45,7 @@ pub use self::{
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
+pub(crate) use self::{layout::ImageView, screen::Screen};
 use crate::{
     Dx,
     DxBuilder,
@@ -208,10 +208,7 @@ impl Graphics {
         background: &[f32; 4],
     ) -> Result<(), GraphicsError> {
         let screen = self.screen()?;
-        let layout = match image {
-            Some(image) => layout::top_left(image),
-            None => layout::fit(screen.size(), target.size()),
-        };
+        let layout = layout::image_rect(screen.size(), target.size(), image);
         self.presenter
             .draw(&self.device, &screen, target, layout, background)
     }

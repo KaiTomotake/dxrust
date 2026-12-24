@@ -64,6 +64,7 @@ const HANDLERS: &[Handler] = &[
     super::sizing::handle_sizing,
     super::sizing::handle_frame,
     super::basic::handle_command,
+    crate::input::handle_message,
 ];
 
 impl Inner {
@@ -81,6 +82,7 @@ impl Inner {
     fn wait_until_active(&self) -> Result<bool, WindowError> {
         loop {
             self.pump_messages();
+            self.update_clip();
             if self.window.quit.get() {
                 return Ok(false);
             }
