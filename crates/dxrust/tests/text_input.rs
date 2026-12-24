@@ -1128,7 +1128,13 @@ fn 操作するとカーソルを表示した状態からやり直す() {
     let input = active(&dx, &KeyInputOptions::new(20));
     dx.set_key_input_cursor_brink_flag(true);
     dx.set_key_input_cursor_brink_time(Duration::from_secs(30));
-    let operations: [(&str, &dyn Fn()); 5] = [
+    let operations: [(&str, &dyn Fn()); 7] = [
+        ("点滅の設定", &|| {
+            dx.set_key_input_cursor_brink_flag(true)
+        }),
+        ("間隔の設定", &|| {
+            dx.set_key_input_cursor_brink_time(Duration::from_secs(30));
+        }),
         ("文字の入力", &|| {
             send_text(&dx, " ");
             process(&dx);
