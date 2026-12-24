@@ -55,10 +55,11 @@ fn options(name: &str, size: u32) -> FontOptions {
     }
 }
 
-/// 文字の組ごとの調整があるフォント。
+/// 文字の組ごとの調整があるフォント。`gdi_arial`と同じく、大きさを補正しない。
 fn arial(dx: &Dx) -> Font {
     dx.create_font_to_handle(&FontOptions {
         char_set: Some(CharSet::WesternEuropean),
+        adjust_size: false,
         ..options(ARIAL, 40)
     })
     .unwrap()
@@ -369,6 +370,49 @@ fn 拡大した文字列を計測する() {
 }
 
 #[test]
+fn 倍率を掛ける誤差をためない() {
+    let _lock = common::lock();
+    let dx = init();
+    let font = gothic(&dx);
+    // 1文字の間隔を1にする。0.1を10回足すと1より小さくなるが、10に0.1を掛けると1になる。
+    let space = 1 - advance(&dx, &font, "b");
+    dx.set_font_space_to_handle(&font, space).unwrap();
+    let text = "b".repeat(10);
+    assert_eq!(
+        dx.draw_extend_string_width_to_handle(0.1, &text, &font),
+        Ok(1)
+    );
+    let measured = dx.draw_extend_string_size_to_handle((0.1, 1.0), &text, &font, false);
+    assert_eq!(measured.unwrap().size_x, 1);
+
+    // `f32`では正しく表せない長さ。
+    let length = (1 << 24) + 1;
+    dx.set_font_space_to_handle(&font, space - 1 + length)
+        .unwrap();
+    assert_eq!(dx.draw_string_width_to_handle("b", &font), Ok(length));
+}
+
+#[test]
+fn 異体字の番号と改行をはさんだ組の調整() {
+    let _lock = common::lock();
+    let dx = init();
+    let (_, pairs) = gdi_arial();
+    let av = kerning(&pairs, 'A', 'V');
+    assert!(av < 0, "調整のある組で試験する");
+    let font = arial(&dx);
+    let [a, variation, v] = ["A", "A\u{e0100}", "V"].map(|text| advance(&dx, &font, text));
+    // 番号は、前の文字の一部なので、次の文字との間隔を調整する。
+    assert_eq!(
+        dx.draw_string_width_to_handle("A\u{e0100}V", &font),
+        Ok(variation + av + v)
+    );
+    // 無視した改行も、間にある文字なので、前後の文字は調整しない。
+    dx.set_font_ignore_lf_flag(true);
+    assert_eq!(dx.draw_string_width_to_handle("A\nV", &font), Ok(a + v));
+    assert_eq!(dx.draw_string_width_to_handle("AV", &font), Ok(a + av + v));
+}
+
+#[test]
 fn 負の倍率では裏返した位置になる() {
     let _lock = common::lock();
     let dx = init();
@@ -392,6 +436,21 @@ fn 負の倍率では裏返した位置になる() {
             info('い', 3, [-a * 2, 0], [-a * 2, -line * 3]),
             info('\n', 6, [-a * 4, 0], [0, -line * 3]),
             info('う', 7, [0, -line * 3], [-a * 2, -line * 3]),
+        ]
+    );
+    // 縦書きの2行目は、右に進む。
+    assert_eq!(
+        dx.draw_extend_string_size_to_handle((-2.0, -3.0), text, &font, true),
+        Ok(size(line * 4, a * 6, 2))
+    );
+    assert_eq!(
+        dx.draw_extend_string_char_info_to_handle((-2.0, -3.0), text, &font, true)
+            .unwrap(),
+        [
+            info('あ', 0, [0, 0], [-line * 2, -a * 3]),
+            info('い', 3, [0, -a * 3], [-line * 2, -a * 3]),
+            info('\n', 6, [0, -a * 6], [-line * 2, 0]),
+            info('う', 7, [line * 2, 0], [-line * 2, -a * 3]),
         ]
     );
 }
@@ -429,6 +488,20 @@ fn 負の字間と行間() {
             info('b', 4, [wide + space - 3, 0], [-3, -30]),
             info('\n', 5, [wide + space - 6, 0], [0, -30]),
             info('b', 6, [0, -30], [-3, -30]),
+        ]
+    );
+    // 縦書きの2行目は、右に進む。
+    assert_eq!(
+        dx.draw_string_size_to_handle(text, &font, true),
+        Ok(size(30 + height, wide + space, 2))
+    );
+    assert_eq!(
+        dx.draw_string_char_info_to_handle("b\nあ", &font, true)
+            .unwrap(),
+        [
+            info('b', 0, [0, 0], [-30, -3]),
+            info('\n', 1, [0, -3], [-30, 0]),
+            info('あ', 2, [30, 0], [-30, wide + space]),
         ]
     );
     // どの文字でも戻るなら、始まりの位置のままになる。
@@ -534,13 +607,7 @@ fn 文字の組ごとの調整を取得する() {
     let _lock = common::lock();
     let dx = init();
     let (_, pairs) = gdi_arial();
-    let font = dx
-        .create_font_to_handle(&FontOptions {
-            char_set: Some(CharSet::WesternEuropean),
-            adjust_size: false,
-            ..options(ARIAL, 40)
-        })
-        .unwrap();
+    let font = arial(&dx);
     let get = |first, second| dx.draw_string_kerning_pair_info_to_handle(first, second, &font);
     assert!(pairs.iter().any(|pair| pair.2 != 0));
     for (first, second, amount) in &pairs {
@@ -660,6 +727,22 @@ fn 書式を付けた値を計測する() {
         .draw_string_char_info_to_handle(&text, &font, false)
         .unwrap();
     assert_eq!(infos[2].draw_x, (width * 2 + 6) as f32);
+
+    // 変換の中で、改行を無視する設定にする。
+    dx.set_font_space_to_handle(&font, 0).unwrap();
+    let text = WithAction {
+        action: || dx.set_font_ignore_lf_flag(true),
+        text: "0\n0",
+    };
+    assert_eq!(dx.draw_string_width_to_handle(&text, &font), Ok(width * 2));
+    dx.set_font_ignore_lf_flag(false);
+    let measured = dx.draw_string_size_to_handle(&text, &font, false).unwrap();
+    assert_eq!((measured.size_x, measured.line_count), (width * 2, 1));
+    dx.set_font_ignore_lf_flag(false);
+    let infos = dx
+        .draw_string_char_info_to_handle(&text, &font, false)
+        .unwrap();
+    assert_eq!(infos.len(), 2);
 }
 
 #[test]
