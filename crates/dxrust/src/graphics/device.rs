@@ -71,6 +71,9 @@ pub enum FeatureLevel {
 }
 
 impl FeatureLevel {
+    /// Zバッファのテクスチャを複製先に使える、最低の機能レベル。
+    pub(super) const Z_BUFFER_COPY: Self = Self::Level10_1;
+
     /// 高い順に並べた、すべての機能レベル。
     const DESCENDING: [Self; 7] = [
         Self::Level11_1,
@@ -98,6 +101,20 @@ impl FeatureLevel {
         Self::DESCENDING
             .into_iter()
             .find(|candidate| candidate.to_d3d() == level)
+    }
+
+    /// 同時に描画先にできる画像の数。原典と同じ。
+    pub(super) fn multi_draw_screen_num(self) -> u32 {
+        match self {
+            Self::Level9_1 | Self::Level9_2 => 1,
+            Self::Level9_3 => 4,
+            Self::Level10_0 | Self::Level10_1 | Self::Level11_0 | Self::Level11_1 => 8,
+        }
+    }
+
+    /// Zバッファのテクスチャを、別のZバッファに複製できるか。`CopyResource`の仕様による。
+    pub(super) fn can_copy_z_buffer(self) -> bool {
+        self >= Self::Z_BUFFER_COPY
     }
 
     /// `self`以上の機能レベルを、高い順に返す。
@@ -429,6 +446,14 @@ mod tests {
             assert_eq!(FeatureLevel::from_d3d(level.to_d3d()), Some(level));
         }
         assert_eq!(FeatureLevel::from_d3d(D3D_FEATURE_LEVEL(0xc000)), None);
+    }
+
+    #[test]
+    fn 機能レベルごとにできることを決める() {
+        let nums = FeatureLevel::DESCENDING.map(FeatureLevel::multi_draw_screen_num);
+        assert_eq!(nums, [8, 8, 8, 8, 4, 1, 1]);
+        let copies = FeatureLevel::DESCENDING.map(FeatureLevel::can_copy_z_buffer);
+        assert_eq!(copies, [true, true, true, false, false, false, false]);
     }
 
     #[test]

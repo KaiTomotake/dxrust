@@ -94,8 +94,10 @@ pub(crate) struct DrawSetting {
     ignore_graph_color: bool,
     /// `NoBlend`でも、`blend_param`を使うか。
     use_no_blend_mode_param: bool,
-    /// 画面の全体なら`None`。空の矩形なら、何も描かない。
+    /// 設定された描く範囲。描画先からはみ出すことがある。描画先の全体なら`None`。
     area: Option<Rect>,
+    /// 描画先を替えたときに、描く範囲を戻すか。
+    pub(super) reset_on_set_draw_screen: bool,
     pub(super) transform_2d: Matrix2d,
 }
 
@@ -113,6 +115,7 @@ impl Default for DrawSetting {
             ignore_graph_color: false,
             use_no_blend_mode_param: false,
             area: None,
+            reset_on_set_draw_screen: true,
             transform_2d: IDENTITY_2D,
         }
     }
@@ -129,9 +132,51 @@ pub(crate) struct DrawState {
     /// アルファが基準より小さい、等しい、大きいときに描くかと、基準の値。
     pub(super) alpha_test: ([bool; 3], u8),
     pub(super) add_color: [i32; 3],
-    /// 画面の全体なら`None`。
-    pub(super) area: Option<Rect>,
+    /// 設定された描く範囲。[`DrawState::area_in`]で、描画先の内側だけにする。
+    area: Option<Rect>,
     pub(super) transform_2d: Matrix2d,
+}
+
+impl DrawState {
+    /// 画像の色とアルファを、そのまま書き込む状態。
+    pub(super) fn copy() -> Self {
+        let preset = BlendMode::NoBlend.preset();
+        Self {
+            sampler: SamplerKey {
+                draw_mode: DrawMode::Nearest,
+                max_anisotropy: 1,
+            },
+            blend: BlendKey {
+                blend: preset.blend,
+                write_alpha: true,
+            },
+            shader: preset.shader,
+            ignore_graph_color: false,
+            ignore_graph_alpha: false,
+            alpha_test: (CmpType::Always.passes(), 0),
+            add_color: [0; 3],
+            area: None,
+            transform_2d: IDENTITY_2D,
+        }
+    }
+
+    /// `size`の描画先のうち、描く範囲。空なら、何も描かない。
+    pub(super) fn area_in(&self, size: (u32, u32)) -> Rect {
+        area_in(self.area, size)
+    }
+}
+
+/// `area`のうち、`size`の描画先の内側にある部分。`None`なら全体。
+fn area_in(area: Option<Rect>, (width, height): (u32, u32)) -> Rect {
+    let (width, height) = (width as i32, height as i32);
+    area.map_or(Rect::new(0, 0, width, height), |area| {
+        Rect::new(
+            area.left.clamp(0, width),
+            area.top.clamp(0, height),
+            area.right.clamp(0, width),
+            area.bottom.clamp(0, height),
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -148,7 +193,7 @@ pub(super) struct BlendKey {
 }
 
 impl DrawSetting {
-    /// 描く範囲を、画面の全体に戻す。
+    /// 描く範囲を、描画先の全体に戻す。
     pub(super) fn reset_area(&mut self) {
         self.area = None;
     }
@@ -360,34 +405,31 @@ impl Dx {
 
     /// 描く範囲を設定します。`SetDrawArea`に当たります。
     ///
-    /// 範囲の外には描きません。座標の原点は変わりません。左右か上下が逆なら入れ替え、画面からはみ出す部分は
+    /// 範囲の外には描きません。座標の原点は変わりません。左右か上下が逆なら入れ替え、描画先からはみ出す部分は
     /// 切り捨てます。範囲が空なら、何も描かなくなります。
     ///
-    /// 既定値は画面の全体です。画面の大きさを変えると、既定値に戻ります。
+    /// 既定値は描画先の全体です。[`Dx::set_draw_screen`]を呼ぶと、既定値に戻ります。
+    /// [`Dx::set_use_set_draw_screen_setting_reset`]で、戻さないようにもできます。
+    /// 画面に描いているときは、画面の大きさを変えても既定値に戻ります。
     /// [`Dx::clear_draw_screen`]と[`Dx::clear_draw_screen_rect`]には影響しません。
     pub fn set_draw_area(&self, rect: Rect) {
-        let (width, height) = self.enter().window.screen_size();
-        let (width, height) = (width as i32, height as i32);
         let area = Rect::new(
-            rect.left.min(rect.right).clamp(0, width),
-            rect.top.min(rect.bottom).clamp(0, height),
-            rect.left.max(rect.right).clamp(0, width),
-            rect.top.max(rect.bottom).clamp(0, height),
+            rect.left.min(rect.right),
+            rect.top.min(rect.bottom),
+            rect.left.max(rect.right),
+            rect.top.max(rect.bottom),
         );
         self.update_draw_setting(|setting| setting.area = Some(area));
     }
 
-    /// 描く範囲を、画面の全体に戻します。`SetDrawAreaFull`に当たります。
+    /// 描く範囲を、描画先の全体に戻します。`SetDrawAreaFull`に当たります。
     pub fn set_draw_area_full(&self) {
         self.update_draw_setting(DrawSetting::reset_area);
     }
 
-    /// 描く範囲を返します。`GetDrawArea`に当たります。
+    /// 描く範囲のうち、現在の描画先の内側にある部分を返します。`GetDrawArea`に当たります。
     pub fn draw_area(&self) -> Rect {
-        let (width, height) = self.enter().window.screen_size();
-        self.draw_setting()
-            .area
-            .unwrap_or(Rect::new(0, 0, width as i32, height as i32))
+        area_in(self.draw_setting().area, self.draw_screen_size())
     }
 
     /// まだ描いていないものを、描画先に描きます。`RenderVertex`に当たります。

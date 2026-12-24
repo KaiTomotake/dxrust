@@ -137,6 +137,7 @@ fn 設定の既定値() {
             color_bit_depth: GraphColorBitDepth::Bit32,
             cube_map: false,
             alpha_image_load: true,
+            draw_valid: None,
         }
     );
 }
@@ -771,6 +772,7 @@ const CUBE_MAP: GraphOptions = GraphOptions {
     color_bit_depth: GraphColorBitDepth::Bit32,
     cube_map: true,
     alpha_image_load: true,
+    draw_valid: None,
 };
 
 fn surface_pixels(dx: &Dx, graph: &Graph, surface: u32, mip_map: u32) -> Vec<Rgba> {
