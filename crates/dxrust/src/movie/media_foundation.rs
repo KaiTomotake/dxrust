@@ -50,7 +50,7 @@ use windows::{
             MFVideoFormat_RGB32,
         },
         System::{
-            Com::{IStream, STREAM_SEEK_SET, StructuredStorage::PROPVARIANT},
+            Com::{IStream, StructuredStorage::PROPVARIANT},
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         },
     },
@@ -60,7 +60,7 @@ use windows::{
 use super::{
     MovieError,
     decoder::{MovieDecoder, MovieInfo},
-    stream::{StreamFailure, create_stream},
+    stream::{SharedFile, StreamFailure},
     timeline::FrameRate,
 };
 use crate::error::{OsError, OsResultExt as _, required};
@@ -181,10 +181,11 @@ impl Drop for Platform {
 struct Reader {
     reader: IMFSourceReader,
     /// 失敗した後に開き直すための、ファイルと名前、復号した結果の形式。
-    file: IStream,
+    file: SharedFile,
     name: Option<HSTRING>,
     output: Option<IMFMediaType>,
     stream: u32,
+    /// `reader`が読むストリームの失敗。
     failure: StreamFailure,
     /// 失敗した後か。OSの文書は、`MF_SOURCE_READERF_ERROR`の後に、同じ`reader`を使わないよう求めている。
     is_broken: bool,
@@ -209,10 +210,10 @@ impl Reader {
         stream: MF_SOURCE_READER_CONSTANTS,
     ) -> Result<Option<Self>, MovieError> {
         let platform = Platform::start().map_err(MovieError::Unavailable)?;
-        let failure = StreamFailure::default();
-        let file = create_stream(file, failure.clone());
+        let file = SharedFile::new(file);
         let name = name.map(HSTRING::from);
-        let reader = match Self::create(&platform, &file, name.as_ref()) {
+        let (bytes, failure) = file.open_stream();
+        let reader = match Self::create(&platform, bytes, name.as_ref()) {
             Ok(reader) => reader,
             Err(error) => {
                 // ファイルの破棄で起きたpanicも、`check`で再開する。
@@ -243,7 +244,10 @@ impl Reader {
 
     /// 失敗した`reader`を、新しいものに替える。
     fn reopen(&mut self) -> Result<(), OsError> {
-        let reader = Self::create(&self.platform, &self.file, self.name.as_ref());
+        let (bytes, failure) = self.file.open_stream();
+        // 前のリーダーの処理がOSのスレッドに残っていても、その失敗は、新しい記録に混ざらない。
+        self.failure = failure;
+        let reader = Self::create(&self.platform, bytes, self.name.as_ref());
         self.reader = self.failure.check(reader)?;
         self.failure.check(self.select_stream())?;
         self.apply_output()
@@ -262,14 +266,9 @@ impl Reader {
 
     fn create(
         platform: &Platform,
-        file: &IStream,
+        stream: IStream,
         name: Option<&HSTRING>,
     ) -> Result<IMFSourceReader, OsError> {
-        // 前のリーダーの処理がOSのスレッドに残っていても影響しないように、位置を共有しないストリームを渡す。
-        // SAFETY: 前提条件はない。
-        let stream = unsafe { file.Clone() }.os("Clone")?;
-        // SAFETY: 位置を受け取らないことは、認められている。
-        unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.os("Seek")?;
         let mut bytes = None;
         // SAFETY: `stream`は有効なストリームで、`bytes`は書き込み可能である。
         unsafe { (platform.0.create_byte_stream)(stream.as_raw(), &mut bytes) }
@@ -333,10 +332,7 @@ impl Reader {
         // SAFETY: ストリームの番号と形式は有効である。
         let result =
             unsafe { (self.reader).SetCurrentMediaType(self.stream, None, self.output.as_ref()) };
-        self.failure.check(result.os("SetCurrentMediaType"))?;
-        // 開けたので、形式の判定の途中の失敗と、前のリーダーの先読みの失敗は、もう影響しない。
-        self.failure.clear_error();
-        Ok(())
+        self.failure.check(result.os("SetCurrentMediaType"))
     }
 
     /// 動画全体の長さ(100ナノ秒)。
@@ -403,7 +399,7 @@ impl Reader {
     ///
     /// 失敗した後なら開き直す。OSの先読みだけが失敗したときも、その後の呼び出しは失敗するので、同じく開き直す。
     fn seek(&mut self, time: u64) -> Result<(), OsError> {
-        let is_broken = self.failure.clear_error() || self.is_broken;
+        let is_broken = self.is_broken || self.failure.is_failed();
         self.is_broken = true;
         if is_broken {
             self.reopen()?;
