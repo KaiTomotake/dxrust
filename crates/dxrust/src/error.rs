@@ -166,6 +166,11 @@ pub enum GraphicsError {
         /// データの種類。
         actual: crate::ShaderType,
     },
+    /// 頂点シェーダーが読む値のうち、頂点バッファの頂点にないものがあります。
+    ///
+    /// 使えるセマンティクスは、[`Vertex3dShader`](crate::Vertex3dShader)にあります。
+    #[error("頂点シェーダーが読む値のうち、頂点バッファの頂点にないものがあります")]
+    VertexLayoutMismatch,
     /// 同時に使えない描画先の組み合わせで、利用者のシェーダーを使って描きました。
     ///
     /// 条件は、[`Dx::set_render_target_to_shader`](crate::Dx::set_render_target_to_shader)にあります。

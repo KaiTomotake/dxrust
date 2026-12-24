@@ -340,6 +340,20 @@ impl DrawSetting {
         }
     }
 
+    /// 頂点の色に掛ける値と、その後に足す値。頂点バッファの描画で使う。
+    ///
+    /// `shape`なら[`DrawSetting::shape_color`]、それ以外では[`DrawSetting::vertex_color`]と同じ色になる。ただし、
+    /// 途中で8ビットに丸めない。
+    pub(super) fn vertex_color_factors(&self, shape: bool) -> ([f32; 4], [f32; 4]) {
+        let [r, g, b] = self.bright();
+        let a = f32::from(self.diffuse_color().a) / 255.0;
+        if shape && self.blend_mode.preset().shader.inverse {
+            ([-r, -g, -b, a], [1.0, 1.0, 1.0, 0.0])
+        } else {
+            ([r, g, b, a], [0.0; 4])
+        }
+    }
+
     /// 描画する色に掛ける輝度。1.0で元の明るさになる。
     pub(super) fn bright(&self) -> [f32; 3] {
         self.bright.map(|value| f32::from(value) / 255.0)

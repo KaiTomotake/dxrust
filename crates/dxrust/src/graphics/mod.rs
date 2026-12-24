@@ -39,6 +39,7 @@ mod surfaces;
 mod swap_chain;
 mod transform;
 mod user_shader;
+mod vertex_buffer;
 
 use std::{
     cell::{Cell, RefCell},
@@ -49,10 +50,8 @@ use std::{
 use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
-#[cfg(feature = "testing")]
-pub(crate) use self::{batch::Topology, shader::compile_all_shaders};
 use self::{
-    batch::{Batch, Destination, Vertex},
+    batch::{Batch, BufferConstants, Destination, Vertex},
     device::Device,
     frame::FrameInfo,
     graph::GraphTexture,
@@ -67,6 +66,11 @@ use self::{
     swap_chain::SwapChain,
     transform::Transform,
     user_shader::UserShaderSetting,
+};
+#[cfg(feature = "testing")]
+pub(crate) use self::{
+    batch::{Geometry, Topology},
+    shader::compile_all_shaders,
 };
 pub use self::{
     billboard::{BillboardStyle, RotaGraph3dStyle},
@@ -107,6 +111,7 @@ pub use self::{
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
     user_shader::{GeometryShader, PixelShader, ShaderModel, ShaderType, VertexShader},
+    vertex_buffer::{BufferIndex, BufferVertex, IndexBuffer, Vertex3dShader, VertexBuffer},
 };
 pub(crate) use self::{
     display::{
@@ -351,6 +356,19 @@ impl Graphics {
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
         self.with_destination(|destination| self.batch.push(destination, state, texture, vertices))
+    }
+
+    /// 頂点バッファの図形を、3D描画の`state`で描画先に描く。
+    fn draw_buffer(
+        &self,
+        state: &DrawState,
+        texture: &ID3D11ShaderResourceView,
+        geometry: &batch::Geometry,
+        constants: &BufferConstants,
+    ) -> Result<(), GraphicsError> {
+        self.with_destination(|destination| {
+            (self.batch).draw_buffer(destination, state, texture, geometry, constants)
+        })
     }
 
     /// `Surface::lighting`を使う図形の、ライトの計算の値を設定する。

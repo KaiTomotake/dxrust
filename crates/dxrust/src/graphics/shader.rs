@@ -156,6 +156,19 @@ pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsErr
         LightingMode::Vertex.shader(),
         super::presenter::SHADER,
     ];
+    let buffer_sources = [
+        super::batch::buffer_shader(None),
+        super::batch::buffer_shader(Some(LightingMode::Vertex)),
+    ]
+    .into_iter()
+    .chain(
+        pixel_lighting
+            .is_some()
+            .then(|| super::batch::buffer_shader(Some(LightingMode::Pixel))),
+    );
+    for source in buffer_sources {
+        compile(&source, Stage::Vertex, level)?;
+    }
     for source in sources.into_iter().chain(pixel_lighting) {
         for stage in [Stage::Vertex, Stage::Pixel] {
             compile(source, stage, level)?;

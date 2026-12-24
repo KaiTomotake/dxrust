@@ -527,7 +527,7 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 
 - 対象機能: `DrawPolygon3D_UseVertexBuffer`、`DrawPrimitive3D_UseVertexBuffer`、`DrawPrimitive3D_UseVertexBuffer2`、`DrawPolygonIndexed3D_UseVertexBuffer`、`DrawPrimitiveIndexed3D_UseVertexBuffer`、`DrawPrimitiveIndexed3D_UseVertexBuffer2`など。全体は割り当て表の`u40-vertex-buffer`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsD3D11.cpp`
-- 主なファイル: `crates/dxrust/src/graphics/vertex_buffer.rs`
+- 主なファイル: `crates/dxrust/src/graphics/vertex_buffer.rs`、`crates/dxrust/src/graphics/batch/geometry.rs`
 - 完了条件: 作成、更新、部分更新、描画を試験する。範囲外の更新と描画を`Error`にする。シェーダーと組み合わせる描画を含む。
 
 ### u41-shader

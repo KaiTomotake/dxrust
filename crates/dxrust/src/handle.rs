@@ -42,6 +42,12 @@ pub enum HandleType {
     /// シェーダーに値を渡す定数バッファ([`ShaderConstantBuffer`](crate::ShaderConstantBuffer))。
     #[doc(alias = "DX_HANDLETYPE_SHADER_CONSTANT_BUFFER")]
     ShaderConstantBuffer,
+    /// 頂点バッファ([`VertexBuffer`](crate::VertexBuffer))。
+    #[doc(alias = "DX_HANDLETYPE_VERTEX_BUFFER")]
+    VertexBuffer,
+    /// 索引バッファ([`IndexBuffer`](crate::IndexBuffer))。
+    #[doc(alias = "DX_HANDLETYPE_INDEX_BUFFER")]
+    IndexBuffer,
     /// ライト([`Light`](crate::Light))。
     ///
     /// 初めからある既定のライトは数えません。

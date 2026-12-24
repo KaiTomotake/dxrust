@@ -1,5 +1,6 @@
 //! 同じ状態で描く図形(三角形、線分、点)をまとめて、GPUに渡す処理。
 
+mod geometry;
 mod user_shader;
 
 use std::{
@@ -88,7 +89,11 @@ use windows::{
     core::s,
 };
 
-pub(super) use self::user_shader::{ConstantBuffers, ShaderOutput, ShaderSet};
+pub(crate) use self::geometry::Geometry;
+pub(super) use self::{
+    geometry::BufferConstants,
+    user_shader::{ConstantBuffers, ShaderOutput, ShaderSet},
+};
 use super::{
     blend::CustomBlend,
     depth_fog::{Culling, DepthKey, FogMode, RasterizerKey, TextureAddressMode},
@@ -127,6 +132,15 @@ impl LightingMode {
         }
     }
 }
+
+/// 頂点バッファから描く、3D描画のシェーダー。
+pub(super) fn buffer_shader(lighting: Option<LightingMode>) -> String {
+    let source = lighting.map_or(SHADER_3D, LightingMode::shader);
+    format!("#define VERTEX_BUFFER\n{source}")
+}
+
+/// `base.hlsl`の`VertexBuffer`の番号。
+const BUFFER_CONSTANTS_SLOT: u32 = 3;
 
 /// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。
 const VERTEX_NUM: usize = 2048 * 6;
@@ -226,6 +240,29 @@ impl Vertex {
         self
     }
 
+    /// 頂点バッファに書き込む内容を、`bytes`の後に加える。
+    ///
+    /// `position`はワールド行列で変換する前の座標、`normal`は変換する前の長さが1の法線。色には、描画の設定を
+    /// 反映しない。変換と設定の反映は、`BufferConstants`を使って、頂点シェーダーでする。
+    pub(super) fn append_to(
+        [x, y, z]: [f32; 3],
+        normal: [f32; 3],
+        uv: [f32; 2],
+        diffuse: ColorU8,
+        specular: ColorU8,
+        bytes: &mut Vec<u8>,
+    ) {
+        let floats = |bytes: &mut Vec<u8>, values: &[f32]| {
+            bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+        };
+        // `Vertex`のフィールドの順に並べる。
+        floats(bytes, &[x, y, z, 1.0]);
+        floats(bytes, &uv);
+        bytes.extend([diffuse.r, diffuse.g, diffuse.b, diffuse.a]);
+        floats(bytes, &normal);
+        bytes.extend([specular.r, specular.g, specular.b, specular.a]);
+    }
+
     /// 2D描画の頂点の、Zバッファの値を変える。
     fn with_depth(mut self, depth: f32) -> Self {
         self.position[2] = depth;
@@ -260,6 +297,14 @@ pub(super) struct Destination<'a> {
     pub(super) screen: &'a Screen,
     /// `screen`と一緒に使うZバッファを探す関数。必要なときだけ呼ぶ。
     pub(super) z_buffer: &'a dyn Fn() -> Option<ZBuffer>,
+}
+
+/// 描く図形の頂点。
+enum Source<'a> {
+    /// `VERTEX_NUM`個以下の頂点。Zバッファの値は、そのまま使う。
+    Vertices(&'a [Vertex]),
+    /// 頂点バッファと、`base.hlsl`の`VertexBuffer`の値。
+    Buffer(&'a Geometry, &'a BufferConstants),
 }
 
 /// 描く先。
@@ -408,11 +453,15 @@ pub(super) struct Batch {
     shaders_3d: Shaders,
     /// ライトを計算する3D描画のシェーダー。最初に使うときに作る。
     lighting_shaders: RefCell<HashMap<LightingMode, Shaders>>,
+    /// 頂点バッファから描く、3D描画のシェーダー。最初に使うときに作る。
+    buffer_shaders: RefCell<HashMap<Option<LightingMode>, Shaders>>,
     /// 1画素の白い画像。
     white: ID3D11ShaderResourceView,
     constants: ID3D11Buffer,
     effect_constants: ID3D11Buffer,
     lighting_constants: ID3D11Buffer,
+    /// `BufferConstants`の値。
+    buffer_constants: ID3D11Buffer,
     /// `lighting_constants`の内容。まだ書き込んでいなければ`None`。
     lighting: Cell<Option<LightingConstants>>,
     /// `VERTEX_NUM`個の頂点が入る。
@@ -500,6 +549,7 @@ impl Batch {
             shaders_2d: Shaders::new(device, SHADER)?,
             shaders_3d: Shaders::new(device, SHADER_3D)?,
             lighting_shaders: RefCell::default(),
+            buffer_shaders: RefCell::default(),
             white: create_white(device)?,
             constants: create_buffer(
                 device,
@@ -516,6 +566,12 @@ impl Batch {
             lighting_constants: create_buffer(
                 device,
                 size_of::<LightingConstants>(),
+                D3D11_BIND_CONSTANT_BUFFER,
+                false,
+            )?,
+            buffer_constants: create_buffer(
+                device,
+                size_of::<BufferConstants>(),
                 D3D11_BIND_CONSTANT_BUFFER,
                 false,
             )?,
@@ -645,7 +701,7 @@ impl Batch {
             &state,
             texture,
             None,
-            &pending.vertices,
+            Source::Vertices(&pending.vertices),
         );
         pending.vertices.clear();
         result?;
@@ -725,7 +781,7 @@ impl Batch {
             &state,
             blit.texture.clone(),
             effect,
-            &vertices,
+            Source::Vertices(&vertices),
         )
     }
 
@@ -757,10 +813,17 @@ impl Batch {
             cmp_type: CmpType::Always,
             write: true,
         });
-        self.draw(device, &output, &state, self.white.clone(), None, &vertices)
+        self.draw(
+            device,
+            &output,
+            &state,
+            self.white.clone(),
+            None,
+            Source::Vertices(&vertices),
+        )
     }
 
-    /// `vertices`のZバッファの値は、そのまま使う。`effect`は、2D描画の`state`とだけ組み合わせる。
+    /// `effect`は、2D描画の`state`と、`Source::Buffer`は3D描画の`state`とだけ組み合わせる。
     fn draw(
         &self,
         device: &Device,
@@ -768,7 +831,7 @@ impl Batch {
         state: &DrawState,
         texture: ID3D11ShaderResourceView,
         effect: Option<&Effect<'_>>,
-        vertices: &[Vertex],
+        source: Source<'_>,
     ) -> Result<(), GraphicsError> {
         let effect_shader = effect
             .map(|effect| {
@@ -798,14 +861,20 @@ impl Batch {
             _ => (None, None),
         };
         let lighting = (state.three_d.as_ref()).and_then(|state| state.surface.lighting);
-        let lighting_shaders = lighting
-            .map(|mode| {
-                cached(device, &self.lighting_shaders, mode, |mode| {
+        let lazy_shaders = match (&source, lighting) {
+            (Source::Buffer(..), mode) => {
+                Some(cached(device, &self.buffer_shaders, mode, |mode| {
+                    Shaders::new(device, &buffer_shader(mode))
+                })?)
+            }
+            (Source::Vertices(_), Some(mode)) => {
+                Some(cached(device, &self.lighting_shaders, mode, |mode| {
                     Shaders::new(device, mode.shader())
-                })
-            })
-            .transpose()?;
-        let shaders = match (&lighting_shaders, &state.three_d) {
+                })?)
+            }
+            (Source::Vertices(_), None) => None,
+        };
+        let shaders = match (&lazy_shaders, &state.three_d) {
             (Some(shaders), _) => shaders,
             (None, Some(_)) => &self.shaders_3d,
             (None, None) => &self.shaders_2d,
@@ -814,28 +883,33 @@ impl Batch {
             Some(shader) => (shader, &self.effect_constants),
             None => (&shaders.pixel, &self.constants),
         };
-        let start = self.write_vertices(device, vertices)?;
+        let written;
+        let (geometry, buffer_constants) = match source {
+            Source::Vertices(vertices) => {
+                written = self.write_vertices(device, state.topology, vertices)?;
+                (&written, None)
+            }
+            Source::Buffer(geometry, constants) => (geometry, Some(constants)),
+        };
 
         let constants = constants(state, output.size, device.reversed_z);
         let scissor = scissor_rect(state.area_in(output.size));
         let context = &device.context;
         // SAFETY: 資源はすべて同じデバイスで作った。配列と定数は、呼び出しの間有効である。
-        // `constants`と`effect.constants`は、それぞれの定数バッファと同じ大きさである。描く頂点は、`write_vertices`が書き込んだ。
+        // `constants`と`effect.constants`は、それぞれの定数バッファと同じ大きさである。頂点バッファの内容は、`Shaders`の入力レイアウトと同じ並びである。
         unsafe {
             context.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
             if let Some(effect) = effect {
                 let data = effect.constants.as_ptr().cast();
                 context.UpdateSubresource(&self.effect_constants, 0, None, data, 0, 0);
             }
+            if let Some(constants) = buffer_constants {
+                let data = constants.as_ptr().cast();
+                context.UpdateSubresource(&self.buffer_constants, 0, None, data, 0, 0);
+                let buffer = Some(self.buffer_constants.clone());
+                context.VSSetConstantBuffers(BUFFER_CONSTANTS_SLOT, Some(&[buffer]));
+            }
             context.IASetInputLayout(&shaders.input_layout);
-            context.IASetPrimitiveTopology(state.topology.to_d3d11());
-            context.IASetVertexBuffers(
-                0,
-                1,
-                Some(&Some(self.vertices.clone())),
-                Some(&(size_of::<Vertex>() as u32)),
-                Some(&0),
-            );
             context.VSSetShader(&shaders.vertex, None);
             let lighting_constants = Some(self.lighting_constants.clone());
             context.VSSetConstantBuffers(
@@ -860,15 +934,20 @@ impl Batch {
             context.RSSetScissorRects(Some(&[scissor]));
             context.OMSetBlendState(&blend_state, None, u32::MAX);
             context.OMSetDepthStencilState(z_state.as_ref(), 0);
-            context.Draw(vertices.len() as u32, start as u32);
+            geometry.draw(context);
             // 画像を描画先にする処理のために、画像の結び付きを残さない。
             context.PSSetShaderResources(0, Some(&[None, None]));
         }
         Ok(())
     }
 
-    /// 頂点をバッファに書き込み、最初の位置を返す。
-    fn write_vertices(&self, device: &Device, vertices: &[Vertex]) -> Result<usize, GraphicsError> {
+    /// 頂点をバッファに書き込み、それを描く並びを返す。
+    fn write_vertices(
+        &self,
+        device: &Device,
+        topology: Topology,
+        vertices: &[Vertex],
+    ) -> Result<Geometry, GraphicsError> {
         assert!(vertices.len() <= VERTEX_NUM);
         // GPUが使っているかもしれない部分を避けて書き込む。空きがなければ、新しい領域を使う。
         let used = self.used_vertices.get();
@@ -893,7 +972,15 @@ impl Batch {
             device.context.Unmap(&self.vertices, 0);
         }
         self.used_vertices.set(start + vertices.len());
-        Ok(start)
+        Ok(Geometry {
+            vertices: Some((self.vertices.clone(), size_of::<Vertex>() as u32)),
+            indices: None,
+            primitive_topology: topology.to_d3d11(),
+            topology,
+            num: vertices.len() as u32,
+            start: start as u32,
+            base_vertex: 0,
+        })
     }
 }
 

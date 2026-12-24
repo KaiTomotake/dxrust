@@ -171,6 +171,12 @@ impl NormalTransform {
         Self(cofactors.map(|row| row * sign))
     }
 
+    /// シェーダーに渡す行。法線のX、Y、Zに順に掛けて足すと、変換後の向きになる。長さは1にならない。
+    pub(super) fn to_f32(&self) -> [[f32; 4]; 3] {
+        scaled_rows(self.0)
+            .map(|VectorD { x, y, z }| with_w([x, y, z].map(|value| value as f32), 0.0))
+    }
+
     /// 長さを1にした、変換後の法線を返す。向きが決まらなければ、長さが0になる。
     pub(super) fn apply(&self, normal: VectorD) -> VectorD {
         let zero = VectorD::new(0.0, 0.0, 0.0);
