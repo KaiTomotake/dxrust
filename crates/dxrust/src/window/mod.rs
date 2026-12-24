@@ -1099,7 +1099,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// メッセージを待てないときは[`Error::Window`]、キーやマウスの状態を取得できないときは[`Error::Input`]を返します。
+    /// - メッセージを待てないときと、フルスクリーンの画面モードを変えられないときは[`Error::Window`]。
+    /// - キーやマウスの状態を取得できないときは[`Error::Input`]。
     pub fn process_message(&self) -> Result<bool, Error> {
         let running = self.enter().process_message();
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。

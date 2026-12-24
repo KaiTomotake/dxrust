@@ -765,6 +765,28 @@ fn 画面モードを変えている途中で変わった位置は失敗して�
 }
 
 #[test]
+fn 画面モードを変えている途中で変わった大きさは失敗しても残す() {
+    let _lock = common::lock();
+    let device = primary();
+    let [mode, other] = smaller_modes(&device);
+    let dx = Rc::new(exclusive(device.current).init().unwrap());
+    let called = during_display_change(&dx, move |dx| {
+        fail_display_mode_changes(1);
+        dx.set_graph_mode(other.width, other.height).unwrap();
+    });
+    // DISP_CHANGE_BADPARAM
+    assert_eq!(
+        dx.set_graph_mode(mode.width, mode.height),
+        Err(Error::Window(WindowError::ChangeDisplayMode { code: -5 }))
+    );
+    assert!(called.get());
+    let state = dx.screen_state();
+    assert_eq!((state.width, state.height), (other.width, other.height));
+    let screen = read_back_screen(&dx).unwrap();
+    assert_eq!((screen.width, screen.height), (other.width, other.height));
+}
+
+#[test]
 fn 画面モードを変えている途中で変わった使い方は失敗しても残す() {
     let _lock = common::lock();
     let device = primary();

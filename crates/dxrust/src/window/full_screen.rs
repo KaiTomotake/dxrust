@@ -17,7 +17,6 @@ use windows::{
             ChangeDisplaySettingsExW,
             DEVMODEW,
             DISP_CHANGE_BADPARAM,
-            DISP_CHANGE_FAILED,
             DISP_CHANGE_SUCCESSFUL,
             DM_BITSPERPEL,
             DM_DISPLAYFREQUENCY,
@@ -120,7 +119,7 @@ fn reset_mode(device: &DeviceName) -> Result<(), WindowError> {
     #[cfg(feature = "testing")]
     if crate::testing::take_display_mode_failure(true) {
         return Err(WindowError::ChangeDisplayMode {
-            code: DISP_CHANGE_FAILED.0,
+            code: windows::Win32::Graphics::Gdi::DISP_CHANGE_FAILED.0,
         });
     }
     // SAFETY: `device`は終端付きの名前である。設定を渡さないと、レジストリにある元の設定に戻る。
