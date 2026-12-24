@@ -44,6 +44,10 @@ impl FontState {
         }
     }
 
+    pub(super) fn only_draw_type(&self) -> FontDrawType {
+        self.only_draw_type.get()
+    }
+
     pub(super) fn ignore_lf(&self) -> bool {
         self.ignore_lf.get()
     }

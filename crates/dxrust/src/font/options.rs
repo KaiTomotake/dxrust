@@ -218,7 +218,7 @@ impl Default for FontOptions {
 }
 
 impl FontOptions {
-    pub(super) fn validate(&self) -> Result<(), CoreError> {
+    pub(crate) fn validate(&self) -> Result<(), CoreError> {
         if let Some(name) = &self.name
             && (name.is_empty() || to_face_name(name).is_none())
         {

@@ -1,14 +1,18 @@
 //! フォントハンドルと字形。
 //!
 //! `gdi.rs`がGDIから字形を得て、`raster.rs`が濃さを計算し、`cache.rs`が保存する。
-//! 文字の位置の計算は、`FontResource::layout`にまとめる。
+//! 文字の位置の計算は、`FontResource::layout`にまとめる。描画では、`atlas.rs`が字形をテクスチャに置き、
+//! `placement.rs`が拡大や回転をした位置を計算し、`draw.rs`が描く。
 
+mod atlas;
 mod base_image;
 mod cache;
 mod default_font;
+mod draw;
 mod enumerate;
 mod gdi;
 mod options;
+mod placement;
 mod raster;
 
 use std::{
@@ -19,13 +23,18 @@ use std::{
 
 use dxrust_core::ColorData;
 
-pub(crate) use self::default_font::{FontConfig, FontState};
 use self::{
+    atlas::Atlas,
     cache::{Glyph, GlyphCache},
     gdi::{GdiFont, OutlineFormat},
     raster::{Bitmap, Coverage, EdgePattern, Scale},
 };
+pub(crate) use self::{
+    default_font::{FontConfig, FontState},
+    draw::to_text,
+};
 pub use self::{
+    draw::{RotaStringOptions, StringColor},
     enumerate::{check_font_name, enum_font_name, enum_font_name_ex},
     options::{CharSet, FontDrawType, FontOptions, FontType},
 };
@@ -72,6 +81,16 @@ struct FontResource {
     /// 設定していなければ`None`。
     line_space: Cell<Option<i32>>,
     cache: RefCell<GlyphCache>,
+    atlas: RefCell<Atlas>,
+}
+
+/// 文字を並べ終えた位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutEnd {
+    /// 最も長い行の、次の文字を並べる位置。字間を含む。1行なら、その行の位置になる。
+    position: i64,
+    /// 最初の行から見た、最後の行の位置。
+    line: i64,
 }
 
 impl Resource for FontResource {
@@ -83,7 +102,7 @@ impl Resource for FontResource {
 }
 
 /// 異体字の番号を表す文字か。
-fn is_variation(ch: char) -> bool {
+pub(crate) fn is_variation(ch: char) -> bool {
     matches!(ch, '\u{e0100}'..='\u{e01ef}')
 }
 
@@ -127,6 +146,7 @@ impl FontResource {
             space: Cell::new(0),
             line_space: Cell::new(None),
             cache: RefCell::new(GlyphCache::new(capacity)),
+            atlas: RefCell::default(),
         })
     }
 
@@ -173,6 +193,7 @@ impl FontResource {
                 advance,
                 body: None,
                 edge: None,
+                slot: Cell::default(),
             });
         }
         let coverage = match (scale, format) {
@@ -200,30 +221,33 @@ impl FontResource {
             advance,
             body: Some(to_image(&body)?),
             edge: edge.as_ref().map(to_image).transpose()?,
+            slot: Cell::default(),
         })
     }
 
     /// `text`の文字ごとに、文字列の始まりから見た画像の左上の位置と字形を、`place`に渡す。
     ///
     /// `vertical`なら、文字を上から下へ、行を右から左へ並べる。`ignore_lf`なら、改行を無視する。
-    /// 見えない文字は渡さない。
+    /// 見えない文字も、画像のない字形として渡す。改行は渡さない。
     fn layout(
         &self,
         text: &str,
         vertical: bool,
         ignore_lf: bool,
         mut place: impl FnMut(i64, i64, &Glyph) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<LayoutEnd, Error> {
         // 大きさの補正で増えた高さの半分だけ、行の始まりの側に寄せる。
         let offset = i64::from(self.gdi.add_height / 2);
         let line_space = i64::from(self.line_space());
         let space = i64::from(self.space.get());
         // 文字の並ぶ向きの位置と、行の位置。
         let (mut position, mut line) = (0_i64, 0_i64);
+        let mut longest = i64::MIN;
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == '\n' {
                 if !ignore_lf {
+                    longest = longest.max(position);
                     position = 0;
                     line += line_space;
                 }
@@ -231,14 +255,12 @@ impl FontResource {
             }
             let variation = chars.next_if(|ch| is_variation(*ch));
             let glyph = self.glyph(ch, variation)?;
-            if glyph.body.is_some() {
-                let (x, y) = if vertical {
-                    (-line - offset, position)
-                } else {
-                    (position, line - offset)
-                };
-                place(x + i64::from(glyph.x), y + i64::from(glyph.y), &glyph)?;
-            }
+            let (x, y) = if vertical {
+                (-line - offset, position)
+            } else {
+                (position, line - offset)
+            };
+            place(x + i64::from(glyph.x), y + i64::from(glyph.y), &glyph)?;
             position += i64::from(glyph.advance) + space;
             if let Some(next) = chars.peek()
                 && let Some(amount) = self.gdi.kerning.get(&(ch, *next))
@@ -246,7 +268,10 @@ impl FontResource {
                 position += i64::from(*amount);
             }
         }
-        Ok(())
+        Ok(LayoutEnd {
+            position: longest.max(position),
+            line,
+        })
     }
 }
 
@@ -266,12 +291,25 @@ pub struct FontCharInfo {
 }
 
 impl Font {
-    fn new(inner: &Inner, options: &FontOptions) -> Result<Self, Error> {
+    pub(crate) fn new(inner: &Inner, options: &FontOptions) -> Result<Self, Error> {
         Ok(Self(Handle::new(inner, FontResource::new(inner, options)?)))
     }
 
     fn get(&self, inner: &Inner) -> Result<&FontResource, Error> {
         self.0.get(inner)
+    }
+
+    /// 作るときに指定した、文字の大きさ。
+    pub(crate) fn size(&self, inner: &Inner) -> Result<u32, Error> {
+        Ok(self.get(inner)?.options.size)
+    }
+
+    /// 改行のない`text`の次に、文字を並べる位置。
+    pub(crate) fn line_width(&self, inner: &Inner, text: &str) -> Result<i64, Error> {
+        let end = self
+            .get(inner)?
+            .layout(text, false, true, |_, _, _| Ok(()))?;
+        Ok(end.position)
     }
 
     #[cfg(feature = "testing")]
@@ -345,7 +383,7 @@ impl Dx {
     ///
     /// [`Dx::font_state_to_handle`]と同じです。
     pub fn font_size_to_handle(&self, font: &Font) -> Result<u32, Error> {
-        Ok(font.get(self.enter())?.options.size)
+        font.size(self.enter())
     }
 
     /// 縁の太さを返します。`GetFontEdgeSizeToHandle`に当たります。縁がなければ0です。

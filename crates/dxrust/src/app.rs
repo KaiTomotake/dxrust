@@ -12,6 +12,7 @@ use crate::{
     input::{InputConfig, InputState},
     instance::{self, InstanceId, InstanceSlot},
     log::{LogConfig, LogState},
+    log_draw::LogDrawState,
     sound::{SoundConfig, SoundState},
     system::SystemState,
     window::{WindowConfig, WindowState},
@@ -66,6 +67,7 @@ impl DxBuilder {
                 window: WindowState::new(&self.window),
                 graphics,
                 log,
+                log_draw: LogDrawState::new(),
                 file,
                 font: FontState::new(&self.font),
                 sound: SoundState::new(&self.sound),
@@ -167,6 +169,7 @@ pub(crate) struct Inner {
     pub(crate) window: WindowState,
     pub(crate) graphics: GraphicsState,
     pub(crate) log: LogState,
+    pub(crate) log_draw: LogDrawState,
     pub(crate) file: FileState,
     pub(crate) font: FontState,
     pub(crate) sound: SoundState,
@@ -195,6 +198,7 @@ impl Inner {
         self.release_window_hooks();
         self.release_input();
         self.sound.shut_down();
+        self.log_draw.release();
         self.font.release();
         self.graphics.release();
         let result = self.destroy_window();

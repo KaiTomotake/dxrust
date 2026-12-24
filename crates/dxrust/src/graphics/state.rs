@@ -5,7 +5,14 @@ use dxrust_core::{ColorF, ColorU8};
 use super::{
     batch::Topology,
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend, ShaderBlend},
-    depth_fog::{DepthFogSetting, DepthKey, RasterizerKey, State3d, TextureAddressMode},
+    depth_fog::{
+        DepthFogSetting,
+        DepthKey,
+        RasterizerKey,
+        State3d,
+        TextureAddressMode,
+        WriteZMode,
+    },
     transform::{IDENTITY_2D, Matrix2d},
 };
 use crate::{Dx, Error, Rect};
@@ -22,6 +29,7 @@ pub enum DrawMode {
     #[doc(alias = "DX_DRAWMODE_BILINEAR")]
     Bilinear,
     /// 傾きに応じて、多くの画素から補間します。品質は[`Dx::set_max_anisotropy`]で変えます。
+    /// 文字列の描画では、[`DrawMode::Bilinear`]と同じです。
     #[doc(alias = "DX_DRAWMODE_ANISOTROPIC")]
     Anisotropic,
 }
@@ -323,7 +331,7 @@ impl DrawSetting {
     /// 単色の図形の頂点の色。輝度を掛け、不透明度に`color`のアルファを掛ける。
     ///
     /// 色を反転するブレンドモードでは、反転しておく。原典の`SETUP32BITCOLOR`に当たる。
-    pub(super) fn shape_color(&self, color: ColorU8) -> ColorU8 {
+    pub(crate) fn shape_color(&self, color: ColorU8) -> ColorU8 {
         let color = self.vertex_color(color);
         if self.blend_mode.preset().shader.inverse {
             ColorU8::new(255 - color.r, 255 - color.g, 255 - color.b, color.a)
@@ -358,6 +366,50 @@ impl DrawSetting {
         DrawState {
             topology,
             ..without_graph_color(state)
+        }
+    }
+
+    /// 2D描画の変換行列を使うか。
+    pub(crate) fn is_transformed_2d(&self) -> bool {
+        self.transform_2d != IDENTITY_2D
+    }
+
+    /// 字形の画像に、`shape_color`の色を付けて描くときの状態。`integer`の意味は、`graph_state`と同じ。
+    ///
+    /// `DrawMode::Anisotropic`は、`DrawMode::Bilinear`とみなす。`premul`は、画像の色にアルファが掛けてあるか。掛けていなければ、画像の色は白とみなす。
+    pub(crate) fn glyph_state(
+        &self,
+        transparency: Transparency,
+        integer: bool,
+        premul: bool,
+    ) -> DrawState {
+        let mut setting = *self;
+        if setting.draw_mode == DrawMode::Anisotropic {
+            // 異方性フィルターは、遠くの画素も読むため、隣の字形が混ざる。
+            setting.draw_mode = DrawMode::Bilinear;
+        }
+        let state = setting.graph_state(Some(transparency), integer);
+        DrawState {
+            ignore_graph_color: state.ignore_graph_color || !premul,
+            // 反転は、`shape_color`で済んでいる。
+            shader: ShaderBlend {
+                inverse: false,
+                ..state.shader
+            },
+            ..state
+        }
+    }
+
+    /// 色を変えずに、描いた画素のZ値だけを書き込む設定。描く範囲と変換行列は変えない。
+    ///
+    /// 透明な画素では書き込まない。原典の`DrawZBuffer_Pre`に当たる。
+    pub(crate) fn to_z_buffer(self, write_z_mode: WriteZMode) -> Self {
+        Self {
+            blend_mode: BlendMode::DestColor,
+            blend_param: 255,
+            alpha_test: Some((CmpType::Greater, 0)),
+            depth_fog: self.depth_fog.write_only(write_z_mode),
+            ..self
         }
     }
 

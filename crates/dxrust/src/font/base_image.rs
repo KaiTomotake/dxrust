@@ -1,13 +1,75 @@
 //! 基本イメージへの文字列の転送。
 
-use dxrust_core::{BaseImage, ColorMatchBltOptions, ImageDataMut};
+use dxrust_core::{
+    BaseImage,
+    ChannelType,
+    ColorData,
+    ColorF,
+    ColorMatchBltOptions,
+    ColorU8,
+    ImageDataMut,
+    Rect,
+};
 
-use super::Font;
+use super::{Font, StringColor, draw::to_text};
 use crate::{CoreError, Dx, Error};
 
 fn clamp(value: i64) -> i32 {
     // イメージの大きさは`i32`に収まるため、端に寄せても、はみ出すことは変わらない。
     value.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
+/// `glyph`のアルファを濃さとして、`color`を`dest`に混ぜる。`(x, y)`は`glyph`の左上の位置。
+///
+/// `clip`は、`dest`の内側になければならない。
+fn blend_glyph<D: ImageDataMut>(
+    glyph: &BaseImage,
+    dest: &mut BaseImage<D>,
+    (x, y): (i64, i64),
+    clip: Rect,
+    color: ColorU8,
+) -> Result<(), CoreError> {
+    let range = |start: i64, size: u32, clip_start: i32, clip_end: i32| {
+        start.max(clip_start.into())..(start + i64::from(size)).min(clip_end.into())
+    };
+    let [red, green, blue, opacity] =
+        [color.r, color.g, color.b, color.a].map(|value| f32::from(value) / 255.0);
+    // `set_pixel_f`は端数を切り捨てるので、1段階の半分を足して、最も近い値にする。
+    let half = match dest.color_data() {
+        ColorData::Channels(format) => match format.channel_type() {
+            ChannelType::U8 => 0.5 / 255.0,
+            ChannelType::U16 => 0.5 / 65535.0,
+            ChannelType::F16 | ChannelType::F32 => 0.0,
+        },
+        _ => 0.5 / 255.0,
+    };
+    for dest_y in range(y, glyph.height(), clip.top, clip.bottom) {
+        for dest_x in range(x, glyph.width(), clip.left, clip.right) {
+            // どの差も、イメージの大きさに収まる。
+            let coverage = glyph.get_pixel((dest_x - x) as i32, (dest_y - y) as i32)?.a;
+            let alpha = f32::from(coverage) / 255.0 * opacity;
+            if alpha <= 0.0 {
+                continue;
+            }
+            let (dest_x, dest_y) = (dest_x as i32, dest_y as i32);
+            let old = dest.get_pixel_f(dest_x, dest_y)?;
+            // 描画先のアルファが小さいほど、元の色の影響を小さくする。
+            let rest = old.a * (1.0 - alpha);
+            let new_alpha = alpha + rest;
+            let mix = |new: f32, old: f32| (new * alpha + old * rest) / new_alpha + half;
+            dest.set_pixel_f(
+                dest_x,
+                dest_y,
+                ColorF {
+                    r: mix(red, old.r),
+                    g: mix(green, old.g),
+                    b: mix(blue, old.b),
+                    a: new_alpha + half,
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// 基本イメージに文字列を転送する関数です。
@@ -21,6 +83,8 @@ impl Dx {
     /// - 既定のフォントを作れないとき: [`Dx::create_font_to_handle`]と同じエラー
     /// - ほかは、[`Dx::font_base_image_blt_to_handle`]と同じです。
     #[doc(alias = "FontBaseImageBltWithStrLen")]
+    #[doc(alias = "BltStringSoftImage")]
+    #[doc(alias = "BltStringSoftImageWithStrLen")]
     pub fn font_base_image_blt<D: ImageDataMut>(
         &self,
         x: i32,
@@ -63,6 +127,8 @@ impl Dx {
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`](crate::ImageError::OutOfMemory)
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったフォントのとき: [`Error::HandleOwnerMismatch`]
     #[doc(alias = "FontBaseImageBltToHandleWithStrLen")]
+    #[doc(alias = "BltStringSoftImageToHandle")]
+    #[doc(alias = "BltStringSoftImageToHandleWithStrLen")]
     #[expect(clippy::too_many_arguments, reason = "DxLibの引数の並びに合わせるため")]
     pub fn font_base_image_blt_to_handle<D: ImageDataMut>(
         &self,
@@ -101,6 +167,98 @@ impl Dx {
                 }
                 Ok(())
             },
-        )
+        )?;
+        Ok(())
+    }
+
+    /// 基本イメージに、色を付けた文字列を混ぜて描きます。`FontCacheStringDrawToHandle`に当たります。
+    ///
+    /// 位置と並べ方は、[`Dx::font_base_image_blt_to_handle`]と同じです。`text`には、`format_args!`の値も渡せます。
+    ///
+    /// 字形の濃さと`color`のアルファを不透明度として、描画先の色と混ぜます。描画先にアルファがあれば、
+    /// 描いた部分が不透明に近付きます。縁のあるフォントでは、文字ごとに、縁、本体の順に描きます。
+    /// どちらを描くかは、[`Dx::set_font_only_draw_type`]によらず、いつも両方です。パレットを持つ形式では、最も近い色の番号を書きます。
+    ///
+    /// `clip`があれば、その内側だけに描きます。
+    ///
+    /// 描いた文字列の幅と高さを返します。文字の並ぶ向きは、最も長い行の、字間を含む長さです。行の並ぶ向きは、
+    /// 横書きでは`y`から最も下の画素まで、縦書きでは最後の行の左端から最も右の画素までの長さです。
+    /// `clip`とイメージの大きさは、この値に影響しません。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// use dxrust::{BaseImage, ColorData, get_color};
+    ///
+    /// let font = dx.default_font_handle()?;
+    /// let mut image = BaseImage::new(200, 32, ColorData::ARGB8)?;
+    /// let white = get_color(255, 255, 255);
+    /// dx.font_cache_string_draw_to_handle(0, 0, "こんにちは", white, &mut image, None, &font, false)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// 字形とメモリのエラーでは、それより前の文字は描画済みです。
+    ///
+    /// - `text`の[`Display`](std::fmt::Display)が失敗を返したとき: [`CoreError::InvalidArgument`]
+    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)
+    /// - メモリが足りないとき: [`ImageError::OutOfMemory`](crate::ImageError::OutOfMemory)
+    /// - 終了した[`Dx`]か別の[`Dx`]で作ったフォントのとき: [`Error::HandleOwnerMismatch`]
+    #[doc(alias = "FontCacheStringDrawToHandleWithStrLen")]
+    #[expect(clippy::too_many_arguments, reason = "DxLibの引数の並びに合わせるため")]
+    pub fn font_cache_string_draw_to_handle<D: ImageDataMut>(
+        &self,
+        x: i32,
+        y: i32,
+        text: impl std::fmt::Display,
+        color: impl Into<StringColor>,
+        dest: &mut BaseImage<D>,
+        clip: Option<Rect>,
+        font: &Font,
+        vertical: bool,
+    ) -> Result<(u32, u32), Error> {
+        self.enter();
+        let text = to_text(text)?;
+        let color = color.into();
+        let inner = self.enter();
+        let resource = font.get(inner)?;
+        let whole = dest.rect();
+        let clip = clip.map_or(whole, |clip| Rect {
+            left: clip.left.max(whole.left),
+            top: clip.top.max(whole.top),
+            right: clip.right.min(whole.right),
+            bottom: clip.bottom.min(whole.bottom),
+        });
+        // 行の並ぶ向きの、画像の端。横書きでは下端、縦書きでは右端になる。
+        let mut edge_position = 0;
+        let end = resource.layout(
+            &text,
+            vertical,
+            inner.font.ignore_lf(),
+            |glyph_x, glyph_y, glyph| {
+                let (width, height) = glyph.size();
+                edge_position = edge_position.max(if vertical {
+                    glyph_x + i64::from(width)
+                } else {
+                    glyph_y + i64::from(height)
+                });
+                let position = (i64::from(x) + glyph_x, i64::from(y) + glyph_y);
+                if let Some(edge) = &glyph.edge {
+                    blend_glyph(edge, dest, position, clip, color.edge)?;
+                }
+                if let Some(body) = &glyph.body {
+                    blend_glyph(body, dest, position, clip, color.body)?;
+                }
+                Ok(())
+            },
+        )?;
+        // `u32`に収まらない大きさは、上限にする。
+        let size = |value: i64| value.clamp(0, u32::MAX.into()) as u32;
+        Ok(if vertical {
+            (size(end.line.max(0) + edge_position), size(end.position))
+        } else {
+            (size(end.position), size(end.line.max(edge_position)))
+        })
     }
 }

@@ -1,8 +1,10 @@
 //! 作った字形を保存しておくキャッシュ。
 
-use std::{collections::HashMap, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use dxrust_core::BaseImage;
+
+use super::atlas::Slot;
 
 /// 保存しておく文字の数の上限。原典の`FONT_CACHE_MAXNUM`。
 const MAX_CHAR_NUM: u32 = 2024;
@@ -24,6 +26,8 @@ pub(super) struct Glyph {
     pub(super) body: Option<BaseImage>,
     /// 縁の画像。大きさは本体と同じ。縁のないフォントと、見えない文字では`None`。
     pub(super) edge: Option<BaseImage>,
+    /// 描画に使うテクスチャでの位置。まだ置いていなければ`None`。
+    pub(super) slot: Cell<Option<Slot>>,
 }
 
 impl Glyph {
@@ -138,6 +142,7 @@ mod tests {
             advance,
             body: None,
             edge: None,
+            slot: Cell::default(),
         })
     }
 
