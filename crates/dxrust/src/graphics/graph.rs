@@ -479,6 +479,15 @@ impl GraphResource {
         Rect::new(0, 0, self.width as i32, self.height as i32)
     }
 
+    /// 三角形に貼って描けない画像なら、`Error`を返す。
+    pub(super) fn check_drawable(&self, graphics: &Graphics) -> Result<(), Error> {
+        if self.cube_map {
+            let reason = "キューブマップは、描画する画像には使えません";
+            return Err(CoreError::invalid_argument("graph", reason).into());
+        }
+        Ok(graphics.check_not_draw_screen(self)?)
+    }
+
     /// すべての面の`rect`を`color`で塗る。`rect`は空でなく、画像の内側になければならない。
     fn fill_rect(&self, graphics: &Graphics, rect: Rect, color: ColorU8) -> Result<(), Error> {
         // この画像を使う、先に呼ばれた描画を済ませる。
@@ -884,14 +893,7 @@ impl Dx {
         let inner = self.enter();
         let resource = graph.get(inner)?;
         let graphics = inner.graphics.get()?;
-        if resource.cube_map {
-            return Err(CoreError::invalid_argument(
-                "graph",
-                "キューブマップは、2次元の描画では使えません",
-            )
-            .into());
-        }
-        graphics.check_not_draw_screen(resource)?;
+        resource.check_drawable(&graphics)?;
         let setting = inner.graphics.draw_setting.get();
         let transparency = resource.transparency.filter(|_| trans);
         let state = setting.graph_state(transparency, integer);

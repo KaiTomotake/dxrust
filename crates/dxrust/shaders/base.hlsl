@@ -1,13 +1,14 @@
-// 2D描画の基本のシェーダー。
+// 描画の基本のシェーダー。`DRAW_3D`を定義すると、3D描画用になる。
 // 原典の`Base_PS.hlsl`の`ps_normal`の種類を、定数で切り替える。計算の順序は原典と同じ。
 
 cbuffer Constants : register(b0)
 {
-    // 画素の座標を、クリップ座標に変換する倍率。
-    float2 PositionScale;
-    // 0より大きければ、アルファが掛かった色として扱う。
-    float PremulAlpha;
-    float Reserved;
+    // 頂点の座標をクリップ座標に変換する行列。X、Y、Z座標を順に1行目から3行目に掛け、4行目を足す。
+    // 2D描画では、3行目と、結果のZを使わない。
+    float4 PositionX;
+    float4 PositionY;
+    float4 PositionZ;
+    float4 PositionOrigin;
     // 足す色。
     float3 AddColor;
     // 色の倍率。
@@ -24,10 +25,29 @@ cbuffer Constants : register(b0)
     float IgnoreGraphAlpha;
     // 0より大きければ、アルファが小さいほど白に近付ける。
     float MulBlend;
-    // 頂点の座標を変換する行列。1行目にX座標、2行目にY座標を掛け、3行目を足す。結果は、画素の座標にWを掛けたX、Yと、W。
-    float3 TransformX;
-    float3 TransformY;
-    float3 TransformOrigin;
+    // 0より大きければ、アルファが掛かった色として扱う。
+    float PremulAlpha;
+    float3 Reserved0;
+#ifdef DRAW_3D
+    // 画像の座標のUとVを求める係数。U、V、1を順に掛けて足す。
+    float3 TextureU;
+    float Reserved1;
+    float3 TextureV;
+    float Reserved2;
+    // フォグの色。先に`DepthFog`、次に`HeightFog`を掛ける。
+    float3 DepthFogColor;
+    float Reserved3;
+    float3 HeightFogColor;
+    float Reserved4;
+    // フォグの距離の基準と倍率。Xは視点からの奥行き、Yはワールド座標のY座標のフォグの値。
+    // `(FogBase - 距離) * FogScale`から、次の2つの値で選んだ方法で、元の色が残る割合を求める。
+    float2 FogBase;
+    float2 FogScale;
+    // 0より大きければ、割合が距離に比例する。それ以外では、指数関数で減る。
+    float2 FogLinear;
+    // 0より大きければ、指数を2乗する。
+    float2 FogSquare;
+#endif
 };
 
 // 等しいとみなすアルファの差。形式の変換の誤差より大きく、8ビットの値の積の最小の差(1/65025)より小さい。
@@ -38,7 +58,8 @@ SamplerState GraphSampler : register(s0);
 
 struct Vertex
 {
-    float2 position : POSITION;
+    // 2D描画では、画面の座標とZ値。3D描画では、ビュー座標とワールド座標のY座標。
+    float4 position : POSITION;
     float2 uv : TEXCOORD0;
     float4 diffuse : COLOR0;
 };
@@ -47,15 +68,27 @@ struct Pixel
 {
     float4 position : SV_Position;
     float2 uv : TEXCOORD0;
+#ifdef DRAW_3D
+    // ビュー座標のZ座標と、ワールド座標のY座標。
+    float2 distances : TEXCOORD1;
+#endif
     float4 diffuse : COLOR0;
 };
 
 Pixel vs_main(Vertex input)
 {
     Pixel output;
-    float3 position = input.position.x * TransformX + input.position.y * TransformY + TransformOrigin;
-    output.position = float4(position.xy * PositionScale + float2(-1.0f, 1.0f) * position.z, 0.0f, position.z);
+    output.position = input.position.x * PositionX + input.position.y * PositionY + PositionOrigin;
+#ifdef DRAW_3D
+    output.position += input.position.z * PositionZ;
+    float3 uv = float3(input.uv, 1.0f);
+    output.uv = float2(dot(uv, TextureU), dot(uv, TextureV));
+    output.distances = input.position.zw;
+#else
+    // Wで割った後のZ値を、変換行列によらず、頂点の値にする。
+    output.position.z = input.position.z * output.position.w;
     output.uv = input.uv;
+#endif
     output.diffuse = input.diffuse;
     return output;
 }
@@ -76,6 +109,17 @@ float4 ps_main(Pixel input) : SV_Target
         : difference > ALPHA_EPSILON ? AlphaTest.z
         : AlphaTest.y;
     clip(drawn - 0.5f);
+
+#ifdef DRAW_3D
+    float2 rest = (FogBase - input.distances) * FogScale;
+    float2 exponent = max(rest, 0.0f);
+    exponent = FogSquare > 0.0f ? exponent * exponent : exponent;
+    float2 fog = 1.0f - (FogLinear > 0.0f ? saturate(rest) : exp(-exponent));
+    // アルファが掛かった色には、同じようにアルファを掛けたフォグの色を混ぜる。
+    float coverage = PremulAlpha > 0.0f && IgnoreGraphAlpha <= 0.0f ? graph.a : 1.0f;
+    color.rgb = lerp(color.rgb, DepthFogColor * coverage, fog.x);
+    color.rgb = lerp(color.rgb, HeightFogColor * coverage, fog.y);
+#endif
 
     color.rgb += PremulAlpha > 0.0f ? AddColor * graph.a : AddColor;
     color.rgb *= PremulAlpha > 0.0f ? input.diffuse.a : 1.0f;

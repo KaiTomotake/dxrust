@@ -43,6 +43,7 @@ use windows::{
 pub use self::sound::{ManualSoundOutput, player_count, sound_count, use_missing_sound_device};
 use crate::{
     BaseImage,
+    ColorU8,
     Dx,
     Error,
     FeatureLevel,
@@ -52,10 +53,11 @@ use crate::{
     MultiSample,
     Rect,
     TextureFormat,
+    VectorD,
     ZBufferBitDepth,
     app::Inner,
     error::{OsResultExt as _, required},
-    graphics::{Composition, Graphics, Screen, compile_all_shaders},
+    graphics::{Composition, Graphics, Screen, Vertex3d, compile_all_shaders},
     handle::{Handle, HandleType, Resource},
     window::Message,
 };
@@ -84,7 +86,7 @@ pub fn read_back_screen(dx: &Dx) -> Result<Image, Error> {
     Ok(read_back(&graphics, &graphics.main_screen()?.texture, 0)?)
 }
 
-/// 現在の描画先と一緒に使うZバッファの、`rect`の内側を`depth`にします。描画先の内側だけを変えます。
+/// 現在の描画先と一緒に使うZバッファの、`rect`の内側のZ値を`depth`(手前が0、奥が1)にします。描画先の内側だけを変えます。
 pub fn fill_z_buffer(dx: &Dx, rect: Rect, depth: f32) -> Result<(), Error> {
     let graphics = dx.enter().graphics.get()?;
     Ok(graphics.fill_target(rect, None, depth)?)
@@ -119,6 +121,26 @@ pub fn read_back_z_buffer(dx: &Dx) -> Result<Option<Vec<u32>>, Error> {
         u32::from_le_bytes(value) & mask
     };
     Ok(Some(data.chunks_exact(byte).map(value).collect()))
+}
+
+/// ワールド座標、画像の座標、色を組にした頂点で、画像を貼った三角形を描きます。
+///
+/// 3D描画の設定を使います。`vertices`には、三角形ごとに3つずつ並べます。
+pub fn draw_polygon_3d(
+    dx: &Dx,
+    vertices: &[(VectorD, [f32; 2], ColorU8)],
+    graph: &Graph,
+    trans: bool,
+) -> Result<(), Error> {
+    let vertices: Vec<_> = vertices
+        .iter()
+        .map(|&(position, uv, diffuse)| Vertex3d {
+            position,
+            uv,
+            diffuse,
+        })
+        .collect();
+    dx.draw_polygon_3d(&vertices, graph, trans)
 }
 
 /// 現在の描画先と一緒に使うZバッファの、設定したビット数と、実際のサンプル数と品質を返します。
