@@ -825,7 +825,8 @@ fn 縮小の八ビットの結果は書き込み先によらず四捨五入す�
     let _lock = common::lock();
     let dx = init();
     // 16画素の合計が172で、平均は10.75になる。
-    let pixel = |x: i32, y: i32| [if (x + y) % 4 == 0 { 10 } else { 11 }; 4];
+    // 2×2画素の組の中は同じ色にして、線形の補間の誤差の影響をなくす。
+    let pixel = |x: i32, y: i32| [if x % 4 < 2 && y % 4 < 2 { 10 } else { 11 }; 4];
     let source = Picture::colors(8, 8, |x, y| unit(pixel(x, y)));
     let filter = GraphFilter::DownScale {
         div: DownScaleDiv::Div4,
@@ -973,6 +974,44 @@ fn 同じ画像に書き込める() {
                 &format!("縮小 範囲 {div:?}"),
             );
         }
+        // 書き込む画素が1つもなければ、消さない。
+        let filter = GraphFilter::DownScale {
+            div: DownScaleDiv::Div4,
+        };
+        let graph = create();
+        let before = Picture::of_graph(&dx, &graph);
+        for (rect, x, y) in [
+            (Rect::new(0, 0, 24, 16), 24, 0),
+            (Rect::new(0, 0, 24, 16), 0, -4),
+            (Rect::new(5, 5, 8, 16), 0, 0),
+            (Rect::new(21, 0, 30, 16), 0, 0),
+        ] {
+            dx.graph_filter_rect_blt(&graph, rect, &graph, x, y, &filter)
+                .unwrap();
+        }
+        assert_close(&Picture::of_graph(&dx, &graph), &before, 0.0, "外側");
+
+        // 分割した画像では、その範囲だけを消す。
+        let area = Rect::new(7, 3, 20, 14);
+        let part = dx.derivation_graph(&graph, area).unwrap();
+        dx.graph_filter(&part, &filter).unwrap();
+        let small = averaged(&source.crop(area), 4);
+        let expected = Picture::new(24, 16, |x, y| {
+            if !area.contains_point((x, y)) {
+                source.get(x, y)
+            } else if x - 7 < small.width && y - 3 < small.height {
+                small.get(x - 7, y - 3)
+            } else {
+                Value::default()
+            }
+        });
+        assert_close(
+            &Picture::of_graph(&dx, &graph),
+            &expected,
+            F32_TOLERANCE,
+            "分割した画像",
+        );
+
         // 同じテクスチャの別の範囲なら、元の範囲を消さない。
         let graph = create();
         let left = dx
@@ -1145,6 +1184,21 @@ fn いろいろな形式の画像から読める() {
             let actual = Picture::of_graph(&dx, &dest).crop(Rect::new(0, 0, 1, 1));
             let name = format!("{channel_type:?} {filter:?}");
             assert_close(&actual, &bright.crop(Rect::new(0, 0, 1, 1)), 0.01, &name);
+        }
+        // 元の画像に書き込むときも同じ。
+        for (div, value) in DIVS {
+            let graph = bright.graph(&dx, channels(4, channel_type));
+            dx.graph_filter(&graph, &GraphFilter::DownScale { div })
+                .unwrap();
+            let expected = Picture::colors(12, 12, |x, y| {
+                if x < 12 / value && y < 12 / value {
+                    [-3.0, 7.5, 2.0, 1.5]
+                } else {
+                    [0.0; 4]
+                }
+            });
+            let name = format!("{channel_type:?} {div:?}");
+            assert_close(&Picture::of_graph(&dx, &graph), &expected, 0.01, &name);
         }
     }
 }
