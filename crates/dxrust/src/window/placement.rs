@@ -40,12 +40,16 @@ pub(super) struct Layout {
     pub(super) window_mode: bool,
     /// 描画画面の大きさ。
     pub(super) screen_size: (u32, u32),
+    /// 320×240の描画画面を、640×480として表示するか。
+    pub(super) emulation_320x240: bool,
+    /// 描画画面のうち、表示する範囲。`None`なら全体。
+    pub(super) display_area: Option<Rect>,
     pub(super) style: WindowStyleMode,
     /// 枠をつかんで大きさを変えられるか。
     pub(super) resizable: bool,
     /// クライアント領域の大きさに合わせて、画面を拡大するか。
     pub(super) fit_screen: bool,
-    /// 描画画面に対する、表示する画像の比率。
+    /// `base_size`に対する、表示する画像の比率。
     pub(super) extend_rate: (f64, f64),
     /// `fit_screen`が`false`のときの、クライアント領域の大きさ。
     pub(super) client_size: (u32, u32),
@@ -56,13 +60,32 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    /// 比率が1のときの、表示する画像の大きさを返す。
+    pub(super) fn base_size(&self) -> (u32, u32) {
+        let (width, height) = self.screen_size;
+        if self.emulation_320x240 {
+            (width * 2, height * 2)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// 描画画面のうち、表示する範囲を返す。設定した範囲が画面と重ならなければ`None`を返す。
+    pub(super) fn visible_area(&self) -> Option<Rect> {
+        let screen = Rect::new(0, 0, self.screen_size.0 as i32, self.screen_size.1 as i32);
+        match self.display_area {
+            Some(area) => area.intersect(screen),
+            None => Some(screen),
+        }
+    }
+
     /// クライアント領域を`size`にする。画面を合わせるときは、比率を変える。
     pub(super) fn resize(&mut self, size: (u32, u32)) {
         self.client_size = size;
         if self.fit_screen {
             self.extend_rate = (
-                f64::from(size.0) / f64::from(self.screen_size.0),
-                f64::from(size.1) / f64::from(self.screen_size.1),
+                f64::from(size.0) / f64::from(self.base_size().0),
+                f64::from(size.1) / f64::from(self.base_size().1),
             );
         }
     }
@@ -74,7 +97,7 @@ impl Layout {
 
     /// 比率を掛けた、表示する画像の大きさを返す。
     pub(super) fn image_size(&self) -> (u32, u32) {
-        let (width, height) = self.screen_size;
+        let (width, height) = self.base_size();
         (
             scale(width, self.extend_rate.0),
             scale(height, self.extend_rate.1),
@@ -166,7 +189,7 @@ impl Layout {
                 desktop.1.saturating_sub(frame.1).max(1),
             );
             let rate = self.drag_rate(edge, wanted, limit);
-            let (width, height) = self.screen_size;
+            let (width, height) = self.base_size();
             ((scale(width, rate), scale(height, rate)), Some(rate))
         } else {
             let resized = Self {
@@ -198,8 +221,8 @@ impl Layout {
     fn drag_rate(&self, edge: u32, wanted: (u32, u32), limit: (u32, u32)) -> f64 {
         let ratio = |size: (u32, u32)| {
             (
-                f64::from(size.0) / f64::from(self.screen_size.0),
-                f64::from(size.1) / f64::from(self.screen_size.1),
+                f64::from(size.0) / f64::from(self.base_size().0),
+                f64::from(size.1) / f64::from(self.base_size().1),
             )
         };
         let (horizontal, vertical) = ratio(wanted);
@@ -438,6 +461,8 @@ mod tests {
         Layout {
             window_mode: true,
             screen_size: (640, 480),
+            emulation_320x240: false,
+            display_area: None,
             style: WindowStyleMode::Default,
             resizable: false,
             fit_screen: true,

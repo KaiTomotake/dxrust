@@ -5,7 +5,7 @@ use crate::{
     callback::PanicStore,
     com::Com,
     file::{FileConfig, FileState},
-    graphics::{GraphicsConfig, GraphicsState},
+    graphics::{GraphicsConfig, GraphicsState, enable_dpi_awareness},
     image::ImageState,
     input::{InputConfig, InputState},
     instance::{self, InstanceId, InstanceSlot},
@@ -36,6 +36,7 @@ impl DxBuilder {
     ///
     /// - すでに初期化されているときは[`Error::AlreadyInitialized`]。
     /// - 設定の値が不正なときは[`Error::Core`]。
+    /// - 指定したディスプレイがないときは[`Error::System`]。
     /// - ログファイルを作れないときは[`Error::Log`]。
     /// - ウィンドウ、描画、入力の準備に失敗したときは、その原因。途中まで準備したものは解放します。
     pub fn init(self) -> Result<Dx, Error> {
@@ -44,6 +45,8 @@ impl DxBuilder {
         self.log.validate()?;
 
         let slot = InstanceSlot::acquire()?;
+        // DPIに関わるWin32の関数を呼ぶ前に設定する。
+        enable_dpi_awareness();
         // 動いている`Dx`のログを消さないように、初期化の権利を得た後に作る。
         let log = LogState::open(&self.log)?;
         log.add_system(format_args!(

@@ -46,7 +46,7 @@ use crate::{
     GraphicsError,
     app::Inner,
     error::{OsResultExt as _, required},
-    graphics::{Graphics, Screen, compile_all_shaders},
+    graphics::{Composition, Graphics, Screen, compile_all_shaders},
     handle::Handle,
     window::Message,
 };
@@ -128,12 +128,12 @@ pub fn compose(dx: &Dx, width: u32, height: u32, window_mode: bool) -> Result<Im
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
     let target = Screen::new(&graphics.device, width, height)?;
-    let image = if window_mode {
-        Some(graphics.screen()?.size())
-    } else {
-        None
+    let screen = graphics.screen()?;
+    let view = Composition {
+        image: window_mode.then(|| screen.size()),
+        ..inner.composition((width, height))?
     };
-    graphics.compose(&target, image, &inner.graphics.background_color())?;
+    graphics.compose(&screen, &target, &view, &inner.graphics.background_color())?;
     Ok(read_back(&graphics, &target.texture, 0)?)
 }
 

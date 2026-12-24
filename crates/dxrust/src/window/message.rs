@@ -82,6 +82,7 @@ impl Inner {
     fn wait_until_active(&self) -> Result<bool, WindowError> {
         loop {
             self.pump_messages();
+            self.update_display_mode()?;
             self.update_clip();
             if self.window.quit.get() {
                 return Ok(false);

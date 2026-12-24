@@ -157,10 +157,17 @@ pub use graphics::{
     BlendOp,
     CmpType,
     CustomBlend,
+    DisplayInfo,
+    DisplayMode,
     DrawMode,
     FeatureLevel,
+    FullScreenResolutionMode,
+    FullScreenScalingMode,
     Graph,
+    ScreenState,
     SwapEffect,
+    UseDisplay,
+    VideoMemorySize,
 };
 pub use input::{
     CheckInput,
