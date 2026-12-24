@@ -1128,6 +1128,7 @@ fn check_index_format(level: FeatureLevel, format: DXGI_FORMAT) -> Result<(), Gr
 /// - 頂点シェーダーが、[`Vertex3dShader`]にない値を読むとき: [`GraphicsError::VertexLayoutMismatch`]
 /// - 描画先にしている画像を、[`Dx::set_use_texture_to_shader`]で設定しているとき: [`GraphicsError::DrawScreenInUse`]
 /// - 描画先の組み合わせを使えないとき: [`GraphicsError::RenderTargetMismatch`]
+/// - シャドウマップに描いている間([`Dx::shadow_map_draw`])に呼んだとき: [`GraphicsError::ShadowMapDrawing`]
 impl Dx {
     /// 頂点バッファの全体を、三角形として描きます。`DrawPolygon3D_UseVertexBuffer`に当たります。
     pub fn draw_polygon_3d_use_vertex_buffer(

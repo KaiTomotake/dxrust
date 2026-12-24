@@ -49,6 +49,7 @@ use dxrust::{
     MatrixD,
     PrimitiveType,
     Rect,
+    ShadowMap,
     ShapeStyle,
     TextureAddressMode,
     Vector,
@@ -56,7 +57,7 @@ use dxrust::{
     Vertex3d,
     Vertex3dShader,
     VertexBuffer,
-    testing::Image,
+    testing::{Image, read_back_shadow_map},
 };
 
 const BACK: Rgba = [90, 80, 70, 255];
@@ -585,6 +586,124 @@ fn 法線の長さは結果に影響しない() {
         let expected = render(&dx, || dx.draw_polygon_3d(&vertices, None, false));
         assert_same(&zero, &expected, "長さが0の法線");
     }
+}
+
+/// シャドウマップの試験で使う光の向き。
+const LIGHT_DIRECTION: VectorD = VectorD::new(0.3, -0.4, 0.8);
+
+fn make_shadow_map(dx: &Dx) -> ShadowMap {
+    let map = dx.make_shadow_map(128, 128).unwrap();
+    dx.set_shadow_map_light_direction(&map, LIGHT_DIRECTION)
+        .unwrap();
+    dx.set_shadow_map_draw_area(&map, v(-60.0, -50.0, 0.0), v(60.0, 50.0, 100.0))
+        .unwrap();
+    map
+}
+
+/// `draw`で描いたシャドウマップの深度。
+#[track_caller]
+fn record_depths(dx: &Dx, map: &ShadowMap, draw: impl FnOnce() -> Result<(), Error>) -> Vec<f32> {
+    dx.shadow_map_draw(map, draw).unwrap();
+    read_back_shadow_map(dx, map).unwrap()
+}
+
+#[test]
+fn シャドウマップに深度を描く() {
+    let _lock = common::lock();
+    for reversed_z in [false, true] {
+        let dx = builder().use_reversed_z(reversed_z).init().unwrap();
+        set_ortho_camera(&dx);
+        let map = make_shadow_map(&dx);
+        let graph = small_graph(&dx);
+        let mut vertices = varied_vertices();
+        for vertex in &mut vertices {
+            vertex.diffuse.a = 255;
+        }
+        let buffer = vertex_buffer(&dx, &vertices);
+        let indices = index_buffer(&dx, &(0..12).collect::<Vec<u16>>());
+        dx.set_transform_to_world(
+            MatrixD::rotation_z(0.3) * MatrixD::translation(v(2.0, 1.0, 5.0)),
+        )
+        .unwrap();
+        // ライトは、深度に影響しない。
+        dx.set_use_lighting(true);
+        let mut covered = Vec::new();
+        for (graph, trans) in [(None, false), (Some(&graph), true)] {
+            let actual = [
+                record_depths(&dx, &map, || {
+                    dx.draw_polygon_3d_use_vertex_buffer(&buffer, graph, trans)
+                }),
+                record_depths(&dx, &map, || {
+                    dx.draw_polygon_indexed_3d_use_vertex_buffer(&buffer, &indices, graph, trans)
+                }),
+            ];
+            let expected = record_depths(&dx, &map, || dx.draw_polygon_3d(&vertices, graph, trans));
+            covered.push(expected.iter().filter(|&&depth| depth < 1.0).count());
+            for actual in actual {
+                assert_eq!(actual.len(), expected.len());
+                for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                    // 16ビットの小数の間隔は、1未満では最大で2^-11になる。
+                    assert!(
+                        (actual - expected).abs() <= 1.0 / 2048.0,
+                        "{i} {actual} {expected}"
+                    );
+                }
+            }
+        }
+        // 画像の、不透明度が半分より小さい部分は、記録しない。
+        assert!(
+            covered[1] > 100 && covered[0] > covered[1] + 100,
+            "{covered:?}"
+        );
+        dx.end().unwrap();
+    }
+}
+
+#[test]
+fn シャドウマップの影を受ける() {
+    let _lock = common::lock();
+    let dx = init();
+    let map = make_shadow_map(&dx);
+    // 画面の左側に影を落とす。光は右下に進むので、影の右端は、奥の面ほど右になる。
+    let occluder = [(10.0, -200.0), (10.0, 250.0), (-400.0, 24.0)]
+        .map(|(x, y)| vertex(ortho(x, y, 2.0), WHITE));
+    dx.shadow_map_draw(&map, || dx.draw_polygon_3d(&occluder, None, false))
+        .unwrap();
+    dx.set_use_lighting(true);
+    dx.set_light_direction(LIGHT_DIRECTION).unwrap();
+    let vertices = varied_vertices();
+    let buffer = vertex_buffer(&dx, &vertices);
+    let draw = || {
+        render(&dx, || {
+            dx.draw_polygon_3d_use_vertex_buffer(&buffer, None, false)
+        })
+    };
+    let check = |label: &str| {
+        for pixel_lighting in [true, false] {
+            dx.set_use_pixel_lighting(true);
+            dx.set_use_shadow_map(1, None).unwrap();
+            let lit = draw();
+            dx.set_use_pixel_lighting(pixel_lighting);
+            dx.set_use_shadow_map(1, Some(&map)).unwrap();
+            compare(&dx, None, false, label);
+            let shadowed = draw();
+            let mut count = [0; 2];
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    if lit.pixel(x, y) != BACK {
+                        count[usize::from(lit.pixel(x, y) != shadowed.pixel(x, y))] += 1;
+                    }
+                }
+            }
+            assert!(count.iter().all(|&count| count > 100), "{label} {count:?}");
+        }
+    };
+    check("正面のカメラ");
+    dx.set_transform_to_world(MatrixD::translation(v(1.0, -2.0, 3.0)))
+        .unwrap();
+    dx.set_camera_position_and_target_up_vec_y(v(9.0, 6.0, -10.0), v(0.0, 0.0, 40.0))
+        .unwrap();
+    check("傾いたカメラ");
 }
 
 #[test]

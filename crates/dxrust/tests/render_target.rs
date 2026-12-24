@@ -612,6 +612,37 @@ fn 画像が描画先でも利用者の画像を画面の大きさで表示す�
 }
 
 #[test]
+fn シャドウマップに描いている間は表画面を表示しない() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(200, 100).init().unwrap();
+    let map = dx.make_shadow_map(16, 16).unwrap();
+    send(&dx, WM_ACTIVATE, 1);
+    dx.set_draw_screen(DrawScreen::Front).unwrap();
+    let count = || presentation(&dx).unwrap().present_count;
+    let wait = |until: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !until() {
+            assert_eq!(dx.process_message(), Ok(true));
+            assert!(start.elapsed() < Duration::from_secs(20), "表示しない");
+        }
+    };
+    let before = count();
+    wait(&|| count() > before);
+    dx.shadow_map_draw(&map, || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(100) {
+            dx.process_message()?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    // 描き終えると、続けて表示する。
+    let before = count();
+    wait(&|| count() > before);
+    dx.end().unwrap();
+}
+
+#[test]
 fn 表画面に描いたものは反転しなくても表示する() {
     let _lock = common::lock();
     let dx = common::builder()

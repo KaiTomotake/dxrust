@@ -584,6 +584,14 @@ fn 描けない範囲と設定を拒む() {
         assert_eq!(result, Err(GraphicsError::RenderTargetMismatch.into()));
     }
     dx.set_render_target_to_shader(1, None).unwrap();
+    let map = dx.make_shadow_map(8, 8).unwrap();
+    dx.shadow_map_draw(&map, || {
+        for result in draw(0..3) {
+            assert_eq!(result, Err(GraphicsError::ShadowMapDrawing.into()));
+        }
+        Ok(())
+    })
+    .unwrap();
 
     let pixel = pixel_shader(&dx, PASS);
     dx.set_use_pixel_shader(None).unwrap();

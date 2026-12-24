@@ -16,7 +16,7 @@ use super::{
     SurfaceColor,
     batch::{Geometry, Topology, Vertex},
     graph::{GraphArea, GraphTexture},
-    lighting::{LightingConstants, NormalTransform, Surface},
+    lighting::{Lighting, NormalTransform, Surface},
     state::{DrawSetting, DrawState, Transparency, without_graph_color},
     transform::{Transform, to_f64},
 };
@@ -325,7 +325,15 @@ impl Painter<'_> {
     /// 現在の設定での、面の色の決め方。原典の`VERTEX3D`を使う描画に当たる。
     fn surface(&self) -> Surface {
         let material = self.state.lights.material.get();
-        let lighting = material.lighting_mode(self.graphics.device.feature_level);
+        // シャドウマップには深度だけを描くので、ライトの計算はいらない。
+        let lighting = if self.graphics.draws_shadow_map() {
+            None
+        } else {
+            material.lighting_mode(
+                self.graphics.device.feature_level,
+                self.graphics.uses_shadow_map(),
+            )
+        };
         let specular = if lighting.is_none() {
             None
         } else if !material.use_specular {
@@ -415,8 +423,11 @@ impl Painter<'_> {
     }
 
     /// ライトの計算に使う値。
-    fn lighting(&self, transform: &Transform) -> LightingConstants {
-        (self.state.lights).constants(transform, self.setting.bright())
+    fn lighting(&self, transform: &Transform) -> Lighting {
+        Lighting {
+            constants: (self.state.lights).constants(transform, self.setting.bright()),
+            shadow: self.graphics.shadow(&transform.camera.inverse_view),
+        }
     }
 
     /// 頂点バッファの図形を、3D描画で描く。原典の`VERTEX3D`を使う描画に当たる。
