@@ -88,6 +88,7 @@ use dxrust_model::{
     MaterialToon,
     MaterialType,
     SourceFace,
+    SourceFrame,
     SourceMesh,
 };
 
@@ -524,6 +525,10 @@ fn 図形と同じように影を落として影を受ける() {
     let plain = load(&dx, source(vec![polygon(0, &near)], vec![material(WHITE)]));
     let plain = read_back_shadow_map(&dx, &map(&|| dx.draw_model(&plain))).unwrap();
     assert!(depths() == plain && plain != cleared);
+    // 法線と位置を出力する設定は使わない。
+    dx.set_model_draw_mode(ModelDrawMode::NormalDepth);
+    assert!(depths() == plain);
+    dx.set_model_draw_mode(ModelDrawMode::Normal);
     // 裏返しの面だけでも、同じ影を落とす。
     for num in [0, 2, 9] {
         let mesh = with_bones(polygon(0, &back), num);
@@ -1336,12 +1341,6 @@ fn 輪郭線を材質の太さで描く() {
         assert_frame(&image, 12.6, 12.6 + width * slope * 2.0, FACE);
     }
     // 太さの倍率が0の頂点を使う三角形の、輪郭線は描かない。左下の頂点を0にすると、右上の半分だけが残る。
-    let mut mesh = cube(0, 12.6);
-    mesh.positions[4].toon_outline_scale = 0.0;
-    let model = load(&dx, source(vec![mesh], vec![toon(5.0, 0.0)]));
-    // 対角線が画素の中心を通らないようにずらす。
-    dx.set_model_position(&model, position + v(0.25, 0.0, 0.0))
-        .unwrap();
     let square = |half: f64| {
         [(-half, -half), (half, -half), (half, half), (-half, half)].map(|(x, y)| {
             (
@@ -1350,15 +1349,61 @@ fn 輪郭線を材質の太さで描く() {
             )
         })
     };
-    assert_pixels(&render(&dx, || dx.draw_model(&model)), |x, y| {
-        if in_polygon(&square(6.3), x, y) {
-            FACE
-        } else if in_polygon(&square(outer / 2.0)[..3], x, y) {
-            LINE
-        } else {
-            BACK
+    for num in [0, 2, 9] {
+        let mut mesh = with_bones(cube(0, 12.6), num);
+        mesh.positions[4].toon_outline_scale = 0.0;
+        let model = load(&dx, source(vec![mesh], vec![toon(5.0, 0.0)]));
+        // 対角線が画素の中心を通らないようにずらす。
+        dx.set_model_position(&model, position + v(0.25, 0.0, 0.0))
+            .unwrap();
+        assert_pixels(&render(&dx, || dx.draw_model(&model)), |x, y| {
+            if in_polygon(&square(6.3), x, y) {
+                FACE
+            } else if in_polygon(&square(outer / 2.0)[..3], x, y) {
+                LINE
+            } else {
+                BACK
+            }
+        });
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 輪郭線の高さのフォグは広げた後の高さで決まる() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_vertical_fog_enable(true);
+    dx.set_vertical_fog_mode(FogMode::Linear);
+    dx.set_vertical_fog_color(240, 10, 200);
+    // 高さ20では元の色、高さ-20ではフォグの色になる。
+    dx.set_vertical_fog_start_end(20.0, -20.0).unwrap();
+    // 裏の面を、上に10だけ動かす。
+    let mut points = rect(20.0, 16.0, 44.0, 32.0, 50.0);
+    points.reverse();
+    for num in [0, 2, 9] {
+        let mut mesh = with_bones(polygon(0, &points), num);
+        mesh.normals = vec![f(v(0.0, 1.0, 0.0))];
+        let model = load(&dx, source(vec![mesh], vec![toon(10.0, 0.0)]));
+        let image = render(&dx, || dx.draw_model(&model));
+        for y in 0..HEIGHT {
+            let height = f64::from(HEIGHT) / 2.0 - f64::from(y) - 0.5;
+            let rate = (height + 20.0) / 40.0;
+            let is_inside = 2.0 < height && height < 18.0;
+            let actual = image.pixel(WIDTH / 2, y);
+            for ((actual, back), (line, fog)) in
+                (actual.into_iter().zip(BACK)).zip(LINE.into_iter().zip([240, 10, 200]))
+            {
+                let expected = if is_inside {
+                    f64::from(line) * rate + f64::from(fog) * (1.0 - rate)
+                } else {
+                    f64::from(back)
+                };
+                let error = f64::from(actual) - expected;
+                assert!(error.abs() <= 1.0, "{num} {y} {actual} {expected}");
+            }
         }
-    });
+    }
     dx.end().unwrap();
 }
 
@@ -1368,14 +1413,21 @@ fn 遠くの輪郭線は画面での太さを保つ() {
     let dx = init();
     set_perspective_camera(&dx, 1.0, 2000.0);
     let slope = 1.0 / 3.0_f64.sqrt();
-    let model = load(&dx, source(vec![cube(0, 0.5)], vec![toon(0.001, 5.0)]));
+    // 立方体は2つ目のフレームにあり、モデルの原点より500だけ奥にある。
+    let mut source = source(vec![cube(0, 0.5)], vec![toon(0.001, 5.0)]);
+    let frame = SourceFrame {
+        translate: Vector::new(0.0, 0.0, 1.0),
+        ..source.frames.remove(0)
+    };
+    source.frames = vec![SourceFrame::default(), frame];
+    let model = load(&dx, source);
     dx.set_model_scale(&model, Vector::new(500.0, 500.0, 500.0))
         .unwrap();
     // 縦の視野角が90度なので、奥行き600では、1が24/600画素になる。立方体の1辺は250。
-    dx.set_model_position(&model, v(0.0, 0.0, 600.0)).unwrap();
+    dx.set_model_position(&model, v(0.0, 0.0, 100.0)).unwrap();
     let image = render(&dx, || dx.draw_model(&model));
     let front = 250.0 * 24.0 / (600.0 - 125.0);
-    // 太さは、モデルの原点の奥行きで決まる。最も広がって見えるのは、手前に動いた裏の面の縁ではなく、側面の手前の角。
+    // 太さは、フレームの原点の奥行きで決まる。最も広がって見えるのは、手前に動いた裏の面の縁ではなく、側面の手前の角。
     let width = 5.0 * 600.0 / 24.0 * slope;
     let outer = (250.0 + width * 2.0) * 24.0 / (600.0 - 125.0 - width);
     assert_frame(&image, front, outer, FACE);

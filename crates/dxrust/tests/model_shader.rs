@@ -1189,7 +1189,15 @@ fn 輪郭線を利用者のシェーダーで描く() {
         dotted.toon.outline_width = 0.5;
         dotted.toon.outline_dot_width = 6.0;
         let dotted = load(&dx, source(meshes.to_vec(), vec![dotted]));
-        for (model, width) in [(&model, 8.0), (&dotted, 6.0)] {
+        // 拡大率と、2つのモデルの、画面での太さ。面に沿わない軸の拡大率が最も大きければ、GPUで動かす頂点では細くなる。
+        let (thin, wide) = (Vector::new(2.0, 1.0, 0.5), Vector::new(2.0, 1.0, 4.0));
+        let rate = if num == 9 { 1.0 } else { 0.5 };
+        for (model, scale, width) in [
+            (&model, thin, 8.0),
+            (&dotted, thin, 6.0),
+            (&model, wide, 16.0 * rate),
+            (&dotted, wide, 6.0 * rate),
+        ] {
             for (category, visible) in [
                 (MeshCategory::OutlineOrigShader, true),
                 (MeshCategory::Normal, false),
@@ -1197,9 +1205,9 @@ fn 輪郭線を利用者のシェーダーで描く() {
                 dx.set_model_mesh_category_visible(model, category, visible)
                     .unwrap();
             }
-            dx.set_model_scale(model, Vector::new(2.0, 1.0, 0.5))
-                .unwrap();
-            dx.set_model_position(model, v(-40.0, 0.0, 0.0)).unwrap();
+            dx.set_model_scale(model, scale).unwrap();
+            let z = 50.0 * (1.0 - f64::from(scale.z));
+            dx.set_model_position(model, v(-40.0, 0.0, z)).unwrap();
             let start = right * 2.0 - 40.0 + width;
             assert_pixels(&render(&dx, || dx.draw_model(model)), |x, y| {
                 let (x, y) = (f64::from(x) + 0.5 - 32.0, f64::from(y) + 0.5 - 24.0);
