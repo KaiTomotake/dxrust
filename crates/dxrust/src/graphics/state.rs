@@ -4,7 +4,7 @@ use dxrust_core::{ColorF, ColorU8};
 
 use super::{
     batch::Topology,
-    blend::{BlendMode, CustomBlend, ShaderBlend},
+    blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend, ShaderBlend},
     depth_fog::{DepthFogSetting, DepthKey, RasterizerKey, State3d, TextureAddressMode},
     transform::{IDENTITY_2D, Matrix2d},
 };
@@ -354,6 +354,86 @@ impl DrawSetting {
         DrawState {
             topology,
             ..without_graph_color(state)
+        }
+    }
+
+    /// 縁を滑らかにする図形を描くための設定。アルファを使わない乗算を、使うものに替える。
+    ///
+    /// 原典の`AA_DRAW_BEGIN`に当たる。
+    pub(super) fn smooth_setting(&self) -> Self {
+        let mut setting = Self {
+            draw_mode: DrawMode::Bilinear,
+            ..*self
+        };
+        if self.blend_mode == BlendMode::Mul {
+            setting.blend_mode = BlendMode::MulAlpha;
+            setting.blend_param = 255;
+        }
+        setting
+    }
+
+    /// `smooth_setting`の設定で、`color`の図形の縁を滑らかにして描くときの、頂点の色と状態。
+    ///
+    /// シェーダーで掛ける倍率と足す色は、色が0から255に収まる前の、縁の不透明度を掛けた色に効く。縁の外側に色が
+    /// 足されたり、縁が濃くなったりするブレンドモードでは、頂点の色で先に計算する。
+    ///
+    /// `opacity`は、図形の全体の不透明度に掛ける値。縁の不透明度と同じように効く。
+    pub(super) fn smooth_draw(mut self, mut color: ColorU8, opacity: f64) -> (ColorU8, DrawState) {
+        let shader = self.blend_mode.preset().shader;
+        let moves_add_color = shader.mul || self.needs_premul_edge();
+        let add_color = if moves_add_color {
+            std::mem::take(&mut self.add_color)
+        } else {
+            [0; 3]
+        };
+        let mut state =
+            without_graph_color(self.graph_state(Some(Transparency::AlphaChannel), false));
+        if moves_add_color {
+            // 乗算済みの方法では、倍率と不透明度も頂点の色に掛けておく。
+            let (multiplier, alpha) = if shader.premul_alpha {
+                state.shader.x4 = false;
+                state.shader.premul_alpha = false;
+                (
+                    if shader.x4 { 4.0 } else { 1.0 },
+                    f64::from(color.a) / 255.0,
+                )
+            } else {
+                (1.0, 1.0)
+            };
+            let edge = if self.needs_premul_edge() {
+                opacity
+            } else {
+                1.0
+            };
+            for (channel, value) in [&mut color.r, &mut color.g, &mut color.b]
+                .into_iter()
+                .zip(add_color)
+            {
+                let value = (f64::from(*channel) * multiplier + f64::from(value)) * alpha;
+                *channel = (value.clamp(0.0, 255.0) * edge).round() as u8;
+            }
+        }
+        color.a = (f64::from(color.a) * opacity).round() as u8;
+        (color, state)
+    }
+
+    /// 縁を滑らかにする図形で、縁の不透明度を画像の色にも掛けておくか。
+    ///
+    /// 混ぜるときに、描画する色にアルファを掛けないブレンドモードでは`true`になる。
+    pub(super) fn needs_premul_edge(&self) -> bool {
+        let preset = match self.blend_mode {
+            // 滑らかな縁は、アルファブレンドで描く。
+            BlendMode::NoBlend => BlendMode::Alpha,
+            blend_mode => blend_mode,
+        }
+        .preset();
+        let BlendDesc { src, op, .. } = preset.blend.rgb;
+        match op {
+            // 係数を使わないので、アルファも掛からない。
+            BlendOp::Max => true,
+            // 色を0に近付けると、縁が図形より濃くなる。縁を滑らかにはできない。
+            BlendOp::Min => false,
+            _ => !preset.shader.mul && !matches!(src, Blend::SrcAlpha | Blend::SrcAlphaSat),
         }
     }
 }

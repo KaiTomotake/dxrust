@@ -215,7 +215,8 @@ impl Model {
                         strength *= if inner - outer > 1e-3 {
                             ((cos - outer) / (inner - outer)).clamp(0.0, 1.0)
                         } else {
-                            assert!((cos - outer).abs() > 1e-4, "境界に近い画素がある");
+                            // `f32`の計算の誤差と、実装が縁をぼかす幅(1e-5)より大きい余裕を取る。
+                            assert!((cos - outer).abs() > 5e-5, "境界に近い画素がある");
                             f64::from(u8::from(cos > outer))
                         };
                     }
@@ -438,7 +439,13 @@ fn スポットライトは円錐の内側だけを照らす() {
         direction: v(0.3, -0.2, 2.0),
         ..point_light(v(-6.3, 4.2, 28.1), 200.0, [0.8, 0.005, 0.0])
     };
-    for angles in [(1.4, 0.6), (1.0, 0.0), (1.23, 1.23), (6.0, 1.0), (3.01, 3.01)] {
+    for angles in [
+        (1.4, 0.6),
+        (1.0, 0.0),
+        (1.21, 1.21),
+        (6.0, 1.0),
+        (3.02, 3.02),
+    ] {
         for plane in [FLAT, TILTED] {
             let model = matte([LightSetting { angles, ..light }]);
             let image = plane.check(&dx, &model);
