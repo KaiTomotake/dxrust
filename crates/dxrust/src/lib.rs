@@ -57,6 +57,7 @@ mod log;
 mod log_draw;
 mod model;
 mod movie;
+mod network;
 mod soft_image;
 mod sound;
 mod system;
@@ -166,6 +167,7 @@ pub use error::{
     GraphicsError,
     InputError,
     LogError,
+    NetworkError,
     OsError,
     SoundError,
     SystemError,
@@ -284,6 +286,19 @@ pub use input::{
 };
 pub use model::{Model, ModelVertex};
 pub use movie::{Movie, MovieError, MoviePlayType, OpenMovieOptions};
+pub use network::{
+    IpData,
+    Ipv6Data,
+    NetWork,
+    NetWorkOptions,
+    NetWorkState,
+    UdpReceived,
+    UdpSocket,
+    host_ip_by_name,
+    host_ip_by_name_ipv6,
+    my_ip_address,
+    my_ip_address_ipv6,
+};
 pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
 pub use system::{
