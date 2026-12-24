@@ -26,6 +26,11 @@ pub enum HandleType {
     /// 3Dモデル([`Model`](crate::Model))。
     #[doc(alias = "DX_HANDLETYPE_MODEL")]
     Model,
+    /// 動画([`Movie`](crate::Movie))。
+    ///
+    /// フレームが入る画像は、[`Graph`](Self::Graph)としても数えます。
+    #[doc(alias = "DX_HANDLETYPE_MOVIE")]
+    Movie,
     /// 音([`Sound`](crate::Sound))。
     #[doc(alias = "DX_HANDLETYPE_SOUND")]
     Sound,

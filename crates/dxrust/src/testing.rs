@@ -27,6 +27,7 @@ use windows::{
             Dxgi::{
                 Common::{
                     DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_FORMAT_B8G8R8X8_UNORM,
                     DXGI_FORMAT_BC1_UNORM,
                     DXGI_FORMAT_D16_UNORM,
                     DXGI_FORMAT_D24_UNORM_S8_UINT,
@@ -344,16 +345,19 @@ fn texture_desc(texture: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
     desc
 }
 
-/// `texture`の`mip_map`番目のミップマップを読み戻す。形式は、1画素が4バイトのRGBAかBGRAに限る。
+/// `texture`の`mip_map`番目のミップマップを読み戻す。形式は、1画素が4バイトのRGBA、BGRA、BGRXに限る。
+///
+/// アルファのないBGRXでは、シェーダーで読むときと同じく、アルファを255とする。
 fn read_back(
     graphics: &Graphics,
     texture: &ID3D11Texture2D,
     mip_map: u32,
 ) -> Result<Image, GraphicsError> {
     let desc = texture_desc(texture);
-    let bgra = match desc.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM => true,
+    let (bgra, opaque) = match desc.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => (false, false),
+        DXGI_FORMAT_B8G8R8A8_UNORM => (true, false),
+        DXGI_FORMAT_B8G8R8X8_UNORM => (true, true),
         format => panic!("{format:?}は読み戻せない"),
     };
     let (width, height) = (
@@ -372,6 +376,11 @@ fn read_back(
     if bgra {
         for pixel in &mut pixels {
             pixel.swap(0, 2);
+        }
+    }
+    if opaque {
+        for pixel in &mut pixels {
+            pixel[3] = 255;
         }
     }
     Ok(Image {
@@ -513,4 +522,9 @@ impl Probe {
 /// キャッシュにある文字の数と、`text`の文字ごとに、キャッシュにあるかを返します。
 pub fn font_cache(dx: &Dx, font: &Font, text: &str) -> Result<(usize, Vec<bool>), Error> {
     font.cached(dx.enter(), text)
+}
+
+/// 動画の再生位置を進める時計を、`clock`(マイクロ秒)で止めます。`None`なら、OSの時計に戻します。
+pub fn set_movie_clock(dx: &Dx, clock: Option<u64>) {
+    dx.enter().movie.clock.set(clock);
 }

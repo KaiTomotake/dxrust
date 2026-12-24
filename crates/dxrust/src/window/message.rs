@@ -74,10 +74,11 @@ impl Inner {
         }
         let result = self.wait_until_active();
         self.sound.set_paused(false);
+        self.movie.set_paused(false);
         result
     }
 
-    /// メッセージを処理し、ウィンドウが非アクティブなら、アクティブになるまで音を止めて待つ。
+    /// メッセージを処理し、ウィンドウが非アクティブなら、アクティブになるまで音と動画を止めて待つ。
     /// 終了が決まれば`false`を返す。
     fn wait_until_active(&self) -> Result<bool, WindowError> {
         loop {
@@ -92,6 +93,7 @@ impl Inner {
                 return Ok(true);
             }
             self.sound.set_paused(true);
+            self.movie.set_paused(true);
             self.window.paused.set(true);
             // SAFETY: ハンドルを渡さず、このスレッドのメッセージだけを待つ。
             let waited = unsafe {

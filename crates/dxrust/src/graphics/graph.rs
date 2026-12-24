@@ -795,6 +795,23 @@ impl Graph {
         Ok(resource.texture.screen.as_ref().filter(|_| whole))
     }
 
+    /// 画像の全体を`image`に書き換える。`image`は、画像と同じ大きさでなければならない。
+    ///
+    /// 圧縮形式の画像と、テクスチャの一部を使う画像では呼べない。
+    pub(crate) fn write_whole(&self, inner: &Inner, image: &BaseImage) -> Result<(), Error> {
+        let texture = &self.get(inner)?.texture;
+        let graphics = inner.graphics.get()?;
+        let TextureFormat::Normal(color_data) = texture.format else {
+            unreachable!("圧縮形式の画像は書き換えられない");
+        };
+        if image.color_data() == color_data {
+            return texture.write(&graphics, 1, texture.rect(), image);
+        }
+        let mut converted = BaseImage::new(image.width(), image.height(), color_data)?;
+        image.blt(&mut converted, 0, 0);
+        texture.write(&graphics, 1, texture.rect(), &converted)
+    }
+
     #[cfg(feature = "testing")]
     pub(crate) fn texture(
         &self,

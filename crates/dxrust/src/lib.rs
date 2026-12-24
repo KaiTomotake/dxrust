@@ -56,6 +56,7 @@ mod instance;
 mod log;
 mod log_draw;
 mod model;
+mod movie;
 mod soft_image;
 mod sound;
 mod system;
@@ -276,6 +277,7 @@ pub use input::{
     TouchInputPoint,
 };
 pub use model::{Model, ModelVertex};
+pub use movie::{Movie, MovieError, MoviePlayType, OpenMovieOptions};
 pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
 pub use system::{

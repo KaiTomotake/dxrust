@@ -68,6 +68,9 @@ pub enum Error {
     /// 3Dモデルのエラーです。
     #[error(transparent)]
     Model(#[from] dxrust_model::ModelError),
+    /// 動画のエラーです。
+    #[error(transparent)]
+    Movie(#[from] crate::MovieError),
     /// 日時を変換できません。
     #[error("日時を変換できません")]
     DateTime(#[source] OsError),
