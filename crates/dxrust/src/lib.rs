@@ -232,6 +232,7 @@ pub use graphics::{
     GraphSource,
     GraphSurface,
     HueType,
+    ImageSaveType,
     IndexBuffer,
     Light,
     LightRangeAtten,

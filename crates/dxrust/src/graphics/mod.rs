@@ -27,8 +27,10 @@ mod light;
 mod lighting;
 mod mask;
 mod material;
+mod paint;
 mod polygon;
 mod presenter;
+mod readback;
 mod render_target;
 mod screen;
 mod shader;
@@ -111,6 +113,7 @@ pub use self::{
     mask::{Mask, MaskChannel, MaskTransMode},
     material::MaterialParam,
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
+    readback::ImageSaveType,
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
     shader_target::GraphSurface,
     shadow_map::ShadowMap,
