@@ -129,12 +129,22 @@ impl DrawMaterial {
         }
     }
 
-    fn with_visible(visible: bool) -> Self {
+    /// 表示するかだけを決めた、初期状態の値を返します。
+    pub fn with_visible(visible: bool) -> Self {
         Self {
             visible,
             ..Self::default()
         }
     }
+}
+
+/// フレームの行列の決め方です。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FrameMatrix {
+    /// フレームの座標を、親のフレームの座標に変える行列。
+    Local(MatrixD),
+    /// フレームの座標を、ワールド座標に変える行列。親とモデルの行列は使いません。
+    LocalWorld(MatrixD),
 }
 
 /// 半透明のメッシュを、モデルとフレームの描画で描くかの設定です。DxLibの`DX_SEMITRANSDRAWMODE_…`に当たります。
@@ -170,6 +180,11 @@ impl Frame {
         }
         matrix * MatrixD::translation(self.translate.into())
     }
+
+    /// 行列を掛ける親のフレームの番号。モデルの行列を掛けるなら`None`を返す。
+    fn transform_parent(&self) -> Option<usize> {
+        self.parent.filter(|_| !self.ignore_parent_transform)
+    }
 }
 
 impl SkinBone {
@@ -188,26 +203,67 @@ impl SkinBone {
 impl ModelData {
     /// 全てのフレームの、フレームの座標をワールド座標に変える行列を返します。
     ///
-    /// `locals`は、フレームごとの、[`Frame::local_matrix`]に当たる行列です。`model`は、モデルの座標をワールド座標に変える行列です。
-    pub fn frame_matrices(&self, locals: &[MatrixD], model: &MatrixD) -> Vec<MatrixD> {
+    /// `frame_matrix`は、番号の表すフレームの行列の決め方を返す関数です。
+    /// `model`は、モデルの座標をワールド座標に変える行列です。
+    pub fn frame_matrices(
+        &self,
+        frame_matrix: impl Fn(usize) -> FrameMatrix,
+        model: &MatrixD,
+    ) -> Vec<MatrixD> {
         let mut matrices: Vec<MatrixD> = Vec::with_capacity(self.frames.len());
         // 親は子より前に並ぶ。
-        for (frame, &local) in self.frames.iter().zip(locals) {
-            let parent = match frame.parent {
-                Some(parent) if !frame.ignore_parent_transform => &matrices[parent],
-                _ => model,
-            };
-            matrices.push(local * *parent);
+        for (index, frame) in self.frames.iter().enumerate() {
+            let parent = frame
+                .transform_parent()
+                .map_or(model, |parent| &matrices[parent]);
+            matrices.push(match frame_matrix(index) {
+                FrameMatrix::Local(local) => local * *parent,
+                FrameMatrix::LocalWorld(matrix) => matrix,
+            });
         }
         matrices
     }
 
+    /// `frame`番目のフレームだけの、[`Self::frame_matrices`]と同じ行列を返します。
+    ///
+    /// # Panics
+    ///
+    /// `frame`番目のフレームがないとき。
+    pub fn frame_local_world_matrix(
+        &self,
+        frame: usize,
+        frame_matrix: impl Fn(usize) -> FrameMatrix,
+        model: &MatrixD,
+    ) -> MatrixD {
+        let mut locals = Vec::new();
+        let mut top = *model;
+        let mut next = Some(frame);
+        while let Some(index) = next {
+            match frame_matrix(index) {
+                FrameMatrix::Local(local) => locals.push(local),
+                FrameMatrix::LocalWorld(matrix) => {
+                    top = matrix;
+                    break;
+                }
+            }
+            next = self.frames[index].transform_parent();
+        }
+        // 丸めの誤差も`frame_matrices`と同じになるように、親から順に掛ける。
+        (locals.into_iter().rev()).fold(top, |parent, local| local * parent)
+    }
+
     /// 全てのメッシュの、モデルとフレームの影響を受けた色の倍率などを返します。
-    pub fn mesh_draw_materials(&self, model: &DrawMaterial) -> Vec<DrawMaterial> {
+    ///
+    /// `frame_material`は、番号の表すフレームに設定した値を返す関数です。
+    pub fn mesh_draw_materials(
+        &self,
+        model: &DrawMaterial,
+        frame_material: impl Fn(usize) -> DrawMaterial,
+    ) -> Vec<DrawMaterial> {
         let mut frames: Vec<DrawMaterial> = Vec::with_capacity(self.frames.len());
-        for frame in &self.frames {
+        for (index, frame) in self.frames.iter().enumerate() {
             let parent = frame.parent.map_or(model, |parent| &frames[parent]);
-            frames.push(parent.combine(&DrawMaterial::with_visible(frame.visible)));
+            frames.push(parent.combine(&frame_material(index)));
         }
         self.meshes
             .iter()

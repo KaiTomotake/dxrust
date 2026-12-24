@@ -830,6 +830,20 @@ fn 行列と材質の定数を渡す() {
     let mut expected = outside.repeat(3);
     expected.extend([[2.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0], u, v2, u, v2]);
     assert_rows(&other, &expected, "ほかの行列");
+    // フレームの変換は、テクスチャの倍率を掛けた後に使う。3行目と4行目の平行移動は、まとめて渡す。
+    let mut matrix = MatrixD::IDENTITY;
+    matrix.m[0][..2].copy_from_slice(&[5.0, 7.0]);
+    matrix.m[1][..2].copy_from_slice(&[11.0, 13.0]);
+    matrix.m[2][..2].copy_from_slice(&[0.5, 0.25]);
+    matrix.m[3][..2].copy_from_slice(&[1.0, 2.0]);
+    dx.set_model_frame_texture_address_transform_matrix(&model, 0, matrix)
+        .unwrap();
+    let transformed = vertex_constants(&dx, &target, &model, 2, 18);
+    expected[12] = [2.0 * 5.0, 3.0 * 11.0, 1.5, 0.0];
+    expected[13] = [2.0 * 7.0, 3.0 * 13.0, 2.25, 0.0];
+    assert_rows(&transformed, &expected, "フレームの画像の座標の変換");
+    dx.reset_model_frame_texture_address_transform(&model, 0)
+        .unwrap();
     let map = dx.make_shadow_map(16, 16).unwrap();
     dx.set_shadow_map_light_direction(&map, v(1.0, 0.0, 1.0))
         .unwrap();

@@ -293,8 +293,17 @@ impl Dx {
     }
 }
 
+/// 不透明度に掛ける値を、0から1の範囲に収める。
+pub(super) fn check_opacity_rate(rate: f32) -> Result<f32, CoreError> {
+    if rate.is_nan() {
+        let reason = "非数でない値にしてください";
+        return Err(CoreError::invalid_argument("rate", reason));
+    }
+    Ok(rate.clamp(0.0, 1.0))
+}
+
 /// 座標の変換に使わない、4列目の値を取り除く。
-fn to_affine(mut matrix: MatrixD) -> Result<MatrixD, CoreError> {
+pub(super) fn to_affine(mut matrix: MatrixD) -> Result<MatrixD, CoreError> {
     check_matrix(&matrix)?;
     for (row, last) in matrix.m.iter_mut().zip([0.0, 0.0, 0.0, 1.0]) {
         row[3] = last;
@@ -441,11 +450,7 @@ impl Dx {
     #[doc(alias = "MV1SetOpacityRate")]
     pub fn set_model_opacity_rate(&self, model: &Model, rate: f32) -> Result<(), Error> {
         self.update_model(model, |state| {
-            if rate.is_nan() {
-                let reason = "非数でない値にしてください";
-                return Err(CoreError::invalid_argument("rate", reason));
-            }
-            state.material.opacity_rate = rate.clamp(0.0, 1.0);
+            state.material.opacity_rate = check_opacity_rate(rate)?;
             Ok(())
         })
     }
@@ -467,13 +472,8 @@ impl Dx {
     #[doc(alias = "MV1GetSemiTransState")]
     pub fn model_semi_trans_state(&self, model: &Model) -> Result<bool, Error> {
         let resource = model.0.get(self.enter())?;
-        let data = resource.base.data.borrow();
-        let materials = data.mesh_draw_materials(&resource.state.get().material);
-        Ok(materials.iter().enumerate().any(|(mesh, material)| {
-            data.mesh_semi_trans_state(mesh, material, |texture| {
-                resource.base.textures[texture].is_semi_trans()
-            })
-        }))
+        let frame_num = resource.locals.len();
+        Ok(resource.has_semi_trans(0..frame_num))
     }
 
     /// 材質の番号の順に描くモデルかを返します。`MV1GetMaterialNumberOrderFlag`に当たります。

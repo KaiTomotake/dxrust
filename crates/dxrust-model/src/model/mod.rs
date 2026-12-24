@@ -1,5 +1,6 @@
 mod codes;
 mod data;
+mod frame;
 mod normal;
 mod optimize;
 mod pose;

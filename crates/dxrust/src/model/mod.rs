@@ -5,11 +5,13 @@
 
 mod control;
 mod draw;
+mod frame;
 mod texture;
 
 use std::{
     cell::{Cell, RefCell},
     fmt,
+    ops::Range,
     path::Path,
     rc::Rc,
 };
@@ -17,8 +19,10 @@ use std::{
 use dxrust_core::{Error as CoreError, FileError, math::MatrixD};
 use dxrust_model::{
     AddressMode,
+    DrawMaterial,
     FilterMode,
     Frame,
+    FrameMatrix,
     LayerBlendType,
     LoadModelOptions,
     Material,
@@ -39,6 +43,7 @@ use dxrust_model::{
 pub use self::control::MeshCategory;
 use self::{
     control::ModelState,
+    frame::FrameState,
     texture::{ModelTexture, ReadFile, TextureLoader},
 };
 use crate::{
@@ -77,6 +82,50 @@ struct ModelResource {
     /// フレームごとの、フレームの座標を親の座標に変える行列。
     locals: Vec<MatrixD>,
     state: Cell<ModelState>,
+    /// フレームごとに設定した値。
+    frames: RefCell<Vec<FrameState>>,
+}
+
+impl ModelResource {
+    /// `index`番目のフレームの、描画に使う行列の決め方。`frames`は`self.frames`の内容。
+    fn frame_matrix(&self, frames: &[FrameState], index: usize) -> FrameMatrix {
+        let FrameState {
+            user_local_matrix,
+            user_local_world_matrix,
+            ..
+        } = frames[index];
+        match (user_local_matrix, user_local_world_matrix) {
+            (Some(local), _) => FrameMatrix::Local(local),
+            (None, Some(matrix)) => FrameMatrix::LocalWorld(matrix),
+            (None, None) => FrameMatrix::Local(self.locals[index]),
+        }
+    }
+
+    /// すべてのフレームの、フレームの座標をワールド座標に変える行列。`data`は`self.base.data`の内容。
+    fn frame_matrices(&self, data: &ModelData) -> Vec<MatrixD> {
+        let frames = &*self.frames.borrow();
+        let model = self.state.get().transform.local_world_matrix();
+        data.frame_matrices(|index| self.frame_matrix(frames, index), &model)
+    }
+
+    /// すべてのメッシュの、モデルとフレームに設定した値を掛けた色の倍率など。`data`は`self.base.data`の内容。
+    fn mesh_draw_materials(&self, data: &ModelData) -> Vec<DrawMaterial> {
+        let frames = self.frames.borrow();
+        data.mesh_draw_materials(&self.state.get().material, |index| frames[index].material)
+    }
+
+    /// `frames`の範囲のフレームのメッシュに、半透明の部分があるか。
+    fn has_semi_trans(&self, frames: Range<usize>) -> bool {
+        let data = self.base.data.borrow();
+        let materials = self.mesh_draw_materials(&data);
+        (data.frames()[frames].iter())
+            .flat_map(|frame| frame.meshes.clone())
+            .any(|mesh| {
+                data.mesh_semi_trans_state(mesh, &materials[mesh], |texture| {
+                    self.base.textures[texture].is_semi_trans()
+                })
+            })
+    }
 }
 
 /// 複製したモデルが共有する部分。原典の`MV1_MODEL_BASE`に当たる。
@@ -129,15 +178,17 @@ impl Resource for ModelResource {
 
 impl Model {
     fn new(inner: &Inner, base: Rc<ModelBase>) -> Self {
-        let locals = (base.data.borrow().frames().iter())
-            .map(Frame::local_matrix)
-            .collect();
+        let data = base.data.borrow();
+        let locals = data.frames().iter().map(Frame::local_matrix).collect();
+        let frames = data.frames().iter().map(FrameState::new).collect();
+        drop(data);
         Self(Handle::new(
             inner,
             ModelResource {
                 base,
                 locals,
                 state: Cell::default(),
+                frames: RefCell::new(frames),
             },
         ))
     }

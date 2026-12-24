@@ -133,6 +133,12 @@ pub use self::{
     vertex_buffer::{BufferIndex, BufferVertex, IndexBuffer, Vertex3dShader, VertexBuffer},
 };
 pub(crate) use self::{
+    depth_fog::{
+        IDENTITY_TEXTURE_TRANSFORM,
+        TextureTransform,
+        matrix_texture_transform,
+        texture_transform,
+    },
     display::{
         DeviceName,
         current_mode,

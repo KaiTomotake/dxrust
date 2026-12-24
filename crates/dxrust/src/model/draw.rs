@@ -36,7 +36,7 @@ impl Drawing<'_> {
 }
 
 /// `index`が`len`より小さいかを確かめる。
-fn check_index(name: &'static str, index: usize, len: usize) -> Result<(), CoreError> {
+pub(super) fn check_index(name: &'static str, index: usize, len: usize) -> Result<(), CoreError> {
     if index < len {
         Ok(())
     } else {
@@ -202,7 +202,10 @@ impl Dx {
         let base = &resource.base;
         let state = resource.state.get();
         let data = &*base.data.borrow();
-        let frames = data.frame_matrices(&resource.locals, &state.transform.local_world_matrix());
+        let frames = resource.frame_matrices(data);
+        let texture_transforms: Vec<_> = (resource.frames.borrow().iter())
+            .map(|frame| frame.texture_transform)
+            .collect();
         let painter = ModelPainter::new(
             inner,
             state.draw,
@@ -211,12 +214,13 @@ impl Dx {
                 graphs: base.textures.iter().map(ModelTexture::graph).collect(),
                 buffers: &base.buffers,
                 frames: &frames,
+                texture_transforms: &texture_transforms,
             },
         )?;
         let drawing = Drawing {
             data,
             textures: &base.textures,
-            materials: data.mesh_draw_materials(&state.material),
+            materials: resource.mesh_draw_materials(data),
         };
         draw(&drawing, painter)
     }
