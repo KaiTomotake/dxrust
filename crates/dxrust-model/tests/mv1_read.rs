@@ -327,6 +327,62 @@ fn 重みの形式ごとに読む() {
 }
 
 #[test]
+fn 接線のないフレームだけで接線を作る() {
+    let mut sample = sample::sample();
+    let i = &mut sample.image;
+    let frame = sample.frames[3];
+    // 位置と法線だけを`f32`で記録し、接線は記録しない。
+    i.set(frame, "VertFlag", 0x0b_u16);
+    i.set(frame, "NormalNum", 1_u32);
+    let data = i.push(&bytes![
+        [0.0_f32, 0.0, 0.0],
+        [0.0_f32, 2.0, 0.0],
+        [2.0_f32, 0.0, 0.0],
+        [0.0_f32, 0.6, -0.8]
+    ]);
+    i.set(frame, "PositionAndNormalData", data);
+    let mesh = sample.meshes[2];
+    // 位置の番号2、1、0と、テクスチャ座標。法線はすべて0番。
+    let data = i.push(&bytes![
+        [0_u32, 0],
+        [2_u32, 1, 0],
+        [[1.0_f32, 0.0], [0.0, 1.0], [0.0, 0.0]],
+        0_u8,
+    ]);
+    i.set(mesh, "VertexData", data);
+    let mut model = sample.load().unwrap();
+    let frames = |model: &ModelData| -> Vec<_> {
+        (model.frames().iter())
+            .map(|frame| (frame.has_tangent_binormal, frame.normals.clone()))
+            .collect()
+    };
+    let before = frames(&model);
+    assert!(!before[3].0);
+    assert!(model.make_missing_tangents());
+    let after = frames(&model);
+    let (has_tangent_binormal, normals) = &after[3];
+    assert!(has_tangent_binormal);
+    // 法線は変えず、uのX軸とvのY軸に沿う向きにする。
+    assert_eq!(normals.len(), 1);
+    assert_eq!(normals[0].normal, Vector::new(0.0, 0.6, -0.8));
+    assert_eq!(normals[0].tangent, Vector::new(1.0, 0.0, 0.0));
+    assert_eq!(normals[0].binormal, Vector::new(0.0, 1.0, 0.0));
+    for index in 0..3 {
+        let has_mesh = !model.frames()[index].meshes.is_empty();
+        assert_eq!(after[index].0, before[index].0 || has_mesh);
+        // 元からある接線は変えない。
+        if before[index].0 {
+            assert_eq!(after[index], before[index]);
+        }
+    }
+    assert!(after.iter().take(3).any(|frame| !frame.0));
+    assert!(before.iter().take(3).any(|frame| frame.0));
+    // 2回目は、何も変えない。
+    assert!(!model.make_missing_tangents());
+    assert_eq!(frames(&model), after);
+}
+
+#[test]
 fn 法線がなければ面から作る() {
     let mut sample = sample::sample();
     let i = &mut sample.image;

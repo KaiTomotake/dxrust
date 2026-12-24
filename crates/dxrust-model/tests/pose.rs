@@ -349,7 +349,13 @@ fn 親が非表示なら子のメッシュも非表示になる() {
             .all(|material| material.diffuse_scale == color(0.5))
     );
     assert_eq!(
-        model.draw_order(None, &materials, SemiTransDrawMode::Always, |_| false),
+        model.draw_order(
+            None,
+            model.materials(),
+            &materials,
+            SemiTransDrawMode::Always,
+            |_| false
+        ),
         [0, 1, 4]
     );
     setting.visible = false;
@@ -479,7 +485,10 @@ fn 半透明かを材質と色の倍率から決める() {
     let mut model = model(vec![(frame(None), &[0, 1, 2, 3, 4, 5, 6, 7, 8])], materials);
     let states = |model: &ModelData, setting: DrawMaterial| -> Vec<_> {
         (0..model.meshes().len())
-            .filter(|&mesh| model.mesh_semi_trans_state(mesh, &setting, |texture| texture == 1))
+            .filter(|&mesh| {
+                let materials = model.materials();
+                model.mesh_semi_trans_state(mesh, materials, &setting, |texture| texture == 1)
+            })
             .collect()
     };
     let default = DrawMaterial::default();
@@ -511,7 +520,8 @@ fn 半透明かを材質と色の倍率から決める() {
             .all(|mesh| mesh.use_vertex_diffuse_color)
     );
     assert_eq!(states(&model, scale), [3, 4, 6]);
-    model.refresh_vertex_colors_from_material();
+    let materials = model.materials().to_vec();
+    model.refresh_vertex_colors_from_material(&materials);
     // 1.5は255になるので、不透明とみなす。
     assert_eq!(states(&model, scale), [1, 3, 4, 6]);
     let vertex = model.meshes()[8].vertices[0];
@@ -540,7 +550,9 @@ fn 不透明と後から半透明と元から半透明の順に描く() {
     use SemiTransDrawMode::{Always, NotSemiTransOnly, SemiTransOnly};
     let order = |model: &ModelData, frame, setting: &DrawMaterial, mode| {
         let materials = mesh_draw_materials(model, setting);
-        model.draw_order(frame, &materials, mode, |texture| texture == 1)
+        model.draw_order(frame, model.materials(), &materials, mode, |texture| {
+            texture == 1
+        })
     };
     let model = frames(materials.clone());
     let default = DrawMaterial::default();
@@ -552,6 +564,11 @@ fn 不透明と後から半透明と元から半透明の順に描く() {
     );
     assert_eq!(order(&model, Some(1), &default, Always), [3, 5, 4]);
     assert_eq!(order(&model, Some(1), &default, SemiTransOnly), [4]);
+    // 渡した材質で、半透明かを決める。
+    let changed = vec![Material::default(), textured(Some(1)), Material::default()];
+    let setting = mesh_draw_materials(&model, &default);
+    let order_of = model.draw_order(None, &changed, &setting, Always, |texture| texture == 1);
+    assert_eq!(order_of, [0, 2, 3, 4, 1, 5]);
     // 全体を半透明にすると、元から不透明なものを先に描く。
     let opacity = DrawMaterial {
         opacity_rate: 0.5,
@@ -590,4 +607,54 @@ fn 不透明と後から半透明と元から半透明の順に描く() {
     assert!(order(&model, None, &default, SemiTransOnly).is_empty());
     // フレームの描画には、この設定を使わない。
     assert_eq!(order(&model, Some(0), &default, Always), [0, 2, 1]);
+}
+
+#[test]
+fn 材質とテクスチャだけを替える() {
+    let materials = vec![textured(Some(1)), Material::default()];
+    let model = model(vec![(frame(None), &[0, 1])], materials);
+    let new_materials = vec![textured(Some(2)), textured(None)];
+    let new_textures = vec![texture(); 3];
+    let changed = model
+        .with_materials(new_materials.clone(), new_textures.clone())
+        .unwrap();
+    assert_eq!(changed.materials(), new_materials);
+    assert_eq!(changed.textures(), new_textures);
+    assert_eq!(changed.meshes(), model.meshes());
+    assert_eq!(changed.frames(), model.frames());
+    assert_eq!(model.materials()[0], textured(Some(1)));
+
+    let is_invalid = |materials, textures| {
+        let result = model.with_materials(materials, textures);
+        matches!(result, Err(ModelError::InvalidSource { .. }))
+    };
+    // 材質の数。
+    assert!(is_invalid(vec![Material::default()], vec![texture()]));
+    assert!(is_invalid(vec![Material::default(); 3], vec![texture()]));
+    // 使うテクスチャの番号。
+    assert!(is_invalid(new_materials.clone(), vec![texture(); 2]));
+    assert!(is_invalid(vec![textured(Some(3)); 2], new_textures.clone()));
+    // マップの枚数。
+    let layered = |num| {
+        let material = Material {
+            normal_layers: vec![
+                MaterialLayer {
+                    texture: Some(0),
+                    blend_type: LayerBlendType::Translucent,
+                };
+                num
+            ],
+            ..Default::default()
+        };
+        vec![Material::default(), material]
+    };
+    assert!(is_invalid(
+        layered(MATERIAL_LAYER_MAX_NUM + 1),
+        new_textures.clone()
+    ));
+    assert!(
+        model
+            .with_materials(layered(MATERIAL_LAYER_MAX_NUM), new_textures)
+            .is_ok()
+    );
 }

@@ -137,6 +137,18 @@ impl Shared {
         lock(&self.clock).update(played, self.epoch.elapsed());
     }
 
+    /// 続きの音を作り、これまでに混ぜたフレームの数を返す。
+    fn render(&self, block: &mut Block) -> u64 {
+        let (finished, mixed) = {
+            let mut mixer = self.mixer();
+            mixer.render(block);
+            (mixer.take_finished(), mixer.mixed())
+        };
+        // 標本は、ミキサーのロックを手放してから解放する。
+        drop(finished);
+        mixed
+    }
+
     /// 機器が使える間、音を渡し続ける。終了を求められると戻る。
     fn pump(&self, stream: &mut dyn OutputStream) -> Result<(), OsError> {
         let opened_at = self.mixer().mixed();
@@ -146,7 +158,7 @@ impl Shared {
             let queued = stream.queued()?;
             self.update_clock(opened_at + stream.played());
             if queued < QUEUED_BLOCKS {
-                self.mixer().render(&mut block);
+                self.render(&mut block);
                 stream.submit(&block)?;
             } else {
                 thread::park_timeout(WAIT);
@@ -166,11 +178,7 @@ impl Shared {
             let frames =
                 start.elapsed().min(duration).as_millis() * u128::from(SAMPLES_PER_SEC) / 1000;
             while rendered + BLOCK_FRAMES as u128 <= frames {
-                let mixed = {
-                    let mut mixer = self.mixer();
-                    mixer.render(&mut block);
-                    mixer.mixed()
-                };
+                let mixed = self.render(&mut block);
                 self.update_clock(mixed);
                 rendered += BLOCK_FRAMES as u128;
             }

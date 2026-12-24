@@ -53,6 +53,12 @@ struct Lit
     float3 diffuse;
     float3 ambient;
     float3 specular;
+#ifdef MATERIAL_MAPS
+    // 当たる角度と影によらない、拡散反射光の色。
+    float3 light;
+    // 光の当たる角度と影による、拡散反射光の強さ。
+    float angle;
+#endif
 };
 
 // 面の色。
@@ -95,20 +101,25 @@ void add_light(inout Lit lit, Light light, float3 position, float3 normal, float
     strength *= angles.x;
 
     lit.ambient += light.Ambient * strength;
+#ifdef MATERIAL_MAPS
+    lit.light += light.Diffuse * strength;
+#endif
     strength *= shadow;
-    lit.diffuse += light.Diffuse * (angles.y * (angles.y * Angle.z + Angle.w) * strength);
+    float diffuse_strength = angles.y * (angles.y * Angle.z + Angle.w) * strength;
+#ifdef MATERIAL_MAPS
+    lit.angle += diffuse_strength;
+#endif
+    lit.diffuse += light.Diffuse * diffuse_strength;
     lit.specular += light.Specular * (pow(angles.z, Power) * strength);
 }
 
-// `position`にある、向きが`normal`の面の色を求める。
-Shaded light_surface(float3 position, float3 normal, float3 diffuse, float3 specular)
+// `position`にある、向きが`normal`の面に当たる、すべてのライトの光を足す。
+Lit total_light(float3 position, float3 normal)
 {
     normal = unit(normal);
     float3 eye = unit(Eye.xyz - position * Eye.w);
-    Lit lit;
-    lit.diffuse = 0.0f;
+    Lit lit = (Lit)0;
     lit.ambient = AmbientEmissive;
-    lit.specular = 0.0f;
 #ifdef SHADOW
     float3 rates = shadow_rates(position);
 #endif
@@ -128,6 +139,13 @@ Shaded light_surface(float3 position, float3 normal, float3 diffuse, float3 spec
 #endif
         add_light(lit, Lights[i], position, normal, eye, shadow);
     }
+    return lit;
+}
+
+// `position`にある、向きが`normal`の面の色を求める。
+Shaded light_surface(float3 position, float3 normal, float3 diffuse, float3 specular)
+{
+    Lit lit = total_light(position, normal);
     Shaded shaded;
     shaded.diffuse = lit.diffuse * diffuse + lit.ambient;
     shaded.specular = lit.specular * specular;

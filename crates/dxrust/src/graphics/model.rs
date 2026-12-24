@@ -3,8 +3,10 @@
 //! 描くメッシュの順序と、フレームの行列は、`crate::model`で求める。
 
 mod buffers;
+mod convert;
 mod layout;
 mod list;
+mod material;
 mod shader_constants;
 
 use std::{collections::HashMap, rc::Rc};
@@ -15,12 +17,9 @@ use dxrust_core::{
     math::{MatrixD, VectorD},
 };
 use dxrust_model::{
-    AddressMode,
     AlphaTest,
     CompareFunction,
-    DrawBlendMode,
     DrawMaterial,
-    FilterMode,
     Material,
     MaterialType,
     Mesh,
@@ -30,26 +29,44 @@ use dxrust_model::{
     ShapeOffset,
     multiply_color,
 };
-use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11ShaderResourceView};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Buffer,
+    ID3D11RenderTargetView,
+    ID3D11ShaderResourceView,
+};
 
-pub(crate) use self::buffers::ModelBuffers;
+pub(crate) use self::{
+    buffers::ModelBuffers,
+    convert::{
+        blend_mode,
+        cmp_type,
+        filter_draw_mode,
+        to_address_mode,
+        to_compare_function,
+        to_draw_blend_mode,
+        to_filter_mode,
+        to_texture_address_mode,
+    },
+    material::{MaterialExtra, ModelTextureSource},
+};
 use self::{
-    buffers::{ListBuffers, ListGeometry, UserGeometry},
+    buffers::{ListBuffers, ListGeometry, UserGeometry, create_map_vertices},
     layout::SkinInput,
     list::{ListData, Movement, Point, to_floats},
+    material::{LINEAR_CLAMP, MapImage, MapSource, MapUse, has_specular, is_toon, parameter_value},
     shader_constants::{ShaderConstants, ShaderInput},
 };
 pub(super) use self::{layout::ModelVertexLayout, shader_constants::ShaderConstantBuffers};
 use super::{
-    Graph,
     Graphics,
     GraphicsState,
     MaterialParam,
-    batch::{BoneRows, BufferDraw, Geometry, MeshEffect, Topology},
-    blend::BlendMode,
+    batch::{BoneRows, BufferDraw, Geometry, MaterialMaps, MeshEffect, Topology},
+    blend::{BlendMode, ShaderBlend},
     depth_fog::{
         Culling,
         DepthKey,
+        FogParam,
         IDENTITY_TEXTURE_TRANSFORM,
         RasterizerKey,
         TextureAddressMode,
@@ -138,8 +155,10 @@ pub(crate) struct ModelGlobalSetting {
 /// 描くモデル。
 pub(crate) struct ModelSource<'a> {
     pub(crate) data: &'a ModelData,
-    /// `data`のテクスチャの画像。
-    pub(crate) graphs: Vec<Option<&'a Graph>>,
+    /// 材質の現在の値。
+    pub(crate) materials: &'a [Material],
+    pub(crate) material_extras: &'a [MaterialExtra],
+    pub(crate) textures: Vec<ModelTextureSource<'a>>,
     pub(crate) buffers: &'a ModelBuffers,
     /// メッシュの番号ごとの、シェイプによる頂点の変化。変形しないメッシュは含まない。
     pub(crate) shape_offsets: &'a HashMap<usize, Vec<ShapeOffset>>,
@@ -191,13 +210,20 @@ enum Shader {
         lighting: Option<Box<Lighting>>,
         constants: [[f32; 4]; 11],
         bones: Option<Vec<BoneRows>>,
+        /// 材質の2枚目以降の画像と、使う頂点バッファ。
+        maps: Option<(Rc<MaterialMaps>, ID3D11Buffer)>,
     },
     User {
         layout: ModelVertexLayout,
         constants: ShaderConstants,
+        /// 番号が1から7の画像。
+        maps: UserMaps,
         shadow_maps: [Option<ID3D11ShaderResourceView>; 3],
     },
 }
+
+/// 利用者のシェーダーに渡す、番号が1から7の画像と、その読み方。
+type UserMaps = [Option<(ID3D11ShaderResourceView, SamplerKey)>; 7];
 
 /// 描く並びの持ち方。
 enum SharedGeometry {
@@ -218,6 +244,12 @@ struct MeshDraw {
     use_vertex_specular: bool,
     factor_alpha: f32,
     lighting: Option<Box<Lighting>>,
+    /// ライブラリのシェーダーで使う、2枚目以降の画像。
+    maps: Option<Rc<MaterialMaps>>,
+    user_maps: UserMaps,
+    /// 利用者のシェーダーに、接線と従法線を渡すか。
+    bump: bool,
+    type_params: [f32; 3],
     /// 利用者のシェーダーに渡す、アルファテストの設定。
     alpha_test: Option<AlphaTest>,
     /// 輪郭線でなければ`None`。
@@ -303,7 +335,7 @@ impl<'a> ModelPainter<'a> {
     ) -> Result<(), Error> {
         let data = self.source.data;
         let mesh = &data.meshes()[mesh];
-        let material = &data.materials()[mesh.material];
+        let material = &self.source.materials[mesh.material];
         // 非数も描かない。
         let is_drawn = material.diffuse.a * draw_material.diffuse_scale.a > MIN_ALPHA;
         if !draw_material.visible || !is_drawn {
@@ -335,7 +367,7 @@ impl<'a> ModelPainter<'a> {
         };
         visible
             && !self.graphics.draws_shadow_map()
-            && matches!(toon.material_type, MaterialType::Toon | MaterialType::Toon2)
+            && is_toon(material)
             && (toon.outline_width > MIN_OUTLINE_WIDTH
                 || toon.outline_dot_width > MIN_OUTLINE_WIDTH)
     }
@@ -354,39 +386,19 @@ impl<'a> ModelPainter<'a> {
             emissive: multiply_color(material.emissive, draw_material.emissive_scale),
             power: material.power,
         };
-        let layer = material.diffuse_layers.first();
-        let texture = match layer.and_then(|layer| layer.texture) {
-            Some(index) => {
-                let texture = &self.source.data.textures()[index];
-                match self.source.graphs[index] {
-                    Some(graph) => {
-                        let graph = &graph.resource().texture;
-                        graph.check_drawable(&self.graphics)?;
-                        Some((texture, graph))
-                    }
-                    None => None,
-                }
-            }
-            None => None,
+        let maps = self.map_source();
+        let texture_index = material
+            .diffuse_layers
+            .first()
+            .and_then(|layer| layer.texture);
+        let texture = maps
+            .layer(&material.diffuse_layers, 0)?
+            .map(|(image, _)| image);
+        // 画像がなければ、テクスチャの設定も使わない。
+        let [u, v] = match (texture_index, &texture) {
+            (Some(index), Some(_)) => self.source.textures[index].info.scale,
+            _ => [1.0; 2],
         };
-        let sampler = texture.map(|(texture, _)| {
-            let filter_mode = match texture.filter_mode {
-                FilterMode::Nearest => DrawMode::Nearest,
-                FilterMode::Bilinear | FilterMode::Other => DrawMode::Bilinear,
-                FilterMode::Anisotropic => DrawMode::Anisotropic,
-            };
-            let draw_mode = self.model.filter_mode.unwrap_or(filter_mode);
-            SamplerKey {
-                draw_mode,
-                max_anisotropy: match draw_mode {
-                    DrawMode::Anisotropic => self.model.max_anisotropy,
-                    DrawMode::Nearest | DrawMode::Bilinear => 1,
-                },
-                address: [texture.address_mode_u, texture.address_mode_v].map(address_mode),
-                largest_mip_map: false,
-            }
-        });
-        let [u, v] = texture.map_or([1.0; 2], |(texture, _)| texture.scale);
         // テクスチャの倍率を掛けてから、フレームの変換をする。
         let texture_transform =
             self.source.texture_transforms[mesh.frame].map(|[a, b, c]| [a * u, b * v, c]);
@@ -399,6 +411,25 @@ impl<'a> ModelPainter<'a> {
                 self.graphics.uses_shadow_map(),
             )
             .filter(|_| shows_color && !self.global.use_orig_shader);
+        let extra = self.source.material_extras[mesh.material];
+        // 材質の値を描く種類の、描く値。
+        let value = parameter_value(material.toon.material_type, extra.type_params, &scaled)
+            .filter(|_| shows_color && !self.global.use_orig_shader);
+        // 値を描くときと、利用者のシェーダーと、機能レベル10.0未満では、2枚目以降の画像を使う計算をしない。
+        let can_use_maps = value.is_none()
+            && !self.global.use_orig_shader
+            && self.graphics.device.feature_level >= FeatureLevel::Level10_0;
+        let map_use = match lighting_mode {
+            Some(_) => MapUse::Lit,
+            None if self.draws_normal_depth() => MapUse::Normal,
+            None => MapUse::Unlit,
+        };
+        let uses_specular = mesh.use_vertex_specular_color || has_specular(scaled.specular);
+        let material_maps = if can_use_maps {
+            maps.material_maps(material, map_use, texture.as_ref(), uses_specular)?
+        } else {
+            None
+        };
         let lighting = lighting_mode.map(|_| {
             Box::new(Lighting {
                 constants: lights.constants_with_material(&self.transform, [1.0; 3], &scaled),
@@ -410,15 +441,15 @@ impl<'a> ModelPainter<'a> {
             ..Default::default()
         };
 
-        let mut state = self.mesh_state(material, surface);
-        if let Some(sampler) = sampler {
-            state.sampler = sampler;
+        let mut state = self.mesh_state(material, extra, surface);
+        if let Some(texture) = &texture {
+            state.sampler = texture.sampler;
         }
         // 画像がなければ、反転する色もない。
         state.shader.inverse &= texture.is_some();
-        // アルファを持たない画像では、画像のアルファの値が決まらない。
+        // アルファを持たない画像では、画像のアルファの値が決まらない。`material_maps`があれば、シェーダーが直す。
         state.ignore_graph_alpha =
-            texture.is_some_and(|(_, texture)| texture.transparency.is_none());
+            material_maps.is_none() && texture.as_ref().is_some_and(MapImage::is_opaque);
         state.rasterizer.culling = match mesh.back_culling {
             // 薄い面の裏も、影を落とす。
             _ if self.graphics.draws_shadow_map() => Culling::None,
@@ -430,18 +461,83 @@ impl<'a> ModelPainter<'a> {
             three_d.texture_transform = texture_transform;
             three_d.effect = self.draws_normal_depth().then_some(MeshEffect::NormalDepth);
         }
-        Ok(MeshDraw {
+        let mut draw = MeshDraw {
             state,
-            texture: texture.map(|(_, texture)| texture.view.clone()),
+            texture: texture.map(|texture| texture.view),
             texture_transform,
             material: scaled,
             use_vertex_diffuse: mesh.use_vertex_diffuse_color,
             use_vertex_specular: mesh.use_vertex_specular_color,
             factor_alpha: factor_alpha(material, draw_material),
             lighting,
+            maps: material_maps.map(Rc::new),
+            user_maps: self.user_maps(&maps, material)?,
+            bump: !material.normal_layers.is_empty(),
+            type_params: extra.type_params,
             alpha_test: material.alpha_test,
             outline: None,
-        })
+        };
+        if let Some(value) = value {
+            draw.show_value(value);
+        }
+        Ok(draw)
+    }
+
+    fn map_source(&self) -> MapSource<'_> {
+        MapSource {
+            graphics: &self.graphics,
+            textures: &self.source.textures,
+            filter_mode: self.model.filter_mode,
+            max_anisotropy: self.model.max_anisotropy,
+        }
+    }
+
+    /// 利用者のシェーダーに渡す、番号が1から7の画像。
+    fn user_maps(&self, maps: &MapSource<'_>, material: &Material) -> Result<UserMaps, Error> {
+        if !self.global.use_orig_shader {
+            return Ok(UserMaps::default());
+        }
+        let first = |layers| Ok::<_, Error>(maps.layer(layers, 0)?.map(|(image, _)| image));
+        let toon = &material.toon;
+        let is_toon = is_toon(material);
+        let grads = if is_toon {
+            let diffuse = maps.grad(toon.diffuse_grad_texture, |texture| {
+                if toon.material_type == MaterialType::Toon {
+                    maps.default_grad(texture)
+                } else {
+                    Ok(maps.white())
+                }
+            })?;
+            let specular = maps.grad(toon.specular_grad_texture, |texture| {
+                maps.default_grad(texture)
+            })?;
+            [Some(diffuse), Some(specular)]
+        } else {
+            [None, None]
+        };
+        let [diffuse_grad, specular_grad] = grads;
+        let sphere = match toon.sphere_map_texture {
+            Some(index) if is_toon => maps.image(index)?,
+            _ => None,
+        };
+        let vivid = if is_toon {
+            let textures = self.graphics.toon_textures()?;
+            Some((textures.vivid(&self.graphics.device)?.clone(), LINEAR_CLAMP))
+        } else {
+            None
+        };
+        let slot = |image: Option<MapImage>| image.map(|image| (image.view, image.sampler));
+        Ok([
+            slot(first(&material.normal_layers)?),
+            slot(Some(
+                first(&material.specular_layers)?.unwrap_or_else(|| maps.white()),
+            )),
+            slot(diffuse_grad),
+            slot(specular_grad),
+            slot(sphere),
+            vivid,
+            slot((maps.layer(&material.diffuse_layers, 1)?).map(|(image, _)| image)),
+        ])
     }
 
     /// メッシュの輪郭線の描き方。
@@ -451,7 +547,8 @@ impl<'a> ModelPainter<'a> {
         material: &Material,
         draw_material: &DrawMaterial,
     ) -> MeshDraw {
-        let mut state = self.mesh_state(material, Surface::default());
+        let extra = self.source.material_extras[mesh.material];
+        let mut state = self.mesh_state(material, extra, Surface::default());
         state.shader.inverse = false;
         // 裏側の面だけを広げて描き、表の面からはみ出した部分を輪郭線にする。
         state.rasterizer.culling = Culling::Right;
@@ -478,6 +575,10 @@ impl<'a> ModelPainter<'a> {
             use_vertex_specular: false,
             factor_alpha: factor_alpha(material, draw_material),
             lighting: None,
+            maps: None,
+            user_maps: UserMaps::default(),
+            bump: !material.normal_layers.is_empty(),
+            type_params: extra.type_params,
             alpha_test: material.alpha_test,
             outline: Some(self.outline(mesh, material)),
         }
@@ -523,7 +624,7 @@ impl<'a> ModelPainter<'a> {
     }
 
     /// メッシュを描く状態のうち、材質とモデルの設定で決まるもの。輝度、ブレンドモードなどの描画の設定は使わない。
-    fn mesh_state(&self, material: &Material, surface: Surface) -> DrawState {
+    fn mesh_state(&self, material: &Material, extra: MaterialExtra, surface: Surface) -> DrawState {
         let setting = &self.setting;
         let (blend_mode, mul_alpha) = if self.draws_normal_depth() {
             (BlendMode::NoBlend, false)
@@ -556,7 +657,7 @@ impl<'a> ModelPainter<'a> {
         state.ignore_graph_color = false;
         state.ignore_graph_alpha = false;
         state.alpha_test = alpha_test;
-        state.add_color = [0; 3];
+        state.add_color = extra.add_color;
         state.sampler = SamplerKey {
             draw_mode: DrawMode::Nearest,
             max_anisotropy: 1,
@@ -621,7 +722,7 @@ impl<'a> ModelPainter<'a> {
         let mut normals = [[0.0; 4]; 3];
         let mut palette = None;
         let mut rows = IDENTITY_ROWS;
-        let mut points = None;
+        let mut points: Option<Vec<Point>> = None;
         match list.movement() {
             Movement::Rigid => {
                 let matrix = &self.source.frames[list.mesh.frame];
@@ -647,12 +748,15 @@ impl<'a> ModelPainter<'a> {
         let (geometry, shader) = if user {
             let (geometry, layout) = match points {
                 Some(points) => {
-                    let moved =
-                        UserGeometry::new(device, list, SkinInput::None, points.into_iter())?;
+                    let layout = ModelVertexLayout {
+                        bump: draw.bump,
+                        skin: SkinInput::None,
+                    };
+                    let moved = UserGeometry::new(device, list, layout, points.into_iter())?;
                     (SharedGeometry::Moved(moved.geometry), moved.layout)
                 }
                 None => {
-                    let layout = buffers.user(device, list)?.layout;
+                    let layout = buffers.user(device, list, draw.bump)?.layout;
                     (SharedGeometry::List(buffers), layout)
                 }
             };
@@ -672,6 +776,16 @@ impl<'a> ModelPainter<'a> {
             // CPUで動かした頂点は、もう広げてある。
             let outline = draw.outline.filter(|_| !is_moved);
             let constants = draw.constants(&rows, normals, outline);
+            let maps = match &draw.maps {
+                Some(maps) => {
+                    let vertices = match &points {
+                        Some(points) => create_map_vertices(device, list, points.iter().copied())?,
+                        None => buffers.maps(device, list)?.clone(),
+                    };
+                    Some((Rc::clone(maps), vertices))
+                }
+                None => None,
+            };
             let geometry = match points {
                 Some(points) => {
                     let moved = buffers.library.moved(device, list, points.into_iter())?;
@@ -683,6 +797,7 @@ impl<'a> ModelPainter<'a> {
                 lighting: draw.lighting.clone(),
                 constants,
                 bones: palette,
+                maps,
             };
             (geometry, shader)
         };
@@ -705,7 +820,6 @@ impl<'a> ModelPainter<'a> {
         bones: Option<&[BoneRows]>,
     ) -> Shader {
         let shadow = self.graphics.shadow(&self.transform.camera.inverse_view);
-        let specular = draw.material.specular;
         let constants = ShaderConstants::new(&ShaderInput {
             setting: &self.setting,
             lights: &self.state.lights,
@@ -716,13 +830,12 @@ impl<'a> ModelPainter<'a> {
             material: draw.material,
             use_vertex_diffuse: draw.use_vertex_diffuse,
             use_vertex_specular: draw.use_vertex_specular,
-            uses_specular: draw.use_vertex_specular
-                || [specular.r, specular.g, specular.b]
-                    .iter()
-                    .any(|&value| value > 0.00001),
+            uses_specular: draw.use_vertex_specular || has_specular(draw.material.specular),
             factor_alpha: draw.factor_alpha,
             mul_alpha: draw.state.shader.mul_alpha,
             alpha_test: draw.alpha_test,
+            type_params: draw.type_params,
+            add_color: draw.state.add_color,
             outline_width,
             texture_transform: draw.texture_transform,
             local_view,
@@ -731,6 +844,7 @@ impl<'a> ModelPainter<'a> {
         Shader::User {
             layout,
             constants,
+            maps: draw.user_maps.clone(),
             shadow_maps: shadow.map(|shadow| shadow.maps).unwrap_or_default(),
         }
     }
@@ -823,6 +937,7 @@ impl<'a> ModelPainter<'a> {
                     lighting,
                     constants,
                     bones,
+                    maps,
                 } => {
                     if let Some(lighting) = lighting {
                         graphics.set_lighting(lighting)?;
@@ -835,6 +950,7 @@ impl<'a> ModelPainter<'a> {
                             geometry,
                             constants,
                             bones: bones.as_deref(),
+                            maps: maps.as_ref().map(|(maps, vertices)| (&**maps, vertices)),
                             second_target: second_target.as_ref(),
                         },
                         Some(view),
@@ -843,6 +959,7 @@ impl<'a> ModelPainter<'a> {
                 Shader::User {
                     layout,
                     constants,
+                    maps,
                     shadow_maps,
                 } => {
                     let mut defaults = ShaderDefaults {
@@ -854,14 +971,9 @@ impl<'a> ModelPainter<'a> {
                     let white = graphics.batch.white();
                     let texture = command.texture.as_ref().unwrap_or(white);
                     defaults.textures[0] = Some((texture.clone(), sampler));
+                    defaults.textures[1..8].clone_from_slice(maps);
                     for (slot, map) in defaults.textures[8..].iter_mut().zip(shadow_maps) {
-                        let sampler = SamplerKey {
-                            draw_mode: DrawMode::Bilinear,
-                            max_anisotropy: 1,
-                            address: [TextureAddressMode::Clamp; 2],
-                            largest_mip_map: false,
-                        };
-                        *slot = map.clone().map(|map| (map, sampler));
+                        *slot = map.clone().map(|map| (map, LINEAR_CLAMP));
                     }
                     graphics.draw_with_user_shader(
                         &self.setting,
@@ -884,7 +996,9 @@ impl Command {
         let geometry = match (&self.geometry, &self.shader) {
             (SharedGeometry::Moved(geometry), _) => geometry,
             (SharedGeometry::List(buffers), Shader::Library { .. }) => &buffers.library,
-            (SharedGeometry::List(buffers), Shader::User { .. }) => buffers.made_user()?,
+            (SharedGeometry::List(buffers), Shader::User { layout, .. }) => {
+                buffers.made_user(*layout)?
+            }
         };
         if self.outline {
             geometry.outline.as_ref()
@@ -895,6 +1009,24 @@ impl Command {
 }
 
 impl MeshDraw {
+    /// 色の代わりに、`value`の灰色を描く。原典と同じく、ライト、フォグ、不透明度は使わず、アルファは画像のものにする。
+    fn show_value(&mut self, value: f32) {
+        self.material.diffuse = ColorF::new(value, value, value, 1.0);
+        self.use_vertex_diffuse = false;
+        self.factor_alpha = 1.0;
+        self.lighting = None;
+        self.state.ignore_graph_color = true;
+        self.state.add_color = [0; 3];
+        self.state.shader = ShaderBlend {
+            mul_alpha: self.state.shader.mul_alpha,
+            ..BlendMode::Alpha.preset().shader
+        };
+        if let Some(three_d) = &mut self.state.three_d {
+            three_d.surface = Surface::default();
+            three_d.fogs = [FogParam::NONE; 2];
+        }
+    }
+
     /// ライブラリのシェーダーに渡す値。
     fn constants(
         &self,
@@ -986,68 +1118,14 @@ fn factor_alpha(material: &Material, draw_material: &DrawMaterial) -> f32 {
     draw_material.opacity_rate * (material.draw_blend_param as f32 / 255.0)
 }
 
-fn address_mode(mode: AddressMode) -> TextureAddressMode {
-    match mode {
-        AddressMode::Wrap => TextureAddressMode::Wrap,
-        AddressMode::Mirror => TextureAddressMode::Mirror,
-        AddressMode::Clamp => TextureAddressMode::Clamp,
-        AddressMode::Border => TextureAddressMode::Border,
-    }
-}
-
 /// アルファが、`reference`より小さい、等しい、大きいときに描くかと、`reference`を返す。
 ///
 /// 0から255の範囲の外の`reference`では、どのアルファも、小さいか大きいかのどちらかになる。
 fn alpha_test(function: CompareFunction, reference: i32) -> ([bool; 3], u8) {
-    let passes = match function {
-        CompareFunction::Never => CmpType::Never,
-        CompareFunction::Less => CmpType::Less,
-        CompareFunction::Equal => CmpType::Equal,
-        CompareFunction::LessEqual => CmpType::LessEqual,
-        CompareFunction::Greater => CmpType::Greater,
-        CompareFunction::NotEqual => CmpType::NotEqual,
-        CompareFunction::GreaterEqual => CmpType::GreaterEqual,
-        CompareFunction::Always => CmpType::Always,
-    }
-    .passes();
+    let passes = cmp_type(function).passes();
     match u8::try_from(reference) {
         Ok(reference) => (passes, reference),
         Err(_) if reference < 0 => ([passes[2]; 3], 0),
         Err(_) => ([passes[0]; 3], 0),
-    }
-}
-
-/// 材質の合成方法に当たる描画の方法。
-fn blend_mode(mode: DrawBlendMode) -> BlendMode {
-    match mode {
-        DrawBlendMode::NoBlend => BlendMode::NoBlend,
-        // 原典のDirect3D 11の描画にない方法と、材質に計算の内容を記録できない方法は、既定の方法にする。
-        DrawBlendMode::Alpha | DrawBlendMode::Xor | DrawBlendMode::Custom => BlendMode::Alpha,
-        DrawBlendMode::Add => BlendMode::Add,
-        DrawBlendMode::Sub | DrawBlendMode::Sub1 | DrawBlendMode::Sub2 => BlendMode::Sub,
-        DrawBlendMode::Mul => BlendMode::Mul,
-        DrawBlendMode::DestColor => BlendMode::DestColor,
-        DrawBlendMode::InvDestColor => BlendMode::InvDestColor,
-        DrawBlendMode::InvSrc => BlendMode::InvSrc,
-        DrawBlendMode::MulAlpha => BlendMode::MulAlpha,
-        DrawBlendMode::AlphaX4 => BlendMode::AlphaX4,
-        DrawBlendMode::AddX4 => BlendMode::AddX4,
-        DrawBlendMode::SrcColor => BlendMode::SrcColor,
-        DrawBlendMode::HalfAdd => BlendMode::HalfAdd,
-        DrawBlendMode::PmaAlpha => BlendMode::PmaAlpha,
-        DrawBlendMode::PmaAdd => BlendMode::PmaAdd,
-        DrawBlendMode::PmaSub => BlendMode::PmaSub,
-        DrawBlendMode::PmaInvSrc => BlendMode::PmaInvSrc,
-        DrawBlendMode::PmaAlphaX4 => BlendMode::PmaAlphaX4,
-        DrawBlendMode::PmaAddX4 => BlendMode::PmaAddX4,
-        DrawBlendMode::SpineNormal => BlendMode::SpineNormal,
-        DrawBlendMode::SpineAdditive => BlendMode::SpineAdditive,
-        DrawBlendMode::SpineMultiply => BlendMode::SpineMultiply,
-        DrawBlendMode::SpineScreen => BlendMode::SpineScreen,
-        DrawBlendMode::DstRgbSrcA => BlendMode::DstRgbSrcA,
-        DrawBlendMode::InvDestColorA => BlendMode::InvDestColorA,
-        DrawBlendMode::MulA => BlendMode::MulA,
-        DrawBlendMode::PmaInvDestColorA => BlendMode::PmaInvDestColorA,
-        DrawBlendMode::PmaMulA => BlendMode::PmaMulA,
     }
 }

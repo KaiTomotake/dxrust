@@ -269,9 +269,12 @@ pub enum SoundError {
     /// 機器は約1秒ごとに探し直します。使えるようになった後は、再び再生できます。
     #[error("音を出力できません")]
     OutputUnavailable(#[source] OsError),
-    /// 音を出力するスレッドを作れません。
-    #[error("音を出力するスレッドを作れません")]
+    /// 音のためのスレッドを作れません。
+    #[error("音のためのスレッドを作れません")]
     CreateThread(#[source] OsError),
+    /// ストリーム再生の音は複製できません。
+    #[error("ストリーム再生の音は複製できません")]
+    StreamDuplication,
     /// 音声ファイルを書き込めません。
     #[error("音声ファイル`{}`を書き込めません", path.display())]
     Save {

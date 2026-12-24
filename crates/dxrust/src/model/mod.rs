@@ -7,6 +7,7 @@ mod animation;
 mod control;
 mod draw;
 mod frame;
+mod material;
 mod shape;
 mod texture;
 
@@ -14,16 +15,14 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     fmt,
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
 use dxrust_core::{Error as CoreError, FileError, math::MatrixD};
 use dxrust_model::{
-    AddressMode,
     AnimKeySetTable,
     DrawMaterial,
-    FilterMode,
     FrameMatrix,
     LayerBlendType,
     LoadModelOptions,
@@ -42,13 +41,19 @@ use dxrust_model::{
     save_mv1,
 };
 
-pub use self::{animation::AttachedAnim, control::MeshCategory};
+pub use self::{
+    animation::AttachedAnim,
+    control::MeshCategory,
+    material::ModelMaterialType,
+    texture::ModelTextureOptions,
+};
 use self::{
     animation::ModelAnimation,
     control::ModelState,
     frame::FrameState,
+    material::MaterialStates,
     shape::ModelShapes,
-    texture::{ModelTexture, ReadFile, TextureLoader},
+    texture::{ImageFiles, ModelTexture, ReadFile, TextureLoader, TextureState, new_texture},
 };
 use crate::{
     ColorF,
@@ -89,6 +94,10 @@ struct ModelResource {
     /// 取り付けたアニメーション。
     animation: RefCell<ModelAnimation>,
     shapes: RefCell<ModelShapes>,
+    /// `base`の材質と同じ順に並ぶ、材質の現在の値。
+    materials: RefCell<MaterialStates>,
+    /// テクスチャの現在の値。`base`のテクスチャの後に、このモデルに加えたテクスチャが並ぶ。
+    textures: RefCell<Vec<TextureState>>,
 }
 
 impl ModelResource {
@@ -125,23 +134,29 @@ impl ModelResource {
     /// `frames`の範囲のフレームのメッシュに、半透明の部分があるか。
     fn has_semi_trans(&self, frames: Range<usize>) -> bool {
         let data = self.base.data.borrow();
-        let materials = self.mesh_draw_materials(&data);
+        let draw_materials = self.mesh_draw_materials(&data);
+        let materials = &self.materials.borrow().materials;
+        let textures = self.textures.borrow();
         (data.frames()[frames].iter())
             .flat_map(|frame| frame.meshes.clone())
             .any(|mesh| {
-                data.mesh_semi_trans_state(mesh, &materials[mesh], |texture| {
-                    self.base.textures[texture].is_semi_trans()
+                data.mesh_semi_trans_state(mesh, materials, &draw_materials[mesh], |texture| {
+                    textures[texture].is_semi_trans()
                 })
             })
     }
 }
 
 /// 複製したモデルが共有する部分。原典の`MV1_MODEL_BASE`に当たる。
+///
+/// 材質とテクスチャは、読み込んだ直後の内容。描画には、モデルごとの`ModelResource`の値を使う。
 struct ModelBase {
     /// 利用者の関数を呼ぶ間や、値を返した後まで、借用を残さない。
     data: RefCell<ModelData>,
     /// `data`のテクスチャと同じ順に並ぶ。
     textures: Vec<ModelTexture>,
+    /// テクスチャの画像のパスの基準になるフォルダー。`None`なら、現在のフォルダー。
+    directory: Option<PathBuf>,
     /// 1回の命令で複数のモデルを描く準備をするか。
     use_pack_draw: bool,
     /// `data`の頂点から作ったバッファ。頂点を変えたら、作り直させる。
@@ -151,14 +166,28 @@ struct ModelBase {
 }
 
 impl ModelBase {
-    fn new(data: ModelData, textures: Vec<ModelTexture>, use_pack_draw: bool) -> Rc<Self> {
+    fn new(
+        mut data: ModelData,
+        textures: Vec<ModelTexture>,
+        directory: Option<PathBuf>,
+        use_pack_draw: bool,
+    ) -> Rc<Self> {
+        let materials = data.materials();
+        if (materials.iter()).any(|material| !material.normal_layers.is_empty()) {
+            data.make_missing_tangents();
+        }
         Rc::new(Self {
             data: RefCell::new(data),
             textures,
+            directory,
             use_pack_draw,
             buffers: ModelBuffers::default(),
             key_set_table: OnceCell::new(),
         })
+    }
+
+    fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
     }
 }
 
@@ -192,6 +221,10 @@ impl Model {
         let data = base.data.borrow();
         let frames = data.frames().iter().map(FrameState::new).collect();
         let shapes = ModelShapes::new(data.shapes().len());
+        let materials = MaterialStates::new(data.materials());
+        let textures = (data.textures().iter().cloned().zip(&base.textures))
+            .map(|(info, image)| TextureState::new(info, image.clone()))
+            .collect();
         drop(data);
         Self(Handle::new(
             inner,
@@ -201,16 +234,26 @@ impl Model {
                 frames: RefCell::new(frames),
                 animation: RefCell::default(),
                 shapes: RefCell::new(shapes),
+                materials: RefCell::new(materials),
+                textures: RefCell::new(textures),
             },
         ))
     }
 
-    /// モデルのデータと、テクスチャに使う画像を返す。
+    /// 読み込んだモデルのデータを返す。
     #[cfg(feature = "testing")]
-    pub(crate) fn base(&self, inner: &Inner) -> Result<(ModelData, Vec<Option<&Graph>>), Error> {
-        let base = &self.0.get(inner)?.base;
-        let graphs = base.textures.iter().map(ModelTexture::graph).collect();
-        Ok((base.data.borrow().clone(), graphs))
+    pub(crate) fn data(&self, inner: &Inner) -> Result<ModelData, Error> {
+        Ok(self.0.get(inner)?.base.data.borrow().clone())
+    }
+
+    /// テクスチャに使う画像を返す。
+    #[cfg(feature = "testing")]
+    pub(crate) fn graphs(&self, inner: &Inner) -> Result<Vec<Option<Graph>>, Error> {
+        let textures = self.0.get(inner)?.textures.borrow();
+        Ok(textures
+            .iter()
+            .map(|texture| texture.graph().cloned())
+            .collect())
     }
 }
 
@@ -301,17 +344,9 @@ impl Dx {
             .convert_full_path(path, None)
             .unwrap_or_else(|_| path.to_owned());
         let directory = full_path.parent().unwrap_or(Path::new(""));
-        let mut read_file = |name: &Path| {
-            let path = self
-                .convert_full_path(name, Some(directory))
-                .unwrap_or_else(|_| directory.join(name));
-            match self.file_read_fully_load(path) {
-                Ok(file_image) => Ok(Some(file_image)),
-                Err(Error::Core(CoreError::File(FileError::Open { .. }))) => Ok(None),
-                Err(error) => Err(error),
-            }
-        };
-        self.create_model(data, &mut read_file, options)
+        self.create_model(data, Some(directory), options, |texture| {
+            self.load_model_texture_image(Some(directory), texture, ImageFiles::default())
+        })
     }
 
     /// メモリにある3Dモデルのファイルの内容から、モデルを作ります。`MV1LoadModelFromMem`に当たります。
@@ -348,7 +383,12 @@ impl Dx {
     ) -> Result<Model, Error> {
         self.check_create_model(options)?;
         let data = load_mv1(file_image, "", options)?;
-        self.create_model(data, &mut |name| Ok(read_file(name)), options)
+        let read_file: &mut ReadFile<'_> = &mut |name| {
+            let not_found = || FileError::open(name, std::io::ErrorKind::NotFound.into());
+            Ok(read_file(name).ok_or_else(not_found))
+        };
+        let mut loader = TextureLoader::new(self, read_file, ImageFiles::default());
+        self.create_model(data, None, options, |texture| loader.load(texture))
     }
 
     /// 同じデータを共有する、別のモデルを作ります。`MV1DuplicateModel`に当たります。
@@ -392,7 +432,7 @@ impl Dx {
         let data = base.data.borrow().clone();
         Ok(Model::new(
             inner,
-            ModelBase::new(data, textures, base.use_pack_draw),
+            ModelBase::new(data, textures, base.directory.clone(), base.use_pack_draw),
         ))
     }
 
@@ -453,15 +493,17 @@ impl Dx {
         }
         let data = simple_model(vertices, indices, material, graph.is_some()).build(options)?;
         let textures = graph.cloned().map(ModelTexture::User).into_iter().collect();
-        let base = ModelBase::new(data, textures, options.use_pack_draw);
+        let base = ModelBase::new(data, textures, None, options.use_pack_draw);
         Ok(Model::new(self.enter(), base))
     }
 
     /// モデルをMV1ファイルに保存します。`MV1SaveModelToMV1File`に当たります。
     ///
-    /// 読み込んだ内容を保存します。[`Dx::refresh_model_vertex_color_from_material`]などで変えた頂点のデータも保存しますが、
-    /// モデルごとの位置や色の倍率、再生中のアニメーションの状態は保存しません。
+    /// 読み込んだ内容に、材質、テクスチャ、頂点のデータを変えた結果を加えて保存します。
+    /// 位置や色の倍率、再生中のアニメーションの状態と、[`Dx::set_model_material_draw_add_color`]と
+    /// [`ModelMaterialType`]の値の設定は、保存しません。
     /// テクスチャは、画像そのものではなく、画像のファイルの名前を保存します。
+    /// [`Dx::set_model_texture_graph`]で設定した画像は、保存しません。
     ///
     /// `anim_model`を渡すと、`model`のアニメーションの代わりに、そのモデルのアニメーションを保存します。
     /// 動かすフレームとシェイプは、名前で対応させます。
@@ -499,11 +541,18 @@ impl Dx {
         options: &SaveMv1Options,
     ) -> Result<(), Error> {
         let inner = self.enter();
-        let base = &model.0.get(inner)?.base;
+        let resource = model.0.get(inner)?;
+        let materials = resource.materials.borrow().materials.clone();
+        let textures = resource.textures.borrow();
+        let textures = textures
+            .iter()
+            .map(|texture| texture.info.clone())
+            .collect();
+        let data = (resource.base.data.borrow()).with_materials(materials, textures)?;
         let anim_data = anim_model
             .map(|model| Ok::<_, Error>(model.0.get(inner)?.base.data.borrow()))
             .transpose()?;
-        let file_image = save_mv1(&base.data.borrow(), anim_data.as_deref(), options)?;
+        let file_image = save_mv1(&data, anim_data.as_deref(), options)?;
         let path = path.as_ref();
         Ok(std::fs::write(path, file_image).map_err(|error| ModelError::save(path, error))?)
     }
@@ -514,28 +563,27 @@ impl Dx {
         Ok(options.check()?)
     }
 
-    /// `data`のテクスチャを読み込み、モデルを作る。
-    ///
-    /// `read_file`は、データに記録された名前のファイルの内容を返す。ファイルがなければ`None`を返す。
+    /// `data`のテクスチャの画像を`load_texture`で読み込み、モデルを作る。`directory`は、画像のパスの基準になるフォルダー。
     fn create_model(
         &self,
         data: ModelData,
-        read_file: &mut ReadFile<'_>,
+        directory: Option<&Path>,
         options: &LoadModelOptions,
+        mut load_texture: impl FnMut(&Texture) -> Result<ModelTexture, Error>,
     ) -> Result<Model, Error> {
-        let mut loader = TextureLoader::new(self, read_file);
         let textures = data
             .textures()
             .iter()
             .map(|texture| {
                 if options.texture_load {
-                    loader.load(texture)
+                    load_texture(texture)
                 } else {
                     Ok(ModelTexture::None)
                 }
             })
             .collect::<Result<_, _>>()?;
-        let base = ModelBase::new(data, textures, options.use_pack_draw);
+        let directory = directory.map(Path::to_owned);
+        let base = ModelBase::new(data, textures, directory, options.use_pack_draw);
         Ok(Model::new(self.enter(), base))
     }
 }
@@ -562,18 +610,7 @@ fn simple_model(
             texture: Some(0),
             blend_type: LayerBlendType::Translucent,
         });
-        textures.push(Texture {
-            name: "Texture".to_owned(),
-            color_file_path: None,
-            alpha_file_path: None,
-            bump_image_next_pixel_length: None,
-            address_mode_u: AddressMode::Wrap,
-            address_mode_v: AddressMode::Wrap,
-            filter_mode: FilterMode::Anisotropic,
-            reverse: false,
-            bmp32_all_zero_alpha_to_xrgb8: false,
-            scale: [1.0, 1.0],
-        });
+        textures.push(new_texture("Texture"));
     }
     let corner = |&index: &u32| {
         let index = index as usize;

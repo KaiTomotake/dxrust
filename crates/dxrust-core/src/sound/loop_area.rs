@@ -28,6 +28,16 @@ impl LoopArea {
         }
     }
 
+    /// 長さ`total`の音に合わせます。終わりが音の長さを超えるときは、音の終わりまでとします。始まりが終わりより
+    /// 前になければ、`None`を返します。
+    pub fn fit(self, total: u64) -> Option<Self> {
+        let area = Self {
+            end: self.end.map(|end| end.min(total)),
+            ..self
+        };
+        area.validate(total).is_ok().then_some(area)
+    }
+
     /// `音声ファイル名_loop.txt`の内容から、ループする範囲を読み取ります。単位はサンプル数です。
     ///
     /// `LOOPSTART=始まり`に続けて、`LOOPEND=終わり`か`LOOPLENGTH=長さ`を書きます。
@@ -196,6 +206,22 @@ mod tests {
                 validate(Some(start), Some(end)),
                 Err(SoundDataError::EmptyLoopArea { start, end })
             );
+        }
+    }
+
+    #[test]
+    fn 音の長さに範囲を合わせる() {
+        let part = |start, end| LoopArea { start, end };
+        for (area, expected) in [
+            (part(Some(3), Some(10)), Some(part(Some(3), Some(10)))),
+            (part(Some(3), Some(11)), Some(part(Some(3), Some(10)))),
+            (part(Some(9), None), Some(part(Some(9), None))),
+            (part(None, Some(99)), Some(part(None, Some(10)))),
+            (part(Some(10), Some(11)), None),
+            (part(Some(3), Some(3)), None),
+            (part(None, Some(0)), None),
+        ] {
+            assert_eq!(area.fit(10), expected, "{area:?}");
         }
     }
 }

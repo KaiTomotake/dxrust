@@ -156,17 +156,21 @@ pub(super) struct FogParam {
     pub(super) scale: f32,
 }
 
+impl FogParam {
+    /// どの距離でも、元の色を変えない。
+    pub(super) const NONE: Self = Self {
+        color: [0; 3],
+        mode: FogMode::Exp,
+        base: 0.0,
+        scale: 0.0,
+    };
+}
+
 impl FogSetting {
     /// `density`は、指数関数での`base`と`scale`。
     fn param(&self, density: (f32, f32)) -> FogParam {
         if !self.enable {
-            // どの距離でも、元の色を変えない。
-            return FogParam {
-                color: [0; 3],
-                mode: FogMode::Exp,
-                base: 0.0,
-                scale: 0.0,
-            };
+            return FogParam::NONE;
         }
         let (base, scale) = match self.mode {
             FogMode::Exp | FogMode::Exp2 => density,

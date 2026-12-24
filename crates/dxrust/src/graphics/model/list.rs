@@ -6,7 +6,6 @@ use dxrust_core::math::{MatrixD, VectorD};
 use dxrust_model::{
     BoneWeight,
     Frame,
-    Material,
     Mesh,
     MeshVertex,
     ModelData,
@@ -17,7 +16,7 @@ use dxrust_model::{
 
 use super::{
     super::{
-        batch::{BONE_NUM, SkinVertex, Vertex},
+        batch::{BONE_NUM, MapVertex, SkinVertex, Vertex},
         transform::to_f64,
     },
     layout::{ModelShaderVertex, SkinInput},
@@ -44,7 +43,6 @@ pub(super) struct ListData<'a> {
     pub(super) triangles: &'a TriangleList,
     pub(super) mesh: &'a Mesh,
     pub(super) frame: &'a Frame,
-    material: &'a Material,
     /// シェイプによる、メッシュの頂点ごとの変化。変形しなければ`None`。
     offsets: Option<&'a [ShapeOffset]>,
 }
@@ -62,7 +60,6 @@ impl<'a> ListData<'a> {
             triangles,
             mesh,
             frame: &data.frames()[mesh.frame],
-            material: &data.materials()[mesh.material],
             offsets: offsets.get(&triangles.mesh).map(Vec::as_slice),
         }
     }
@@ -96,11 +93,6 @@ impl<'a> ListData<'a> {
             Movement::Skin { .. } => SkinInput::Bones8,
             Movement::Rigid | Movement::FreeSkin => SkinInput::None,
         }
-    }
-
-    /// 利用者の頂点シェーダーに、接線と従法線を渡すか。
-    pub(super) fn uses_bump(&self) -> bool {
-        !self.material.normal_layers.is_empty()
     }
 
     pub(super) fn vertices(self) -> impl Iterator<Item = ListVertex<'a>> {
@@ -266,11 +258,24 @@ impl<'a> ListVertex<'a> {
             normal: point.normal,
             diffuse: self.vertex.diffuse,
             specular: self.vertex.specular,
-            // 2組目の座標がなければ、1組目の座標にする。
-            uvs: [self.uv(0), self.uv(self.uvs.len().saturating_sub(1).min(1))],
+            uvs: [self.uv(0), self.sub_uv()],
             tangent: point.tangent,
             binormal: point.binormal,
         }
+    }
+
+    /// 材質の2枚目以降の画像を使うときに、ライブラリのシェーダーに渡す値。
+    pub(super) fn map_vertex(&self, point: &Point) -> MapVertex {
+        MapVertex {
+            sub_uv: self.sub_uv(),
+            tangent: point.tangent,
+            binormal: point.binormal,
+        }
+    }
+
+    /// 2組目の座標。なければ、1組目の座標にする。
+    fn sub_uv(&self) -> [f32; 2] {
+        self.uv(self.uvs.len().saturating_sub(1).min(1))
     }
 
     fn uv(&self, set: usize) -> [f32; 2] {

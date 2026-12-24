@@ -16,7 +16,10 @@ use std::{
 };
 
 use builder::Builder;
-use common::TempDir;
+use common::{
+    TempDir,
+    sound::{manual, mono},
+};
 use dxrust::{
     ArchiveError,
     CharCodeFormat,
@@ -27,6 +30,7 @@ use dxrust::{
     Error,
     FileError,
     FindIterator,
+    PlayType,
     Stream,
     StreamFunction,
 };
@@ -123,6 +127,26 @@ fn ほかの機能も書庫から読む() {
         .open_private_profile(dir.0.join("data/a.ini"), CharCodeFormat::ShiftJis)
         .unwrap();
     assert_eq!(profile.int("section", "key"), Some(12));
+}
+
+#[test]
+fn 書庫の音を再生しながら読む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    // 標本を展開しながら読む部分が、開いたときに読んだ部分より後になる長さ。
+    let samples: Vec<i16> = (0..200_000).map(|i| (i % 30011) as i16).collect();
+    let data = Builder::default()
+        .file("a.wav", mono(&samples))
+        .press(true, true)
+        .build();
+    dir.write("data.dxa", data);
+    let (dx, output) = manual();
+    let sound = dx.load_bgm(dir.0.join("data/a.wav")).unwrap();
+    dx.set_current_position_sound_mem(150_000, &sound).unwrap();
+    dx.play_sound_mem(&sound, PlayType::Back, false).unwrap();
+    for (index, [left, _]) in output.render(1).into_iter().enumerate() {
+        assert_eq!(left * 32768.0, f32::from(samples[150_000 + index]));
+    }
 }
 
 #[test]

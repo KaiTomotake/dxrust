@@ -63,8 +63,10 @@ pub(super) struct ListBuffers {
     pub(super) library: ListGeometry,
     /// 頂点の座標の絶対値の最大。有限でない座標があれば、無限大。
     pub(super) extent: f32,
-    /// 最初に使うときに作る。
-    user: OnceCell<UserGeometry>,
+    /// 利用者のシェーダーで描く並び。接線と従法線を、含めないものと含めるものの順。最初に使うときに作る。
+    user: [OnceCell<UserGeometry>; 2],
+    /// `MapVertex`の頂点バッファ。最初に使うときに作る。
+    maps: OnceCell<ID3D11Buffer>,
 }
 
 /// 三角形のリストの並び。
@@ -108,27 +110,46 @@ impl ListBuffers {
         Ok(Self {
             library,
             extent,
-            user: OnceCell::new(),
+            user: Default::default(),
+            maps: OnceCell::new(),
         })
     }
 
     /// 作ってあれば、利用者のシェーダーで描く並びを返す。
-    pub(super) fn made_user(&self) -> Option<&ListGeometry> {
-        self.user.get().map(|user| &user.geometry)
+    pub(super) fn made_user(&self, layout: ModelVertexLayout) -> Option<&ListGeometry> {
+        let user = self.user[usize::from(layout.bump)].get();
+        user.map(|user| &user.geometry)
     }
 
-    /// 利用者のシェーダーで描く並びを返す。
+    /// 利用者のシェーダーで描く並びを返す。`bump`なら、接線と従法線を含める。
     pub(super) fn user(
         &self,
         device: &Device,
         list: ListData<'_>,
+        bump: bool,
     ) -> Result<&UserGeometry, GraphicsError> {
-        if let Some(user) = self.user.get() {
+        let cell = &self.user[usize::from(bump)];
+        if let Some(user) = cell.get() {
             return Ok(user);
         }
         let points = list.vertices().map(|vertex| vertex.point());
-        let user = UserGeometry::new(device, list, list.skin_input(), points)?;
-        Ok(self.user.get_or_init(|| user))
+        let skin = list.skin_input();
+        let user = UserGeometry::new(device, list, ModelVertexLayout { bump, skin }, points)?;
+        Ok(cell.get_or_init(|| user))
+    }
+
+    /// 材質の2枚目以降の画像を使うときの頂点バッファを返す。
+    pub(super) fn maps(
+        &self,
+        device: &Device,
+        list: ListData<'_>,
+    ) -> Result<&ID3D11Buffer, GraphicsError> {
+        if let Some(maps) = self.maps.get() {
+            return Ok(maps);
+        }
+        let points = list.vertices().map(|vertex| vertex.point());
+        let maps = create_map_vertices(device, list, points)?;
+        Ok(self.maps.get_or_init(|| maps))
     }
 }
 
@@ -212,21 +233,30 @@ impl ListGeometry {
     }
 }
 
+/// `MapVertex`の頂点バッファを作る。`points`は、頂点の座標と向き。
+pub(super) fn create_map_vertices(
+    device: &Device,
+    list: ListData<'_>,
+    points: impl Iterator<Item = Point>,
+) -> Result<ID3D11Buffer, GraphicsError> {
+    let mut bytes = Vec::new();
+    for (vertex, point) in list.vertices().zip(points) {
+        vertex.map_vertex(&point).append_to(&mut bytes);
+    }
+    create_buffer_with_data(device, &bytes, D3D11_BIND_VERTEX_BUFFER)
+}
+
 impl UserGeometry {
     /// `points`は、頂点の座標と向き。
     pub(super) fn new(
         device: &Device,
         list: ListData<'_>,
-        skin: SkinInput,
+        layout: ModelVertexLayout,
         points: impl Iterator<Item = Point>,
     ) -> Result<Self, GraphicsError> {
-        let layout = ModelVertexLayout {
-            bump: list.uses_bump(),
-            skin,
-        };
         let mut bytes = Vec::new();
         for (vertex, point) in list.vertices().zip(points) {
-            let skin = skin_of(&vertex, skin);
+            let skin = skin_of(&vertex, layout.skin);
             layout.append_to(&vertex.shader_vertex(&point), &skin, &mut bytes);
         }
         Ok(Self {

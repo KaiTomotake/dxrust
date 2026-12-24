@@ -11,6 +11,7 @@ use windows::{Win32::Foundation::E_FAIL, core::h};
 use crate::{
     Dx,
     DxBuilder,
+    Sound,
     error::OsError,
     sound::backend::{BLOCK_FRAMES, Backend, Block, OutputStream, QUEUED_BLOCKS, XAudio2},
 };
@@ -192,4 +193,12 @@ pub fn player_count(dx: &Dx) -> usize {
 /// ミキサーに登録されている音の数を返します。
 pub fn sound_count(dx: &Dx) -> usize {
     dx.enter().sound.shared.mixer().sound_count()
+}
+
+/// ストリーム再生の音で、先に用意する標本がすべてそろうのを待ちます。
+pub fn wait_stream_sound(dx: &Dx, sound: &Sound) {
+    assert!(
+        sound.wait_stream(dx.enter(), TIMEOUT),
+        "標本がそろうのを待てませんでした"
+    );
 }
