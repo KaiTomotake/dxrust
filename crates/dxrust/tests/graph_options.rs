@@ -493,12 +493,14 @@ fn アルファを掛けた画像にする() {
         assert_eq!(pixels(&dx, &graph), premul, "{color_data:?}");
     }
 
-    // アルファマスクのアルファも掛ける。
+    // アルファマスクのアルファも掛ける。透過色を使うかは影響しない。
     let image = base_image(ColorData::RGB8, 3, &source);
     let mask = source.map(|[_, _, _, a]| [a, 0, 0, 0]);
     let mask = base_image(ColorData::RGB8, 3, &mask);
-    let graph = load_with(&dx, &image, Some(&mask), &default);
-    assert_eq!(pixels(&dx, &graph), premul);
+    for trans_color in [TransColor::default(), TransColor::None] {
+        let graph = load_with(&dx, &image, Some(&mask), &options(trans_color));
+        assert_eq!(pixels(&dx, &graph), premul, "{trans_color:?}");
+    }
 
     // 透過色の画素は、すべての成分が0になり、アルファを持つ画像になる。
     let source = [KEY, OTHER, BLACK];

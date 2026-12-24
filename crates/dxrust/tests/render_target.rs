@@ -2146,21 +2146,40 @@ fn 描画先にできる画像の作成と置き換えで同じようにアル�
     // 255で割って切り捨てても四捨五入しても同じになる。
     let multiplied = [100, 50, 25];
     let color_key = TransColor::Color(color([200, 100, 50, 255]));
-    for (color_data, trans_color, premul_alpha, [r, g, b], alpha) in [
-        (ColorData::ARGB8, TransColor::None, true, multiplied, 128),
+    // 元の形式、透過色、`premul_alpha`、`blend_graph`、期待する色とアルファ。
+    for (color_data, trans_color, premul_alpha, blend_graph, [r, g, b], alpha) in [
+        (
+            ColorData::ARGB8,
+            TransColor::None,
+            true,
+            false,
+            multiplied,
+            128,
+        ),
+        // 赤の200をアルファにする。200 * 200 / 255 = 156.9、100 * 200 / 255 = 78.4、50 * 200 / 255 = 39.2
+        (
+            ColorData::XRGB8,
+            TransColor::None,
+            true,
+            true,
+            [156, 78, 39],
+            200,
+        ),
         (
             ColorData::ARGB8,
             TransColor::None,
             false,
+            false,
             [200, 100, 50],
             128,
         ),
-        (ColorData::XRGB8, color_key, true, [0, 0, 0], 0),
+        (ColorData::XRGB8, color_key, true, false, [0, 0, 0], 0),
         // アルファも透過色もない画像は変えない。
         (
             ColorData::XRGB8,
             TransColor::None,
             true,
+            false,
             [200, 100, 50],
             255,
         ),
@@ -2170,6 +2189,7 @@ fn 描画先にできる画像の作成と置き換えで同じようにアル�
             let create_options = GraphOptions {
                 trans_color,
                 premul_alpha,
+                blend_graph,
                 ..draw_valid(ScreenOptions {
                     alpha_channel,
                     ..Default::default()
@@ -2202,6 +2222,27 @@ fn 描画先にできる画像の作成と置き換えで同じようにアル�
                 }
             }
         }
+    }
+}
+
+#[test]
+fn アルファを持たない描画先はアルファを掛けた後も不透明に描く() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    let image = base_image(ColorData::ARGB8, 1, &[[200, 100, 50, 128]]);
+    // 4成分の形式では、テクスチャにアルファの値が残る。
+    for channel_type in [ChannelType::U8, ChannelType::F16] {
+        let options = GraphOptions {
+            premul_alpha: true,
+            ..draw_valid(ScreenOptions {
+                channel_format: channels(4, channel_type),
+                ..Default::default()
+            })
+        };
+        let graph = dx.create_graph(&image, &options).unwrap();
+        clear(&dx, BACK);
+        dx.draw_graph(0, 0, &graph, true).unwrap();
+        assert_pixels(&screen(&dx), |_, _| [100, 50, 25, 255]);
     }
 }
 
