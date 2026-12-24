@@ -785,9 +785,16 @@ fn 名前の終わりを確かめる() {
     let mut broken = data.clone();
     broken[end(b"ABC\0")] = b'D';
     let archive = open(broken, &KeyString::default()).unwrap();
-    for path in ["abc", "abcd", "abcdabc"] {
+    for path in ["abc", "abcd"] {
         assert!(read(&archive, path).unwrap().is_none(), "{path}");
     }
+    // 元の名前まで続けて比べない。
+    let mut broken = data.clone();
+    broken[end(b"ABC\0")] = b'D';
+    let original = end(b"abc\0");
+    broken[original - 3..original].copy_from_slice(b"ABC");
+    let archive = open(broken, &KeyString::default()).unwrap();
+    assert!(read(&archive, "abcdabc").unwrap().is_none());
     let mut broken = data.clone();
     broken[end(b"abc\0")] = b'd';
     let archive = open(broken, &KeyString::default()).unwrap();
@@ -801,6 +808,52 @@ fn 名前の終わりを確かめる() {
     assert_file(&archive, "ab", b"x");
     assert!(read(&archive, "a").unwrap().is_none());
     assert!(read(&archive, "ab\0").unwrap().is_none());
+
+    // 2バイトや4バイトの単位では、文字の一部のヌルを終わりとみなさない。`一`は、下位のバイトが0になる。
+    for (code_page, format, name, part) in [
+        (1200, CharCodeFormat::Utf16Le, "第一", "第"),
+        (1201, CharCodeFormat::Utf16Be, "ab", "a"),
+        (32766, CharCodeFormat::Utf32Le, "第一", "第"),
+        (32767, CharCodeFormat::Utf32Be, "ab", "a"),
+    ] {
+        let builder = Builder {
+            code_page,
+            format,
+            ..Default::default()
+        };
+        let data = builder.file(name, "x").build();
+        let archive = open(data, &KeyString::default()).unwrap();
+        assert_file(&archive, name, b"x");
+        assert!(read(&archive, part).unwrap().is_none(), "{format:?}");
+    }
+}
+
+#[test]
+fn 長い名前のファイルを読んで検索する() {
+    let names: [&'static str; 3] = [
+        "a".repeat(3000).leak(),
+        "b".repeat(3000).leak(),
+        // `.`で始まる名前も使える。
+        ".c",
+    ];
+    let data = names.iter().fold(Builder::default(), |builder, name| {
+        builder.file(name, name.as_bytes())
+    });
+    let archive = open(data.build(), &KeyString::default()).unwrap();
+    for name in names {
+        assert_file(&archive, name, name.as_bytes());
+    }
+    assert_eq!(find_names(&archive, "*"), names);
+}
+
+#[test]
+fn 情報テーブルの外の名前をエラーにする() {
+    let mut data = Builder::default().file("a", "x").build();
+    // 名前`a`は、最上位のフォルダーの名前の12バイトの後にある。
+    replace_word(&mut data, 12, 1 << 40);
+    let archive = open(data, &KeyString::default()).unwrap();
+    assert_corrupted(read(&archive, "a"));
+    assert_corrupted(archive.find(Path::new("*")).map(drop));
 }
 
 #[test]

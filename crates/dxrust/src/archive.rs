@@ -121,6 +121,9 @@ impl Dx {
     /// 優先したほうにファイルがなければ、もう一方から探します。
     /// ファイルがあっても開けないときは、もう一方から探さずに`Error`を返します。
     /// ただし、アクセスを拒否されたときは、同じ名前のフォルダーと区別できないため、もう一方からも探します。
+    ///
+    /// 書庫自体を、ほかのプログラムが使っているなどの理由で開けないときは、フォルダーから探します。
+    /// フォルダーにもなければ、書庫を開けなかった原因を返します。
     pub fn set_dx_archive_priority(&self, priority: DxArchivePriority) {
         self.archive().set_priority(priority);
     }
@@ -163,7 +166,7 @@ impl Dx {
 
     /// DXアーカイブの全体を、別のスレッドでメモリに読み込みます。
     ///
-    /// `ASync`を`TRUE`にした`DXArchivePreLoad`に当たります。
+    /// `ASync`を`TRUE`にした`DXArchivePreLoad`に当たります。鍵文字列は、この関数を呼んだときのものを使います。
     ///
     /// ```no_run
     /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
@@ -179,7 +182,6 @@ impl Dx {
     /// # Errors
     ///
     /// `file_path`をフルパスに変換できないときと、スレッドを作れないときは[`Error::Core`]を返します。
-    /// 鍵文字列は、この関数を呼んだときのものを使います。
     /// 読み込みの失敗は[`DxArchivePreLoadTask::wait`]が返します。
     pub fn dx_archive_pre_load_async(
         &self,

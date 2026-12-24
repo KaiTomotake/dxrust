@@ -193,7 +193,15 @@ impl ArchiveStreamFunction {
             Archive::open_memory(Image::new(image), key_string)
         };
         let archive = load().map_err(|error| archive_error(path, error))?;
-        self.replace(key, archive);
+        let archives = lock(&self.archives);
+        // 読んでいる間にメモリの書庫が登録されていれば、そちらを使う。
+        let is_loaded = archives
+            .opened
+            .get(&key)
+            .is_some_and(|cached| cached.archive.is_in_memory());
+        if !is_loaded {
+            Self::replace(archives, key, archive);
+        }
         Ok(())
     }
 
@@ -211,7 +219,7 @@ impl ArchiveStreamFunction {
         let path = self.full_path(emulate_path.as_ref())?;
         let archive = Archive::open_memory(Image::new(image), &self.key_string())
             .map_err(|error| archive_error(&path, error))?;
-        self.replace(cache_key(&path), archive);
+        Self::replace(lock(&self.archives), cache_key(&path), archive);
         Ok(())
     }
 
@@ -270,8 +278,8 @@ impl ArchiveStreamFunction {
         lock(&self.settings).key_string.clone()
     }
 
-    fn replace(&self, key: OsString, archive: Archive) {
-        let mut archives = lock(&self.archives);
+    /// 書庫を登録する。同じパスの書庫は置き換える。
+    fn replace(mut archives: MutexGuard<'_, Archives>, key: OsString, archive: Archive) {
         // 上のフォルダーに見立てる書庫が増えたかもしれないため、調べ直す。
         archives.generation = archives.generation.wrapping_add(1);
         for cached in archives.opened.values_mut() {

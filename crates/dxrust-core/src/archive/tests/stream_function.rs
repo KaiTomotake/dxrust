@@ -8,7 +8,7 @@ use std::{
         Arc,
         Mutex,
         OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
 };
@@ -321,6 +321,10 @@ fn 鍵文字列はこれから開く書庫に使う() {
     files.write("game/sjis.dxa", key.file("a.txt", "a").build());
     function.set_key_string(Some("鍵")).unwrap();
     assert_eq!(function.check_file("sjis.dxa", "a.txt"), Ok(true));
+    // 空の文字列は、指定しないときと同じ鍵になる。
+    function.set_key_string(Some("")).unwrap();
+    function.release_all();
+    assert_eq!(function.check_file("default.dxa", "a.txt"), Ok(true));
     for key_string in ["😀", "a\0b"] {
         let error = function.set_key_string(Some(key_string)).unwrap_err();
         assert!(matches!(
@@ -403,15 +407,42 @@ fn 別のスレッドの読み込みは始めたときの鍵文字列を使う()
 }
 
 #[test]
+fn 読み込んでいる間に登録したメモリの書庫を残す() {
+    let slot = Arc::new(OnceLock::<Arc<ArchiveStreamFunction>>::new());
+    let hooked = Hooked {
+        files: Files::default(),
+        hook: {
+            let slot = Arc::clone(&slot);
+            move |_: &Path| {
+                let image = archive("a.txt", "memory");
+                slot.get()
+                    .unwrap()
+                    .set_mem_image(image, "data.dxa")
+                    .unwrap();
+            }
+        },
+    };
+    hooked
+        .files
+        .write("game/data.dxa", archive("a.txt", "file"));
+    let function = Arc::new(ArchiveStreamFunction::new(Arc::new(hooked)));
+    assert!(slot.set(Arc::clone(&function)).is_ok());
+    function.pre_load("data.dxa").unwrap();
+    assert_eq!(read(&function, "data/a.txt"), text_of("memory"));
+}
+
+#[test]
 fn 探している間に上の書庫が加わったら次から使う() {
     let slot = Arc::new(OnceLock::<Arc<ArchiveStreamFunction>>::new());
+    let is_added = AtomicBool::new(false);
     let hooked = Hooked {
         files: Files::default(),
         hook: {
             let slot = Arc::clone(&slot);
             move |path: &Path| {
                 // 上の書庫がないことを確かめた後、下の書庫を開いている間に加える。
-                if path == full("game/a/b.dxa") {
+                // 2回目からは、中のファイルを読むために開いている。
+                if path == full("game/a/b.dxa") && !is_added.swap(true, Ordering::Relaxed) {
                     let image = archive("b/c.txt", "shallow");
                     slot.get().unwrap().set_mem_image(image, "a.dxa").unwrap();
                 }

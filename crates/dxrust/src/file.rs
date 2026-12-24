@@ -22,7 +22,7 @@ use dxrust_core::{
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, WIN32_ERROR},
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE},
         Storage::FileSystem::{
             FILE_ATTRIBUTE_DIRECTORY,
             FILE_SHARE_READ,
@@ -305,16 +305,8 @@ impl StreamFunction for ReadOnlyFileAccess {
             Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
                 Ok(Box::new(std::iter::empty()))
             }
-            Err(error) => Err(io_error(&error)),
+            Err(error) => Err(error.into()),
         }
-    }
-}
-
-/// `io::Error::kind`で原因を区別できるように、`HRESULT`を元のエラーコードに戻す。
-fn io_error(error: &windows::core::Error) -> io::Error {
-    match WIN32_ERROR::from_error(error) {
-        Some(code) => io::Error::from_raw_os_error(code.0.cast_signed()),
-        None => io::Error::from_raw_os_error(error.code().0),
     }
 }
 
@@ -349,7 +341,7 @@ impl Iterator for Find {
             self.next = match unsafe { FindNextFileW(self.handle.0, &mut data) } {
                 Ok(()) => Some(Ok(data)),
                 Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => None,
-                Err(error) => Some(Err(io_error(&error))),
+                Err(error) => Some(Err(error.into())),
             };
             // そのフォルダー自身と親のフォルダーは除く。
             if info.name != "." && info.name != ".." {
