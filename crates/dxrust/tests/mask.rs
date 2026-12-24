@@ -723,8 +723,9 @@ fn 大きさやサンプル数が違う描画先を続けて使う() {
         dx.make_graph_with_options(width, height, &options).unwrap()
     };
     let targets = [
-        (make(64, 32, 1), [10, 20, 30, 40]),
+        // サンプル数を減らすと、前の描画先の内容が残っていれば、箱の周りに出る。
         (make(64, 32, 4), [50, 60, 70, 80]),
+        (make(64, 32, 1), [10, 20, 30, 40]),
         (make(400, 70, 1), [90, 100, 110, 120]),
         (make(64, 32, 1), [130, 140, 150, 160]),
     ];
@@ -1372,8 +1373,13 @@ fn シャドウマップにはマスクが働かない() {
     dx.set_draw_screen(&target).unwrap();
     set_ortho_camera(&dx);
     assert_eq!(record(), plain);
-    dx.set_mask_screen_graph(None).unwrap();
     dx.set_draw_screen(DrawScreen::Back).unwrap();
+    set_ortho_camera(&dx);
+    dx.set_render_target_to_shader(1, Some(GraphSurface::from(&target)))
+        .unwrap();
+    assert_eq!(record(), plain);
+    dx.set_render_target_to_shader(1, None).unwrap();
+    dx.set_mask_screen_graph(None).unwrap();
     let result = dx.shadow_map_draw(&shadow_map, || {
         let error = || graphics_error(GraphicsError::ShadowMapDrawing);
         assert_eq!(dx.draw_mask(0, 0, &small, MaskTransMode::None), error());
