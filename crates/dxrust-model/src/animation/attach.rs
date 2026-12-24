@@ -31,12 +31,19 @@ pub struct AnimPlayback {
 struct FramePlayback {
     /// このフレームを動かす、`AnimSet::anims`の番号。
     anim: Option<usize>,
-    /// `Anim::key_sets`の番号と、それが動かす、このフレームの中でのシェイプの番号。
+    /// `Anim::key_sets`の番号と、それが動かす、このフレームの中でのシェイプの番号。シェイプの番号の順に並ぶ。
     shapes: Vec<(usize, usize)>,
     blend_rate: f32,
     /// `Some`なら、全体の時間の代わりに使う時間。
     time: Option<f32>,
 }
+
+/// [`AnimPlayback::pose`]が使い回す、計算したキーの値です。
+///
+/// 同じ動きに対応するフレームが多くても、同じ時刻のキーの値は、1回だけ計算します。
+/// 時刻ごとの値を持ち続けるので、時間を変えたら新しくします。
+#[derive(Default)]
+pub struct AnimPoseCache(HashMap<(usize, u32), AnimValues>);
 
 impl AnimPlayback {
     /// `source`の`anim_index`番目のアニメーションを、`target`に取り付けます。
@@ -205,38 +212,40 @@ impl AnimPlayback {
 
     /// 現在の時間の、`index`番目のフレーム`frame`の姿勢を返します。このアニメーションが動かさないフレームなら`None`です。
     ///
+    /// `cache`には、同じ`source`と`self`でだけ使うものを渡します。
+    ///
     /// # Panics
     ///
     /// `index`番目のフレームがないとき。
-    pub fn pose(&self, source: &ModelData, index: usize, frame: &Frame) -> Option<FramePose> {
-        let anim = self.frames[index].anim?;
-        let values = self.values(source, anim, self.frame_time(index));
-        Some(values.pose(frame))
-    }
-
-    /// `time`のときの、`anim`番目に動かすフレームのキーの値。
-    fn values(&self, source: &ModelData, anim: usize, time: f32) -> AnimValues {
-        let set = self.anim_set(source);
-        AnimValues::new(set, &set.anims[anim], time)
-    }
-
-    /// `index`番目のフレームのシェイプの番号(フレームの中での番号)と、合成率を掛けた強さを返します。
-    pub(super) fn shape_rates(
+    pub fn pose(
         &self,
         source: &ModelData,
         index: usize,
-    ) -> impl Iterator<Item = (usize, f64)> {
-        let frame = &self.frames[index];
-        let anim = frame.anim.map(|anim| &self.anim_set(source).anims[anim]);
+        frame: &Frame,
+        cache: &mut AnimPoseCache,
+    ) -> Option<FramePose> {
+        let anim = self.frames[index].anim?;
         let time = self.frame_time(index);
-        let blend_rate = f64::from(frame.blend_rate);
-        frame.shapes.iter().filter_map(move |&(key_set, shape)| {
-            let key_set = &anim?.key_sets[key_set];
-            let KeySpan { now, next, rate } = key_set.span(time)?;
-            let keys = shape_keys(key_set)?;
-            let value = lerp(keys[now].into(), keys[next].into(), rate);
-            Some((shape, value * blend_rate))
-        })
+        let values = cache.0.entry((anim, time.to_bits())).or_insert_with(|| {
+            let set = self.anim_set(source);
+            AnimValues::new(set, &set.anims[anim], time)
+        });
+        Some(values.pose(frame))
+    }
+
+    /// `index`番目のフレームの中で`shape`番目のシェイプの、合成率を掛けた強さを返します。動かさないシェイプなら`None`です。
+    pub(super) fn shape_rate(&self, source: &ModelData, index: usize, shape: usize) -> Option<f64> {
+        let frame = &self.frames[index];
+        // シェイプの番号の順に並んでいる。
+        let position = (frame.shapes)
+            .binary_search_by_key(&shape, |&(_, shape)| shape)
+            .ok()?;
+        let anim = &self.anim_set(source).anims[frame.anim?];
+        let key_set = &anim.key_sets[frame.shapes[position].0];
+        let KeySpan { now, next, rate } = key_set.span(self.frame_time(index))?;
+        let keys = shape_keys(key_set)?;
+        let value = lerp(keys[now].into(), keys[next].into(), rate);
+        Some(value * f64::from(frame.blend_rate))
     }
 
     fn anim_set<'a>(&self, source: &'a ModelData) -> &'a AnimSet {
@@ -254,25 +263,18 @@ impl ModelData {
     /// 別のモデルに取り付けたものか、[`AnimPlayback::new`]に渡したものと違うモデルを渡して、番号の表すものがないとき。
     pub fn anim_local_matrices(&self, anims: &[(&AnimPlayback, &ModelData)]) -> Vec<MatrixD> {
         let mut poses = Vec::with_capacity(anims.len());
-        // 同じ動きに対応するフレームが多くても、同じ時刻のキーの値は、1回だけ計算する。
-        let mut values: Vec<HashMap<(usize, u32), AnimValues>> =
-            anims.iter().map(|_| HashMap::new()).collect();
+        let mut caches: Vec<_> = anims.iter().map(|_| AnimPoseCache::default()).collect();
         let frames = self.frames.iter().enumerate();
         frames
             .map(|(index, frame)| {
                 poses.clear();
-                poses.extend(anims.iter().zip(&mut values).filter_map(|(anim, values)| {
+                poses.extend(anims.iter().zip(&mut caches).filter_map(|(anim, cache)| {
                     let (playback, source) = anim;
                     let rate = playback.frame_blend_rate(index);
                     if rate == 0.0 {
                         return None;
                     }
-                    let anim = playback.frames[index].anim?;
-                    let time = playback.frame_time(index);
-                    let values = values
-                        .entry((anim, time.to_bits()))
-                        .or_insert_with(|| playback.values(source, anim, time));
-                    Some((rate, values.pose(frame)))
+                    Some((rate, playback.pose(source, index, frame, cache)?))
                 }));
                 blend_poses(&FramePose::new(frame), &poses)
             })

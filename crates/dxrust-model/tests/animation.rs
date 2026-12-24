@@ -50,7 +50,7 @@ fn frame(name: &str, parent: Option<usize>) -> SourceFrame {
     }
 }
 
-/// `names`のシェイプを持つ三角形のメッシュを加える。`index`番目のシェイプは、`index`番目の頂点を動かす。
+/// `names`のシェイプを持つ三角形のメッシュを加える。シェイプは、順に別の頂点を動かす。
 fn with_shapes(frame: SourceFrame, names: &[&str]) -> SourceFrame {
     let positions = [f(0.0, 0.0, 0.0), f(0.0, 1.0, 0.0), f(1.0, 0.0, 0.0)];
     let corners = (0..3).map(|position| SourceCorner {
@@ -60,7 +60,7 @@ fn with_shapes(frame: SourceFrame, names: &[&str]) -> SourceFrame {
     let shapes = names.iter().enumerate().map(|(index, name)| SourceShape {
         name: (*name).to_owned(),
         vertices: vec![SourceShapeVertex {
-            position_index: index,
+            position_index: index % 3,
             position: f(1.0, 2.0, 4.0),
             normal: f(0.5, 0.25, 0.125),
         }],
@@ -135,11 +135,29 @@ fn play(model: &ModelData, anim_index: usize, time: f32) -> AnimPlayback {
     playback
 }
 
+/// `playback`だけによる、`index`番目のフレームの姿勢。
+fn pose(model: &ModelData, playback: &AnimPlayback, index: usize) -> Option<FramePose> {
+    let frame = &model.frames()[index];
+    playback.pose(model, index, frame, &mut AnimPoseCache::default())
+}
+
+/// すべてのシェイプの、設定とアニメーションを合わせた強さ。
+fn shape_apply_rates(
+    model: &ModelData,
+    settings: &[ShapeRate],
+    anims: &[(&AnimPlayback, &ModelData)],
+) -> Vec<f64> {
+    assert_eq!(settings.len(), model.shapes().len());
+    (settings.iter().enumerate())
+        .map(|(shape, &setting)| model.shape_apply_rate(shape, setting, anims))
+        .collect()
+}
+
 /// 1つのフレーム`target`を、`set`で動かした、`time`のときの行列。
 fn local_matrix(target: SourceFrame, set: AnimSet, time: f32) -> MatrixD {
     let model = build(vec![target], vec![set]);
     let playback = play(&model, 0, time);
-    let pose = playback.pose(&model, 0, &model.frames()[0]).unwrap();
+    let pose = pose(&model, &playback, 0).unwrap();
     let matrix = pose.local_matrix();
     // 1つだけを合成率1で再生するときの行列と同じ。
     assert_matrix(
@@ -322,21 +340,35 @@ fn キーセットにモデル全体での番号を付ける() {
         vec![
             anim_set(vec![
                 anim(0, vec![keys(0.0), keys(1.0)]),
+                anim(1, Vec::new()),
                 anim(1, vec![keys(2.0)]),
+                anim(0, Vec::new()),
             ]),
             anim_set(Vec::new()),
             anim_set(vec![anim(1, vec![keys(3.0), keys(4.0)])]),
         ],
     );
-    assert_eq!(model.anim_key_set_num(), 5);
+    let table = AnimKeySetTable::new(&model);
+    assert_eq!(table.key_set_num(), 5);
     for index in 0..5 {
-        let key_set = model.anim_key_set(index).unwrap();
+        let key_set = table.key_set(&model, index).unwrap();
         assert_eq!(key_set.key(0), Some(AnimKey::Linear(index as f32)));
     }
-    assert!(model.anim_key_set(5).is_none());
-    for ((anim_index, target), first) in [((0, 0), 0), ((0, 1), 2), ((2, 0), 3)] {
-        assert_eq!(model.anim_first_key_set(anim_index, target), first);
+    for index in [5, usize::MAX] {
+        assert!(table.key_set(&model, index).is_none());
     }
+    for ((anim_index, target), first) in [
+        ((0, 0), 0),
+        ((0, 1), 2),
+        ((0, 2), 2),
+        ((0, 3), 3),
+        ((2, 0), 3),
+    ] {
+        assert_eq!(table.first_key_set(anim_index, target), first);
+    }
+    let empty = AnimKeySetTable::new(&build(vec![frame("", None)], Vec::new()));
+    assert_eq!(empty.key_set_num(), 0);
+    assert!(empty.key_set(&model, 0).is_none());
     model.set_anim_name(2, "走る".to_owned());
     let names: Vec<_> = model.anim_sets().iter().map(|set| &set.name).collect();
     assert_eq!(names, ["", "", "走る"]);
@@ -865,9 +897,10 @@ fn 行列のキーも回転と拡大に分けて混ぜる() {
 /// フレームごとに、対応するアニメーションが動かすX座標を返す。動かさなければ`None`。
 fn matched(target: &ModelData, source: &ModelData, name_check: bool) -> Vec<Option<f64>> {
     let playback = AnimPlayback::new(target, source, 0, name_check);
+    let mut cache = AnimPoseCache::default();
     (target.frames().iter().enumerate())
         .map(|(index, frame)| {
-            let pose = playback.pose(source, index, frame)?;
+            let pose = playback.pose(source, index, frame, &mut cache)?;
             Some(pose.local_matrix().m[3][0])
         })
         .collect()
@@ -1001,8 +1034,7 @@ fn 時間を全体とフレームに設定する() {
     assert_eq!(xs(&model, &playback), [40.0, 30.0, 30.0, 40.0]);
     // 1つだけの姿勢も、フレームの時間を使う。
     for (index, x) in [(0, 40.0), (1, 30.0), (2, 30.0)] {
-        let frame = &model.frames()[index];
-        let pose = playback.pose(&model, index, frame).unwrap();
+        let pose = pose(&model, &playback, index).unwrap();
         assert_eq!(pose.local_matrix().m[3][0], x);
     }
     // 全体の時間を変えても、フレームの時間は変わらない。
@@ -1079,7 +1111,7 @@ fn シェイプの強さを合わせる() {
             .iter()
             .map(|&playback| (playback, &source))
             .collect();
-        target.shape_apply_rates(settings, &anims)
+        shape_apply_rates(&target, settings, &anims)
     };
     assert_eq!(rates(&none, &[]), [0.0; 5]);
     // 名前は、対応するフレームの中で探す。
@@ -1117,7 +1149,7 @@ fn 同じシェイプを動かすキーは最後のものを使う() {
         )])],
     );
     let playback = play(&model, 0, 1.0);
-    let rates = model.shape_apply_rates(&[ShapeRate::default(); 2], &[(&playback, &model)]);
+    let rates = shape_apply_rates(&model, &[ShapeRate::default(); 2], &[(&playback, &model)]);
     assert_eq!(rates, [3.0, 5.0]);
 }
 
@@ -1191,7 +1223,7 @@ fn 値の変わらないキーは次のキーまで同じ値を使う() {
     let playback = play(&model, 0, 1.5);
     let anims = [(&playback, &model)];
     assert_eq!(model.anim_local_matrices(&anims)[0].m[3][0], 5.0);
-    let rates = model.shape_apply_rates(&[ShapeRate::default()], &anims);
+    let rates = shape_apply_rates(&model, &[ShapeRate::default()], &anims);
     assert_eq!(rates, [5.0]);
 }
 
@@ -1432,7 +1464,7 @@ fn 同じシェイプを動かすキーが多くても取り付けられる() {
     let mut playback = AnimPlayback::new(&model, &model, 0, true);
     playback.set_time(1.0);
     let settings = vec![ShapeRate::default(); FRAMES * 2];
-    let rates = model.shape_apply_rates(&settings, &[(&playback, &model)]);
+    let rates = shape_apply_rates(&model, &settings, &[(&playback, &model)]);
     // 名前が同じシェイプは、最初のものだけを動かす。
     let last = (KEYS - 1) as f64;
     assert!(rates.chunks(2).all(|pair| pair == [last, 0.0]));
@@ -1676,17 +1708,135 @@ fn 長い名前のシェイプを多くのキーが動かしても取り付け�
     // キーごとに名前を調べると、キーの数と名前の長さを掛けた時間がかかる。
     const KEYS: usize = 100_000;
     let name = "a".repeat(5_000_000);
-    // 同じ名前のシェイプは、どちらを動かすキーでも、最後のものを使う。
-    for last in [0, 1] {
-        let rates: Vec<_> = (0..KEYS)
-            .map(|index| ((index + last + 1) % 2, index as f32))
+    let names = [&*name; 2];
+    let frames = vec![with_shapes(frame("", None), &names)];
+    let rates: Vec<_> = (0..KEYS).map(|index| (index % 2, index as f32)).collect();
+    let model = build(frames, vec![anim_set(vec![shape_anim(0, &rates)])]);
+    let mut playback = AnimPlayback::new(&model, &model, 0, true);
+    playback.set_time(1.0);
+    let rates = shape_apply_rates(&model, &[ShapeRate::default(); 2], &[(&playback, &model)]);
+    assert_eq!(rates, [(KEYS - 1) as f64, 0.0]);
+}
+
+#[test]
+fn 同じ名前のシェイプを動かすキーは最後のものを使う() {
+    const NUM: usize = 20;
+    for last in 0..NUM {
+        // `last`番目のシェイプを動かすキーを、最後に置く。
+        let rates: Vec<_> = (1..=NUM)
+            .map(|index| ((last + index) % NUM, index as f32))
             .collect();
-        let frames = vec![with_shapes(frame("", None), &[&name, &name])];
-        let model = build(frames, vec![anim_set(vec![shape_anim(0, &rates)])]);
+        let frames = vec![frame("", None), with_shapes(frame("b", None), &["a"; NUM])];
+        let model = build(frames, vec![anim_set(vec![shape_anim(1, &rates)])]);
         let mut playback = AnimPlayback::new(&model, &model, 0, true);
         playback.set_time(1.0);
-        let rates = model.shape_apply_rates(&[ShapeRate::default(); 2], &[(&playback, &model)]);
-        assert_eq!(rates, [(KEYS - 1) as f64, 0.0]);
+        let settings = [ShapeRate::default(); NUM];
+        let rates = shape_apply_rates(&model, &settings, &[(&playback, &model)]);
+        let mut expected = [0.0; NUM];
+        expected[0] = NUM as f64;
+        assert_eq!(rates, expected);
+    }
+}
+
+#[test]
+fn 足すアニメーションの大きく変わる角度を行列で補間する() {
+    let at = |rotate: Vector, key_set: AnimKeySet, time| {
+        let target = SourceFrame {
+            rotate,
+            ..Default::default()
+        };
+        let set = AnimSet {
+            is_add: true,
+            ..anim_set(vec![anim(0, vec![key_set])])
+        };
+        local_matrix(target, set, time)
+    };
+    let order = [0, 1, 2];
+    let [x, y, z] = [0.3_f32, 0.4, 0.5].map(f64::from);
+    let initial = f(0.3, 0.4, 0.5);
+    // 初期状態の角度を足した2つの回転を、補間する。
+    let vectors = AnimKeys::Vector(vec![f(0.0, 0.0, 0.0), f(2.0, 0.0, 0.0)]);
+    let expected = mix(
+        rotate(order, [x, y, z]),
+        rotate(order, [x + 2.0, y, z]),
+        0.25,
+    );
+    assert_matrix(
+        &at(initial, key_set(AnimTarget::Rotate, vectors), 0.25),
+        &orthonormalize(expected),
+    );
+    let linear = |angle| key_set(AnimTarget::RotateX, AnimKeys::Linear(vec![0.0, angle]));
+    let turned = MatrixD::rotation_x;
+    let expected =
+        mix(turned(x), turned(x + 2.0), 0.25) * MatrixD::rotation_y(y) * MatrixD::rotation_z(z);
+    assert_matrix(&at(initial, linear(2.0), 0.25), &orthonormalize(expected));
+    // 反対の向きになるときに選ぶキーにも、初期状態の角度を足す。
+    let actual = at(f(0.7, 0.0, 0.0), linear(std::f32::consts::PI), 0.5);
+    assert_matrix(&actual, &turned(f64::from(0.7_f32) + PI));
+}
+
+#[test]
+fn 反対の向きでは軸ごとに時刻が近い方のキーを選ぶ() {
+    // X軸は半回転の中間、Y軸は4分の1の時刻。
+    let half = std::f32::consts::PI;
+    let slow = AnimKeySet {
+        target: AnimTarget::RotateY,
+        times: AnimTimes::Unit {
+            start: 0.0,
+            unit: 2.0,
+        },
+        keys: AnimKeys::Linear(vec![0.5, 1.0]),
+    };
+    let sets = vec![
+        key_set(AnimTarget::RotateX, AnimKeys::Linear(vec![0.0, half])),
+        slow,
+    ];
+    let actual = local_matrix(frame("", None), anim_set(vec![anim(0, sets)]), 0.5);
+    assert_matrix(&actual, &rotate([0, 1, 2], [PI, 0.5, 0.0]));
+}
+
+#[test]
+fn 大きなモデルでも番号を1つずつ調べられる() {
+    // 1つ調べるたびに全体を計算すると、数の2乗の時間がかかる。
+    const NUM: usize = 50_000;
+    let frames = (0..NUM)
+        .map(|index| match index {
+            0 => with_shapes(frame("", None), &[""; NUM]),
+            _ => frame("", None),
+        })
+        .collect();
+    let moves = (0..NUM).map(|index| {
+        let keys = AnimKeys::Linear(vec![index as f32]);
+        anim(index, vec![key_set(AnimTarget::TranslateX, keys)])
+    });
+    // 1番のアニメーションは、0番のフレームだけを、多くのキーで動かす。
+    let shapes = (0..NUM).map(|shape| {
+        let keys = AnimKeys::Linear(vec![shape as f32]);
+        key_set(AnimTarget::Shape(shape), keys)
+    });
+    let sets = vec![
+        anim_set(moves.collect()),
+        anim_set(vec![anim(0, shapes.collect())]),
+    ];
+    let model = build(frames, sets);
+
+    let table = AnimKeySetTable::new(&model);
+    for index in 0..NUM {
+        assert_eq!(table.first_key_set(0, index), index);
+        let key_set = table.key_set(&model, index).unwrap();
+        assert_eq!(key_set.key(0), Some(AnimKey::Linear(index as f32)));
+    }
+
+    // 名前で対応させると、どのフレームも0番の動きに対応する。
+    let named = AnimPlayback::new(&model, &model, 1, true);
+    let mut cache = AnimPoseCache::default();
+    for (index, frame) in model.frames().iter().enumerate() {
+        assert!(named.pose(&model, index, frame, &mut cache).is_some());
+    }
+    let ordered = AnimPlayback::new(&model, &model, 1, false);
+    for shape in 0..NUM {
+        let rate = model.shape_apply_rate(shape, ShapeRate::default(), &[(&ordered, &model)]);
+        assert_eq!(rate, shape as f64);
     }
 }
 

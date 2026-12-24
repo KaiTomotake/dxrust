@@ -15,9 +15,11 @@ mod options;
 
 pub use animation::{
     AnimKey,
+    AnimKeySetTable,
     AnimKeyTimeType,
     AnimKeyType,
     AnimPlayback,
+    AnimPoseCache,
     FramePose,
     ShapeOffset,
     ShapeRate,

@@ -41,37 +41,30 @@ pub struct ShapeOffset {
 }
 
 impl ModelData {
-    /// すべてのシェイプの、設定とアニメーションを合わせた強さを返します。
+    /// `shape`番目のシェイプの、設定とアニメーションを合わせた強さを返します。
     ///
-    /// `settings`は、シェイプごとの設定です。`anims`は、取り付けたアニメーションと、そのキーを持つモデルの組です。
+    /// `setting`は、このシェイプの設定です。`anims`は、取り付けたアニメーションと、そのキーを持つモデルの組です。
     ///
     /// # Panics
     ///
-    /// `settings`の数がシェイプの数より少ないとき。別のモデルに取り付けたものか、[`AnimPlayback::new`]に渡したものと
+    /// `shape`番目のシェイプがないとき。別のモデルに取り付けたものか、[`AnimPlayback::new`]に渡したものと
     /// 違うモデルを`anims`に渡して、番号の表すものがないとき。
-    pub fn shape_apply_rates(
+    pub fn shape_apply_rate(
         &self,
-        settings: &[ShapeRate],
+        shape: usize,
+        setting: ShapeRate,
         anims: &[(&AnimPlayback, &ModelData)],
-    ) -> Vec<f64> {
-        let mut rates: Vec<_> = settings
-            .iter()
-            .map(|setting| f64::from(setting.rate))
-            .collect();
-        for (index, frame) in self.frames.iter().enumerate() {
-            if frame.shapes.is_empty() {
-                continue;
-            }
-            for (playback, source) in anims.iter().filter(|(playback, _)| playback.use_shape) {
-                for (shape, rate) in playback.shape_rates(source, index) {
-                    let shape = frame.shapes.start + shape;
-                    if settings[shape].rate_type == ShapeRateType::Add {
-                        rates[shape] += rate;
-                    }
-                }
-            }
+    ) -> f64 {
+        let rate = f64::from(setting.rate);
+        if setting.rate_type == ShapeRateType::Overwrite {
+            return rate;
         }
-        rates
+        let frame = self.shapes[shape].frame;
+        let index = shape - self.frames[frame].shapes.start;
+        (anims.iter())
+            .filter(|(playback, _)| playback.use_shape)
+            .filter_map(|(playback, source)| playback.shape_rate(source, frame, index))
+            .fold(rate, |sum, rate| sum + rate)
     }
 
     /// シェイプで変形するメッシュの番号と、その頂点([`Mesh::vertices`](crate::Mesh::vertices)と同じ順)の変化を返します。

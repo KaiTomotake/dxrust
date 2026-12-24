@@ -2,7 +2,7 @@
 
 use dxrust_core::math::{Matrix, MatrixD, Quaternion, QuaternionD, Vector};
 
-use crate::{Anim, AnimKeySet, AnimKeys, AnimTimes, ModelData};
+use crate::{AnimKeySet, AnimKeys, AnimTimes, ModelData};
 
 /// 補間しないとみなす、キーの間隔の上限。原典と同じ値。
 const MIN_UNIT_TIME: f32 = 0.000_000_1;
@@ -191,44 +191,72 @@ impl AnimKeySet {
     }
 }
 
-impl ModelData {
+/// モデル全体での番号から、キーの集まりを引く表です。
+///
+/// 番号は、アニメーションの順、その中の動かすフレームの順に続きます。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimKeySetTable {
+    /// 動かすフレームごとの、アニメーションの番号と、その中での番号。
+    anims: Vec<(usize, usize)>,
+    /// `anims`と同じ順の、最初のキーの集まりの番号。
+    first_key_sets: Vec<usize>,
+    /// アニメーションごとの、`anims`の最初の番号。
+    first_anims: Vec<usize>,
+    key_set_num: usize,
+}
+
+impl AnimKeySetTable {
+    /// `model`の表を作ります。
+    pub fn new(model: &ModelData) -> Self {
+        let mut table = Self {
+            anims: Vec::new(),
+            first_key_sets: Vec::new(),
+            first_anims: Vec::new(),
+            key_set_num: 0,
+        };
+        for (set_index, set) in model.anim_sets.iter().enumerate() {
+            table.first_anims.push(table.anims.len());
+            for (target, anim) in set.anims.iter().enumerate() {
+                table.anims.push((set_index, target));
+                table.first_key_sets.push(table.key_set_num);
+                table.key_set_num += anim.key_sets.len();
+            }
+        }
+        table
+    }
+
     /// すべてのアニメーションの、キーの集まりの数を返します。
-    pub fn anim_key_set_num(&self) -> usize {
-        self.anims().map(|anim| anim.key_sets.len()).sum()
+    pub const fn key_set_num(&self) -> usize {
+        self.key_set_num
     }
 
     /// モデル全体での番号が`index`の、キーの集まりを返します。
     ///
-    /// 番号は、アニメーションの順、その中の動かすフレームの順に続きます。
-    pub fn anim_key_set(&self, mut index: usize) -> Option<&AnimKeySet> {
-        for anim in self.anims() {
-            match anim.key_sets.get(index) {
-                Some(key_set) => return Some(key_set),
-                None => index -= anim.key_sets.len(),
-            }
+    /// # Panics
+    ///
+    /// `model`が、[`Self::new`]に渡したものと違うとき。
+    pub fn key_set<'a>(&self, model: &'a ModelData, index: usize) -> Option<&'a AnimKeySet> {
+        if index >= self.key_set_num {
+            return None;
         }
-        None
+        // キーのない動きは、次の動きと最初の番号が同じなので、最後のものを選ぶ。
+        let position = self.first_key_sets.partition_point(|&first| first <= index) - 1;
+        let (set_index, target) = self.anims[position];
+        let anim = &model.anim_sets[set_index].anims[target];
+        anim.key_sets.get(index - self.first_key_sets[position])
     }
 
     /// `anim_index`番目のアニメーションの、`target`番目に動かすフレームの最初のキーの集まりの、モデル全体での番号を返します。
     ///
     /// # Panics
     ///
-    /// `anim_index`番目のアニメーションがないとき。
-    pub fn anim_first_key_set(&self, anim_index: usize, target: usize) -> usize {
-        let anims = self.anim_sets[..anim_index]
-            .iter()
-            .flat_map(|set| &set.anims);
-        anims
-            .chain(self.anim_sets[anim_index].anims.iter().take(target))
-            .map(|anim| anim.key_sets.len())
-            .sum()
+    /// 番号の表すものがないとき。
+    pub fn first_key_set(&self, anim_index: usize, target: usize) -> usize {
+        self.first_key_sets[self.first_anims[anim_index] + target]
     }
+}
 
-    fn anims(&self) -> impl Iterator<Item = &Anim> {
-        self.anim_sets.iter().flat_map(|set| &set.anims)
-    }
-
+impl ModelData {
     /// `anim_index`番目のアニメーションの名前を変えます。
     ///
     /// # Panics

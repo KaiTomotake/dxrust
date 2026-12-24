@@ -11,7 +11,7 @@ mod shape;
 mod texture;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     fmt,
     ops::Range,
     path::Path,
@@ -21,6 +21,7 @@ use std::{
 use dxrust_core::{Error as CoreError, FileError, math::MatrixD};
 use dxrust_model::{
     AddressMode,
+    AnimKeySetTable,
     DrawMaterial,
     FilterMode,
     FrameMatrix,
@@ -145,6 +146,8 @@ struct ModelBase {
     use_pack_draw: bool,
     /// `data`の頂点から作ったバッファ。頂点を変えたら、作り直させる。
     buffers: ModelBuffers,
+    /// アニメーションのキーの番号の表。最初に使うときに作る。キーは、読み込んだ後に変わらない。
+    key_set_table: OnceCell<AnimKeySetTable>,
 }
 
 impl ModelBase {
@@ -154,6 +157,7 @@ impl ModelBase {
             textures,
             use_pack_draw,
             buffers: ModelBuffers::default(),
+            key_set_table: OnceCell::new(),
         })
     }
 }

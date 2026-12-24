@@ -1,7 +1,7 @@
 //! モデルのアニメーションの取り付けと再生、キーの情報。
 
 use std::{
-    cell::Ref,
+    cell::{Ref, RefCell},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -13,9 +13,11 @@ use dxrust_core::{
 use dxrust_model::{
     AnimKey,
     AnimKeySet,
+    AnimKeySetTable,
     AnimKeyTimeType,
     AnimKeyType,
     AnimPlayback,
+    AnimPoseCache,
     AnimSet,
     AnimTarget,
     ModelData,
@@ -56,6 +58,8 @@ pub(super) struct ModelAnimation {
 struct Attached {
     id: AttachedAnim,
     playback: AnimPlayback,
+    /// 1つだけの姿勢を調べるときに使う。設定を変えたら、空にする。
+    pose_cache: RefCell<AnimPoseCache>,
     /// キーを持つモデル。元のモデルを解放した後も使う。
     source: Rc<ModelBase>,
 }
@@ -88,6 +92,12 @@ impl ModelAnimation {
 
     fn get(&self, anim: AttachedAnim) -> Result<&Attached, CoreError> {
         Ok(&self.attached[self.position(anim)?])
+    }
+}
+
+impl ModelBase {
+    fn key_set_table(&self) -> &AnimKeySetTable {
+        (self.key_set_table).get_or_init(|| AnimKeySetTable::new(&self.data.borrow()))
     }
 }
 
@@ -133,7 +143,9 @@ impl Dx {
     ) -> Result<(), Error> {
         let animation = &mut *model.0.get(self.enter())?.animation.borrow_mut();
         let position = animation.position(anim)?;
-        update(&mut animation.attached[position].playback);
+        let attached = &mut animation.attached[position];
+        update(&mut attached.playback);
+        attached.pose_cache = RefCell::default();
         animation.locals = None;
         Ok(())
     }
@@ -182,9 +194,10 @@ impl Dx {
         key_set_index: usize,
         get: impl FnOnce(&AnimKeySet) -> R,
     ) -> Result<R, Error> {
-        let data = model.0.get(self.enter())?.base.data.borrow();
-        let key_set = data
-            .anim_key_set(key_set_index)
+        let base = &model.0.get(self.enter())?.base;
+        let data = base.data.borrow();
+        let key_set = (base.key_set_table())
+            .key_set(&data, key_set_index)
             .ok_or_else(|| missing_index("key_set_index"))?;
         Ok(get(key_set))
     }
@@ -263,6 +276,7 @@ impl Dx {
         animation.attached.push(Attached {
             id,
             playback,
+            pose_cache: RefCell::default(),
             source: Rc::clone(source),
         });
         animation.locals = None;
@@ -469,10 +483,18 @@ impl Dx {
         check_index(FRAME_INDEX, frame_index, data.frames().len())?;
         let animation = resource.animation.borrow();
         let Attached {
-            playback, source, ..
+            playback,
+            pose_cache,
+            source,
+            ..
         } = animation.get(anim)?;
         let frame = &data.frames()[frame_index];
-        let pose = playback.pose(&source.data.borrow(), frame_index, frame);
+        let pose = playback.pose(
+            &source.data.borrow(),
+            frame_index,
+            frame,
+            &mut pose_cache.borrow_mut(),
+        );
         Ok(pose.map(|pose| pose.local_matrix()))
     }
 }
@@ -613,15 +635,19 @@ impl Dx {
     ) -> Result<usize, Error> {
         let num = self.model_anim_target_frame_key_set_num(model, anim_index, target_index)?;
         check_index("index", index, num)?;
-        let data = model.0.get(self.enter())?.base.data.borrow();
-        Ok(data.anim_first_key_set(anim_index, target_index) + index)
+        let table = model.0.get(self.enter())?.base.key_set_table();
+        Ok(table.first_key_set(anim_index, target_index) + index)
     }
 
     /// モデル全体のキーセットの数を返します。`MV1GetAnimKeySetNum`に当たります。
     #[doc(alias = "MV1GetAnimKeySetNum")]
     pub fn model_anim_key_set_num(&self, model: &Model) -> Result<usize, Error> {
-        let base = &model.0.get(self.enter())?.base;
-        Ok(base.data.borrow().anim_key_set_num())
+        Ok(model
+            .0
+            .get(self.enter())?
+            .base
+            .key_set_table()
+            .key_set_num())
     }
 
     /// キーセットの、キーの値の形式を返します。`MV1GetAnimKeySetType`に当たります。

@@ -10,7 +10,7 @@ mod key;
 mod pose;
 mod shape;
 
-pub use attach::AnimPlayback;
-pub use key::{AnimKey, AnimKeyTimeType, AnimKeyType};
+pub use attach::{AnimPlayback, AnimPoseCache};
+pub use key::{AnimKey, AnimKeySetTable, AnimKeyTimeType, AnimKeyType};
 pub use pose::{FramePose, blend_poses};
 pub use shape::{ShapeOffset, ShapeRate, ShapeRateType};

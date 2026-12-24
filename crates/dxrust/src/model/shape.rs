@@ -47,7 +47,12 @@ impl ModelResource {
     pub(super) fn deformed_meshes(&self, data: &ModelData) -> Rc<DeformedMeshes> {
         let shapes = &mut *self.shapes.borrow_mut();
         let rates = if shapes.is_used && !shapes.settings.is_empty() {
-            self.shape_apply_rates(&shapes.settings, data)
+            let settings = shapes.settings.iter().enumerate();
+            self.animation.borrow().with_anims(|anims| {
+                settings
+                    .map(|(shape, &setting)| data.shape_apply_rate(shape, setting, anims))
+                    .collect()
+            })
         } else {
             Vec::new()
         };
@@ -65,10 +70,6 @@ impl ModelResource {
             });
         }
         Rc::clone(&shapes.deformed)
-    }
-
-    fn shape_apply_rates(&self, settings: &[ShapeRate], data: &ModelData) -> Vec<f64> {
-        (self.animation.borrow()).with_anims(|anims| data.shape_apply_rates(settings, anims))
     }
 }
 
@@ -204,7 +205,9 @@ impl Dx {
     pub fn model_shape_apply_rate(&self, model: &Model, shape_index: usize) -> Result<f32, Error> {
         let (resource, _) = self.model_shape(model, shape_index)?;
         let data = resource.base.data.borrow();
-        let rates = resource.shape_apply_rates(&resource.shapes.borrow().settings, &data);
-        Ok(rates[shape_index] as f32)
+        let setting = resource.shapes.borrow().settings[shape_index];
+        let rate = (resource.animation.borrow())
+            .with_anims(|anims| data.shape_apply_rate(shape_index, setting, anims));
+        Ok(rate as f32)
     }
 }
