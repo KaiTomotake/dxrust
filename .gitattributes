@@ -2,3 +2,5 @@
 *.dxa binary
 *.f32 binary
 *.ogg binary
+*.ogv binary
+*.yuv binary
