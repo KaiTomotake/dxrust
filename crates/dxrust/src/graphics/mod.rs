@@ -11,6 +11,7 @@ mod camera;
 mod depth_fog;
 mod device;
 mod display;
+mod filter;
 mod frame;
 mod graph;
 mod graph_create;
@@ -45,6 +46,7 @@ use self::{
     batch::{Batch, Destination, Vertex},
     device::Device,
     frame::FrameInfo,
+    graph::GraphTexture,
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
@@ -67,6 +69,7 @@ pub use self::{
         UseDisplay,
         VideoMemorySize,
     },
+    filter::{BrightClipType, GraphFilter, GraphFilterBltBlendMode, HueType},
     graph::Graph,
     graph_div::GraphDivision,
     graph_lock::GraphLock,
@@ -168,6 +171,7 @@ pub(crate) struct GraphicsState {
     scaling: Cell<FullScreenScalingMode>,
     draw_setting: Cell<DrawSetting>,
     transform: RefCell<Transform>,
+    filter_blend_mode: Cell<GraphFilterBltBlendMode>,
     frame: Cell<FrameInfo>,
 }
 
@@ -180,6 +184,7 @@ impl GraphicsState {
             scaling: Cell::new(config.scaling()),
             draw_setting: Cell::default(),
             transform: RefCell::new(Transform::new(screen_size)?),
+            filter_blend_mode: Cell::default(),
             frame: Cell::default(),
         })
     }
@@ -271,6 +276,8 @@ pub(crate) struct Graphics {
     front_copied_at: Cell<Instant>,
     /// 描画画面の代わりに表示する、利用者の画像。最初に使うときに、画面と同じ大きさで作る。
     user_image: RefCell<Option<Screen>>,
+    /// 直接描けない画像にフィルターの結果を書き込むための、最後に使った作業用のテクスチャ。
+    filter_work: RefCell<Option<Rc<GraphTexture>>>,
     batch: Batch,
     presenter: Presenter,
     swap_chain: SwapChain,
@@ -384,6 +391,7 @@ impl Inner {
             z_buffer_graph: RefCell::default(),
             front_copied_at: Cell::new(Instant::now()),
             user_image: RefCell::new(None),
+            filter_work: RefCell::new(None),
             batch,
             presenter,
             swap_chain,

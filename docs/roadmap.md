@@ -131,9 +131,9 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u29-measure-string](#u29-measure-string) | 文字列の計測 | 40 | `u26-font` |
 | [u30-text-input](#u30-text-input) | 文字列入力とIME | 72 | `u06-system`、`u17-input`、`u23-shape2d`、`u28-draw-string`、`u29-measure-string` |
 | [u31-mask](#u31-mask) | マスク画面 | 34 | `u21-graph-create`、`u24-render-target`、`u28-draw-string` |
-| [u32-filter-color](#u32-filter-color) | フィルターの基盤と色調系 | 5 | `u24-render-target` |
+| [u32-filter-color](#u32-filter-color) | フィルターの基盤と色調系 | 4 | `u24-render-target` |
 | [u33-filter-spatial](#u33-filter-spatial) | ぼかし・拡大縮小・SSAO | 0 | `u32-filter-color`、`u35-camera` |
-| [u34-graph-blend](#u34-graph-blend) | 画像の合成 | 4 | `u32-filter-color` |
+| [u34-graph-blend](#u34-graph-blend) | 画像の合成 | 5 | `u32-filter-color` |
 | [u35-camera](#u35-camera) | カメラと座標変換 | 110 | `u02-math`、`u19-draw2d` |
 | [u36-render-state](#u36-render-state) | Zバッファ・フォグ・カリング・テクスチャ座標 | 38 | `u24-render-target`、`u35-camera` |
 | [u37-primitive3d](#u37-primitive3d) | 3D図形とポリゴン | 44 | `u36-render-state` |
@@ -453,7 +453,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 
 フィルターの基盤と色調系
 
-- 対象機能: `SetGraphFilterBltBlendMode`、`SetGraphBlendScalingFilterMode`、`GraphFilter`、`GraphFilterBlt`、`GraphFilterRectBlt`。全体は割り当て表の`u32-filter-color`を参照
+- 対象機能: `SetGraphFilterBltBlendMode`、`GraphFilter`、`GraphFilterBlt`、`GraphFilterRectBlt`。全体は割り当て表の`u32-filter-color`を参照
 - 原典: `DxGraphicsFilter.cpp`、`Windows/DxGraphicsFilterD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/filter/{mod,color}.rs`、`crates/dxrust/shaders/filter_color.hlsl`
 - 完了条件: フィルターの種類と引数を1つの`enum`で表す。モノトーン、明るさ、HSB、反転、レベル、2階調、グラデーションマップ、置換、α変換、YUV変換、float色のスケーリングと、それぞれの乗算済みα版を試験する。
@@ -471,7 +471,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 
 画像の合成
 
-- 対象機能: `GraphBlend`、`GraphBlendBlt`、`GraphBlendRectBlt`、`GraphBlendRectBlt2`。全体は割り当て表の`u34-graph-blend`を参照
+- 対象機能: `SetGraphBlendScalingFilterMode`、`GraphBlend`、`GraphBlendBlt`、`GraphBlendRectBlt`、`GraphBlendRectBlt2`。全体は割り当て表の`u34-graph-blend`を参照
 - 原典: `DxGraphicsFilter.cpp`、`Windows/DxGraphicsFilterD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/graph_blend.rs`、`crates/dxrust/shaders/graph_blend.hlsl`
 - 完了条件: `DX_GRAPH_BLEND_*`の全種類と乗算済みα版、位置と拡大率の指定を、合成式から計算した画素値で試験する。
