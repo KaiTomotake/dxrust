@@ -54,6 +54,7 @@ mod image_wic;
 mod input;
 mod instance;
 mod log;
+mod model;
 mod soft_image;
 mod sound;
 mod system;
@@ -148,6 +149,13 @@ pub use dxrust_core::{
         Vector,
         VectorD,
     },
+};
+pub use dxrust_model::{
+    LoadModelOptions,
+    ModelError,
+    PmdPmxAnimationFpsMode,
+    SaveMv1Options,
+    SaveMv1Type,
 };
 pub use error::{
     Error,
@@ -246,6 +254,7 @@ pub use input::{
     TouchInputData,
     TouchInputPoint,
 };
+pub use model::{MaterialParam, Model, ModelVertex};
 pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
 pub use system::{

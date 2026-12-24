@@ -15,6 +15,7 @@ use std::io;
 
 pub use crc32::hash_crc32;
 pub use error::ArchiveError;
+pub use lz::{dxa_decode, dxa_encode};
 pub use stream_function::{ArchiveStreamFunction, DxArchivePreLoadTask, DxArchivePriority};
 
 /// `capacity`バイトを確保した、空の`Vec`を作る。

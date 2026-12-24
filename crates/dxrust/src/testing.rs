@@ -6,6 +6,7 @@ mod sound;
 
 use std::{cell::Cell, rc::Rc};
 
+use dxrust_model::ModelData;
 use windows::{
     Win32::{
         Foundation::LRESULT,
@@ -49,6 +50,7 @@ use crate::{
     Font,
     Graph,
     GraphicsError,
+    Model,
     MultiSample,
     Rect,
     TextureFormat,
@@ -82,6 +84,17 @@ impl Image {
 pub fn read_back_screen(dx: &Dx) -> Result<Image, Error> {
     let graphics = dx.enter().graphics.get()?;
     Ok(read_back(&graphics, &graphics.main_screen()?.texture, 0)?)
+}
+
+/// モデルのデータを返します。
+pub fn model_data(dx: &Dx, model: &Model) -> Result<ModelData, Error> {
+    Ok(model.base(dx.enter())?.0.clone())
+}
+
+/// モデルのテクスチャに使う画像を、テクスチャの番号の順に返します。
+pub fn model_textures(dx: &Dx, model: &Model) -> Result<Vec<Option<Graph>>, Error> {
+    let (_, textures) = model.base(dx.enter())?;
+    Ok(textures.into_iter().map(Option::<&Graph>::cloned).collect())
 }
 
 /// 現在の描画先と一緒に使うZバッファの、`rect`の内側のZ値を`depth`(手前が0、奥が1)にします。描画先の内側だけを変えます。

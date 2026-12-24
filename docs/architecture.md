@@ -17,6 +17,8 @@
 | `crates/dxrust-codec/src/ogg/` | Oggコンテナのページとパケットの読み取り。つながれたストリームから目的の形式を選ぶ処理は`chain.rs`にある。中身の形式には依存しない |
 | `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
 | `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す |
+| `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs` |
+| `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
 | `crates/dxrust/src/com.rs` | COMの寿命 |
@@ -60,6 +62,7 @@
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
 | `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
+| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -143,6 +146,7 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 
 初期化と終了の経過のように、原因を調べるときに役立つ情報は、`self.log.add_system(format_args!(…))?`で出力します。
 書き込みの失敗は、呼び出した関数の`Error`として返します。失敗は戻り値で伝え、ログだけに出すことはしません。
+例外は、モデルのテクスチャの画像がない場合です(「3Dモデル」を参照)。
 初期化と終了の失敗は、`DxBuilder::init`と`Inner::shut_down`がまとめて記録します。
 
 ### ファイルの読み込み
@@ -162,6 +166,23 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 正しいデータでも対応していない機能を使う場合は、`Unsupported`を返します。`dxrust`は、このエラーと`UnknownFormat`の
 ときだけ、OSの画像コーデックで読めるかを試します。壊れたデータには`Truncated`か`InvalidData`を返します。
+
+### 3Dモデル
+
+モデルは、2つに分けて持ちます。
+
+- `ModelData`: ファイルから決まる、変わらない内容。`dxrust-model`にあり、OSを使わずに試験できます
+- `ModelResource`: 位置や再生中のアニメーションなど、モデルごとに変わる状態。`duplicate_model`は、`ModelBase`を`Rc`で共有する新しい`ModelResource`を作ります
+
+`ModelData`の番号と範囲は、作るときに確かめます。フィールドを公開せず、変える処理は`dxrust-model`の中に書くことで、
+使う側が番号を確かめずに済むようにします。
+
+モデルのテクスチャの画像のファイルがないときは、DxLibと同じく、白い画像で続けてログに記録します。ファイルの内容が不正なときは、エラーを返します。
+1枚の画像がなくてもモデルを使えるようにするための例外です。
+
+MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel::build`で`ModelData`にします。面の三角形への分割、
+法線の計算、ボーンの数による分割は`build`が行います。形式の判定は、`Dx::load_model_with_options`と`load_model_from_mem`の
+`load_mv1`の呼び出しに加えます。テクスチャの画像は、どの形式でも`model/texture.rs`で読みます。
 
 ### 描画
 
@@ -293,7 +314,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 Linuxでは、次のように検査します。
 
 ```sh
-cargo test -p dxrust-core -p dxrust-codec
+cargo test -p dxrust-core -p dxrust-codec -p dxrust-model
 cargo clippy --tests --workspace --locked --target x86_64-pc-windows-msvc -- --deny warnings
 cargo clippy --workspace --locked --target x86_64-pc-windows-msvc -- --deny warnings
 ```
