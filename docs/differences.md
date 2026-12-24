@@ -247,6 +247,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `SetDrawValidGraphCreateFlag`と`SetDrawValidAlphaChannelGraphCreateFlag`などの大域的な設定で、後から作る画像を描画先にできるようにする | `ScreenOptions`を`GraphOptions::draw_valid`に設定する。設定を取得する関数はなく、フィールドを読む | 設定の戻し忘れが、ほかの画像に影響しないようにするため |
 | `SetDrawValidFloatTypeGraphCreateFlag`、`SetCreateDrawValidGraphChannelNum`、`SetCreateGraphChannelBitDepth`と、`SetCreateGraphColorBitDepth`の組み合わせで、画素の形式を決める | `ScreenOptions::channel_format`の1つの値で決める。16ビットの`R5G6B5`だけは、`GraphOptions::color_bit_depth`で選ぶ | 無効な組み合わせをなくすため |
 | `SetDrawValidGraphCreateZBufferFlag`と`SetCreateDrawValidGraphZBufferBitDepth`で、Zバッファの有無とビット数を別々に設定する | `ScreenOptions::z_buffer`の1つの値で設定する | 同上 |
+| `SetDrawValidGraphCreateZBufferFlag(FALSE)`でも、画面と画像の片方だけがマルチサンプルなら、専用のZバッファを作る | `ScreenOptions::z_buffer`が`None`なら作らない | 設定のとおりにするため |
 | `SetDrawValidGraphCreateFlag`で作った画像を描画先にしたまま、入力に使える。Direct3D 11が入力を外すため、正しく描かれない | `GraphicsError::DrawScreenInUse`を返す | 誤りに気付けるようにするため |
 | 描画先の画像を削除すると、描画先が表画面になる。Zバッファに使っている画像を削除すると、既定のZバッファに戻る | 設定を変えるまで、画像が残る | 値を持っている間は、資源が有効であるようにするため |
 | `SetUseSetDrawScreenSettingReset(FALSE)`では、描く範囲を設定していなくても、元の描画先の全体が描く範囲として残る | `set_draw_area`で設定した範囲だけが残る。設定していなければ、新しい描画先の全体になる | 新しい描画先の方が大きいときに、一部にしか描けなくなるのを防ぐため |
@@ -263,9 +264,10 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `SetZBufferBitDepth`と`SetCreateDrawValidGraphZBufferBitDepth`にビット数を整数で渡す | `ZBufferBitDepth`を渡す | 無効な値を渡せないようにするため |
 | Direct3D 11版の`SetUseGraphZBuffer`は、Zバッファの設定を変えると、画像の色も0にする | 色は変えない | Zバッファの設定が、描いた内容を消さないようにするため |
 | `SetDrawZBuffer`で指定したZバッファを、描画先の画像より大きくても使う | 大きさとマルチサンプルの設定が同じときだけ使う。違うときは、既定の選び方をする | Direct3D 11が、同じであることを求めるため |
-| Direct3D 11版の`CopyGraphZBufferImage`は、何もせずに成功を返す | ヘッダーの説明のとおりに複製する。条件に合わなければ`Error`を返す | 説明どおりに動くようにするため |
+| Direct3D 11版の`CopyGraphZBufferImage`は、何もせずに成功を返す | ヘッダーの説明のとおりに複製する。条件に合わないときと、機能レベルが10.1より低いときは、`Error`を返す | 説明どおりに動くようにするため |
 | `ClearDrawScreenZBuffer`の矩形を、Direct3D 11版は無視する | `clear_draw_screen_z_buffer_rect`は矩形の内側だけを消す。`clear_draw_screen_rect`も、Zバッファの同じ範囲を消す | ヘッダーに書かれた機能を提供するため |
-| `BltDrawValidGraph`は、描画先の画像や、同じ画像への転送を調べない。負の転送先も調べない | `Error`を返す | 結果が定まらない転送を防ぐため |
+| `BltDrawValidGraph`で、現在の描画先の画像からも写せる。マルチサンプルの画像では、描画先を替える前の古い内容を写す | `GraphicsError::DrawScreenInUse`を返す。先に描画先を替える | 描画先の画像を入力に使えないことを、ほかの関数とそろえるため |
+| `BltDrawValidGraph`は、同じ画像への転送と、負の転送先を調べない | `Error`を返す | 結果が定まらない転送を防ぐため |
 
 ## 色情報
 

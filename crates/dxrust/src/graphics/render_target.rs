@@ -27,10 +27,12 @@ use super::{
     graph::{Graph, GraphResource, image_error},
     graph_options::{GraphColorBitDepth, GraphOptions},
     screen::{CLEAR_DEPTH, Screen, ZBuffer, quality_levels},
+    surfaces,
 };
 use crate::{
     Dx,
     Error,
+    FeatureLevel,
     GraphicsError,
     Rect,
     app::Inner,
@@ -42,6 +44,7 @@ const FRONT_COPY_INTERVAL: Duration = Duration::from_millis(32);
 
 /// 描画先です。DxLibの`DX_SCREEN_…`と、描画先にするグラフィックハンドルに当たります。
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub enum DrawScreen {
     /// 裏画面。[`Dx::screen_flip`]を呼ぶと表示されます。
     #[default]
@@ -414,7 +417,15 @@ impl Graphics {
         }
         let color_data = dest.color_data()?;
         self.render_vertex()?;
-        let image = self.read(source, rect)?;
+        let mut image = self.read(source, rect)?;
+        if let ColorData::Channels(format) = image.color_data()
+            && format.channel_num() < 3
+        {
+            // ない成分の値を、GPUで写すときと同じにする。
+            let format = ChannelFormat::new(4, format.channel_type()).map_err(image_error)?;
+            image = surfaces::convert(&image, format.into(), AlphaSource::Source)
+                .map_err(image_error)?;
+        }
         let mut converted =
             BaseImage::new(image.width(), image.height(), color_data).map_err(image_error)?;
         let options = ColorMatchBltOptions {
@@ -580,8 +591,11 @@ impl Dx {
     /// `source`の`rect`の画素を、`dest`の左上が`(dest_x, dest_y)`の範囲に写します。`BltDrawValidGraph`に当たります。
     ///
     /// アルファも写します。描画の設定は使いません。`dest`にミップマップがあれば、作り直します。
-    /// 形式が違えば変換します。`source`は、描画先にできない画像でもかまいません。
-    /// `dest`が描画先にできない画像のときは、GPUの処理が終わるのを待つため、時間がかかります。
+    /// `source`は、描画先にできない画像でもかまいません。
+    ///
+    /// 形式が違えば変換します。`source`にない色の成分は0、アルファは最大値になります。
+    /// `dest`が描画先にできない画像のときは、表せない細かさの値を切り捨てます。また、GPUの処理が終わるのを
+    /// 待つため、時間がかかります。
     ///
     /// # Errors
     ///
@@ -716,6 +730,7 @@ impl Dx {
     /// - どちらかが、描画先にできない画像か、Zバッファを持たない画像のとき: [`CoreError::InvalidArgument`]
     /// - 大きさかZバッファのビット数が違うときと、マルチサンプルの画像のとき: [`CoreError::InvalidArgument`]
     /// - 終了した[`Dx`]か別の[`Dx`]の画像のとき: [`Error::HandleOwnerMismatch`]
+    /// - 機能レベルが10.1より低いとき: [`GraphicsError::UnsupportedFeatureLevel`]
     /// - 描画を使わない設定のときと、先に呼んだ描画に失敗したとき: [`Error::Graphics`]
     pub fn copy_graph_z_buffer_image(&self, dest: &Graph, source: &Graph) -> Result<(), Error> {
         let inner = self.enter();
@@ -731,7 +746,14 @@ impl Dx {
         }
         graphics.render_vertex()?;
         if source.texture != dest.texture {
-            // SAFETY: 2つのテクスチャは、同じデバイスで作った、同じ大きさと形式の別のものである。
+            if !graphics.device.feature_level.can_copy_z_buffer() {
+                return Err(GraphicsError::UnsupportedFeatureLevel {
+                    required: FeatureLevel::Z_BUFFER_COPY,
+                }
+                .into());
+            }
+            // SAFETY: 2つのテクスチャは、同じデバイスで作った、同じ大きさと形式の別のもので、マルチサンプルではない。
+            // Zバッファを複製先に使える機能レベルであることを確かめた。
             unsafe {
                 graphics
                     .context()

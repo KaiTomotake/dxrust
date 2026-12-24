@@ -45,6 +45,7 @@ use dxrust::{
         presentation,
         read_back_graph_surface,
         read_back_z_buffer,
+        z_buffer_settings,
     },
     windows::Win32::{
         Foundation::{LPARAM, WPARAM},
@@ -510,6 +511,53 @@ fn 画像を描画先にしたまま画面の大きさを変える() {
     dx.set_draw_area(Rect::new(1, 0, 4, 4));
     dx.set_graph_mode(200, 100).unwrap();
     assert_eq!(dx.draw_area(), Rect::new(0, 0, 200, 100));
+}
+
+#[test]
+fn 表画面を描画先にしたまま画面の大きさを変える() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(200, 100).init().unwrap();
+    dx.set_draw_screen(DrawScreen::Front).unwrap();
+    clear(&dx, BLUE);
+    dx.set_draw_area(Rect::new(1, 2, 3, 4));
+    dx.set_graph_mode(210, 110).unwrap();
+    assert!(matches!(dx.draw_screen(), DrawScreen::Front));
+    assert_eq!(dx.draw_screen_size(), (210, 110));
+    assert_eq!(dx.draw_area(), Rect::new(0, 0, 210, 110));
+    // 新しい裏画面に描く。
+    clear(&dx, RED);
+    let screen = screen(&dx);
+    assert_eq!((screen.width, screen.height), (210, 110));
+    assert_pixels(&screen, |_, _| RED);
+}
+
+#[test]
+fn 画面の大きさを変えても画面の設定は残る() {
+    let _lock = common::lock();
+    let dx = common::builder()
+        .graph_mode(200, 100)
+        .z_buffer_bit_depth(ZBufferBitDepth::Bit32)
+        .full_scene_anti_aliasing_mode(MSAA)
+        .init()
+        .unwrap();
+    dx.set_graph_mode(210, 110).unwrap();
+    assert_eq!(draw_screen_multi_sample(&dx), Ok(MSAA));
+    assert_eq!(
+        z_buffer_settings(&dx),
+        Ok(Some((ZBufferBitDepth::Bit32, MSAA)))
+    );
+    drop(dx);
+
+    let dx = common::builder()
+        .graph_mode(200, 100)
+        .z_buffer_bit_depth(ZBufferBitDepth::Bit32)
+        .init()
+        .unwrap();
+    dx.set_graph_mode(210, 110).unwrap();
+    assert_eq!(
+        read_back_z_buffer(&dx),
+        Ok(Some(vec![1.0_f32.to_bits(); 210 * 110]))
+    );
 }
 
 #[test]
@@ -1167,7 +1215,11 @@ fn 画像専用のzバッファを付け替える() {
         assert_eq!(dx.set_use_graph_z_buffer(&graph, None), Ok(()));
         for bit_depth in BIT_DEPTHS {
             dx.set_use_graph_z_buffer(&graph, Some(bit_depth)).unwrap();
-            // マルチサンプルのZバッファは、読み戻せない。書き込みの成功だけを確かめる。
+            // 画像と同じサンプル数でなければ、使うZバッファに選ばれない。マルチサンプルのZバッファは、読み戻せない。
+            assert_eq!(
+                z_buffer_settings(&dx),
+                Ok(Some((bit_depth, draw_screen_multi_sample(&dx).unwrap())))
+            );
             fill_z_buffer(&dx, all, 0.0).unwrap();
             // 同じビット数なら、内容は残る。
             dx.set_use_graph_z_buffer(&graph, Some(bit_depth)).unwrap();
@@ -1316,6 +1368,60 @@ fn 画像の一部を別の画像に写す() {
                 });
             }
         }
+    }
+}
+
+#[test]
+fn 成分の少ない画像を写すとない色は0になる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(3, 3).init().unwrap();
+    let normal = solid(&dx, 2, 2, [100, 60, 30, 255]);
+    let all = Rect::new(0, 0, 2, 2);
+    let options = GraphOptions {
+        alpha_channel: true,
+        ..Default::default()
+    };
+    // 小数の形式では8ビットの値を正確に表せないため、整数の形式だけを使う。
+    for channel_type in [ChannelType::U8, ChannelType::U16] {
+        for (num, expected) in [
+            (1, [100, 0, 0, 255]),
+            (2, [100, 60, 0, 255]),
+            (4, [100, 60, 30, 255]),
+        ] {
+            let screen_options = ScreenOptions {
+                channel_format: channels(num, channel_type),
+                ..Default::default()
+            };
+            let source = make(&dx, 2, 2, screen_options);
+            dx.blt_draw_valid_graph(&normal, all, 0, 0, &source)
+                .unwrap();
+            for dest in [
+                dx.make_screen(2, 2, true).unwrap(),
+                dx.make_graph_with_options(2, 2, &options).unwrap(),
+            ] {
+                dx.blt_draw_valid_graph(&source, all, 0, 0, &dest).unwrap();
+                assert_graph(&dx, &dest, |_, _| expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn 写す前に描いたものは写した後の内容にならない() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(2, 2).init().unwrap();
+    let all = Rect::new(0, 0, 2, 2);
+    for dest in [
+        dx.make_screen(2, 2, false).unwrap(),
+        dx.make_graph(2, 2).unwrap(),
+    ] {
+        dx.blt_draw_valid_graph(&solid(&dx, 2, 2, BLUE), all, 0, 0, &dest)
+            .unwrap();
+        dx.draw_graph(0, 0, &dest, false).unwrap();
+        dx.blt_draw_valid_graph(&solid(&dx, 2, 2, RED), all, 0, 0, &dest)
+            .unwrap();
+        assert_pixels(&screen(&dx), |_, _| BLUE);
+        assert_graph(&dx, &dest, |_, _| RED);
     }
 }
 
@@ -1535,6 +1641,32 @@ fn ミップマップや面を持つファイルを描画先にできる画像�
     for (surface, face) in (0..).zip(&faces) {
         assert_eq!(surface_pixels(&dx, &graph, surface, 0), [*face; 4]);
     }
+
+    // 面とミップマップの両方を持つ画像。
+    let options = GraphOptions {
+        cube_map: true,
+        ..draw_valid(ScreenOptions {
+            mip_levels: 2,
+            ..Default::default()
+        })
+    };
+    let graph = dx.load_graph_with_options(&path, &options).unwrap();
+    let assert_faces = |faces: &[Rgba]| {
+        for (surface, face) in (0..).zip(faces) {
+            assert_eq!(surface_pixels(&dx, &graph, surface, 0), [*face; 4]);
+        }
+        for (surface, face) in (0..).zip(faces) {
+            assert_eq!(surface_pixels(&dx, &graph, surface, 1), [*face]);
+        }
+    };
+    assert_faces(&faces);
+    // 最初の面に描くと、その面のミップマップだけが変わる。
+    dx.set_draw_screen(&graph).unwrap();
+    clear(&dx, RED);
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    let mut drawn = faces.clone();
+    drawn[0] = RED;
+    assert_faces(&drawn);
 
     // 圧縮形式は展開する。
     let format = TextureFormat::Compressed(CompressedFormat::Dxt1);

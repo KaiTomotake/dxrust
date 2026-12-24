@@ -51,6 +51,7 @@ use crate::{
     MultiSample,
     Rect,
     TextureFormat,
+    ZBufferBitDepth,
     app::Inner,
     error::{OsResultExt as _, required},
     graphics::{Composition, Graphics, Screen, compile_all_shaders},
@@ -117,6 +118,21 @@ pub fn read_back_z_buffer(dx: &Dx) -> Result<Option<Vec<u32>>, Error> {
         u32::from_le_bytes(value) & mask
     };
     Ok(Some(data.chunks_exact(byte).map(value).collect()))
+}
+
+/// 現在の描画先と一緒に使うZバッファの、設定したビット数と、実際のサンプル数と品質を返します。
+///
+/// Zバッファがなければ`None`を返します。読み戻せないマルチサンプルのZバッファでも使えます。
+pub fn z_buffer_settings(dx: &Dx) -> Result<Option<(ZBufferBitDepth, MultiSample)>, Error> {
+    let graphics = dx.enter().graphics.get()?;
+    Ok(graphics.z_buffer().map(|z_buffer| {
+        let sample = texture_desc(&z_buffer.texture).SampleDesc;
+        let multi_sample = MultiSample {
+            samples: sample.Count,
+            quality: sample.Quality,
+        };
+        (z_buffer.bit_depth(), multi_sample)
+    }))
 }
 
 /// 現在の描画先の、実際のサンプル数と品質を返します。

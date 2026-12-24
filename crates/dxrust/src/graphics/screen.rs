@@ -351,6 +351,11 @@ impl ZBuffer {
         }
     }
 
+    #[cfg(feature = "testing")]
+    pub(crate) fn bit_depth(&self) -> ZBufferBitDepth {
+        self.bit_depth
+    }
+
     /// 内容を`dest`に複製できるか。
     pub(super) fn can_copy_to(&self, dest: &Self) -> bool {
         self.sample.Count == 1

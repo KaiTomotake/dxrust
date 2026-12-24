@@ -229,7 +229,7 @@ fn surfaces(surface_num: u32, mip_map_count: u32) -> impl Iterator<Item = (u32, 
 ///
 /// 1成分か2成分の画像にない色の成分は、0にする。`color_match_blt`では最大値になるが、
 /// 1成分か2成分のテクスチャでは0になるため、それに合わせる。
-fn convert(
+pub(super) fn convert(
     image: &BaseImage,
     color_data: ColorData,
     alpha: AlphaSource<'_>,

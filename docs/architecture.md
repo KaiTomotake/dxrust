@@ -146,7 +146,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 `Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::device`がデバイスとコンテキストです。
 
-画像や図形は、`Graphics::draw_triangles`に三角形の頂点を渡して描きます。頂点の座標は画面の画素で、色は`DrawSetting::diffuse_color`、
+画像や図形は、`Graphics::draw_triangles`に三角形の頂点を渡して描きます。頂点の座標は描画先の画素で、色は`DrawSetting::diffuse_color`、
 状態は`DrawSetting::graph_state`から得ます。同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
 新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。
 
@@ -160,6 +160,9 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 `screen_flip`が表示するのは、必ず裏画面です。描画先の`Screen`は、描くためのビューと、読むためのテクスチャを持ちます。
 マルチサンプルの描画先と、ミップマップを持つ描画先では、`Screen::resolve`を呼ぶまで、読むためのテクスチャに
 描いた内容が反映されません。`set_draw_screen`が、描画先を替えるときに呼びます。
+
+- 現在の描画先を読むときは、先に`Graphics::resolve_target`を呼びます。
+- `Batch::copy`と`Batch::fill`で画像に描いたら、`Screen::resolve`を呼びます。描く前には`render_vertex`が必要です。
 
 画像を入力に使う処理は、先に`Graphics::check_not_draw_screen`を呼び、現在の描画先なら`Error`にします。
 Zバッファを使う処理は、`Graphics::z_buffer`で、現在の描画先と一緒に使えるものを得ます。

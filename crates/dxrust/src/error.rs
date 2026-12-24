@@ -130,6 +130,12 @@ pub enum GraphicsError {
     /// 先に、[`Dx::set_draw_screen`](crate::Dx::set_draw_screen)で描画先を替えてください。
     #[error("描画先にしている画像は、描く画像や写す元の画像として使えません")]
     DrawScreenInUse,
+    /// 使っているDirect3D 11の機能レベルでは、この機能を使えません。
+    #[error("この機能には、Direct3D 11の機能レベル{required:?}以上が必要です")]
+    UnsupportedFeatureLevel {
+        /// 必要な機能レベル。
+        required: crate::FeatureLevel,
+    },
     /// ドライバーの更新や取り外しなどで、グラフィックスデバイスが失われました。
     #[error("グラフィックスデバイスが失われました")]
     DeviceLost(#[source] OsError),
