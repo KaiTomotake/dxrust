@@ -682,6 +682,75 @@ fn マスク画面にマスクを描く() {
 }
 
 #[test]
+fn マスクの設定の既定値() {
+    assert_eq!(MaskTransMode::default(), MaskTransMode::None);
+    assert_eq!(MaskChannel::default(), MaskChannel::Alpha);
+}
+
+#[test]
+fn アルファだけが変わる描画にマスクが働く() {
+    let _lock = common::lock();
+    let dx = init();
+    set_mask_screen(&dx, pattern);
+    let [r, g, b, _] = RED;
+    let back = [r, g, b, 60];
+    clear(&dx, back);
+    fill_screen(&dx, RED);
+    assert_pixels(
+        &screen(&dx),
+        |x, y| {
+            if pattern(x, y) == 0 { RED } else { back }
+        },
+    );
+}
+
+#[test]
+fn 大きさやサンプル数が違う描画先を続けて使う() {
+    let _lock = common::lock();
+    let dx = init();
+    let make = |width, height, samples| {
+        let options = GraphOptions {
+            draw_valid: Some(ScreenOptions {
+                alpha_channel: true,
+                multi_sample: MultiSample {
+                    samples,
+                    quality: 0,
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        dx.make_graph_with_options(width, height, &options).unwrap()
+    };
+    let targets = [
+        (make(64, 32, 1), [10, 20, 30, 40]),
+        (make(64, 32, 4), [50, 60, 70, 80]),
+        (make(400, 70, 1), [90, 100, 110, 120]),
+        (make(64, 32, 1), [130, 140, 150, 160]),
+    ];
+    dx.create_mask_screen().unwrap();
+    dx.draw_mask(0, 0, &mask(320, 240, pattern), MaskTransMode::None)
+        .unwrap();
+    for (graph, back) in &targets {
+        dx.set_draw_screen(graph).unwrap();
+        clear(&dx, *back);
+        dx.draw_box(Rect::new(3, 4, 50, 20), color(GREEN), ShapeStyle::Fill)
+            .unwrap();
+    }
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    for (graph, back) in &targets {
+        assert_pixels(&read_back_graph(&dx, graph, 0).unwrap(), |x, y| {
+            let inside = (3..50).contains(&x) && (4..20).contains(&y);
+            if inside && pattern(x, y) == 0 {
+                GREEN
+            } else {
+                *back
+            }
+        });
+    }
+}
+
+#[test]
 fn マスク画面に同じマスクを並べて描く() {
     let _lock = common::lock();
     let dx = init();
@@ -1297,6 +1366,14 @@ fn シャドウマップにはマスクが働かない() {
     dx.create_mask_screen().unwrap();
     dx.fill_mask_screen(true).unwrap();
     assert_eq!(record(), plain);
+    // マスクにした画像が描画先でも、シャドウマップには描ける。
+    let target = dx.make_screen(320, 240, true).unwrap();
+    dx.set_mask_screen_graph(Some(&target)).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    set_ortho_camera(&dx);
+    assert_eq!(record(), plain);
+    dx.set_mask_screen_graph(None).unwrap();
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
     let result = dx.shadow_map_draw(&shadow_map, || {
         let error = || graphics_error(GraphicsError::ShadowMapDrawing);
         assert_eq!(dx.draw_mask(0, 0, &small, MaskTransMode::None), error());
@@ -1577,18 +1654,21 @@ fn 画像のマスクは一度に描く頂点が多くても一回だけ混ぜ�
     let graph = alpha_graph(&dx, 1, &[[0, 0, 0, 102]]);
     dx.create_mask_screen().unwrap();
     dx.set_mask_screen_graph(Some(&graph)).unwrap();
-    let position = [(0.0, 0.0), (700.0, 0.0), (0.0, 700.0)];
-    let triangle = position.map(|(x, y)| Vertex2d {
-        position: Vector::new(x, y, 0.0),
-        rhw: 1.0,
-        uv: (0.0, 0.0),
-        diffuse: color(RED),
-    });
+    let triangle = |size| {
+        [(0.0, 0.0), (size, 0.0), (0.0, size)].map(|(x, y)| Vertex2d {
+            position: Vector::new(x, y, 0.0),
+            rhw: 1.0,
+            uv: (0.0, 0.0),
+            diffuse: color(RED),
+        })
+    };
     // 1回の命令で描く頂点の上限は、三角形4096個。
     for num in [2, 4096, 4097, 9000] {
+        // 最後の三角形だけが、画面の全体を覆う。
+        let mut vertices = triangle(50.0).repeat(num - 1);
+        vertices.extend(triangle(700.0));
         clear(&dx, BACK);
-        dx.draw_polygon_2d(&triangle.repeat(num), None, false)
-            .unwrap();
+        dx.draw_polygon_2d(&vertices, None, false).unwrap();
         assert_mixed(&screen(&dx), |_, _| mix(BACK.map(f64::from), RED, 0.6));
     }
 }
