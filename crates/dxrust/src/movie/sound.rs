@@ -40,6 +40,8 @@ struct State {
     seek: Option<u64>,
     /// これより先の標本がない。
     finished: bool,
+    /// 復号に失敗して終わった。溜めた範囲から再生するときも、復号をやり直す。
+    failed: bool,
     /// 復号の失敗の原因。`take_error`で取り出すまで残す。
     error: Option<OsError>,
     /// 音の持ち主がいなくなったか、復号するスレッドが終わった。
@@ -62,6 +64,7 @@ impl Buffer {
                 read_position: 0,
                 seek: None,
                 finished: false,
+                failed: false,
                 error: None,
                 closed: false,
             }),
@@ -85,7 +88,10 @@ impl Buffer {
         let ready = u64::from(self.samples_per_sec) / 5;
         let mut state = self.lock();
         state.read_position = position;
-        if state.seek.is_some() || !(state.start..=self.end(&state)).contains(&position) {
+        if state.failed
+            || state.seek.is_some()
+            || !(state.start..=self.end(&state)).contains(&position)
+        {
             state.seek = Some(position);
         }
         self.changed.notify_all();
@@ -161,6 +167,7 @@ impl Buffer {
                 state.start = position;
                 state.samples.clear();
                 state.finished = false;
+                state.failed = false;
                 held = None;
                 exact = true;
             }
@@ -183,6 +190,7 @@ impl Buffer {
                     // 途中で復号できなくなっても、映像の再生は続ける。残りは無音になる。
                     Err(error) => {
                         state.finished = true;
+                        state.failed = true;
                         state.error = Some(error);
                     }
                 }
@@ -597,6 +605,10 @@ mod tests {
             let mut expected = ramp(100..164);
             expected.resize(100, 0.0);
             assert_eq!(read(buffer, 100, 100), expected);
+            let error = buffer.lock().error.take();
+            assert_eq!(error, Some(OsError::new("試験", E_FAIL)));
+            // 溜めた範囲から再生するときも、復号をやり直す。
+            buffer.prepare(130);
             let error = buffer.lock().error.take();
             assert_eq!(error, Some(OsError::new("試験", E_FAIL)));
             // 終わりに達しただけなら、エラーにならない。

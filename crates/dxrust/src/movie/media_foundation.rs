@@ -177,9 +177,7 @@ impl Drop for Platform {
 
 /// 1つのストリームだけを読むリーダー。
 struct Reader {
-    // フィールドは宣言順に破棄される。オブジェクトを、Media Foundationの終了より先に解放する。
     reader: IMFSourceReader,
-    platform: Platform,
     /// 失敗した後に開き直すための、ファイルと名前、復号した結果の形式。
     file: IStream,
     name: Option<HSTRING>,
@@ -188,6 +186,8 @@ struct Reader {
     failure: StreamFailure,
     /// 失敗した後か。OSの文書は、`MF_SOURCE_READERF_ERROR`の後に、同じ`reader`を使わないよう求めている。
     is_broken: bool,
+    // フィールドは宣言順に破棄される。上のオブジェクトを、Media Foundationの終了より先に解放する。
+    platform: Platform,
 }
 
 /// 読んだ標本。
@@ -221,13 +221,13 @@ impl Reader {
         failure.resume_panic();
         let reader = Self {
             reader,
-            platform,
             file,
             name,
             output: None,
             stream: stream.0 as u32,
             failure,
             is_broken: false,
+            platform,
         };
         match reader.select_stream() {
             Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER.0 => Ok(None),
@@ -244,7 +244,10 @@ impl Reader {
         let reader = Self::create(&self.platform, &self.file, self.name.as_ref());
         self.reader = self.failure.check(reader)?;
         self.failure.check(self.select_stream())?;
-        self.apply_output()
+        self.apply_output()?;
+        // 開けたので、途中の失敗と、前のリーダーの先読みの失敗は、もう影響しない。
+        self.failure.clear_error();
+        Ok(())
     }
 
     /// `stream`だけを読むようにする。
@@ -377,11 +380,10 @@ impl Reader {
 
     /// `time`(100ナノ秒)か、それより前の、復号を始められる位置に移る。
     ///
-    /// 失敗した後なら開き直す。開き直したかを返す。
-    fn seek(&mut self, time: u64) -> Result<bool, OsError> {
+    /// 失敗した後なら開き直す。
+    fn seek(&mut self, time: u64) -> Result<(), OsError> {
         self.failure.clear_error();
-        let reopens = std::mem::replace(&mut self.is_broken, true);
-        if reopens {
+        if std::mem::replace(&mut self.is_broken, true) {
             self.reopen()?;
         }
         let position = PROPVARIANT::from(i64::try_from(time).unwrap_or(i64::MAX));
@@ -389,7 +391,7 @@ impl Reader {
         let result = unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &position) };
         self.failure.check(result.os("SetCurrentPosition"))?;
         self.is_broken = false;
-        Ok(reopens)
+        Ok(())
     }
 }
 
@@ -742,9 +744,9 @@ impl MovieDecoder for VideoDecoder {
     fn seek(&mut self, frame: u64) -> Result<(), OsError> {
         self.pending = None;
         self.fresh = true;
-        if self.reader.seek(self.info.rate.time_of(frame))? {
-            self.layout = Layout::new(&self.reader.current_type()?)?;
-        }
+        self.reader.seek(self.info.rate.time_of(frame))?;
+        // 開き直したか、形式が変わった直後に失敗していれば、前と違うことがある。
+        self.layout = Layout::new(&self.reader.current_type()?)?;
         Ok(())
     }
 
@@ -837,7 +839,7 @@ impl AudioDecoder {
     /// `time`(100ナノ秒)か、それより前の位置に移る。
     pub(super) fn seek(&mut self, time: u64) -> Result<(), OsError> {
         self.first = None;
-        self.reader.seek(time).map(|_| ())
+        self.reader.seek(time)
     }
 
     /// 続きの標本を返す。終わりに達していれば`None`を返す。失敗した後は、`seek`に成功するまで呼ばない。
@@ -853,6 +855,8 @@ impl AudioDecoder {
                 if sample.format_changed
                     && AudioFormat::of_media_type(&self.reader.current_type()?)? != self.format
                 {
+                    // 続きは、開いたときの形式では読めない。
+                    self.reader.is_broken = true;
                     return Err(OsError::new("音声の形式の変更", MF_E_INVALIDMEDIATYPE));
                 }
                 sample

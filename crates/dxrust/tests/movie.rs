@@ -499,7 +499,7 @@ fn 動画の情報をログに出力する() {
 }
 
 #[test]
-fn 途中で音声だけを読めなくなると原因をログに出力する() {
+fn 途中で音声だけを読めなくなると原因をログに出力し再生し直せば鳴る() {
     let _lock = common::lock();
     let dir = TempDir::new();
     let (dx, output) = manual_with(
@@ -528,6 +528,10 @@ fn 途中で音声だけを読めなくなると原因をログに出力する()
     output.render(100);
     assert_eq!(output.render(1), [[0.0; 2]; BLOCK]);
     assert_eq!(dx.movie_state_to_graph(&movie), Ok(true));
+    // 読めるようになってから再生し直すと、音も戻る。
+    reading.set(NORMAL);
+    dx.seek_movie_to_graph_to_frame(&movie, 10).unwrap();
+    assert_sound(&output, 44100.0, 1.0);
     dx.end().unwrap();
     let log = read_log();
     let mut lines = log.lines().filter(|line| line.contains(text));
@@ -868,6 +872,7 @@ struct Switchable {
     mode: Arc<AtomicU32>,
     /// 開いていて、まだ破棄されていないストリームの数。
     streams: Arc<AtomicU32>,
+    starts: Arc<AtomicU32>,
 }
 
 /// 正しく読む。
@@ -883,6 +888,7 @@ struct SwitchableStream {
     file: io::Cursor<Arc<[u8]>>,
     mode: Arc<AtomicU32>,
     streams: Arc<AtomicU32>,
+    starts: Arc<AtomicU32>,
 }
 
 impl StreamFunction for Switchable {
@@ -892,6 +898,7 @@ impl StreamFunction for Switchable {
             file: io::Cursor::new(Arc::clone(&self.data)),
             mode: Arc::clone(&self.mode),
             streams: Arc::clone(&self.streams),
+            starts: Arc::clone(&self.starts),
         }))
     }
 
@@ -918,7 +925,12 @@ impl Read for SwitchableStream {
         match self.mode.load(Ordering::SeqCst) {
             PANIC => panic!("読み込みでのpanic"),
             FAIL => Err(io::Error::from_raw_os_error(ERROR_DISK_FULL.0 as i32)),
-            _ => self.file.read(buffer),
+            _ => {
+                if self.file.position() == 0 {
+                    self.starts.fetch_add(1, Ordering::SeqCst);
+                }
+                self.file.read(buffer)
+            }
         }
     }
 }
@@ -933,6 +945,8 @@ impl Seek for SwitchableStream {
 struct Reading {
     mode: Arc<AtomicU32>,
     streams: Arc<AtomicU32>,
+    /// 先頭から読んだ回数。
+    starts: Arc<AtomicU32>,
 }
 
 impl Reading {
@@ -940,11 +954,13 @@ impl Reading {
         let reading = Self {
             mode: Arc::default(),
             streams: Arc::default(),
+            starts: Arc::default(),
         };
         dx.change_stream_function(Some(Arc::new(Switchable {
             data: source.avi(32).into(),
             mode: Arc::clone(&reading.mode),
             streams: Arc::clone(&reading.streams),
+            starts: Arc::clone(&reading.starts),
         })));
         reading
     }
@@ -1038,6 +1054,33 @@ fn 途中で読めなくなると再生を止める() {
     assert_eq!(position(&dx, &broken), (59, true));
     process(&dx, clock + 3000);
     assert_eq!(position(&dx, &broken), (59, false));
+}
+
+#[test]
+fn 失敗した後は動画を開き直す() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    let source = Source {
+        sound: None,
+        ..LONG
+    };
+    let reading = Reading::new(&dx, &source);
+    let movie = dx.open_movie_to_graph("a.avi").unwrap();
+    // 開き直す途中の失敗の後も、もう一度開き直す。
+    for failures in [1, 2] {
+        reading.set(FAIL);
+        for _ in 0..failures {
+            assert_decode_error(dx.seek_movie_to_graph_to_frame(&movie, 59), "a.avi");
+        }
+        reading.set(NORMAL);
+        reading.starts.store(0, Ordering::SeqCst);
+        dx.seek_movie_to_graph_to_frame(&movie, 30).unwrap();
+        // OSの文書は、失敗したリーダーを使い続けないよう求めている。開き直すと、ファイルの先頭を読む。
+        assert!(reading.starts.load(Ordering::SeqCst) >= 1, "{failures}");
+        let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
+        assert_eq!(image.pixel(100, 7), opaque(pixel(30, 100, 7)));
+        dx.seek_movie_to_graph_to_frame(&movie, 0).unwrap();
+    }
 }
 
 #[test]
