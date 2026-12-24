@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf};
 
-use crate::CharCodeFormat;
+use crate::{ArchiveError, CharCodeFormat};
 
 /// ファイルの読み込みで起きるエラーです。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,6 +93,7 @@ impl FileError {
 pub struct FileIoError {
     kind: io::ErrorKind,
     code: Option<i32>,
+    archive_error: Option<ArchiveError>,
     message: String,
 }
 
@@ -106,6 +107,11 @@ impl FileIoError {
     pub fn raw_os_error(&self) -> Option<i32> {
         self.code
     }
+
+    /// DXアーカイブの内容を読めないことが原因なら、その詳細を返します。
+    pub fn archive_error(&self) -> Option<&ArchiveError> {
+        self.archive_error.as_ref()
+    }
 }
 
 impl From<io::Error> for FileIoError {
@@ -113,6 +119,10 @@ impl From<io::Error> for FileIoError {
         Self {
             kind: error.kind(),
             code: error.raw_os_error(),
+            archive_error: error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<ArchiveError>())
+                .cloned(),
             message: error.to_string(),
         }
     }

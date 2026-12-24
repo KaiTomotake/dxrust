@@ -42,6 +42,7 @@ impl DxBuilder {
         self.window.validate()?;
         self.graphics.validate()?;
         self.log.validate()?;
+        let file = FileState::new(&self.file)?;
 
         let slot = InstanceSlot::acquire()?;
         // 動いている`Dx`のログを消さないように、初期化の権利を得た後に作る。
@@ -57,7 +58,7 @@ impl DxBuilder {
                 window: WindowState::new(&self.window),
                 graphics: GraphicsState::new(&self.graphics),
                 log,
-                file: FileState::new(&self.file),
+                file,
                 sound: SoundState::new(&self.sound),
                 image: ImageState::default(),
                 input: InputState::new(&self.input),
