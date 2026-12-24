@@ -86,6 +86,7 @@ pub use dxrust_codec::{
         UserGraphLoadFunction,
         jpeg::JpegSampling,
     },
+    theora::TheoraError,
     vorbis::OggComment,
 };
 /// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
@@ -290,7 +291,7 @@ pub use input::{
     TouchInputPoint,
 };
 pub use model::{Model, ModelVertex};
-pub use movie::{Movie, MovieError, MoviePlayType, OpenMovieOptions};
+pub use movie::{Movie, MovieDecodeError, MovieError, MoviePlayType, OpenMovieOptions};
 pub use network::{
     IpData,
     Ipv6Data,

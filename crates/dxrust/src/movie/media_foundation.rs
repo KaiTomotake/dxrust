@@ -58,8 +58,10 @@ use windows::{
 };
 
 use super::{
+    MovieDecodeError,
     MovieError,
     decoder::{MovieDecoder, MovieInfo},
+    sound::MAX_SAMPLES_PER_SEC,
     stream::{SharedFile, StreamFailure},
     timeline::FrameRate,
 };
@@ -218,7 +220,7 @@ impl Reader {
             Err(error) => {
                 // ファイルの破棄で起きたpanicも、`check`で再開する。
                 drop(file);
-                return failure.check(Err(error)).map_err(MovieError::Open);
+                return failure.check(Err(error)).map_err(open_error);
             }
         };
         failure.resume_panic();
@@ -236,7 +238,7 @@ impl Reader {
             Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER.0 => Ok(None),
             result => {
                 let result = reader.failure.check(result);
-                result.map_err(MovieError::Open)?;
+                result.map_err(open_error)?;
                 Ok(Some(reader))
             }
         }
@@ -697,6 +699,10 @@ pub(super) struct VideoDecoder {
     fresh: bool,
 }
 
+fn open_error(error: OsError) -> MovieError {
+    MovieError::Open(error.into())
+}
+
 impl VideoDecoder {
     /// `name`は、形式を判定するときの手掛かりにする、ファイルの名前。
     ///
@@ -708,12 +714,12 @@ impl VideoDecoder {
     ) -> Result<Self, MovieError> {
         let reader = Reader::open(file, name, MF_SOURCE_READER_FIRST_VIDEO_STREAM)?
             .ok_or(MovieError::NoVideoStream)?;
-        let mut decoder = Self::with_reader(reader, keep_alpha).map_err(MovieError::Open)?;
+        let mut decoder = Self::with_reader(reader, keep_alpha).map_err(open_error)?;
         // 復号して初めて、表示する範囲が分かる形式がある。
-        decoder.pending = decoder.next().map_err(MovieError::Open)?;
+        decoder.pending = decoder.next().map_err(open_error)?;
         let Some((_, picture)) = &decoder.pending else {
             let error = OsError::new("ReadSample", MF_E_END_OF_STREAM);
-            return Err(MovieError::Open(error));
+            return Err(open_error(error));
         };
         decoder.info.size = picture.layout.size;
         Ok(decoder)
@@ -785,7 +791,7 @@ impl VideoDecoder {
 }
 
 impl MovieDecoder for VideoDecoder {
-    fn seek(&mut self, frame: u64) -> Result<(), OsError> {
+    fn seek(&mut self, frame: u64) -> Result<(), MovieDecodeError> {
         self.pending = None;
         self.fresh = true;
         self.reader.seek(self.info.rate.time_of(frame))?;
@@ -794,18 +800,15 @@ impl MovieDecoder for VideoDecoder {
         Ok(())
     }
 
-    fn read(&mut self, frame: u64) -> Result<Option<BaseImage>, OsError> {
+    fn read(&mut self, frame: u64) -> Result<Option<BaseImage>, MovieDecodeError> {
         let mut pending = self.pending.take();
         let mut fresh = self.fresh;
         let picture = select(frame, &mut pending, &mut fresh, || self.next());
         self.pending = pending;
         self.fresh = fresh;
-        picture?.map(|picture| self.image(&picture)).transpose()
+        Ok(picture?.map(|picture| self.image(&picture)).transpose()?)
     }
 }
-
-/// 音声の周波数の上限。1秒分の標本を溜めるので、壊れたファイルで大量のメモリを使わないようにする。
-const MAX_SAMPLES_PER_SEC: u32 = 768_000;
 
 /// 受け取る標本のビット数。
 const F32_BITS: u32 = 32;
@@ -874,7 +877,7 @@ impl AudioDecoder {
         Reader::open(file, name, MF_SOURCE_READER_FIRST_AUDIO_STREAM)?
             .map(Self::with_reader)
             .transpose()
-            .map_err(MovieError::Open)
+            .map_err(open_error)
     }
 
     fn with_reader(mut reader: Reader) -> Result<Self, OsError> {

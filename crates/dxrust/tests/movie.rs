@@ -37,6 +37,7 @@ use dxrust::{
     ImageError,
     InputError,
     Movie,
+    MovieDecodeError,
     MovieError,
     MoviePlayType,
     OpenMovieOptions,
@@ -1016,7 +1017,11 @@ const LONG: Source = Source {
 /// 途中で読めなくなったときの、`path`の動画のエラーであることを確かめる。
 #[track_caller]
 fn assert_decode_error<T: std::fmt::Debug>(result: Result<T, Error>, expected: &str) {
-    let Err(Error::Movie(MovieError::Decode { path, source })) = result else {
+    let Err(Error::Movie(MovieError::Decode {
+        path,
+        source: MovieDecodeError::Os(source),
+    })) = result
+    else {
         panic!("{result:?}");
     };
     assert_eq!(path.as_deref(), Some(Path::new(expected)));

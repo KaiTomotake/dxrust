@@ -15,24 +15,29 @@ use super::{
     MovieResource,
     OpenMovieOptions,
     Player,
-    decoder::MovieDecoder as _,
+    decoder::{MovieDecoder, MovieInfo},
     file_name,
     media_foundation::VideoDecoder,
-    sound::MovieSound,
+    sound::{MovieSound, SoundInput},
+    theora::TheoraDecoder,
     timeline::Timeline,
 };
 use crate::{Dx, Error, GraphOptions, TransColor, app::Inner, handle::Handle, log::Chain};
 
 /// 動画を開く関数と、画像の大きさを調べる関数です。
 ///
-/// 動画の復号には、Windowsの機能(Media Foundation)を使います。使える形式は、Windowsに入っている機能で決まります。
+/// Ogg Theoraの動画(音声はOgg Vorbis)は、dxrustが復号します。どのWindowsでも使えます。
+/// ほかの形式の復号には、Windowsの機能(Media Foundation)を使います。使える形式は、Windowsに入っている機能で決まります。
 /// 標準では、H.264とAACのMP4、WMV、無圧縮のAVIなどを使えます。
+///
+/// 形式は、ファイルの名前ではなく、内容で判定します。
 impl Dx {
     /// 動画ファイルを開きます。`OpenMovieToGraph`に当たります。
     ///
     /// 開いた動画は先頭で止まっていて、画像には最初のフレームが入っています。
     /// 書庫の中のファイルや、[`Dx::change_stream_function`]で設定した方法で読むファイルも使えます。
-    /// 再生する間は、ファイルを少しずつ読みます。映像と音声のために、ファイルを2回開き、別々のスレッドで読みます。
+    /// 再生する間は、ファイルを少しずつ読みます。映像と音声のために、ファイルを別々に開き、別々のスレッドで読みます。
+    /// Ogg Theoraの動画だけは、開くときに、映像と音声のそれぞれで、ファイル全体を1度読みます。
     ///
     /// 音声がある動画では、音声も再生します。音声だけを使えないときは、その原因をログに出力し、映像だけを再生します。
     /// 途中で音声を復号できなくなったときも同じで、残りは無音になります。
@@ -58,7 +63,7 @@ impl Dx {
     /// # Errors
     ///
     /// - ファイルを開けないときは[`FileError::Open`](crate::FileError::Open)。
-    /// - 動画を再生する機能がWindowsにないときは[`MovieError::Unavailable`]。
+    /// - Ogg Theoraの動画ではなく、動画を再生する機能がWindowsにないときは[`MovieError::Unavailable`]。
     /// - 動画として読めないときは[`MovieError::Open`]、映像がないときは[`MovieError::NoVideoStream`]。
     /// - 画像を作れないときは、[`Dx::make_graph`]と同じエラー。
     #[doc(alias = "OpenMovieToGraphWithStrLen")]
@@ -108,8 +113,11 @@ impl Dx {
     ) -> Result<Movie, Error> {
         self.enter().graphics.get()?;
         let name = path.map(Path::to_string_lossy);
-        let mut decoder = VideoDecoder::open(open()?, name.as_deref(), options.color_a8r8g8b8)?;
-        let info = decoder.info();
+        let Opened {
+            mut decoder,
+            info,
+            sound,
+        } = Opened::open(&open, name.as_deref(), options.color_a8r8g8b8)?;
         let image = decoder.read(0).map_err(MovieError::Open)?.map(Rc::new);
         let image = image.ok_or(MovieError::NoVideoStream)?;
 
@@ -135,7 +143,7 @@ impl Dx {
         let timeline = Timeline::new(info.rate, info.total_frames);
         let sound = open().and_then(|file| {
             let duration = info.rate.time_of(info.total_frames);
-            (self.enter()).open_movie_sound(file, name.map(Into::into), duration)
+            (self.enter()).open_movie_sound(file, sound, duration)
         });
         let inner = self.enter();
         let sound = sound.unwrap_or_else(|error| {
@@ -152,7 +160,7 @@ impl Dx {
             path: path.map(PathBuf::from),
             right_image_alpha: options.right_image_alpha,
             size: info.size,
-            decoder: RefCell::new(Box::new(decoder)),
+            decoder: RefCell::new(decoder),
             sound,
             needs_seek: Cell::new(false),
             player: RefCell::new(Player {
@@ -181,9 +189,9 @@ impl Dx {
     #[doc(alias = "GetMovieImageSize_File_WithStrLen")]
     pub fn movie_image_size_file(&self, path: impl AsRef<Path>) -> Result<(u32, u32), Error> {
         let path = path.as_ref();
-        let file = self.file_read_open(path)?;
-        let decoder = VideoDecoder::open(file, Some(&path.to_string_lossy()), false)?;
-        Ok(decoder.info().size)
+        let name = path.to_string_lossy();
+        let opened = Opened::open(&|| self.file_read_open(path), Some(&name), false)?;
+        Ok(opened.info.size)
     }
 
     /// メモリにある動画ファイルの、映像の幅と高さを返します。`GetMovieImageSize_Mem`に当たります。
@@ -196,8 +204,42 @@ impl Dx {
         file_image: impl Into<Arc<[u8]>>,
     ) -> Result<(u32, u32), Error> {
         self.enter();
-        let file = FileRead::open_mem(file_image.into());
-        Ok(VideoDecoder::open(file, None, false)?.info().size)
+        let file_image = file_image.into();
+        let open = || Ok(FileRead::open_mem(Arc::clone(&file_image)));
+        Ok(Opened::open(&open, None, false)?.info.size)
+    }
+}
+
+/// 形式を判定して開いた動画。
+struct Opened {
+    decoder: Box<dyn MovieDecoder>,
+    info: MovieInfo,
+    /// 同じファイルの音声を開く方法。
+    sound: SoundInput,
+}
+
+impl Opened {
+    /// Ogg Theoraの動画なら`TheoraDecoder`で、ほかはMedia Foundationで開く。ファイルの名前では判定しない。
+    ///
+    /// `open`は、呼ぶたびに同じファイルを新しく開く。`name`と`keep_alpha`は、`VideoDecoder::open`に渡す。
+    fn open(
+        open: &dyn Fn() -> Result<FileRead, Error>,
+        name: Option<&str>,
+        keep_alpha: bool,
+    ) -> Result<Self, Error> {
+        if let Some(decoder) = TheoraDecoder::open(open()?).map_err(MovieError::Open)? {
+            return Ok(Self {
+                info: decoder.info().ok_or(MovieError::NoVideoStream)?,
+                sound: SoundInput::Theora(decoder.timing()),
+                decoder: Box::new(decoder),
+            });
+        }
+        let decoder = VideoDecoder::open(open()?, name, keep_alpha)?;
+        Ok(Self {
+            info: decoder.info(),
+            sound: SoundInput::MediaFoundation(name.map(Into::into)),
+            decoder: Box::new(decoder),
+        })
     }
 }
 
@@ -205,11 +247,11 @@ impl Inner {
     fn open_movie_sound(
         &self,
         file: FileRead,
-        name: Option<String>,
+        input: SoundInput,
         duration: u64,
     ) -> Result<Option<MovieSound>, Error> {
         self.sound.start()?;
         let shared = Arc::clone(&self.sound.shared);
-        Ok(MovieSound::open(shared, file, name, duration)?)
+        Ok(MovieSound::open(shared, file, input, duration)?)
     }
 }
