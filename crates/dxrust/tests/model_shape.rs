@@ -9,12 +9,26 @@ mod common;
 use common::{
     assert_pixels,
     graph::{Rgba, clear, color, screen},
-    model::{anim_set, bone, f, key_set, load, polygon, set_weights},
+    model::{
+        anim_set,
+        bone,
+        f,
+        key_set,
+        layer,
+        load,
+        load_with_images,
+        polygon,
+        set_weights,
+        source,
+        texture,
+        textured_polygon,
+    },
     scene::{HEIGHT, WIDTH, builder, in_polygon, set_ortho_camera, v},
     shader::{pixel_shader, vertex_shader},
 };
 use dxrust::{
     AnimTarget,
+    ColorData,
     ColorF,
     CoreError,
     Dx,
@@ -272,6 +286,80 @@ fn 位置を変えずに法線だけを変形する() {
     let expected = load_mesh(&dx, expected, red());
     assert_same(&actual, &render(&dx, || dx.draw_model(&expected)), "法線");
     assert_differs(&actual, &initial, "法線");
+    dx.end().unwrap();
+}
+
+/// 法線マップの頂点は、ほかの値と別のバッファに持つ。
+#[test]
+fn 変形した頂点を法線マップで描く() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_lighting(true);
+    // 左半分と右半分で、面の向きを逆に傾ける。
+    let pixels = [[230, 128, 200, 255], [26, 128, 200, 255]];
+    dx.set_light_direction(v(0.6, 0.0, 0.8)).unwrap();
+    // 接線の向きが変わらないように、全体を1.5倍にしてずらす。
+    let points = [(-8.0, 6.0), (4.0, 6.0), (-8.0, -6.0)].map(|(x, y)| v(x, y, 50.0));
+    let delta = |point: VectorD| v(point.x * 0.5 + 4.0, point.y * 0.5 - 2.0, 0.0);
+    let mesh = |points: [VectorD; 3], num: usize| {
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let points: Vec<_> = points.into_iter().zip(uvs).collect();
+        let mut mesh = textured_polygon(0, &points);
+        mesh.bones = vec![bone(0, Matrix::IDENTITY); num];
+        for (index, bone) in mesh.bones.iter_mut().enumerate() {
+            let y = (index as f32 - (num / 2) as f32) * 0.5;
+            bone.model_local_matrix = Matrix::translation(Vector::new(0.0, y, 0.0));
+        }
+        if num > 0 {
+            let weights: Vec<_> = (0..num).map(|bone| (bone, 1.0 / num as f32)).collect();
+            set_weights(&mut mesh, &[&weights[..]; 3]);
+        }
+        mesh
+    };
+    let material = Material {
+        normal_layers: vec![layer(0)],
+        ..red()
+    };
+    let load = |mesh: SourceMesh| {
+        let source = SourceModel {
+            textures: vec![texture("a")],
+            ..source(vec![mesh], vec![material.clone()])
+        };
+        load_with_images(&dx, source, &[("a", ColorData::XRGB8, 2, &pixels)])
+    };
+    // ボーンなしと、GPUで動かすボーンと、CPUで動かすボーン。
+    for num in [0, 3, 9] {
+        let shape = SourceShape {
+            name: "a".to_owned(),
+            vertices: (points.iter().enumerate())
+                .map(|(position_index, &point)| SourceShapeVertex {
+                    position_index,
+                    position: f(delta(point)),
+                    normal: f(v(0.0, 0.0, 0.0)),
+                })
+                .collect(),
+        };
+        let model = load(SourceMesh {
+            shapes: vec![shape],
+            ..mesh(points, num)
+        });
+        let initial = render(&dx, || dx.draw_model(&model));
+        for rate in [1.0, 0.5] {
+            set_rate(&dx, &model, 0, rate as f32);
+            let expected = load(mesh(points.map(|point| point + delta(point) * rate), num));
+            let expected = render(&dx, || dx.draw_model(&expected));
+            let actual = render(&dx, || dx.draw_model(&model));
+            assert_same(&actual, &expected, &format!("{num} {rate}"));
+            assert_differs(&actual, &initial, &format!("{num} {rate}"));
+        }
+        // 法線マップを使わない画面とは違う。
+        dx.set_model_material_normal_map_texture(&model, 0, None)
+            .unwrap();
+        let flat = render(&dx, || dx.draw_model(&model));
+        dx.set_model_material_normal_map_texture(&model, 0, Some(0))
+            .unwrap();
+        assert_differs(&render(&dx, || dx.draw_model(&model)), &flat, "法線マップ");
+    }
     dx.end().unwrap();
 }
 
