@@ -492,6 +492,19 @@ fn 最も近い画素で大きく拡大しても間隔が揃う() {
             assert_texture(&dx, &dest, |x, y| position(x * width / w, y * height / h));
         }
     }
+    // もう一方の軸を縮小しても同じ。
+    let position = |x: u32, y: u32| [(x * 60) as u8, (y * 60) as u8, 7, 255];
+    for (width, height, w, h) in [(4, 3, 2560, 1), (3, 4, 1, 2560)] {
+        let source = graph_of(&dx, w, h, |_, _| BACK);
+        let blend = graph_of(&dx, width, height, position);
+        let dest = screen_of(&dx, w, h, |_, _| BACK);
+        dx.graph_blend_blt(&source, &blend, &dest, 255, COPY)
+            .unwrap();
+        let read = |i: u32, from: u32, to: u32| (2 * i + 1) * from / (2 * to);
+        assert_texture(&dx, &dest, |x, y| {
+            position(read(x, width, w), read(y, height, h))
+        });
+    }
 }
 
 /// 細長い画像や、大きなテクスチャの小さな範囲でも、同じ位置の画素を使う。
@@ -874,6 +887,22 @@ fn 割り切れない縮小でも画像の全体で同じミップマップを�
         assert!(max - min <= 1, "{width}×{height}: {values:?}");
         assert!(*min > 10, "{width}×{height}: {values:?}");
     }
+    // 反転しても、ブレンド画像の範囲が左や上にはみ出しても同じ。
+    dx.set_graph_blend_scaling_filter_mode(GraphBlendScalingFilterMode::Nearest);
+    let source = graph_of(&dx, 5, 5, |_, _| BACK);
+    for blend_rect in [
+        Rect::new(8, 0, 0, 8),
+        Rect::new(0, 8, 8, 0),
+        Rect::new(8, 8, 0, 0),
+        Rect::new(-4, -4, 4, 4),
+        Rect::new(4, 4, 12, 12),
+    ] {
+        let dest = screen_of(&dx, 5, 5, |_, _| BACK);
+        let rect = Rect::new(0, 0, 5, 5);
+        dx.graph_blend_rect_blt2(&source, rect, &mip_map, blend_rect, &dest, 0, 0, 255, COPY)
+            .unwrap();
+        assert_texture(&dx, &dest, |_, _| [100; 4]);
+    }
 }
 
 /// 画素の境界に当たらない縮小では、書き込む画素の中心に当たる画素を選ぶ。
@@ -884,7 +913,7 @@ fn 最も近い画素で縮小すると中心の画素を使う() {
     dx.set_graph_blend_scaling_filter_mode(GraphBlendScalingFilterMode::Nearest);
     let position = |x: u32, y: u32| [x as u8, y as u8, 7, 255];
     // `from`画素を`to`画素に縮める。
-    for (from, to) in [(5, 1), (7, 5), (3, 1), (11, 7)] {
+    for (from, to) in [(5, 1), (7, 5), (3, 1), (11, 7), (20, 17)] {
         let read = |i: u32| (2 * i + 1) * from / (2 * to);
         for (columns, rows) in [(10, 1), (1, 10), (10, 10)] {
             let (w, h) = (columns * to, rows * to);
@@ -934,6 +963,25 @@ fn 縮小ではミップマップを使う() {
         dx.graph_blend_blt(&source, &part, &dest, 255, COPY)
             .unwrap();
         assert_texture(&dx, &dest, |x, y| blend_pattern(x * 3 + 1, y * 3 + 1));
+    }
+    // 幅か高さだけがテクスチャと同じ画像も、テクスチャの一部として扱う。
+    dx.set_graph_blend_scaling_filter_mode(GraphBlendScalingFilterMode::Nearest);
+    for rect in [Rect::new(0, 0, 8, 6), Rect::new(0, 0, 6, 8)] {
+        let part = dx.derivation_graph(&mip_map, rect).unwrap();
+        let (width, height) = (rect.width() as u32, rect.height() as u32);
+        dx.graph_blend_blt(&source, &part, &dest, 255, COPY)
+            .unwrap();
+        // 偶数の縮小では、境界の右か下の画素を使う。
+        let read = |i: u32, size: u32| (2 * i + 1) * size / 4;
+        assert_texture(&dx, &dest, |x, y| {
+            blend_pattern(read(x, width), read(y, height))
+        });
+        // 範囲の外側は、範囲の端の画素とみなす。
+        let whole = Rect::new(0, 0, 2, 2);
+        let outside = Rect::new(8, 8, 10, 10);
+        dx.graph_blend_rect_blt2(&source, whole, &part, outside, &dest, 0, 0, 255, COPY)
+            .unwrap();
+        assert_texture(&dx, &dest, |_, _| blend_pattern(width - 1, height - 1));
     }
     // 書き込み先のミップマップは作り直す。
     let source = graph_of(&dx, 8, 8, |_, _| [40; 4]);
