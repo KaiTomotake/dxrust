@@ -17,6 +17,7 @@ use super::{
     },
     Batch,
     Device,
+    FeatureLevel,
     GraphicsError,
     ZBuffer,
     cached,
@@ -38,7 +39,7 @@ pub(in crate::graphics) struct ShaderSet<'a> {
     pub(in crate::graphics) pixel: &'a ID3D11PixelShader,
     /// 頂点、ジオメトリ、ピクセルシェーダーの順。
     pub(in crate::graphics) constant_buffers: [ConstantBuffers; 3],
-    /// ピクセルシェーダーが読む画像。
+    /// どのシェーダーからも読める画像。
     pub(in crate::graphics) textures: [Option<ID3D11ShaderResourceView>; STAGE_NUM],
     pub(in crate::graphics) texture_address: [[TextureAddressMode; 2]; STAGE_NUM],
 }
@@ -97,9 +98,12 @@ impl Batch {
         }
 
         let [vertex_buffers, geometry_buffers, pixel_buffers] = &shaders.constant_buffers;
+        // 機能レベル9のデバイスでは、頂点シェーダーは画像を読めず、ジオメトリシェーダーはない。
+        let reads_in_vertex = device.feature_level >= FeatureLevel::Level10_0;
         let context = &device.context;
         // SAFETY: 資源はすべて同じデバイスで作った。配列は、呼び出しの間有効で、どれもDirect3D 11の上限の数を超えない。
-        // 入力レイアウトがないため、頂点シェーダーは、頂点のデータを読まない。
+        // 入力レイアウトがないため、頂点シェーダーは、頂点のデータを読まない。シェーダーどうしや、シェーダーと資源の
+        // 種類が合わないときは、Direct3D 11が描画を行わないか、結果が決まらないだけで、メモリの安全性は変わらない。
         unsafe {
             context.IASetInputLayout(None);
             context.IASetPrimitiveTopology(state.topology.to_d3d11());
@@ -115,6 +119,12 @@ impl Batch {
             context.OMSetRenderTargets(Some(&output.target_views), z_view);
             context.PSSetShaderResources(0, Some(&shaders.textures));
             context.PSSetSamplers(0, Some(&samplers));
+            if reads_in_vertex {
+                context.VSSetShaderResources(0, Some(&shaders.textures));
+                context.VSSetSamplers(0, Some(&samplers));
+                context.GSSetShaderResources(0, Some(&shaders.textures));
+                context.GSSetSamplers(0, Some(&samplers));
+            }
             context.RSSetState(&rasterizer);
             context.RSSetViewports(Some(&[viewport(output.size)]));
             context.RSSetScissorRects(Some(&[scissor_rect(area)]));
@@ -122,7 +132,12 @@ impl Batch {
             context.OMSetDepthStencilState(z_state.as_ref(), 0);
             context.Draw(vertex_num, 0);
             // 利用者の資源の結び付きを残さない。ほかの状態は、次の描画が設定し直す。
-            context.PSSetShaderResources(0, Some(&[const { None }; STAGE_NUM]));
+            let no_textures = [const { None }; STAGE_NUM];
+            context.PSSetShaderResources(0, Some(&no_textures));
+            if reads_in_vertex {
+                context.VSSetShaderResources(0, Some(&no_textures));
+                context.GSSetShaderResources(0, Some(&no_textures));
+            }
             context.OMSetRenderTargets(None, None);
             let no_buffers = [const { None }; CONSTANT_BUFFER_SLOT_NUM];
             context.VSSetConstantBuffers(0, Some(&no_buffers));

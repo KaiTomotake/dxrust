@@ -190,7 +190,7 @@ impl Dx {
     /// - `index`が[`Dx::multi_draw_screen_num`]以上のときと、0に`None`を渡したとき: [`CoreError::InvalidArgument`]
     /// - 描画先にできない画像か、画像にない面かミップマップのとき: [`CoreError::InvalidArgument`]
     /// - 終了した[`Dx`]か別の[`Dx`]の画像のとき: [`Error::HandleOwnerMismatch`]
-    /// - 描画を使わない設定のときと、描画先のビューを作れないとき: [`Error::Graphics`]
+    /// - 描画を使わない設定のとき、先に呼んだ描画に失敗したとき、描画先のビューを作れないとき: [`Error::Graphics`]
     /// - `index`が0のとき: [`Dx::set_draw_screen`]と同じエラー
     pub fn set_render_target_to_shader(
         &self,
@@ -218,10 +218,8 @@ impl Dx {
                 })
             })
             .transpose()?;
-        // 外す描画先の内容を、画像として使えるようにする。
-        if let Some(old) = &graphics.shader_targets.borrow().0[index] {
-            old.screen.resolve(&graphics.device);
-        }
+        // 外す描画先の内容を、画像として使えるようにする。新しい描画先のミップマップを、作り直さなくなる前にも必要である。
+        graphics.resolve_target()?;
         if let Some(target) = &target {
             target.surface.keep_mip_maps(&target.screen);
         }

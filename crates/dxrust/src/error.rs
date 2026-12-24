@@ -131,7 +131,7 @@ pub enum GraphicsError {
     /// 垂直同期を待てるディスプレイがありません。
     #[error("垂直同期を待てるディスプレイがありません")]
     OutputNotFound,
-    /// 現在の描画先の画像を、描く画像や写す元の画像として使いました。
+    /// 現在の描画先か、シェーダーの描画先の画像を、描く画像や写す元の画像として使いました。
     ///
     /// 先に、[`Dx::set_draw_screen`](crate::Dx::set_draw_screen)で描画先を替えるか、
     /// [`Dx::set_render_target_to_shader`](crate::Dx::set_render_target_to_shader)で描画先から外してください。

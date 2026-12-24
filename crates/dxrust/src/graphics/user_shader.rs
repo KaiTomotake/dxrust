@@ -60,6 +60,33 @@ pub enum ShaderModel {
     Model5_0,
 }
 
+impl ShaderType {
+    /// 定数バッファを渡せる、すべての種類。
+    const ALL: [Self; 3] = [Self::Vertex, Self::Geometry, Self::Pixel];
+
+    /// `ALL`の中の位置。
+    fn index(self) -> usize {
+        match self {
+            Self::Vertex => 0,
+            Self::Geometry => 1,
+            Self::Pixel => 2,
+        }
+    }
+}
+
+impl ShaderModel {
+    /// `level`のデバイスで使える、最も新しいもの。
+    fn newest(level: FeatureLevel) -> Self {
+        use FeatureLevel::*;
+        match level {
+            Level9_1 | Level9_2 | Level9_3 => Self::Model2_0,
+            Level10_0 => Self::Model4_0,
+            Level10_1 => Self::Model4_1,
+            Level11_0 | Level11_1 => Self::Model5_0,
+        }
+    }
+}
+
 /// 種類ごとのシェーダーの資源。
 pub(super) struct ShaderResource<T> {
     pub(super) shader: T,
@@ -119,8 +146,9 @@ pub(super) struct UserShaderSetting {
     geometry: Option<GeometryShader>,
     pixel: Option<PixelShader>,
     textures: [Option<Graph>; STAGE_NUM],
-    /// 頂点、ジオメトリ、ピクセルシェーダーの順。
-    constant_buffers: [[Option<ShaderConstantBuffer>; CONSTANT_BUFFER_SLOT_NUM]; 3],
+    /// `ShaderType::ALL`の順。
+    constant_buffers:
+        [[Option<ShaderConstantBuffer>; CONSTANT_BUFFER_SLOT_NUM]; ShaderType::ALL.len()],
 }
 
 /// `setting`の値を替える。前の値の破棄は、借用を終えてから行う。
@@ -191,7 +219,7 @@ impl Inner {
         }
         let buffers = |shader_type: ShaderType| -> ConstantBuffers {
             std::array::from_fn(|slot| {
-                let buffer = user.constant_buffers[shader_type as usize][slot].as_ref()?;
+                let buffer = user.constant_buffers[shader_type.index()][slot].as_ref()?;
                 Some(buffer.resource().buffer.clone())
             })
         };
@@ -213,8 +241,7 @@ impl Inner {
             vertex: &vertex.0.resource().shader,
             geometry: (user.geometry.as_ref()).map(|shader| &shader.0.resource().shader),
             pixel: &pixel.0.resource().shader,
-            constant_buffers: [ShaderType::Vertex, ShaderType::Geometry, ShaderType::Pixel]
-                .map(buffers),
+            constant_buffers: ShaderType::ALL.map(buffers),
             textures,
             texture_address: setting.depth_fog.texture_address,
         };
@@ -251,14 +278,8 @@ impl Dx {
     ///
     /// 描画を使わない設定のとき、[`GraphicsError::Disabled`]を返します。
     pub fn valid_shader_version(&self) -> Result<ShaderModel, Error> {
-        use FeatureLevel::*;
         let level = self.enter().graphics.get()?.device.feature_level;
-        Ok(match level {
-            Level9_1 | Level9_2 | Level9_3 => ShaderModel::Model2_0,
-            Level10_0 => ShaderModel::Model4_0,
-            Level10_1 => ShaderModel::Model4_1,
-            Level11_0 | Level11_1 => ShaderModel::Model5_0,
-        })
+        Ok(ShaderModel::newest(level))
     }
 
     /// コンパイルした頂点シェーダーのファイルを読み込みます。`LoadVertexShader`に当たります。
@@ -455,13 +476,16 @@ impl Dx {
         Ok(())
     }
 
-    /// ピクセルシェーダーが読む画像を設定します。`SetUseTextureToShader`に当たります。
+    /// 頂点、ジオメトリ、ピクセルシェーダーが読む画像を設定します。`SetUseTextureToShader`に当たります。
     ///
     /// `stage`は、HLSLの`t0`から`t15`の番号です。同じ番号のサンプラー(`s0`から`s15`)は、[`Dx::set_draw_mode`]と
     /// [`Dx::set_texture_address_mode_uv`]の設定に従います。`None`(既定値)なら外します。画像のない番号を読むと、0になります。
     ///
     /// 画像は、テクスチャの全体を渡します。[`Dx::derivation_graph`]などで作った、テクスチャの一部を使う画像でも同じです。
     /// キューブマップは、HLSLの`TextureCube`で読みます。
+    ///
+    /// 頂点シェーダーとジオメトリシェーダーで読むときは、`SampleLevel`か`Load`を使います。
+    /// 機能レベル10.0未満のデバイスでは、ピクセルシェーダーだけが画像を読めます。
     ///
     /// 描画先にしている画像を設定すると、描くときに[`GraphicsError::DrawScreenInUse`]になります。
     ///
@@ -491,7 +515,8 @@ impl Dx {
     /// `shader_type`のシェーダーが、HLSLの`b0`から`b13`のうち`slot`番目として読む定数バッファを設定します。
     /// `SetShaderConstantBuffer`に当たります。
     ///
-    /// `None`(既定値)なら外します。定数バッファのない番号を読むと、0になります。
+    /// `None`(既定値)なら外します。定数バッファのない番号を読むと、0になります。DxLibと違い、0から3の番号で、
+    /// ライブラリが使う行列などを読むことはできません。
     /// 同じバッファを、複数の種類のシェーダーと番号に設定できます。
     ///
     /// # Errors
@@ -512,7 +537,7 @@ impl Dx {
         }
         replace(
             &graphics.user_shader,
-            |setting| &mut setting.constant_buffers[shader_type as usize][slot],
+            |setting| &mut setting.constant_buffers[shader_type.index()][slot],
             buffer.cloned(),
         );
         Ok(())
@@ -522,6 +547,27 @@ impl Dx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 機能レベルから使えるシェーダーモデルを決める() {
+        use FeatureLevel::*;
+        for (level, model) in [
+            (Level9_1, ShaderModel::Model2_0),
+            (Level9_2, ShaderModel::Model2_0),
+            (Level9_3, ShaderModel::Model2_0),
+            (Level10_0, ShaderModel::Model4_0),
+            (Level10_1, ShaderModel::Model4_1),
+            (Level11_0, ShaderModel::Model5_0),
+            (Level11_1, ShaderModel::Model5_0),
+        ] {
+            assert_eq!(ShaderModel::newest(level), model);
+        }
+    }
+
+    #[test]
+    fn 種類の位置は一覧の順と一致する() {
+        assert_eq!(ShaderType::ALL.map(ShaderType::index), [0, 1, 2]);
+    }
 
     #[test]
     fn 機能レベルと種類を確かめる() {

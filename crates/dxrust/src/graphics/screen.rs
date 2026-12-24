@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     rc::Rc,
 };
 
@@ -102,6 +103,16 @@ impl Default for ScreenDesc {
     }
 }
 
+/// テクスチャの、ミップマップごとのZバッファ。
+#[derive(Default)]
+struct ZBuffers {
+    /// 指定されたビット数。デバイスが扱えなければ、実際のビット数はこれより少ない。
+    /// `None`なら、Zバッファを使わず、`levels`は空になる。
+    bit_depth: Option<ZBufferBitDepth>,
+    /// キーは、ミップマップの番号。0のほかは、描画先にしたときに作る。
+    levels: BTreeMap<u32, ZBuffer>,
+}
+
 /// 描画先のテクスチャとZバッファ。複製すると同じものを共有する。
 ///
 /// 最初の面の、最も大きいミップマップが描画先になる。ほかの部分には、`surface`で作ったものを使う。
@@ -124,7 +135,8 @@ pub(crate) struct Screen {
     part: (u32, u32),
     /// 実際に使う設定。
     sample: DXGI_SAMPLE_DESC,
-    z_buffer: Rc<RefCell<Option<ZBuffer>>>,
+    /// 同じテクスチャを使うすべての描画先で共有する。
+    z_buffers: Rc<RefCell<ZBuffers>>,
     width: u32,
     height: u32,
 }
@@ -196,11 +208,7 @@ impl Screen {
         };
         clear(device, &target_view);
         let shader_view = create_shader_view(device, &texture, desc)?;
-        let z_buffer = desc
-            .z_buffer
-            .map(|bit_depth| ZBuffer::new(device, width, height, sample, bit_depth))
-            .transpose()?;
-        Ok(Self {
+        let screen = Self {
             texture,
             target_view,
             shader_view: Some(shader_view),
@@ -211,10 +219,12 @@ impl Screen {
             cube_map: desc.cube_map,
             part: (0, 0),
             sample,
-            z_buffer: Rc::new(RefCell::new(z_buffer)),
+            z_buffers: Rc::default(),
             width,
             height,
-        })
+        };
+        screen.set_z_buffer(device, desc.z_buffer)?;
+        Ok(screen)
     }
 
     /// Zバッファとマルチサンプルを使わない画面を作る。
@@ -240,7 +250,7 @@ impl Screen {
             cube_map: false,
             part: (0, 0),
             sample: SINGLE_SAMPLE,
-            z_buffer: Rc::default(),
+            z_buffers: Rc::default(),
             width,
             height,
         })
@@ -249,7 +259,7 @@ impl Screen {
     /// 同じテクスチャの、`surface`番目の面の`mip_level`番目のミップマップに描く描画先を作る。
     ///
     /// `self`は、画像が持つ描画先で、面とミップマップはテクスチャになければならない。
-    /// 小さいミップマップは、マルチサンプルでもZバッファもない描画先になる。
+    /// 小さいミップマップは、マルチサンプルを使わない描画先になる。画像がZバッファを持つなら、同じビット数の専用のものを使う。
     pub(super) fn surface(
         &self,
         device: &Device,
@@ -266,20 +276,24 @@ impl Screen {
             ..Default::default()
         };
         // 最初のものでない面は、マルチサンプルを使わないキューブマップだけにある。
-        Ok(Self {
+        let screen = Self {
             target_view: create_target_view(device, &self.texture, &desc, surface, mip_level)?,
             multi_sample: None,
             part: (surface, mip_level),
             sample: SINGLE_SAMPLE,
-            z_buffer: if mip_level == 0 {
-                Rc::clone(&self.z_buffer)
-            } else {
-                Rc::default()
-            },
             width: (self.width >> mip_level).max(1),
             height: (self.height >> mip_level).max(1),
             ..self.clone()
-        })
+        };
+        let mut z_buffers = self.z_buffers.borrow_mut();
+        if let Some(bit_depth) = z_buffers.bit_depth
+            && !z_buffers.levels.contains_key(&mip_level)
+        {
+            let z_buffer = self.create_z_buffer(device, mip_level, bit_depth)?;
+            z_buffers.levels.insert(mip_level, z_buffer);
+        }
+        drop(z_buffers);
+        Ok(screen)
     }
 
     pub(super) fn surface_num(&self) -> u32 {
@@ -339,22 +353,57 @@ impl Screen {
     }
 
     pub(super) fn z_buffer(&self) -> Option<ZBuffer> {
-        self.z_buffer.borrow().clone()
+        let (_, mip_level) = self.part;
+        self.z_buffers.borrow().levels.get(&mip_level).cloned()
     }
 
-    /// Zバッファを、指定したビット数のものにする。同じビット数なら、内容を残す。
+    /// `mip_level`番目のミップマップと一緒に使うZバッファを作る。`self`は、画像が持つ描画先でなければならない。
+    fn create_z_buffer(
+        &self,
+        device: &Device,
+        mip_level: u32,
+        bit_depth: ZBufferBitDepth,
+    ) -> Result<ZBuffer, GraphicsError> {
+        let sample = if mip_level == 0 {
+            self.sample
+        } else {
+            SINGLE_SAMPLE
+        };
+        ZBuffer::new(
+            device,
+            (self.width >> mip_level).max(1),
+            (self.height >> mip_level).max(1),
+            sample,
+            bit_depth,
+        )
+    }
+
+    /// すべてのミップマップのZバッファを、指定したビット数のものにする。同じビット数なら、内容を残す。
+    ///
+    /// `self`は、画像が持つ描画先でなければならない。
     pub(super) fn set_z_buffer(
         &self,
         device: &Device,
         bit_depth: Option<ZBufferBitDepth>,
     ) -> Result<(), GraphicsError> {
-        if self.z_buffer().map(|z_buffer| z_buffer.bit_depth) == bit_depth {
+        let mut z_buffers = self.z_buffers.borrow_mut();
+        if z_buffers.bit_depth == bit_depth {
             return Ok(());
         }
-        let z_buffer = bit_depth
-            .map(|bit_depth| ZBuffer::new(device, self.width, self.height, self.sample, bit_depth))
-            .transpose()?;
-        self.z_buffer.replace(z_buffer);
+        let mut levels = BTreeMap::new();
+        if let Some(bit_depth) = bit_depth {
+            // 小さいミップマップを描画先にしたことがあれば、今の描画先かもしれないため、すべて作る。
+            let level_num = if self.keeps_mip_maps.get() {
+                self.mip_map_count
+            } else {
+                1
+            };
+            for mip_level in 0..level_num {
+                let z_buffer = self.create_z_buffer(device, mip_level, bit_depth)?;
+                levels.insert(mip_level, z_buffer);
+            }
+        }
+        *z_buffers = ZBuffers { bit_depth, levels };
         Ok(())
     }
 
@@ -378,7 +427,8 @@ pub(crate) struct ZBuffer {
     pub(super) view: ID3D11DepthStencilView,
     /// Z値をシェーダーで読むためのビュー。マルチサンプルか、機能レベルが10.0より低ければ`None`。
     pub(super) shader_view: Option<ID3D11ShaderResourceView>,
-    /// 指定されたビット数。デバイスが扱えなければ、実際のビット数はこれより少ない。
+    /// 指定されたビット数。
+    #[cfg(feature = "testing")]
     bit_depth: ZBufferBitDepth,
     format: DXGI_FORMAT,
     sample: DXGI_SAMPLE_DESC,
@@ -443,6 +493,7 @@ impl ZBuffer {
             texture,
             view: required(view, "CreateDepthStencilView")?,
             shader_view,
+            #[cfg(feature = "testing")]
             bit_depth,
             format,
             sample,

@@ -26,6 +26,8 @@ use common::{
 };
 use dxrust::{
     BlendMode,
+    ChannelFormat,
+    ChannelType,
     CmpType,
     CoreError,
     DrawMode,
@@ -44,7 +46,14 @@ use dxrust::{
     ShaderType,
     ShapeStyle,
     TextureAddressMode,
-    testing::{draw_with_user_shader, fill_z_buffer, read_back_graph, read_back_graph_surface},
+    ZBufferBitDepth,
+    testing::{
+        draw_with_user_shader,
+        fill_z_buffer,
+        read_back_graph,
+        read_back_graph_surface,
+        z_buffer_settings,
+    },
 };
 
 const GEOMETRY: &str = "
@@ -513,6 +522,14 @@ fn cube_map(dx: &Dx, size: u32, mip_levels: u32) -> Graph {
         ..Default::default()
     };
     dx.make_graph_with_options(size, size, &options).unwrap()
+}
+
+fn screen_with(dx: &Dx, width: u32, height: u32, screen: ScreenOptions) -> Graph {
+    let options = GraphOptions {
+        draw_valid: Some(screen),
+        ..Default::default()
+    };
+    dx.make_graph_with_options(width, height, &options).unwrap()
 }
 
 fn surface(graph: &Graph, surface: u32, mip_level: u32) -> GraphSurface {
@@ -1055,4 +1072,393 @@ fn 画面の大きさを変えても設定が残る() {
     draw(&dx);
     assert_pixels(&screen(&dx), |_, _| target_color(0));
     assert_surface(&dx, &sub, (0, 0), target_color(1));
+}
+
+#[test]
+fn 面を描画先にしたまま画面の大きさを変える() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let cube = cube_map(&dx, 4, 1);
+    dx.set_draw_screen(surface(&cube, 2, 0)).unwrap();
+    dx.set_draw_area(Rect::new(1, 0, 3, 4));
+    dx.set_graph_mode(200, 100).unwrap();
+    assert_eq!(dx.draw_area(), Rect::new(1, 0, 3, 4));
+    assert_eq!(dx.draw_screen_size(), (4, 4));
+    clear(&dx, RED);
+    assert_surface(&dx, &cube, (2, 0), RED);
+}
+
+#[test]
+fn 複数の描画先にブレンドモードと描く範囲を適用する() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let [a, b] = [0; 2].map(|_| dx.make_screen(4, 4, true).unwrap());
+    dx.set_draw_screen(&a).unwrap();
+    dx.set_render_target_to_shader(1, Some((&b).into()))
+        .unwrap();
+    clear(&dx, [10, 10, 10, 255]);
+    use_pixel_shader(&dx, EIGHT_TARGETS);
+    dx.set_draw_blend_mode(BlendMode::Add, 255);
+    dx.set_draw_area(Rect::new(0, 0, 2, 4));
+    draw(&dx);
+    for (i, g) in [&a, &b].into_iter().enumerate() {
+        let image = read_back_graph(&dx, g, 0).unwrap();
+        assert_eq!(image.pixel(1, 0)[..3], [10 + i as u8, 110, 210]);
+        assert_eq!(image.pixel(2, 0)[..3], [10, 10, 10]);
+    }
+}
+
+#[test]
+fn シェーダーが足りなければ描けない() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    assert_invalid(try_draw(&dx), "shader");
+    use_fill(&dx, RED);
+    dx.set_use_vertex_shader(None).unwrap();
+    assert_invalid(try_draw(&dx), "shader");
+    use_fill(&dx, RED);
+    dx.set_use_pixel_shader(None).unwrap();
+    assert_invalid(try_draw(&dx), "shader");
+}
+
+#[test]
+fn キューブマップの面でも画像のzバッファを使う() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let cube = cube_map(&dx, 4, 1);
+    use_fill(&dx, RED);
+    dx.set_draw_screen(surface(&cube, 3, 0)).unwrap();
+    clear(&dx, BACK);
+    fill_z_buffer(&dx, Rect::new(0, 0, 2, 4), 0.25).unwrap();
+    dx.set_use_z_buffer_flag(true);
+    draw(&dx);
+    let image = read_back_graph_surface(&dx, &cube, 3, 0).unwrap();
+    assert_eq!(common::graph::rgba(image.get_pixel(1, 0).unwrap()), BACK);
+    assert_eq!(common::graph::rgba(image.get_pixel(2, 0).unwrap()), RED);
+}
+
+#[test]
+fn シェーダーの描画先のミップマップを設定したままでも作り直す() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let mips = || {
+        screen_with(
+            &dx,
+            4,
+            4,
+            ScreenOptions {
+                alpha_channel: true,
+                mip_levels: 2,
+                ..Default::default()
+            },
+        )
+    };
+    let (main, sub) = (dx.make_screen(4, 4, true).unwrap(), mips());
+    use_pixel_shader(&dx, EIGHT_TARGETS);
+    dx.set_draw_screen(&main).unwrap();
+    dx.set_render_target_to_shader(1, Some((&sub).into()))
+        .unwrap();
+    draw(&dx);
+    // 設定したまま。
+    assert_surface(&dx, &sub, (0, 1), target_color(1));
+    clear(&dx, BACK);
+    draw(&dx);
+    dx.set_render_target_to_shader(1, None).unwrap();
+    assert_surface(&dx, &sub, (0, 1), target_color(1));
+}
+
+#[test]
+fn シェーダーの描画先を外すとミップマップを作り直す() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let main = dx.make_screen(4, 4, true).unwrap();
+    let sub = screen_with(
+        &dx,
+        4,
+        4,
+        ScreenOptions {
+            alpha_channel: true,
+            mip_levels: 2,
+            ..Default::default()
+        },
+    );
+    use_pixel_shader(&dx, EIGHT_TARGETS);
+    dx.set_draw_screen(&main).unwrap();
+    dx.set_render_target_to_shader(1, Some((&sub).into()))
+        .unwrap();
+    draw(&dx);
+    dx.set_render_target_to_shader(1, None).unwrap();
+    assert_surface(&dx, &sub, (0, 1), target_color(1));
+}
+
+#[test]
+fn シェーダーの描画先にした小さいミップマップを残す() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let main = dx.make_screen(2, 2, true).unwrap();
+    let sub = screen_with(
+        &dx,
+        4,
+        4,
+        ScreenOptions {
+            alpha_channel: true,
+            mip_levels: 2,
+            ..Default::default()
+        },
+    );
+    use_pixel_shader(&dx, EIGHT_TARGETS);
+    dx.set_draw_screen(&main).unwrap();
+    dx.set_render_target_to_shader(1, Some(surface(&sub, 0, 1)))
+        .unwrap();
+    draw(&dx);
+    dx.set_render_target_to_shader(1, None).unwrap();
+    assert_surface(&dx, &sub, (0, 1), target_color(1));
+    assert_surface(&dx, &sub, (0, 0), [0; 4]);
+}
+
+#[test]
+fn 形式の違う描画先に同時に描く() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let float = || ScreenOptions {
+        alpha_channel: true,
+        mip_levels: 2,
+        channel_format: ChannelFormat::new(4, ChannelType::F32).unwrap(),
+        ..Default::default()
+    };
+    let main = dx.make_screen(4, 4, true).unwrap();
+    let sub = screen_with(&dx, 4, 4, float());
+    let show = |graph: &Graph| {
+        dx.set_draw_screen(DrawScreen::Back).unwrap();
+        use_pixel_shader(
+            &dx,
+            "Texture2D t0; float4 main() : SV_Target { return t0.Load(int3(0,0,1)) / 4.0; }",
+        );
+        dx.set_use_texture_to_shader(0, Some(graph)).unwrap();
+        draw(&dx);
+        dx.set_use_texture_to_shader(0, None).unwrap();
+        screen(&dx).pixel(0, 0)
+    };
+    let two = "struct O { float4 a : SV_Target0; float4 b : SV_Target1; };
+        O main() { O o; o.a = 1.0; o.b = float4(4.0, 0.0, 4.0, 4.0); return o; }";
+    dx.set_draw_screen(&main).unwrap();
+    dx.set_render_target_to_shader(1, Some((&sub).into()))
+        .unwrap();
+    use_pixel_shader(&dx, two);
+    draw(&dx);
+    dx.set_render_target_to_shader(1, None).unwrap();
+    assert_surface(&dx, &main, (0, 0), [255; 4]);
+    assert_eq!(show(&sub), [255, 0, 255, 255]);
+    // 小さいミップマップに直接描く。
+    dx.set_draw_screen(surface(&sub, 0, 1)).unwrap();
+    use_pixel_shader(
+        &dx,
+        "float4 main() : SV_Target { return float4(0.0, 4.0, 0.0, 4.0); }",
+    );
+    draw(&dx);
+    assert_eq!(show(&sub), [0, 255, 0, 255]);
+}
+
+#[test]
+fn すべての描画先を塗りつぶす() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let t: Vec<_> = (0..4)
+        .map(|_| dx.make_screen(4, 4, true).unwrap())
+        .collect();
+    for (i, t) in t.iter().enumerate() {
+        dx.set_render_target_to_shader(i, Some(t.into())).unwrap();
+    }
+    clear(&dx, RED);
+    dx.set_background_color(0, 255, 0, 255);
+    dx.clear_draw_screen_rect(Rect::new(1, 1, 3, 2)).unwrap();
+    for target in &t {
+        assert_pixels(&read_back_graph(&dx, target, 0).unwrap(), |x, y| {
+            if (1..3).contains(&x) && y == 1 {
+                GREEN
+            } else {
+                RED
+            }
+        });
+    }
+}
+
+#[test]
+fn 描画の命令の回数に数える() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    use_fill(&dx, RED);
+    dx.screen_flip().unwrap();
+    draw(&dx);
+    draw(&dx);
+    dx.screen_flip().unwrap();
+    assert_eq!(dx.draw_call_count(), 2);
+}
+
+#[test]
+fn 複数の描画先にzバッファを適用する() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let [a, b] = [0; 2].map(|_| dx.make_screen(4, 4, true).unwrap());
+    dx.set_draw_screen(&a).unwrap();
+    dx.set_render_target_to_shader(1, Some((&b).into()))
+        .unwrap();
+    clear(&dx, BACK);
+    fill_z_buffer(&dx, Rect::new(0, 0, 2, 4), 0.25).unwrap();
+    use_pixel_shader(&dx, EIGHT_TARGETS);
+    dx.set_use_z_buffer_flag(true);
+    draw(&dx);
+    for (i, g) in [&a, &b].into_iter().enumerate() {
+        let image = read_back_graph(&dx, g, 0).unwrap();
+        assert_eq!(image.pixel(1, 0), BACK);
+        assert_eq!(image.pixel(2, 0), target_color(i));
+    }
+}
+
+/// 頂点、ジオメトリ、ピクセルシェーダーで、`Load`とサンプラーのどちらでも画像を読める。
+#[test]
+fn どのシェーダーからも画像を読める() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let source = |pass_through: &str| {
+        format!(
+            "Texture2D T0 : register(t0);
+            Texture2D T15 : register(t15);
+            SamplerState S15 : register(s15);
+            float2 read()
+            {{
+                return float2(T0.Load(int3(0, 0, 0)).r, T15.SampleLevel(S15, float2(1.25, 0.5), 0).r);
+            }}
+            struct Input {{ uint id : ID; nointerpolation float2 vertex : A; }};
+            struct Output {{
+                float4 pos : SV_Position;
+                nointerpolation float2 vertex : A;
+                nointerpolation float2 geometry : B;
+            }};
+            {pass_through}"
+        )
+    };
+    let vertex = source(
+        "Input main(uint id : SV_VertexID)
+        {
+            Input output;
+            output.id = id;
+            output.vertex = read();
+            return output;
+        }",
+    );
+    let geometry = source(
+        "[maxvertexcount(3)]
+        void main(triangle Input input[3], inout TriangleStream<Output> stream)
+        {
+            for (uint i = 0; i < 3; i++) {
+                Output output;
+                output.pos = float4(i == 1 ? 3.0 : -1.0, i == 2 ? -3.0 : 1.0, 0.5, 1.0);
+                output.vertex = input[i].vertex;
+                output.geometry = read();
+                stream.Append(output);
+            }
+        }",
+    );
+    let pixel = source(
+        "float4 main(Output input) : SV_Target { return float4(input.vertex, input.geometry); }",
+    );
+    dx.set_use_vertex_shader(Some(&vertex_shader(&dx, &vertex)))
+        .unwrap();
+    let geometry = compile(&geometry, "gs_4_0");
+    dx.set_use_geometry_shader(Some(&dx.load_geometry_shader_from_mem(&geometry).unwrap()))
+        .unwrap();
+    dx.set_use_pixel_shader(Some(&pixel_shader(&dx, &pixel)))
+        .unwrap();
+    let graph = |colors: &[Rgba]| alpha_graph(&dx, colors.len() as u32, colors);
+    dx.set_use_texture_to_shader(0, Some(&graph(&[[10, 0, 0, 255]])))
+        .unwrap();
+    dx.set_use_texture_to_shader(15, Some(&graph(&[[20, 0, 0, 255], [30, 0, 0, 255]])))
+        .unwrap();
+    draw(&dx);
+    assert_pixels(&screen(&dx), |_, _| [10, 30, 10, 30]);
+    // 繰り返すと、左の画素になる。
+    dx.set_texture_address_mode(TextureAddressMode::Wrap, Some(15))
+        .unwrap();
+    draw(&dx);
+    assert_pixels(&screen(&dx), |_, _| [10, 20, 10, 20]);
+    dx.set_use_texture_to_shader(0, None).unwrap();
+    draw(&dx);
+    assert_pixels(&screen(&dx), |_, _| [0, 20, 0, 20]);
+}
+
+#[test]
+fn 小さいミップマップごとにzバッファを持つ() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let graph = screen_with(
+        &dx,
+        8,
+        8,
+        ScreenOptions {
+            alpha_channel: true,
+            mip_levels: 3,
+            ..Default::default()
+        },
+    );
+    use_fill(&dx, RED);
+    dx.set_use_z_buffer_flag(true);
+    dx.set_write_z_buffer_flag(false);
+    // 左の`near`画素までを、シェーダーが出す0.5より手前にする。
+    let prepare = |mip, near| {
+        dx.set_draw_screen(surface(&graph, 0, mip)).unwrap();
+        clear(&dx, BACK);
+        fill_z_buffer(&dx, Rect::new(0, 0, near, 8), 0.25).unwrap();
+    };
+    let draw_and_check = |mip, near: u32| {
+        dx.set_draw_screen(surface(&graph, 0, mip)).unwrap();
+        draw(&dx);
+        assert_pixels(&read_back_graph(&dx, &graph, mip).unwrap(), |x, _| {
+            if x < near { BACK } else { RED }
+        });
+    };
+    // 描画先を替えても、それぞれの内容が残る。
+    prepare(0, 5);
+    prepare(1, 3);
+    prepare(2, 1);
+    draw_and_check(0, 5);
+    draw_and_check(1, 3);
+    draw_and_check(2, 1);
+
+    // 描画先にしたまま外すと使わなくなり、付け直すと、消した状態になる。
+    dx.set_use_graph_z_buffer(&graph, None).unwrap();
+    assert_eq!(z_buffer_settings(&dx).unwrap(), None);
+    dx.set_use_graph_z_buffer(&graph, Some(ZBufferBitDepth::Bit32))
+        .unwrap();
+    let (bit_depth, _) = z_buffer_settings(&dx).unwrap().unwrap();
+    assert_eq!(bit_depth, ZBufferBitDepth::Bit32);
+    clear(&dx, BACK);
+    draw_and_check(2, 0);
+    dx.set_z_buffer_cmp_type(CmpType::Greater);
+    clear(&dx, BACK);
+    draw(&dx);
+    assert_surface(&dx, &graph, (0, 2), BACK);
+}
+
+/// 小さいミップマップを設定する前に描いた内容は、すべてのミップマップに反映する。
+#[test]
+fn 小さいミップマップを設定する前に描いた内容を反映する() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let graph = screen_with(
+        &dx,
+        8,
+        8,
+        ScreenOptions {
+            alpha_channel: true,
+            mip_levels: 3,
+            ..Default::default()
+        },
+    );
+    fill_target(&dx, &graph, RED);
+    dx.set_render_target_to_shader(1, Some(surface(&graph, 0, 1)))
+        .unwrap();
+    for mip in 0..3 {
+        assert_surface(&dx, &graph, (0, mip), RED);
+    }
 }
