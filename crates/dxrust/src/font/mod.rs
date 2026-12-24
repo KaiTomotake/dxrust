@@ -1,8 +1,8 @@
 //! フォントハンドルと字形。
 //!
 //! `gdi.rs`がGDIから字形を得て、`raster.rs`が濃さを計算し、`cache.rs`が保存する。
-//! 文字の位置の計算は、`FontResource::layout`にまとめる。描画では、`atlas.rs`が字形をテクスチャに置き、
-//! `placement.rs`が拡大や回転をした位置を計算し、`draw.rs`が描く。
+//! 文字の位置の計算は、`FontResource::arrange`にまとめる。描画では、`atlas.rs`が字形をテクスチャに置き、
+//! `placement.rs`が拡大や回転をした位置を計算し、`draw.rs`が描く。`measure.rs`は、描かずに位置と大きさを返す。
 
 mod atlas;
 mod base_image;
@@ -12,6 +12,7 @@ mod draw;
 mod enumerate;
 mod gdi;
 mod mask;
+mod measure;
 mod options;
 mod placement;
 mod raster;
@@ -37,6 +38,7 @@ pub(crate) use self::{
 pub use self::{
     draw::{RotaStringOptions, StringColor},
     enumerate::{check_font_name, enum_font_name, enum_font_name_ex},
+    measure::{DrawCharInfo, DrawStringSize},
     options::{CharSet, FontDrawType, FontOptions, FontType},
 };
 use crate::{
@@ -88,10 +90,26 @@ struct FontResource {
 /// 文字を並べ終えた位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LayoutEnd {
-    /// 最も長い行の、次の文字を並べる位置。字間を含む。1行なら、その行の位置になる。
+    /// 最後の行の、次の文字を並べる位置。字間を含む。
     position: i64,
+    /// すべての行の中で、次の文字を並べる位置が、行の始まりから最も離れたところ。負の字間で戻っても、小さくならない。
+    length: i64,
     /// 最初の行から見た、最後の行の位置。
     line: i64,
+}
+
+/// 並べた1文字。位置は、文字の並ぶ向きと、行の並ぶ向きで表す。
+struct ArrangedChar {
+    /// `text`の中のバイト位置。
+    index: usize,
+    ch: char,
+    variation: Option<char>,
+    /// 行の始まりから見た位置。
+    position: i64,
+    /// 最初の行から見た、行の位置。
+    line: i64,
+    /// 改行では`None`。
+    glyph: Option<Rc<Glyph>>,
 }
 
 impl Resource for FontResource {
@@ -226,6 +244,65 @@ impl FontResource {
         })
     }
 
+    /// `text`の文字を順に並べ、`place`に渡す。`ignore_lf`なら、改行を無視し、`place`にも渡さない。
+    fn arrange(
+        &self,
+        text: &str,
+        ignore_lf: bool,
+        mut place: impl FnMut(ArrangedChar) -> Result<(), Error>,
+    ) -> Result<LayoutEnd, Error> {
+        let line_space = i64::from(self.line_space());
+        let space = i64::from(self.space.get());
+        let mut end = LayoutEnd {
+            position: 0,
+            length: 0,
+            line: 0,
+        };
+        let mut chars = text.char_indices().peekable();
+        while let Some((index, ch)) = chars.next() {
+            let arranged = ArrangedChar {
+                index,
+                ch,
+                variation: None,
+                position: end.position,
+                line: end.line,
+                glyph: None,
+            };
+            if ch == '\n' {
+                if !ignore_lf {
+                    place(arranged)?;
+                    end.position = 0;
+                    end.line += line_space;
+                }
+                continue;
+            }
+            let variation = chars
+                .next_if(|(_, ch)| is_variation(*ch))
+                .map(|(_, variation)| variation);
+            let glyph = self.glyph(ch, variation)?;
+            end.position += i64::from(glyph.advance) + space;
+            if let Some((_, next)) = chars.peek() {
+                end.position += i64::from(self.kerning(ch, *next));
+            }
+            end.length = end.length.max(end.position);
+            place(ArrangedChar {
+                variation,
+                glyph: Some(glyph),
+                ..arranged
+            })?;
+        }
+        Ok(end)
+    }
+
+    /// 2つの文字を続けて並べるときの、間隔の調整。
+    fn kerning(&self, first: char, second: char) -> i32 {
+        self.gdi
+            .kerning
+            .get(&(first, second))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// `text`の文字ごとに、文字列の始まりから見た画像の左上の位置と字形を、`place`に渡す。
     ///
     /// `vertical`なら、文字を上から下へ、行を右から左へ並べる。`ignore_lf`なら、改行を無視する。
@@ -239,39 +316,17 @@ impl FontResource {
     ) -> Result<LayoutEnd, Error> {
         // 大きさの補正で増えた高さの半分だけ、行の始まりの側に寄せる。
         let offset = i64::from(self.gdi.add_height / 2);
-        let line_space = i64::from(self.line_space());
-        let space = i64::from(self.space.get());
-        // 文字の並ぶ向きの位置と、行の位置。
-        let (mut position, mut line) = (0_i64, 0_i64);
-        let mut longest = i64::MIN;
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\n' {
-                if !ignore_lf {
-                    longest = longest.max(position);
-                    position = 0;
-                    line += line_space;
-                }
-                continue;
-            }
-            let variation = chars.next_if(|ch| is_variation(*ch));
-            let glyph = self.glyph(ch, variation)?;
+        self.arrange(text, ignore_lf, |arranged| {
+            let Some(glyph) = arranged.glyph else {
+                return Ok(());
+            };
+            let (position, line) = (arranged.position, arranged.line);
             let (x, y) = if vertical {
                 (-line - offset, position)
             } else {
                 (position, line - offset)
             };
-            place(x + i64::from(glyph.x), y + i64::from(glyph.y), &glyph)?;
-            position += i64::from(glyph.advance) + space;
-            if let Some(next) = chars.peek()
-                && let Some(amount) = self.gdi.kerning.get(&(ch, *next))
-            {
-                position += i64::from(*amount);
-            }
-        }
-        Ok(LayoutEnd {
-            position: longest.max(position),
-            line,
+            place(x + i64::from(glyph.x), y + i64::from(glyph.y), &glyph)
         })
     }
 }

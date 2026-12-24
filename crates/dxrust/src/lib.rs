@@ -175,6 +175,8 @@ pub use error::{
 pub use file::FindFiles;
 pub use font::{
     CharSet,
+    DrawCharInfo,
+    DrawStringSize,
     Font,
     FontCharInfo,
     FontDrawType,

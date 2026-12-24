@@ -78,6 +78,7 @@
 | `crates/dxrust/src/font/placement.rs` | 拡大、回転、自由変形した文字列の、字形の四角形の計算。OSの機能を使わない |
 | `crates/dxrust/src/font/draw.rs` | 文字列を描画する関数 |
 | `crates/dxrust/src/font/mask.rs` | マスク画面への文字列の描画 |
+| `crates/dxrust/src/font/measure.rs` | 文字列の大きさと、文字ごとの位置を調べる関数 |
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
 | `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
@@ -346,7 +347,7 @@ DxLibのシェーダーは、設定していない定数バッファの0から3�
 `FontResource::glyph`で、1文字の字形`Glyph`を得ます。キャッシュになければ、`gdi.rs`で得た画像を`raster.rs`で加工して作ります。
 `Glyph`は、本体と縁の画像、置く位置、次の文字までの幅を持ちます。`Rc`で持つので、キャッシュから追い出されても使い続けられます。
 
-文字列を並べる位置は、`FontResource::layout`で計算します。描画や計測でも、同じ結果になるように、この関数を使います。計測に要る最終位置など、足りない値は、この関数が返すようにします。
+文字列を並べる位置は、`FontResource::arrange`で計算します。描画と計測が同じ結果になるように、どちらもこの関数を使います。`arrange`は、改行も含む文字ごとの位置と、並べ終えた位置を渡します。描画では、字形の画像の位置に直して渡す`layout`を使い、計測(`measure.rs`)では`arrange`を直接使います。
 
 字形のテクスチャは、フォントごとの`Atlas`が持ちます。字形は、`font_max_width_to_handle`の値より大きいことがあるので、大きさに合わせて場所を取ります。
 場所が足りなければテクスチャを大きくし、上限に達したら、`Graphics::render_vertex`で描画済みの分を描いてから空にします。空にするたびに世代番号が変わり、`Glyph::slot`に覚えた場所は無効になります。
