@@ -621,3 +621,48 @@ fn put_short_runs(bits: &mut BitWriter, values: &[bool]) {
         }
     }
 }
+
+/// 逆量子化の行列の値が、量子化の番号0ですべて32、ほかでは交流成分だけ64になる設定。
+///
+/// 直流成分だけのブロックでは、直流成分の1が画素の1に当たる(仕様の7.9.4節)。
+pub fn small_config(columns: u32, rows: u32) -> Config {
+    let mut ac_scale = [200; 64];
+    ac_scale[0] = 100;
+    let ranges = || Ranges::New(0, vec![(63, 0)]);
+    Config {
+        version: [3, 2, 1],
+        macro_blocks: [columns, rows],
+        picture: [columns * 16, rows * 16, 0, 0],
+        frame_rate: [30, 1],
+        granule_shift: 6,
+        pixel_format: 0,
+        reserved: 0,
+        filter_limits: [0; 64],
+        ac_scale,
+        dc_scale: [100; 64],
+        matrices: vec![[8; 64]],
+        ranges: std::array::from_fn(|_| ranges()),
+        trees: vec![Tree::balanced(&(0..32).collect::<Vec<_>>()); 80],
+    }
+}
+
+/// 面ごとの最初のブロックだけに直流成分を置く。ほかのブロックは、予測によって同じ値になる。
+pub fn uniform(value: i32) -> impl Fn([u32; 3]) -> [i32; 64] {
+    move |[_, column, row]| {
+        let mut coefficients = [0; 64];
+        if [column, row] == [0, 0] {
+            coefficients[0] = value;
+        }
+        coefficients
+    }
+}
+
+/// すべての画素が`level`のキーフレーム。
+pub fn key(config: &Config, level: i32) -> Vec<u8> {
+    Frame::intra(config, 0).write(config, uniform(level - 128))
+}
+
+/// 前のフレームのすべての画素に`change`を加えるフレーム。
+pub fn delta(config: &Config, change: i32) -> Vec<u8> {
+    Frame::inter(config, 0, 0, &[]).write(config, uniform(change))
+}

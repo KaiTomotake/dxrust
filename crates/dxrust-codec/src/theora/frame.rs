@@ -11,6 +11,7 @@ pub struct TheoraFrame<'a> {
     planes: [YuvPlane<'a>; 3],
     /// 色差の面の画素の、輝度の画素に対する横と縦の間引きと、端の位置のずれ。
     chroma: [ChromaAxis; 2],
+    first_frame: u64,
 }
 
 /// 1つの向きでの、輝度の画素と色差の画素の対応。
@@ -32,7 +33,12 @@ pub struct YuvPlane<'a> {
 }
 
 impl<'a> TheoraFrame<'a> {
-    pub(super) fn new(header: &Identification, layout: &Layout, image: &'a [u8]) -> Self {
+    pub(super) fn new(
+        header: &Identification,
+        layout: &Layout,
+        image: &'a [u8],
+        first_frame: u64,
+    ) -> Self {
         let halves = header.info.pixel_format.halves();
         let size = [header.info.width, header.info.height];
         let mut index = 0;
@@ -63,6 +69,7 @@ impl<'a> TheoraFrame<'a> {
                 is_half: halves[axis],
                 starts_at_second: starts[axis],
             }),
+            first_frame,
         }
     }
 
@@ -88,6 +95,13 @@ impl<'a> TheoraFrame<'a> {
     pub fn chroma_position(&self, x: usize, y: usize) -> (usize, usize) {
         let [horizontal, vertical] = self.chroma;
         (horizontal.position(x), vertical.position(y))
+    }
+
+    /// この画像が最初に現れるフレームの番号を返します。
+    ///
+    /// 前のフレームから画像が変わらない間は、同じ番号を返します。
+    pub fn first_frame(&self) -> u64 {
+        self.first_frame
     }
 }
 
@@ -124,6 +138,11 @@ impl<'a> YuvPlane<'a> {
         (0..height)
             .rev()
             .map(move |row| &data[row * pitch..][..width])
+    }
+
+    /// 上から`y`行目を返す。
+    pub(super) fn row(&self, y: usize) -> &'a [u8] {
+        &self.data[(self.height - 1 - y) * self.pitch..][..self.width]
     }
 }
 

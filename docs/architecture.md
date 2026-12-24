@@ -16,7 +16,7 @@
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
 | `crates/dxrust-codec/src/ogg/` | Oggコンテナのページとパケットの読み取り。つながれたストリームから目的の形式を選ぶ処理は`chain.rs`にある。中身の形式には依存しない |
 | `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
-| `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す |
+| `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す。RGBへの変換は`rgb.rs`、映像の時刻に合わせた音声の読み取りは`sound.rs` |
 | `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
@@ -85,7 +85,7 @@
 | `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、描画する関数は`draw.rs`、画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
-| `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`、音声は`sound.rs` |
+| `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`と`theora.rs`、音声は`sound.rs` |
 | `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
@@ -419,9 +419,14 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 - 映像の更新: `Dx::process_message`から呼ばれる`Inner::update_movies`が、再生中の動画を今の時刻のフレームに進め、
   `Movie::graph`のテクスチャに書き込みます。描画の処理は、動画を特別に扱いません。
 - 音声: 動画ごとのスレッドが約1秒先まで復号し、`SampleSource`として`Mixer`に渡します。
-- 新しい形式: `MovieDecoder`を実装した型と、`MovieSound`の復号器`Decode`を実装した型を作り、
-  `movie/open.rs`の`open_movie`で選びます。`movie_image_size_file`と`movie_image_size_mem`でも選びます。
+- 形式の判定: `movie/open.rs`の`Opened::open`が、内容を調べてOgg Theoraなら`theora.rs`を、ほかはMedia Foundationを
+  使います。ファイルの名前では判定しません。大きさを調べる関数も、同じ処理を使います。
+- 新しい形式: `MovieDecoder`を実装した型と、音声の`Decode`を実装した型を作り、`Opened::open`と`SoundInput`に加えます。
   `read`が返す画像は、映像の全体で、1画素を32ビットとします。
+- Ogg Theora: 開くときに、映像と音声のそれぞれで、ファイル全体のページを1度ずつ調べます。画像と標本は、読むときに
+  復号します。Media Foundationがなくても使えます。
+  音声の位置は、`TheoraReader::timing`が返す映像の時刻を基に、`TheoraSound`が標本の単位で求めます。5ミリ秒以下の
+  時刻の揺れも`TheoraSound`が取り除くので、`Buffer`では、ほかの形式と違い、ずれを誤差とみなしません。
 - Media Foundation: DLLは、初めて動画を開くときに読み込みます。Windowsに機能がなければ`MovieError::Unavailable`になります。
   復号に失敗した後は、OSの文書に従って`IMFSourceReader`を使い続けず、次に位置を合わせるときに開き直します。
   1画素が24ビットか32ビットのRGBの映像は、記録された形式のまま受け取り、ここで変換します。OSの変換は、
@@ -468,6 +473,8 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 - 画素と標本を正確に比べる試験では、`Source::avi`で、無圧縮のAVI(24ビットか32ビットのRGBと、PCMか浮動小数点数の音声)のバイト列を作ります。
 - 圧縮した動画の試験では、`Source::write_mp4`で、OSの符号化器(Media FoundationのSink Writer)を使って、
   H.264とAACのMP4を作ります。色が変わるので、離れた色を使い、許容誤差を付けて比べます。Wineでは動きません。
+- Ogg Theoraの動画の試験では、`dxrust-codec`の試験の共通処理(`crates/dxrust-codec/tests/common/`)で、映像と音声の
+  パケットからファイルを組み立てます。音声は、同じものを`VorbisReader`で読んだ標本と比べます。
 
 `testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。
 

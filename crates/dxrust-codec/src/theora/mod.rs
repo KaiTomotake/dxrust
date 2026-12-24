@@ -11,13 +11,16 @@ mod idct;
 mod layout;
 mod reader;
 mod reconstruct;
+mod rgb;
 mod setup;
+mod sound;
 
 use dxrust_core::FileIoError;
 
 pub use self::{
     frame::{TheoraFrame, YuvPlane},
     reader::TheoraReader,
+    sound::{TheoraSound, TheoraTiming},
 };
 
 /// Ogg Theoraの動画の読み込みで起きるエラーです。

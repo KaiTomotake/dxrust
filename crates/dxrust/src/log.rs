@@ -158,12 +158,12 @@ impl LogState {
 }
 
 /// 原因までつなげて表示する。
-pub(crate) struct Chain<'a>(pub(crate) &'a Error);
+pub(crate) struct Chain<'a>(pub(crate) &'a dyn std::error::Error);
 
 impl fmt::Display for Chain<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)?;
-        let mut source = std::error::Error::source(self.0);
+        let mut source = self.0.source();
         while let Some(error) = source {
             write!(f, ": {error}")?;
             source = error.source();
