@@ -509,7 +509,7 @@ impl GraphTexture {
     ) -> Result<bool, Error> {
         let src_rect = Rect::new(0, 0, surfaces.width as i32, surfaces.height as i32);
         let whole = src == (0, 0) && rect == self.rect() && rect == src_rect;
-        // 描画先にできる画像の小さいミップマップは、いつも最も大きい画像から作る。
+        // 描画先にできる画像の小さいミップマップは、渡された画素を使わず、`Screen::resolve`に任せる。
         let has_mip_maps = self.mip_map_count == 1
             || self.screen.is_none() && surfaces.mip_map_count >= self.mip_map_count;
         let level = |surface: u32, mip_map: u32| {
@@ -1130,7 +1130,8 @@ impl Dx {
 
     /// 画像の全体を、`color`で塗ります。`FillGraph`に当たります。アルファも`color`の値にします。
     ///
-    /// ミップマップがあれば、作り直します。キューブマップでは、6つの面をすべて塗ります。
+    /// ミップマップがあれば、作り直します。ただし、小さいミップマップを描画先にした画像では変わりません
+    /// ([`ScreenOptions::mip_levels`](crate::ScreenOptions::mip_levels))。キューブマップでは、6つの面をすべて塗ります。
     /// 同じテクスチャを使うほかの画像では、重なる部分だけが変わります。
     ///
     /// # Errors
@@ -1179,7 +1180,8 @@ impl Dx {
     /// # Errors
     ///
     /// 描画を使わない設定のとき、別の[`Dx`]の画像のとき、描画の資源を作れないときに、`Error`を返します。
-    /// `graph`が、同じテクスチャを使う画像も含めて、現在の描画先のときは、[`GraphicsError::DrawScreenInUse`]を返します。
+    /// `graph`が、同じテクスチャを使う画像も含めて、現在の描画先か、[`Dx::set_render_target_to_shader`]の描画先のときは、
+    /// [`GraphicsError::DrawScreenInUse`]を返します。
     /// `graph`がキューブマップのときは、[`CoreError::InvalidArgument`]を返します。
     /// 描画はまとめて行うため、先に呼んだ描画の失敗を返すことがあります。このときは、`graph`も描きません。
     pub fn draw_graph(&self, x: i32, y: i32, graph: &Graph, trans: bool) -> Result<(), Error> {

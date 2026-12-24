@@ -50,6 +50,10 @@
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 図形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/batch/user_shader.rs` | 利用者のシェーダーで描く命令 |
+| `crates/dxrust/src/graphics/user_shader.rs` | 利用者のシェーダーの読み込みと、シェーダーを使う描画の設定。データの検査は`shader_code.rs` |
+| `crates/dxrust/src/graphics/constant_buffer.rs` | 利用者のシェーダーに値を渡す定数バッファ |
+| `crates/dxrust/src/graphics/shader_target.rs` | 画像の面とミップマップ`GraphSurface`と、シェーダーが同時に描く2つ目以降の描画先 |
 | `crates/dxrust/src/graphics/shape2d.rs` | 2D図形。`shape2d/raster.rs`は画素の並び、`shape2d/mesh.rs`は縁を滑らかにする三角形の計算 |
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
 | `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点と法線の計算は`shape3d/mesh.rs` |
@@ -246,7 +250,14 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 - `GraphTexture::read`は、描いた内容を反映してから読みます。`GraphTexture::write`は、マルチサンプルの描画先にも書き込みます。
 - `Batch::copy`と`Batch::fill`で画像に描いたら、`Screen::resolve`を呼びます。描く前には`render_vertex`が必要です。
 
-画像を入力に使う処理は、先に`Graphics::check_not_draw_screen`を呼び、現在の描画先なら`Error`にします。
+描画先は、`Screen::surface`で、画像のほかの面や小さいミップマップにもできます。`Screen::texture`は、どの部分でも
+画像の全体のテクスチャです。描画先そのものの画素を読む処理では、面とミップマップの番号を考えます。
+小さいミップマップを描画先にした画像では、`Screen::resolve`はミップマップを作り直しません。
+
+シェーダーが同時に描く2つ目以降の描画先は、`Graphics::shader_targets`にあります。`draw_vertices`では使いません。
+`resolve_target`、`check_not_draw_screen`、塗りつぶしは、すべての描画先を扱います。
+
+画像を入力に使う処理は、先に`Graphics::check_not_draw_screen`を呼び、現在の描画先か、シェーダーの描画先なら`Error`にします。
 Zバッファを使う処理は、`Graphics::z_buffer`で、現在の描画先と一緒に使えるものを得ます。
 `Batch`は、描く命令を出すときに`Graphics::z_buffer`を呼びます。結果が変わる操作の前に、`render_vertex`を呼びます。
 
@@ -281,6 +292,21 @@ Zバッファを直接読み書きする処理では、`Device::depth`で値を�
 画像の外側の画素を読まないテクスチャに写します。作業用のテクスチャは、同時に使うものを`Work`で区別します。
 
 Zバッファの値は、`ZBuffer::shader_view`でシェーダーから読めます。機能レベルが10.0より低いデバイスと、マルチサンプルのZバッファでは`None`です。
+
+### 利用者のシェーダー
+
+設定は`UserShaderSetting`にまとめ、ハンドルの複製を持ちます。利用者のシェーダーを使う描画だけに適用し、`Batch::draw`では使いません。
+そのため、利用者は、定数バッファと画像のすべての番号を自由に使えます。
+
+DxLibのシェーダーは、設定していない定数バッファの0から3の番号で、ライブラリの行列などを読めます。頂点シェーダーを設定しなければ、
+既定のものを使います。どちらも、シェーダーを使う描画の単位で加えます。利用者が設定した番号では、利用者のバッファを優先します。
+
+描く処理は`Inner::draw_with_user_shader`から始めます。先に呼ばれた描画を済ませ、使うものを確かめてから、
+`Batch::draw_with_shaders`がすぐに描きます。描いた後は、画像、描画先、定数バッファの結び付きを外します。
+同時に使えない描画先の組み合わせは、Direct3D 11が知らせずに拒むため、`Graphics::shader_target_views`で調べます。
+今は頂点のデータを渡さないため、`SV_VertexID`などから座標を作る頂点シェーダーだけを使えます。
+
+シェーダーのデータは、`ShaderCode::parse`で種類と必要な機能レベルを調べてから、Direct3D 11に渡します。
 
 ### フォント
 

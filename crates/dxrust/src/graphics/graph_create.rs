@@ -75,6 +75,7 @@ impl Dx {
     /// `graph`がアルファを持たない形式なら、アルファは捨てます。
     ///
     /// ミップマップは、`source`に同じ数以上あり、`graph`がテクスチャの全体を使うならそれを使い、ほかの場合は作り直します。
+    /// ただし、小さいミップマップを描画先にした画像では変わりません([`ScreenOptions::mip_levels`](crate::ScreenOptions::mip_levels))。
     /// `graph`がキューブマップなら、`source`にも6つの面が必要です。
     ///
     /// ```no_run

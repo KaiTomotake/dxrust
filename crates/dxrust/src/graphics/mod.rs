@@ -9,6 +9,7 @@ mod billboard;
 mod blend;
 mod blend_graph;
 mod camera;
+mod constant_buffer;
 mod depth_fog;
 mod device;
 mod display;
@@ -30,6 +31,8 @@ mod presenter;
 mod render_target;
 mod screen;
 mod shader;
+mod shader_code;
+mod shader_target;
 mod shape2d;
 mod shape3d;
 mod sprite;
@@ -37,6 +40,7 @@ mod state;
 mod surfaces;
 mod swap_chain;
 mod transform;
+mod user_shader;
 
 use std::{
     cell::{Cell, RefCell},
@@ -48,7 +52,7 @@ use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
 #[cfg(feature = "testing")]
-pub(crate) use self::shader::compile_all_shaders;
+pub(crate) use self::{batch::Topology, shader::compile_all_shaders};
 use self::{
     batch::{Batch, BlendTexture, Destination, Vertex},
     device::Device,
@@ -59,16 +63,19 @@ use self::{
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
+    shader_target::ShaderTargets,
     shape2d::ShapeTextures,
     state::DrawState,
     swap_chain::SwapChain,
     transform::Transform,
+    user_shader::UserShaderSetting,
 };
 pub use self::{
     billboard::{BillboardStyle, RotaGraph3dStyle},
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
     blend_graph::{BlendGraph, BlendGraphPosMode, BlendGraphType},
     camera::CameraClip,
+    constant_buffer::{ShaderConstant, ShaderConstantBuffer},
     depth_fog::{Culling, FogMode, TextureAddressMode, WriteZMode},
     device::{AdapterLuid, FeatureLevel},
     display::{
@@ -97,11 +104,13 @@ pub use self::{
     material::MaterialParam,
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
+    shader_target::GraphSurface,
     shape2d::{LineData, PointData, RectData, ShapeStyle},
     shape3d::{CubeData, SurfaceColor},
     sprite::{ChipMap, CircleGaugeStyle, RotaGraphStyle},
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
+    user_shader::{GeometryShader, PixelShader, ShaderModel, ShaderType, VertexShader},
 };
 pub(crate) use self::{
     display::{
@@ -299,6 +308,9 @@ pub(crate) struct Graphics {
     main_desc: ScreenDesc,
     /// 現在の描画先。
     target: RefCell<Target>,
+    /// 利用者のシェーダーが同時に描く、2つ目以降の描画先。
+    shader_targets: RefCell<ShaderTargets>,
+    user_shader: RefCell<UserShaderSetting>,
     /// Zバッファを使う画像。`None`なら、描画先に合わせて選ぶ。
     z_buffer_graph: RefCell<Option<Graph>>,
     /// 画像に合成する画像。
@@ -445,6 +457,8 @@ impl Inner {
         *self.graphics.graphics.borrow_mut() = Some(Rc::new(Graphics {
             device,
             target: RefCell::new(Target::back(&main)),
+            shader_targets: RefCell::default(),
+            user_shader: RefCell::default(),
             main: RefCell::new(main),
             main_desc,
             z_buffer_graph: RefCell::default(),
@@ -639,6 +653,8 @@ impl Dx {
     /// 描画先の全体を背景色で塗りつぶし、Zバッファを最も遠い値(1.0)にします。
     /// `ClearDrawScreen`と`ClsDrawScreen`に当たります。
     ///
+    /// [`Dx::set_render_target_to_shader`]で設定した描画先も塗りつぶします。
+    ///
     /// # Errors
     ///
     /// 描画を使わない設定のときと、先に呼んだ描画に失敗したときは[`Error::Graphics`]を返します。
@@ -651,11 +667,14 @@ impl Dx {
         if let Some(z_buffer) = graphics.z_buffer() {
             z_buffer.clear(&graphics.device);
         }
-        // SAFETY: ビューは、このコンテキストと同じデバイスで作った。
-        unsafe {
-            graphics
-                .context()
-                .ClearRenderTargetView(&screen.target_view, &inner.graphics.background_color());
+        let color = inner.graphics.background_color();
+        for screen in [vec![screen], graphics.shader_target_screens()].concat() {
+            // SAFETY: ビューは、このコンテキストと同じデバイスで作った。
+            unsafe {
+                graphics
+                    .context()
+                    .ClearRenderTargetView(&screen.target_view, &color);
+            }
         }
         Ok(())
     }
@@ -664,11 +683,12 @@ impl Dx {
     /// 引数を付けた`ClearDrawScreen`に当たります。
     ///
     /// 描画先からはみ出した部分は無視します。重なる部分がなければ何もしません。
+    /// [`Dx::set_render_target_to_shader`]で設定した描画先も、同じ範囲を塗りつぶします。
     ///
     /// # Errors
     ///
     /// 描画を使わない設定のときと、描画に失敗したときは[`Error::Graphics`]を返します。
-    /// 失敗したときは、塗りつぶしません。
+    /// 描画に失敗したときは、一部の描画先だけを塗りつぶしていることがあります。
     pub fn clear_draw_screen_rect(&self, rect: Rect) -> Result<(), Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;

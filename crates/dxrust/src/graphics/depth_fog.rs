@@ -206,7 +206,7 @@ fn check_finite(name: &'static str, value: f32) -> Result<(), CoreError> {
 }
 
 /// 1つのシェーダーで同時に使える画像の数。原典の`USE_TEXTURESTAGE_NUM`に当たる。
-const STAGE_NUM: usize = 16;
+pub(super) const STAGE_NUM: usize = 16;
 
 /// 画像の座標UとVを求める係数。U、V、1に順に掛けて足す。
 pub(super) type TextureTransform = [[f32; 3]; 2];
@@ -220,7 +220,7 @@ pub(super) struct DepthFogSetting {
     pub(super) draw_z: f32,
     culling: Culling,
     /// 画像の番号ごとの、U方向とV方向の設定。
-    texture_address: [[TextureAddressMode; 2]; STAGE_NUM],
+    pub(super) texture_address: [[TextureAddressMode; 2]; STAGE_NUM],
     texture_transform: TextureTransform,
     fog: FogSetting,
     vertical_fog: FogSetting,

@@ -536,7 +536,7 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 
 - 対象機能: `GetValidShaderVersion`、`LoadVertexShader`、`LoadGeometryShader`、`LoadPixelShader`、`LoadVertexShaderFromMem`、`LoadGeometryShaderFromMem`など。全体は割り当て表の`u41-shader`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsD3D11.cpp`
-- 主なファイル: `crates/dxrust/src/graphics/{shader,constant_buffer}.rs`
+- 主なファイル: `crates/dxrust/src/graphics/{user_shader,shader_code,shader_target,constant_buffer}.rs`、`crates/dxrust/src/graphics/batch/user_shader.rs`
 - 完了条件: 頂点、ジオメトリ、ピクセルシェーダーの読み込みと、定数バッファ、テクスチャ、複数描画先の設定を試験する。型とサイズの不一致を`Error`にする。
 
 ### u42-shader-draw
