@@ -20,7 +20,7 @@ use dxrust_core::{
 
 use super::{
     Graphics,
-    graph::{Graph, GraphResource, GraphTexture, image_error},
+    graph::{Graph, GraphTexture, image_error},
     graph_options::{GraphColorBitDepth, GraphOptions},
     screen::{CLEAR_DEPTH, Screen, ZBuffer, quality_levels},
     shader_target::GraphSurface,
@@ -455,10 +455,24 @@ impl Graphics {
             screen.resolve(&self.device);
             return Ok(());
         }
+        if matches!(dest.format, TextureFormat::Compressed(_)) {
+            return Err(image_error(ImageError::UnsupportedFormat));
+        }
+        self.write_converted(source.read(self, rect)?, dest, (x, y))
+    }
+
+    /// `image`を`dest`の形式に変換し、最初の面の`(x, y)`に書き込む。ない色の成分は0、アルファは最大値にする。
+    ///
+    /// 範囲は、`dest`に収まっていなければならない。
+    pub(super) fn write_converted(
+        &self,
+        mut image: BaseImage,
+        dest: &GraphTexture,
+        (x, y): (i32, i32),
+    ) -> Result<(), Error> {
         let TextureFormat::Normal(color_data) = dest.format else {
             return Err(image_error(ImageError::UnsupportedFormat));
         };
-        let mut image = source.read(self, rect)?;
         if let ColorData::Channels(format) = image.color_data()
             && format.channel_num() < 3
         {
@@ -476,7 +490,7 @@ impl Graphics {
         image
             .color_match_blt(image.rect(), &mut converted, 0, 0, &options)
             .map_err(image_error)?;
-        let rect = Rect::new(x, y, x + rect.width() as i32, y + rect.height() as i32);
+        let rect = Rect::new(x, y, x + image.width() as i32, y + image.height() as i32);
         dest.write(self, 1, rect, &converted)
     }
 }
@@ -491,6 +505,27 @@ impl Inner {
                     && graphics.front_copied_at.get().elapsed() >= FRONT_COPY_INTERVAL
             })
     }
+}
+
+/// `rect`が空か、`size`からはみ出していれば`Error`を返す。
+pub(super) fn check_rect((width, height): (u32, u32), rect: Rect) -> Result<(), Error> {
+    if Rect::new(0, 0, width as i32, height as i32).contains_rect(rect) {
+        Ok(())
+    } else {
+        Err(image_error(ImageError::InvalidRect(rect)))
+    }
+}
+
+/// `rect`と同じ大きさで、左上が`(x, y)`の範囲。右下は、`i32`の上限に収める。
+///
+/// `rect`は、画像の内側になければならない。大きさは上限以下なので、収めるのは位置が極端なときだけである。
+pub(super) fn moved_rect(rect: Rect, (x, y): (i32, i32)) -> Rect {
+    Rect::new(
+        x,
+        y,
+        x.saturating_add(rect.width() as i32),
+        y.saturating_add(rect.height() as i32),
+    )
 }
 
 pub(super) fn not_screen(name: &'static str) -> Error {
@@ -704,23 +739,8 @@ impl Dx {
             return Err(CoreError::invalid_argument("dest", reason).into());
         }
         graphics.check_not_draw_screen(&source.texture)?;
-        let bounds = |graph: &GraphResource| {
-            let (width, height) = graph.size();
-            Rect::new(0, 0, width as i32, height as i32)
-        };
-        if !bounds(source).contains_rect(rect) {
-            return Err(image_error(ImageError::InvalidRect(rect)));
-        }
-        // 大きさは画像の上限以下なので、あふれるのは位置が極端なときだけである。
-        let dest_rect = Rect::new(
-            dest_x,
-            dest_y,
-            dest_x.saturating_add(rect.width() as i32),
-            dest_y.saturating_add(rect.height() as i32),
-        );
-        if !bounds(dest).contains_rect(dest_rect) {
-            return Err(image_error(ImageError::InvalidRect(dest_rect)));
-        }
+        check_rect(source.size(), rect)?;
+        check_rect(dest.size(), moved_rect(rect, (dest_x, dest_y)))?;
         // それぞれのテクスチャの座標に直す。
         let (source_area, dest_area) = (source.area.pixels, dest.area.pixels);
         let rect = Rect::new(

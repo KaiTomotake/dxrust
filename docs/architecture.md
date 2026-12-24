@@ -55,6 +55,7 @@
 | `crates/dxrust/src/graphics/batch/user_shader.rs` | 利用者のシェーダーで描く命令 |
 | `crates/dxrust/src/graphics/user_shader.rs` | 利用者のシェーダーの読み込みと、シェーダーを使う描画の設定。データの検査は`shader_code.rs` |
 | `crates/dxrust/src/graphics/constant_buffer.rs` | 利用者のシェーダーに値を渡す定数バッファ |
+| `crates/dxrust/src/graphics/readback.rs` | 描いた内容の読み取りと保存、イメージの描画、領域の塗りつぶし。塗る範囲の計算は`paint.rs` |
 | `crates/dxrust/src/graphics/shader_target.rs` | 画像の面とミップマップ`GraphSurface`と、シェーダーが同時に描く2つ目以降の描画先 |
 | `crates/dxrust/src/graphics/shape2d.rs` | 2D図形。`shape2d/raster.rs`は画素の並び、`shape2d/mesh.rs`は縁を滑らかにする三角形の計算 |
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
@@ -84,6 +85,7 @@
 | `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
+| `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`、音声は`sound.rs` |
 | `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
@@ -294,12 +296,13 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 マルチサンプルの描画先と、ミップマップを持つ描画先では、`Screen::resolve`を呼ぶまで、読むためのテクスチャに
 描いた内容が反映されません。`set_draw_screen`が、描画先を替えるときに呼びます。
 
-- 現在の描画先を読むときは、先に`Graphics::resolve_target`を呼びます。
+- 現在の描画先を読むときは、先に`Graphics::resolve_target`を呼びます。画素をCPUで読むなら、`Graphics::read_draw_screen`を使います。
 - `GraphTexture::read`は、描いた内容を反映してから読みます。`GraphTexture::write`は、マルチサンプルの描画先にも書き込みます。
 - `Batch::copy`と`Batch::fill`で画像に描いたら、`Screen::resolve`を呼びます。描く前には`render_vertex`が必要です。
 
 描画先は、`Screen::surface`で、画像のほかの面や小さいミップマップにもできます。`Screen::texture`は、どの部分でも
-画像の全体のテクスチャです。描画先そのものの画素を読む処理では、面とミップマップの番号を考えます。
+画像の全体のテクスチャです。描画先そのものの画素を読む処理では、`Screen::subresource`の番号の部分を読みます。
+シェーダーで読むなら、`Screen::is_first_part`が`false`のときは、`Screen::copy_part_to`で別のテクスチャに写します。
 小さいミップマップを描画先にした画像では、`Screen::resolve`はミップマップを作り直しません。
 
 シェーダーが同時に描く2つ目以降の描画先は、`Graphics::shader_targets`にあります。`draw_vertices`では使いません。
@@ -398,6 +401,33 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 - 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundConfig::backend`に設定します。
   機器の探し直しと、機器がない間の再生位置の更新は、`Shared::run`が共通に行います。
 
+### 動画
+
+動画は、映像の復号器`MovieDecoder`、音声の`MovieSound`、再生位置を求める`Timeline`からなります。
+再生位置は時計だけから決まり、映像と音声が、それぞれその位置に合わせます。
+
+- 映像の更新: `Dx::process_message`から呼ばれる`Inner::update_movies`が、再生中の動画を今の時刻のフレームに進め、
+  `Movie::graph`のテクスチャに書き込みます。描画の処理は、動画を特別に扱いません。
+- 音声: 動画ごとのスレッドが約1秒先まで復号し、`SampleSource`として`Mixer`に渡します。
+- 新しい形式: `MovieDecoder`を実装した型と、`MovieSound`の復号器`Decode`を実装した型を作り、
+  `movie/open.rs`の`open_movie`で選びます。`movie_image_size_file`と`movie_image_size_mem`でも選びます。
+  `read`が返す画像は、映像の全体で、1画素を32ビットとします。
+- Media Foundation: DLLは、初めて動画を開くときに読み込みます。Windowsに機能がなければ`MovieError::Unavailable`になります。
+  復号に失敗した後は、OSの文書に従って`IMFSourceReader`を使い続けず、次に位置を合わせるときに開き直します。
+  1画素が24ビットか32ビットのRGBの映像は、記録された形式のまま受け取り、ここで変換します。OSの変換は、
+  奇数の大きさの映像を偶数に引き伸ばすためです。1画素が16ビット以下のRGBなどは、OSの変換を通します。
+  音声は、OSの変換で32ビットの浮動小数点数にして受け取ります。64ビットの浮動小数点数だけは、Windowsが変換できない
+  ので、そのまま受け取り、ここで変換します。
+  Windowsは、AVIの音声では、読み始めの約2ミリ秒の音を返しません。位置を変えるときは少し前から読むので、
+  失われるのは、ファイルの先頭の分だけです。
+  ファイルは、`FileRead`を包んだ`IStream`(`movie/stream.rs`)を通して読みます。OSのスレッドから呼ばれるので、
+  利用者の`Stream`で起きたpanicと読み込みの失敗は記録しておき、OSの関数から戻った後に伝えます。
+  1度失敗したら、開き直すまで、その後の読み込みもすべて失敗させます。一部だけが読めないままだと、Windowsが
+  読み直しを繰り返し、戻らないことがあるためです。
+  音声のスレッドで起きたものは、次に動画を更新するときに、panicは再開し、失敗はログに出力します。
+- 借用: 復号する間は`MovieResource::decoder`だけを借用し、`player`の借用は手放します。復号の途中で利用者の
+  コールバックが呼ばれても、状態を調べられます。再生を操作すると`MovieError::Busy`になります。
+
 ### 通信
 
 待たない設定のソケットを、`Inner::process_net_message`のたびに調べます。`process_message`のループと、接続を待つ関数などが呼びます。
@@ -420,6 +450,14 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 16ビットの形式とキューブマップの面は、`read_back_graph_surface`で、テクスチャの形式のまま読み戻します。
 
 音の試験では、`dxrust::testing::ManualSoundOutput`を機器の代わりに使い、出力された標本を比べます。
+
+動画の試験では、`dxrust::testing::set_movie_clock`で時計を止め、時刻を1つずつ進めます。
+試験用の動画は、`common::movie::Source`に、大きさ、フレームレート、フレームと座標から画素を決める関数、位置から音声の標本を
+決める関数を書いて、試験の実行時に作ります。ファイルとしては保存しません。
+
+- 画素と標本を正確に比べる試験では、`Source::avi`で、無圧縮のAVI(24ビットか32ビットのRGBと、PCMか浮動小数点数の音声)のバイト列を作ります。
+- 圧縮した動画の試験では、`Source::write_mp4`で、OSの符号化器(Media FoundationのSink Writer)を使って、
+  H.264とAACのMP4を作ります。色が変わるので、離れた色を使い、許容誤差を付けて比べます。Wineでは動きません。
 
 `testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。
 

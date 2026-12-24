@@ -16,6 +16,7 @@ use dxrust_core::{
     Error as CoreError,
     ImageError,
     TextureFormat,
+    TextureImage,
 };
 use windows::Win32::Graphics::{
     Direct3D::D3D_SRV_DIMENSION_TEXTURECUBE,
@@ -629,63 +630,49 @@ impl GraphTexture {
         let TextureFormat::Normal(color_data) = self.format else {
             return Err(image_error(ImageError::UnsupportedFormat));
         };
-        assert!(self.rect().contains_rect(rect));
+        self.prepare_read(graphics)?;
+        read_texture(graphics, &self.texture, 0, rect, color_data)
+    }
+
+    /// 先に呼ばれた描画を済ませ、すべての面とミップマップの画素を読み込む。
+    pub(super) fn read_all(&self, graphics: &Graphics) -> Result<TextureImage, Error> {
+        let TextureFormat::Normal(color_data) = self.format else {
+            return Err(image_error(ImageError::UnsupportedFormat));
+        };
+        self.prepare_read(graphics)?;
+        let (width, height, mip_map_count) = (self.width, self.height, self.mip_map_count);
+        let bytes =
+            TextureImage::data_size(self.format, width, height, mip_map_count, self.cube_map)
+                .map_err(image_error)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(bytes)
+            .map_err(|_| image_error(ImageError::OutOfMemory { bytes }))?;
+        for subresource in 0..self.surface_num() * mip_map_count {
+            let mip_map = subresource % mip_map_count;
+            let (width, height) = ((width >> mip_map).max(1), (height >> mip_map).max(1));
+            let rect = Rect::new(0, 0, width as i32, height as i32);
+            let image = read_texture(graphics, &self.texture, subresource, rect, color_data)?;
+            for row in image.rows() {
+                data.extend_from_slice(row);
+            }
+        }
+        TextureImage::new(
+            self.format,
+            width,
+            height,
+            mip_map_count,
+            self.cube_map,
+            data,
+        )
+        .map_err(image_error)
+    }
+
+    /// 先に呼ばれた描画を済ませ、描いた内容を`texture`に反映する。
+    fn prepare_read(&self, graphics: &Graphics) -> Result<(), GraphicsError> {
         graphics.render_vertex()?;
         if let Some(screen) = &self.screen {
             // 現在の描画先なら、まだ反映していない内容がある。
             screen.resolve(&graphics.device);
-        }
-        let mut image =
-            BaseImage::new(rect.width(), rect.height(), color_data).map_err(image_error)?;
-        self.read_to(graphics, rect, &mut image)
-            .map_err(GraphicsError::from)?;
-        Ok(image)
-    }
-
-    /// `rect`と`image`は、`read`が用意したものでなければならない。
-    fn read_to(
-        &self,
-        graphics: &Graphics,
-        rect: Rect,
-        image: &mut BaseImage,
-    ) -> Result<(), OsError> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `desc`は書き込み可能である。
-        unsafe { self.texture.GetDesc(&mut desc) };
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: rect.width(),
-            Height: rect.height(),
-            MipLevels: 1,
-            ArraySize: 1,
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-            ..desc
-        };
-        let context = graphics.context();
-        let region = d3d11_box(rect);
-        let mut staging = None;
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: `desc`は有効で、`staging`と`mapped`は書き込み可能である。
-        // コピーする領域は、テクスチャの最初の面の内側にあり、同じデバイスで作った`staging`の全体と同じ大きさと形式である。
-        // `Map`が成功してから`Unmap`まで、`pData`から`RowPitch`ごとに、各行の画素を読める。
-        unsafe {
-            graphics
-                .device
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .os("CreateTexture2D")?;
-            let staging = required(staging, "CreateTexture2D")?;
-            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &self.texture, 0, Some(&region));
-            context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .os("Map")?;
-            for (y, row) in image.rows_mut().enumerate() {
-                let src = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
-                row.copy_from_slice(std::slice::from_raw_parts(src, row.len()));
-            }
-            context.Unmap(&staging, 0);
         }
         Ok(())
     }
@@ -728,6 +715,85 @@ impl GraphTexture {
     }
 }
 
+/// `texture`の`subresource`番目の部分(面の番号×ミップマップの数+ミップマップの番号)から、`rect`の画素を読み込む。
+///
+/// `texture`はマルチサンプルでない`color_data`の形式で、`rect`は空でなく、その部分の内側になければならない。
+/// 先に描いたものを`texture`に反映しておく。
+pub(super) fn read_texture(
+    graphics: &Graphics,
+    texture: &ID3D11Texture2D,
+    subresource: u32,
+    rect: Rect,
+    color_data: ColorData,
+) -> Result<BaseImage, Error> {
+    let mut image = BaseImage::new(rect.width(), rect.height(), color_data).map_err(image_error)?;
+    copy_texture(graphics, texture, subresource, rect, &mut image).map_err(GraphicsError::from)?;
+    Ok(image)
+}
+
+/// `read_texture`の処理。`image`は、`rect`と同じ大きさでなければならない。
+fn copy_texture(
+    graphics: &Graphics,
+    texture: &ID3D11Texture2D,
+    subresource: u32,
+    rect: Rect,
+    image: &mut BaseImage,
+) -> Result<(), OsError> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc`は書き込み可能である。
+    unsafe { texture.GetDesc(&mut desc) };
+    let mip_map = subresource % desc.MipLevels;
+    let (width, height) = (
+        (desc.Width >> mip_map).max(1),
+        (desc.Height >> mip_map).max(1),
+    );
+    assert!(subresource < desc.MipLevels * desc.ArraySize && desc.SampleDesc.Count == 1);
+    assert!(Rect::new(0, 0, width as i32, height as i32).contains_rect(rect));
+    assert_eq!(dxgi_format(image.color_data().into()), Some(desc.Format));
+    assert_eq!(
+        (image.width(), image.height()),
+        (rect.width(), rect.height())
+    );
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: rect.width(),
+        Height: rect.height(),
+        MipLevels: 1,
+        ArraySize: 1,
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+        ..desc
+    };
+    let context = graphics.context();
+    let region = d3d11_box(rect);
+    let mut staging = None;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: `desc`は有効で、`staging`と`mapped`は書き込み可能である。
+    // コピーする領域は、テクスチャの`subresource`番目の部分の内側にあり、同じデバイスで作った`staging`の全体と
+    // 同じ大きさと形式である。
+    // `Map`が成功してから`Unmap`まで、`pData`から`RowPitch`ごとに、各行の画素を読める。
+    unsafe {
+        graphics
+            .device
+            .device
+            .CreateTexture2D(&desc, None, Some(&mut staging))
+            .os("CreateTexture2D")?;
+        let staging = required(staging, "CreateTexture2D")?;
+        let source = Some(std::ptr::from_ref(&region));
+        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, texture, subresource, source);
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .os("Map")?;
+        for (y, row) in image.rows_mut().enumerate() {
+            let src = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+            row.copy_from_slice(std::slice::from_raw_parts(src, row.len()));
+        }
+        context.Unmap(&staging, 0);
+    }
+    Ok(())
+}
+
 fn d3d11_box(rect: Rect) -> D3D11_BOX {
     D3D11_BOX {
         left: rect.left as u32,
@@ -746,7 +812,7 @@ impl GraphResource {
         (rect.width(), rect.height())
     }
 
-    fn uses_whole_texture(&self) -> bool {
+    pub(super) fn uses_whole_texture(&self) -> bool {
         self.area == self.texture.area()
     }
 }
@@ -793,6 +859,23 @@ impl Graph {
         let resource = self.get(inner)?;
         let whole = resource.uses_whole_texture();
         Ok(resource.texture.screen.as_ref().filter(|_| whole))
+    }
+
+    /// 画像の全体を`image`に書き換える。`image`は、画像と同じ大きさでなければならない。
+    ///
+    /// 圧縮形式の画像と、テクスチャの一部を使う画像では呼べない。
+    pub(crate) fn write_whole(&self, inner: &Inner, image: &BaseImage) -> Result<(), Error> {
+        let texture = &self.get(inner)?.texture;
+        let graphics = inner.graphics.get()?;
+        let TextureFormat::Normal(color_data) = texture.format else {
+            unreachable!("圧縮形式の画像は書き換えられない");
+        };
+        if image.color_data() == color_data {
+            return texture.write(&graphics, 1, texture.rect(), image);
+        }
+        let mut converted = BaseImage::new(image.width(), image.height(), color_data)?;
+        image.blt(&mut converted, 0, 0);
+        texture.write(&graphics, 1, texture.rect(), &converted)
     }
 
     #[cfg(feature = "testing")]

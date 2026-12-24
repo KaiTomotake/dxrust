@@ -134,7 +134,7 @@ impl Dx {
         Ok(sound.with(self.enter(), |sound| sound.volume(channel))??)
     }
 
-    fn volume_curve(&self) -> VolumeCurve {
+    pub(crate) fn volume_curve(&self) -> VolumeCurve {
         self.enter().sound.volume_curve.get()
     }
 
