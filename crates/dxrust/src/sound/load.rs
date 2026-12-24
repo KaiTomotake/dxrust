@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use dxrust_codec::vorbis;
 use dxrust_core::{FileError, LoopArea, PcmSound, SoundDataError, SoundFormat};
 
 use super::{CreateLoopArea, Sound, SoundResource};
@@ -23,6 +24,8 @@ const MAX_BUFFER_NUM: usize = 10;
 pub enum ReadSoundFunction {
     /// 圧縮していない音を、dxrustが読む処理。WAVファイルを扱います。
     Pcm,
+    /// Ogg Vorbisファイルを、dxrustが読む処理。
+    Ogg,
 }
 
 pub(super) fn check_buffer_num(buffer_num: usize) -> Result<(), Error> {
@@ -42,13 +45,17 @@ fn loop_text_path(path: &Path) -> PathBuf {
 
 /// 音の読み込みの関数です。
 ///
-/// 読み込めるのは、WAVファイル(RIFFとRF64)の、整数と浮動小数点数の圧縮していない音です。
+/// 次の音声ファイルを読み込めます。
+///
+/// - WAVファイル(RIFFとRF64)の、整数と浮動小数点数の圧縮していない音
+/// - Ogg Vorbisファイル。16ビットの整数に変換して、すべてメモリに置きます
 ///
 /// 音には、読み込むときに次の順でループ範囲を設定します。先に見つけたものだけを使います。
 ///
 /// 1. [`Dx::set_create_sound_loop_area_time_pos`]か[`Dx::set_create_sound_loop_area_sample_pos`]で設定した範囲
 /// 2. ファイルから読むときは、同じフォルダーの`ファイル名_loop.txt`(`music.wav`なら`music_loop.txt`)に書いた範囲
-/// 3. 音声ファイルの中に書かれた範囲(`smpl`チャンク)
+/// 3. 音声ファイルの中に書かれた範囲。WAVファイルでは`smpl`チャンク、Ogg Vorbisファイルではコメントの
+///    `LOOPSTART`(始まり)と`LOOPLENGTH`(長さ)。どちらもサンプル数です
 ///
 /// テキストファイルには、サンプル数で`LOOPSTART=始まり`に続けて、`LOOPEND=終わり`か`LOOPLENGTH=長さ`と書きます。
 ///
@@ -238,11 +245,14 @@ impl Dx {
     }
 
     pub(super) fn read_sound(&self, bytes: Vec<u8>) -> Result<PcmSound, Error> {
-        let disabled = &self.enter().sound.create.disabled_functions;
-        if disabled.borrow().contains(&ReadSoundFunction::Pcm) {
-            return Err(SoundDataError::UnknownFileFormat.into());
+        let disabled = self.enter().sound.create.disabled_functions.borrow();
+        if !disabled.contains(&ReadSoundFunction::Pcm) && PcmSound::is_wav(&bytes) {
+            return Ok(PcmSound::from_wav(bytes)?);
         }
-        Ok(PcmSound::from_wav(bytes)?)
+        if !disabled.contains(&ReadSoundFunction::Ogg) {
+            return Ok(vorbis::read_sound(&bytes)?);
+        }
+        Err(SoundDataError::UnknownFileFormat.into())
     }
 
     /// ループ範囲を書いたファイルを読む。ファイルがなければ`None`を返す。
