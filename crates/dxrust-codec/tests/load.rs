@@ -52,6 +52,14 @@ fn rgb_file(pixels: &[[u8; 3]]) -> Vec<u8> {
     dxrust_codec::image::dds::encode(&image.unwrap()).unwrap()
 }
 
+/// パレットの色が左から3、2、1と6、5、4になる、8ビットのBMPファイル。
+fn palette_file() -> Vec<u8> {
+    let mut image = BaseImage::from_raw(2, 1, ColorData::PAL8, 2, vec![7, 9]).unwrap();
+    image.set_palette(7, ColorU8::new(3, 2, 1, 255)).unwrap();
+    image.set_palette(9, ColorU8::new(6, 5, 4, 255)).unwrap();
+    dxrust_codec::image::bmp::encode(&image).unwrap()
+}
+
 fn dxt1_file(blocks: &[[u8; 8]]) -> Vec<u8> {
     let format = CompressedFormat::Dxt1.into();
     let width = blocks.len() as u32 * 4;
@@ -170,6 +178,10 @@ fn 透明にする色を指定する() {
     assert_eq!(image.color_data(), ColorData::ARGB8);
     assert_eq!(argb_pixels(&image), [0, 0xff04_0201, 0xff00_0000]);
 
+    // パレットの色も比べる。
+    let image = base(load_with(&palette_file(), options));
+    assert_eq!(argb_pixels(&image), [0, 0xff06_0504]);
+
     // どちらかの設定がなければ、アルファのない画像は変えない。
     options.premul_alpha = false;
     let expected = [0xff03_0201, 0xff04_0201, 0xff00_0000];
@@ -207,6 +219,77 @@ fn アルファのないテクスチャの透明にする色() {
     ));
 }
 
+/// `LoadARGB8ColorSoftImage`と`LoadXRGB8ColorSoftImage`に当たる読み込み。
+#[test]
+fn 画素の形式を指定する() {
+    let options = |color_data| LoadImageOptions {
+        color_data: Some(color_data),
+        ..Default::default()
+    };
+    let rgb = rgb_file(&[[1, 2, 3], [4, 5, 6]]);
+    let argb = argb_file(2, &[0x8011_2233, 0x0044_5566]);
+    let palette = palette_file();
+    let opaque = [0xff03_0201, 0xff06_0504];
+    for (file, color_data, expected) in [
+        (&rgb, ColorData::ARGB8, opaque),
+        (&rgb, ColorData::XRGB8, opaque),
+        (&rgb, ColorData::RGB8, opaque),
+        (&palette, ColorData::ARGB8, opaque),
+        (&palette, ColorData::XRGB8, opaque),
+        (&palette, ColorData::PAL8, opaque),
+        (&argb, ColorData::ARGB8, [0x8011_2233, 0x0044_5566]),
+        (&argb, ColorData::XRGB8, [0xff11_2233, 0xff44_5566]),
+        // 0x8は0x88、0x1は0x11、0x4は0x44に広がる。
+        (&argb, ColorData::ARGB4, [0x8811_2233, 0x0044_5566]),
+    ] {
+        let image = base(load_with(file, options(color_data)));
+        assert_eq!(image.color_data(), color_data);
+        assert_eq!(argb_pixels(&image), expected, "{color_data:?}");
+    }
+
+    // 番号3が透明なDXT1を展開する。原典と同じく、透明な画素にも、2つの色の中間の青が残る。
+    let block = [0x1f, 0x00, 0x1f, 0x00, 0xff, 0, 0, 0];
+    let file = dxt1_file(&[block]);
+    let image = base(load_with(&file, options(ColorData::ARGB8)));
+    let expected = [vec![0x0000_00ff; 4], vec![0xff00_00ff; 12]].concat();
+    assert_eq!(argb_pixels(&image), expected);
+    let image = base(load_with(&file, options(ColorData::XRGB8)));
+    assert_eq!(image.color_data(), ColorData::XRGB8);
+    assert_eq!(argb_pixels(&image), [0xff00_00ff; 16]);
+
+    // ミップマップがあれば、同じ形式でも最も大きい画像だけを取り出す。
+    let data = dwords(&[1, 2, 3, 4, 9]);
+    let image = TextureImage::new(ColorData::XRGB8.into(), 2, 2, 2, false, data).unwrap();
+    let file = dxrust_codec::image::dds::encode_texture(&image).unwrap();
+    let image = base(load_with(&file, options(ColorData::XRGB8)));
+    let expected = [0xff00_0001, 0xff00_0002, 0xff00_0003, 0xff00_0004];
+    assert_eq!(argb_pixels(&image), expected);
+}
+
+#[test]
+fn 画素の形式はほかの設定の後に変える() {
+    let options = LoadImageOptions {
+        reverse: true,
+        premul_alpha: true,
+        trans_color: Some(ColorU8::new(3, 2, 1, 255)),
+        color_data: Some(ColorData::XRGB8),
+    };
+    // 200 * 128 / 255 = 100、100 * 128 / 255 = 50、50 * 128 / 255 = 25。
+    // 先に形式を変えると、アルファが失われて色が変わらない。
+    let file = argb_file(2, &[0x80c8_6432, 0xff01_0203]);
+    let image = base(load_with(&file, options));
+    assert_eq!(image.color_data(), ColorData::XRGB8);
+    assert_eq!(argb_pixels(&image), [0xff01_0203, 0xff64_3219]);
+
+    // 先にARGB8に変えると、アルファを持つ画像とみなされ、透過色が使われない。
+    let options = LoadImageOptions {
+        color_data: Some(ColorData::ARGB8),
+        ..options
+    };
+    let image = base(load_with(&rgb_file(&[[1, 2, 3], [4, 5, 6]]), options));
+    assert_eq!(argb_pixels(&image), [0xff06_0504, 0]);
+}
+
 #[test]
 fn 変換できない形式はエラーになる() {
     let image = TextureImage::new(
@@ -218,10 +301,15 @@ fn 変換できない形式はエラーになる() {
         vec![0; 16],
     );
     let file = dxrust_codec::image::dds::encode_texture(&image.unwrap()).unwrap();
-    for (reverse, premul_alpha) in [(true, false), (false, true)] {
+    for (reverse, premul_alpha, color_data) in [
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some(ColorData::ARGB8)),
+    ] {
         let options = LoadImageOptions {
             reverse,
             premul_alpha,
+            color_data,
             ..Default::default()
         };
         let error = create_graph_image(&file, &options, &[]).unwrap_err();

@@ -192,6 +192,7 @@ impl<S: ImageData> BaseImage<S> {
     ///
     /// 形式が違えば変換します。詳しくは[`blt_rect`](Self::blt_rect)を見てください。
     #[doc(alias = "BltBaseImage")]
+    #[doc(alias = "BltSoftImage")]
     #[doc(alias = "BltBaseImage2")]
     pub fn blt<D: ImageDataMut>(&self, dest: &mut BaseImage<D>, x: i32, y: i32) {
         self.blt_rect(self.rect(), dest, x, y);
@@ -207,6 +208,7 @@ impl<S: ImageData> BaseImage<S> {
     /// - パレットを持つ形式への転送では、赤、緑、青が最も近い色の番号を書きます。
     ///   パレットが完全に同じなら、番号をそのまま転送します。
     #[doc(alias = "BltBaseImage")]
+    #[doc(alias = "BltSoftImage")]
     pub fn blt_rect<D: ImageDataMut>(
         &self,
         src_rect: Rect,
@@ -222,6 +224,7 @@ impl<S: ImageData> BaseImage<S> {
     /// 色は、転送元の形式の精度で比べます。転送元がアルファを持つ形式なら、アルファも比べます。
     /// 切り抜きと変換は、[`blt_rect`](Self::blt_rect)と同じです。
     #[doc(alias = "BltBaseImageWithTransColor")]
+    #[doc(alias = "BltSoftImageWithTransColor")]
     pub fn blt_with_trans_color<D: ImageDataMut>(
         &self,
         src_rect: Rect,
@@ -246,6 +249,7 @@ impl<S: ImageData> BaseImage<S> {
     ///
     /// `dest`が[`ColorData::ARGB8`]でなければ、[`ImageError::UnsupportedFormat`]を返します。
     #[doc(alias = "BltBaseImageWithAlphaBlend")]
+    #[doc(alias = "BltSoftImageWithAlphaBlend")]
     pub fn blt_with_alpha_blend<D: ImageDataMut>(
         &self,
         src_rect: Rect,

@@ -81,6 +81,7 @@ impl ColorData {
     }
 
     /// アルファを持つ形式かを返します。
+    #[doc(alias = "CheckAlphaSoftImage")]
     pub const fn has_alpha(self) -> bool {
         match self {
             Self::Palette8 { alpha } => alpha,

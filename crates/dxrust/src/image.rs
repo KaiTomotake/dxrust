@@ -68,6 +68,7 @@ impl Dx {
     /// - BC7のとき: [`ImageError::UnsupportedFormat`](crate::ImageError::UnsupportedFormat)
     #[doc(alias = "CreateBaseImage")]
     #[doc(alias = "CreateBaseImageToFile")]
+    #[doc(alias = "LoadSoftImage")]
     #[doc(alias = "SetUseConvertNormalFormatLoad")]
     pub fn create_base_image_to_file(
         &self,
@@ -86,6 +87,7 @@ impl Dx {
     /// ファイルの読み込みを除き、[`Dx::create_base_image_to_file`]と同じです。
     #[doc(alias = "CreateBaseImage")]
     #[doc(alias = "CreateBaseImageToMem")]
+    #[doc(alias = "LoadSoftImageToMem")]
     pub fn create_base_image_to_mem(
         &self,
         file_image: &[u8],
@@ -256,6 +258,7 @@ impl Dx {
     /// - ファイルの大きさが4GiB以上になるとき: [`ImageFileError::Unsupported`]
     /// - 変換するためのメモリが足りないとき: [`ImageFileError::Image`]
     #[doc(alias = "SaveBaseImageToBmp")]
+    #[doc(alias = "SaveSoftImageToBmp")]
     pub fn save_base_image_to_bmp<D: ImageData>(
         &self,
         path: impl AsRef<Path>,
@@ -279,6 +282,7 @@ impl Dx {
     ///   [`ImageFileError::Unsupported`]
     /// - メモリが足りないとき: [`ImageFileError::Image`]
     #[doc(alias = "SaveBaseImageToDds")]
+    #[doc(alias = "SaveSoftImageToDds")]
     pub fn save_base_image_to_dds<D: ImageData>(
         &self,
         path: impl AsRef<Path>,
@@ -311,6 +315,7 @@ impl Dx {
     /// - ファイルを書き込めないとき: [`ImageFileError::Save`]。途中まで書いたファイルが残ることがあります。
     /// - メモリが足りないとき: [`ImageFileError::Image`]
     #[doc(alias = "SaveBaseImageToPng")]
+    #[doc(alias = "SaveSoftImageToPng")]
     pub fn save_base_image_to_png<D: ImageData>(
         &self,
         path: impl AsRef<Path>,
@@ -343,6 +348,7 @@ impl Dx {
     /// - ファイルを書き込めないとき: [`ImageFileError::Save`]。途中まで書いたファイルが残ることがあります。
     /// - メモリが足りないとき: [`ImageFileError::Image`]
     #[doc(alias = "SaveBaseImageToJpeg")]
+    #[doc(alias = "SaveSoftImageToJpeg")]
     pub fn save_base_image_to_jpeg<D: ImageData>(
         &self,
         path: impl AsRef<Path>,

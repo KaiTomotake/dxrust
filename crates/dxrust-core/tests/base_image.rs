@@ -932,6 +932,13 @@ fn アルファの変換でargb8になる() {
     assert_eq!(image.color_data(), ColorData::ARGB8);
     assert_eq!(argb_pixels(&image), [0x647f_ffff]);
 
+    // 200 * 128 / 255 = 100、100 * 128 / 255 = 50、50 * 128 / 255 = 25
+    let mut image = pixel_image(ColorData::PAL8_ALPHA, &[9]);
+    image.set_palette(9, rgba(200, 100, 50, 128)).unwrap();
+    image.convert_premul_alpha().unwrap();
+    assert_eq!(image.color_data(), ColorData::ARGB8);
+    assert_eq!(argb_pixels(&image), [0x8064_3219]);
+
     // 縦長と横長のイメージ。アルファ51で、50 * 51 / 255 = 10、10 * 255 / 51 = 50。
     let data = [0x33, 50, 0, 0, 0xff, 1, 2, 3, 0, 9, 9, 9];
     for (width, height) in [(1, 3), (3, 1)] {
@@ -954,6 +961,218 @@ fn アルファの変換でargb8になる() {
         assert_eq!(image.color_data(), color_data);
         assert_eq!(image.data(), before);
     }
+}
+
+/// 1行に`pitch`バイトを使い、最後の行の余白がないイメージ。余白は`0xee`で、画素は1から始まる連番。
+fn padded(width: u32, height: u32, color_data: ColorData, pitch: usize) -> BaseImage {
+    let row = width as usize * color_data.pixel_byte();
+    let mut data = vec![0xee; pitch * (height as usize - 1) + row];
+    let pixels = data.chunks_mut(pitch).flat_map(|line| &mut line[..row]);
+    for (value, byte) in (1..).zip(pixels) {
+        *byte = value;
+    }
+    BaseImage::from_raw(width, height, color_data, pitch, data).unwrap()
+}
+
+#[test]
+fn 各行のバイト列を余白を除いて得る() {
+    let mut image = padded(2, 3, ColorData::RGB8, 7);
+    let expected: [&[u8]; 3] = [
+        &[1, 2, 3, 4, 5, 6],
+        &[7, 8, 9, 10, 11, 12],
+        &[13, 14, 15, 16, 17, 18],
+    ];
+    assert_eq!(image.rows().len(), 3);
+    assert_eq!(image.rows().collect::<Vec<_>>(), expected);
+    assert_eq!(image.rows().next_back(), Some(expected[2]));
+
+    let part = image.derivation(Rect::new(1, 1, 2, 3)).unwrap();
+    assert_eq!(
+        part.rows().collect::<Vec<_>>(),
+        [[10, 11, 12], [16, 17, 18]]
+    );
+
+    assert_eq!(image.rows_mut().len(), 3);
+    for (row, value) in image.rows_mut().rev().zip([0xa0, 0xb0, 0xc0]) {
+        assert_eq!(row.len(), 6);
+        row.fill(value);
+    }
+    // 余白は変わらない。
+    let expected = [
+        [0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xee].as_slice(),
+        &[0xb0, 0xb0, 0xb0, 0xb0, 0xb0, 0xb0, 0xee],
+        &[0xa0, 0xa0, 0xa0, 0xa0, 0xa0, 0xa0],
+    ];
+    assert_eq!(image.data(), expected.concat());
+}
+
+#[test]
+fn 最後の行より後ろのデータを行に含めない() {
+    let data: Vec<u8> = (1..=10).collect();
+    let mut image = BaseImage::from_raw(1, 2, ColorData::RGB8, 3, data).unwrap();
+    assert_eq!(image.rows().collect::<Vec<_>>(), [[1, 2, 3], [4, 5, 6]]);
+    assert_eq!(image.rows_mut().len(), 2);
+    image.reverse_v();
+    assert_eq!(image.data(), [4, 5, 6, 1, 2, 3, 7, 8, 9, 10]);
+
+    let data: Vec<u8> = (1..=10).collect();
+    let mut image = BaseImage::from_raw(1, 1, ColorData::ARGB8, 4, data).unwrap();
+    assert_eq!(image.color_rows().unwrap().len(), 1);
+    for row in image.color_rows_mut().unwrap() {
+        row.fill(rgba(0, 0, 0, 0));
+    }
+    assert_eq!(image.data(), [0, 0, 0, 0, 5, 6, 7, 8, 9, 10]);
+}
+
+/// 期待値は、`GetPixelSoftImage_Unsafe_ARGB8`のビット位置から求めた色。
+#[test]
+fn 各行を色のスライスで読む() {
+    // 4の倍数でないピッチでも読める。
+    for (color_data, pitch) in [
+        (ColorData::ARGB8, 8),
+        (ColorData::ARGB8, 9),
+        (ColorData::XRGB8, 12),
+    ] {
+        let image = padded(2, 3, color_data, pitch);
+        let expected = [
+            [rgba(3, 2, 1, 4), rgba(7, 6, 5, 8)],
+            [rgba(11, 10, 9, 12), rgba(15, 14, 13, 16)],
+            [rgba(19, 18, 17, 20), rgba(23, 22, 21, 24)],
+        ];
+        let rows = image.color_rows().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.collect::<Vec<_>>(), expected);
+        let last = image.color_rows().unwrap().next_back();
+        assert_eq!(last, Some(expected[2].as_slice()));
+
+        let part = image.derivation(Rect::new(1, 1, 2, 3)).unwrap();
+        let rows: Vec<_> = part.color_rows().unwrap().collect();
+        assert_eq!(rows, [[expected[1][1]], [expected[2][1]]]);
+    }
+}
+
+/// 期待値は、`DrawPixelSoftImage_Unsafe_ARGB8`のビット位置から求めたバイト列。
+#[test]
+fn 各行を色のスライスで書く() {
+    for color_data in [ColorData::ARGB8, ColorData::XRGB8] {
+        let mut image = padded(2, 2, color_data, 9);
+        let mut rows: Vec<_> = image.color_rows_mut().unwrap().collect();
+        assert_eq!(rows.len(), 2);
+        rows[0][1] = rgba(0x12, 0xb4, 0x5e, 0x80);
+        rows[1][0] = rgba(0xff, 0, 0x7f, 0);
+        let expected = [
+            [1, 2, 3, 4, 0x5e, 0xb4, 0x12, 0x80, 0xee].as_slice(),
+            &[0x7f, 0, 0xff, 0, 13, 14, 15, 16],
+        ];
+        assert_eq!(image.data(), expected.concat());
+        // XRGB8では、使わないビットの値によらず不透明になる。
+        let has_alpha = color_data.has_alpha();
+        let alphas = if has_alpha { [0x80, 0] } else { [255; 2] };
+        assert_eq!(image.get_pixel(1, 0).unwrap().a, alphas[0]);
+        assert_eq!(image.get_pixel(0, 1).unwrap().a, alphas[1]);
+
+        let mut part = image.derivation_mut(Rect::new(1, 0, 2, 2)).unwrap();
+        for row in part.color_rows_mut().unwrap() {
+            row.fill(rgba(9, 8, 7, 6));
+        }
+        let expected = [
+            [1, 2, 3, 4, 7, 8, 9, 6, 0xee].as_slice(),
+            &[0x7f, 0, 0xff, 0, 7, 8, 9, 6],
+        ];
+        assert_eq!(image.data(), expected.concat());
+    }
+}
+
+#[test]
+fn 並びの違う形式を色のスライスにできない() {
+    let others = ALL_FORMATS
+        .into_iter()
+        .filter(|&format| format != ColorData::ARGB8 && format != ColorData::XRGB8);
+    for color_data in others.chain([channels(4, ChannelType::U8), channels(1, ChannelType::F32)]) {
+        let mut image = BaseImage::new(2, 2, color_data).unwrap();
+        let error = image.color_rows().err();
+        assert_eq!(error, Some(ImageError::UnsupportedFormat), "{color_data:?}");
+        let error = image.color_rows_mut().err();
+        assert_eq!(error, Some(ImageError::UnsupportedFormat), "{color_data:?}");
+    }
+}
+
+#[test]
+fn 画素の形式を変える() {
+    // 2×3の、余白がある24ビットのイメージ。
+    let mut image = padded(2, 3, ColorData::RGB8, 7);
+    image.convert_color_data(ColorData::ARGB8).unwrap();
+    assert_eq!(image.color_data(), ColorData::ARGB8);
+    assert_eq!((image.width(), image.height()), (2, 3));
+    let expected = [
+        0xff03_0201,
+        0xff06_0504,
+        0xff09_0807,
+        0xff0c_0b0a,
+        0xff0f_0e0d,
+        0xff12_1110,
+    ];
+    assert_eq!(argb_pixels(&image), expected);
+
+    // 使わないビットは1になる。
+    let mut image = argb_image(1, &[0x1234_5678]);
+    image.convert_color_data(ColorData::XRGB8).unwrap();
+    assert_eq!(image.color_data(), ColorData::XRGB8);
+    assert_eq!(pixel_bytes(&image), [0x78, 0x56, 0x34, 0xff]);
+
+    // パレットと小数の形式から変える。
+    for (color_data, expected) in [
+        (ColorData::PAL8, 0xff04_0506),
+        (ColorData::PAL8_ALPHA, 0x4604_0506),
+    ] {
+        let mut image = pixel_image(color_data, &[9]);
+        image.set_palette(9, rgba(4, 5, 6, 70)).unwrap();
+        image.convert_color_data(ColorData::ARGB8).unwrap();
+        assert_eq!(image.color_data(), ColorData::ARGB8);
+        assert_eq!(argb_pixels(&image), [expected]);
+    }
+    let mut image = BaseImage::new(1, 1, ColorData::ARGBF32).unwrap();
+    image.set_pixel(0, 0, rgba(4, 5, 6, 70)).unwrap();
+    image.convert_color_data(ColorData::ARGB8).unwrap();
+    assert_eq!(argb_pixels(&image), [0x4604_0506]);
+
+    // 赤だけの色に最も近いのは、赤が最大の番号7。
+    let mut image = argb_image(1, &[0xffff_0000]);
+    image.convert_color_data(ColorData::PAL8).unwrap();
+    assert_eq!(image.palette(), Some(&Palette::default()));
+    assert_eq!(image.get_pixel_pal_code(0, 0), Ok(7));
+
+    // 同じ形式なら、余白も残る。
+    let mut image = padded(2, 3, ColorData::RGB8, 7);
+    let before = image.data().to_vec();
+    image.convert_color_data(ColorData::RGB8).unwrap();
+    assert_eq!((image.pitch(), image.data()), (7, before.as_slice()));
+}
+
+#[test]
+fn パレットを変えずにアルファの使用を切り替える() {
+    let mut image = BaseImage::from_raw(3, 1, ColorData::PAL8, 3, vec![5, 9, 5]).unwrap();
+    image.set_palette(5, rgba(1, 2, 3, 0)).unwrap();
+    // 4と同じ色でも、番号は変わらない。
+    image.set_palette(4, rgba(1, 2, 3, 0)).unwrap();
+    image.set_palette(9, rgba(4, 5, 6, 70)).unwrap();
+    let opaque = [0xff01_0203, 0xff04_0506, 0xff01_0203];
+    assert_eq!(argb_pixels(&image), opaque);
+
+    image.convert_color_data(ColorData::PAL8_ALPHA).unwrap();
+    assert_eq!(image.color_data(), ColorData::PAL8_ALPHA);
+    assert_eq!((image.pitch(), image.data()), (3, [5, 9, 5].as_slice()));
+    assert_eq!(argb_pixels(&image), opaque);
+
+    image.set_palette(9, rgba(4, 5, 6, 70)).unwrap();
+    // すでにアルファを使っていれば、パレットのアルファも変わらない。
+    image.convert_color_data(ColorData::PAL8_ALPHA).unwrap();
+    assert_eq!(image.get_palette(9), Ok(rgba(4, 5, 6, 70)));
+    image.convert_color_data(ColorData::PAL8).unwrap();
+    assert_eq!(image.color_data(), ColorData::PAL8);
+    assert_eq!(image.data(), [5, 9, 5]);
+    assert_eq!(argb_pixels(&image), opaque);
+    assert_eq!(image.get_palette(9), Ok(rgba(4, 5, 6, 70)));
 }
 
 #[test]

@@ -51,6 +51,7 @@ mod image;
 mod image_wic;
 mod instance;
 mod log;
+mod soft_image;
 mod sound;
 mod system;
 #[cfg(feature = "testing")]
@@ -140,7 +141,20 @@ pub use dxrust_core::{
 };
 pub use error::{Error, GraphicsError, LogError, OsError, SoundError, SystemError, WindowError};
 pub use file::FindFiles;
-pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
+pub use graphics::{
+    AdapterLuid,
+    Blend,
+    BlendDesc,
+    BlendMode,
+    BlendOp,
+    CmpType,
+    CustomBlend,
+    DrawMode,
+    FeatureLevel,
+    Graph,
+    SwapEffect,
+};
+pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
 pub use system::{
     PcInfo,
