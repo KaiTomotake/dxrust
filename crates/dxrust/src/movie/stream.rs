@@ -185,10 +185,6 @@ impl ISequentialStream_Impl for ReadStream_Impl {
         let result = self.with_file(|file| {
             io::Read::read(file, bytes).map_err(|error| self.file.failure.record(&error))
         });
-        eprintln!(
-            "DIAG io end={:?} len={len} {result:?}",
-            self.position.lock().map(|p| *p).ok()
-        );
         if !read.is_null() {
             let count = result.as_ref().map_or(0, |count| *count);
             // SAFETY: 約束により、ヌルでない`read`は書き込み可能である。`count`は`len`以下である。
