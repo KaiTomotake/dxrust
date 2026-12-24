@@ -92,7 +92,7 @@ impl GraphDivision {
         }
     }
 
-    fn check(&self) -> Result<(), CoreError> {
+    pub(super) fn check(&self) -> Result<(), CoreError> {
         let error = |reason| Err(CoreError::invalid_argument("division", reason));
         let size = [self.size.0, self.size.1];
         let stride = [self.stride.0, self.stride.1];
@@ -114,7 +114,12 @@ impl GraphDivision {
 
     /// `width`×`height`の画像の、分割した範囲。先に`check`で確かめておく。
     /// `reverse`なら、画像の左右を反転した後の範囲にする。`width`と`height`は、`i32`の範囲でなければならない。
-    fn areas(&self, width: u32, height: u32, reverse: bool) -> Result<Vec<GraphArea>, ImageError> {
+    pub(super) fn areas(
+        &self,
+        width: u32,
+        height: u32,
+        reverse: bool,
+    ) -> Result<Vec<GraphArea>, ImageError> {
         let size = (f64::from(self.size.0), f64::from(self.size.1));
         let or_size = |stride: f32, size: f64| {
             if stride == 0.0 { size } else { stride.into() }
