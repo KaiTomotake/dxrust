@@ -392,6 +392,31 @@ fn 小数で読み書きする() {
 }
 
 #[test]
+fn 浮動小数点数の形式に非数と無限大をそのまま書く() {
+    let sound = |sample| SoftSound::new(SoundFormat::new(44100, 1, sample), 1).unwrap();
+    let (mut single, mut double) = (sound(F32), sound(SampleFormat::F64));
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        single.write_data_f(0, 0, value).unwrap();
+        assert_eq!(single.data_image(), value.to_le_bytes());
+        double.write_data_f(0, 0, value).unwrap();
+        assert_eq!(double.data_image(), f64::from(value).to_le_bytes());
+    }
+}
+
+#[test]
+fn 大きい値を整数で読むと範囲に収まる() {
+    let values = [1e9, -1e9, f32::INFINITY, f32::NEG_INFINITY];
+    let mut double = SoftSound::new(SoundFormat::new(44100, 1, SampleFormat::F64), 4).unwrap();
+    for (position, value) in (0..).zip(values) {
+        double.write_data_f(position, 0, value).unwrap();
+    }
+    for sound in [floats(44100, 1, &values), double] {
+        let read: Vec<_> = (0..4).map(|at| sound.read_data(at, 0).unwrap()).collect();
+        assert_eq!(read, [i32::MAX, i32::MIN, i32::MAX, i32::MIN]);
+    }
+}
+
+#[test]
 fn 範囲にない標本を拒否する() {
     let mut sound = SoftSound::new(SoundFormat::new(44100, 2, SampleFormat::I16), 3).unwrap();
     let before = sound.clone();

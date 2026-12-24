@@ -75,6 +75,22 @@ fn 始めるまで鳴らさず止めたら続きから鳴らす() {
 }
 
 #[test]
+fn 再生の途中で始めても止めても続きの位置と記録を失わない() {
+    // 1標本が2フレームになるので、奇数のフレームで端数が残る。
+    let (mut mixer, id) = playing(500, &[1.0, 3.0, 5.0]);
+    assert_next(&mut mixer, &[1.0]);
+    mixer.player_mut(id).unwrap().start();
+    assert_next(&mut mixer, &[2.0]);
+    assert_next(&mut mixer, &[3.0]);
+    assert_eq!(stock(&mut mixer, id, 0), (2, 1));
+    mixer.player_mut(id).unwrap().stop();
+    assert_eq!(stock(&mut mixer, id, 0), (2, 1));
+    mixer.player_mut(id).unwrap().start();
+    assert_eq!(stock(&mut mixer, id, 0), (2, 1));
+    assert_next(&mut mixer, &[4.0, 5.0]);
+}
+
+#[test]
 fn 作った直後の状態に戻す() {
     let (mut mixer, id) = playing(400, &[1.0, 2.0, 3.0, 4.0]);
     assert_next(&mut mixer, &[1.0, 1.4, 1.8, 2.2]);
