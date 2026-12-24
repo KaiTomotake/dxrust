@@ -398,8 +398,8 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
   `read`が返す画像は、映像の全体で、1画素を32ビットとします。
 - Ogg Theora: 開くときに、映像と音声のそれぞれで、ファイル全体のページを1度ずつ調べます。画像と標本は、読むときに
   復号します。Media Foundationがなくても使えます。
-  音声の位置は、`TheoraReader::timing`が返す映像の時刻を基に、`TheoraSound`が標本の単位で求めます。ほかの形式と違い、
-  時刻のずれを誤差とみなしません。
+  音声の位置は、`TheoraReader::timing`が返す映像の時刻を基に、`TheoraSound`が標本の単位で求めます。5ミリ秒以下の
+  時刻の揺れも`TheoraSound`が取り除くので、`Buffer`では、ほかの形式と違い、ずれを誤差とみなしません。
 - Media Foundation: DLLは、初めて動画を開くときに読み込みます。Windowsに機能がなければ`MovieError::Unavailable`になります。
   復号に失敗した後は、OSの文書に従って`IMFSourceReader`を使い続けず、次に位置を合わせるときに開き直します。
   1画素が24ビットか32ビットのRGBの映像は、記録された形式のまま受け取り、ここで変換します。OSの変換は、

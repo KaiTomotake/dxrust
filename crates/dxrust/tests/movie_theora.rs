@@ -132,11 +132,12 @@ fn mux(streams: &[&[Page]]) -> Vec<u8> {
     Page::join(&first.chain(rest).collect::<Vec<_>>())
 }
 
-/// 音声だけを読んだ標本。
+/// 音声だけを読んだ標本。チャンネルの順に並ぶ。
 fn samples(pages: &[Page]) -> Vec<f32> {
     let mut reader = VorbisReader::new(Cursor::new(Page::join(pages))).unwrap();
-    let mut samples = vec![0.0; reader.total_samples() as usize];
-    assert_eq!(reader.read(&mut samples), Ok(samples.len()));
+    let total = reader.total_samples() as usize;
+    let mut samples = vec![0.0; total * usize::from(reader.format().channels)];
+    assert_eq!(reader.read(&mut samples), Ok(total));
     samples
 }
 
@@ -497,6 +498,29 @@ fn 音声を映像と同じ位置から鳴らす() {
     assert_silent(&output);
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
     assert_sound(&output, expected, 2 * FRAME as isize);
+}
+
+#[test]
+fn 左右の異なるステレオの音声を鳴らす() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    // 毎秒44100標本の、9000標本の音声。
+    let mut sound = Page::parse_all(include_bytes!(
+        "../../dxrust-codec/tests/data/vorbis/stereo.ogg"
+    ));
+    for page in &mut sound {
+        page.serial = 2;
+    }
+    let samples = samples(&sound);
+    let (expected, _) = samples.as_chunks::<2>();
+    assert_eq!(expected.len(), 9000);
+    assert!(expected.iter().any(|[left, right]| left != right));
+    let movie = open(&dx, &mux(&[&video(0, 3), &sound]));
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    // 最初に溜まるのを待つ8820標本まで。
+    for (number, expected) in expected[..2 * FRAME].chunks(BLOCK).enumerate() {
+        assert_eq!(output.render(1), expected, "{number}");
+    }
 }
 
 #[test]

@@ -76,7 +76,7 @@ pub enum MovieError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MovieDecodeError {
-    /// OSの復号の機能(Media Foundation)のエラーです。
+    /// OSの機能のエラーです。多くは、復号の機能(Media Foundation)のものです。
     #[error(transparent)]
     Os(#[from] OsError),
     /// Ogg Theoraの映像のエラーです。

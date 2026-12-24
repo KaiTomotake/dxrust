@@ -168,6 +168,73 @@ fn 時刻0より前の音声は読まない() {
 }
 
 #[test]
+fn 遅れて始まる音声の終わりを切り落とす() {
+    let mut late = sound(20);
+    let expected = samples(&late);
+    shift(&mut late, 1000);
+    late.last_mut().unwrap().granule -= 7;
+    let bytes = mux(&[&video(0, 5), &late]);
+    let end = expected.len() - 7;
+    assert_eq!(read(&bytes), [(1000, expected[..end].to_vec())]);
+}
+
+#[test]
+fn 時刻の小さな揺れでは音を途切れさせない() {
+    let whole = sound(39);
+    let expected = samples(&whole);
+    // 毎秒8000標本では、5ミリ秒は40標本に当たる。
+    for (offsets, gap) in [([0, 8, -8, 40], None), ([0, 20, 40, 41], Some(41))] {
+        let mut pages = whole.clone();
+        // 最初のページの位置は、音声の始まりを決めるので変えない。最後のページは、終わりも決めるので変えない。
+        for (page, offset) in pages[3..].iter_mut().zip(offsets) {
+            page.granule += offset;
+        }
+        let bytes = mux(&[&video(0, 5), &pages]);
+        let ranges = read(&bytes);
+        let Some(gap) = gap else {
+            assert_eq!(ranges, [(0, expected.clone())]);
+            continue;
+        };
+        // 6番のページの前に、128 + 3 × 256サンプルがある。
+        let start = 128 + 3 * 256;
+        assert_eq!(
+            ranges,
+            [
+                (0, expected[..start].to_vec()),
+                (start as u64 + gap, expected[start..].to_vec())
+            ]
+        );
+    }
+}
+
+#[test]
+fn 左右の異なるステレオの音声を読む() {
+    let mut sound = Page::parse_all(include_bytes!("data/vorbis/stereo.ogg"));
+    for page in &mut sound {
+        page.serial = 2;
+    }
+    let mut reader = VorbisReader::new(Cursor::new(Page::join(&sound))).unwrap();
+    assert_eq!(reader.format().channels, 2);
+    let mut expected = vec![0.0; reader.total_samples() as usize * 2];
+    reader.read(&mut expected).unwrap();
+    let (pairs, _) = expected.as_chunks::<2>();
+    assert!(pairs.iter().any(|[left, right]| left != right));
+
+    // 1フレームは1470サンプルに当たる。
+    let bytes = mux(&[&video(1, 5), &sound]);
+    let mut sound = open(&bytes);
+    let mut actual = Vec::new();
+    let mut buffer = [0.0; 1000];
+    while let Some(position) = sound.position() {
+        assert_eq!(position as usize, actual.len() / 2);
+        let count = sound.read(&mut buffer).unwrap();
+        assert!(count > 0);
+        actual.extend_from_slice(&buffer[..count * 2]);
+    }
+    assert!(actual == expected[1470 * 2..]);
+}
+
+#[test]
 fn 失われたページの後の音声も時刻がずれない() {
     let whole = sound(39);
     let expected = samples(&whole);

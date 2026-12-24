@@ -41,7 +41,8 @@ impl TheoraTiming {
 /// Ogg Theoraの動画の音声(Ogg Vorbis)を、映像の時刻に合わせて読みます。
 ///
 /// 位置は、動画の最初のフレームの時刻を0とする標本の数で表します。ファイルに書かれた時刻から求めるため、音声が映像より
-/// 遅れて始まるときや、途中のデータが失われたときは、標本のない範囲があります。動画の最初のフレームより前の音声は
+/// 遅れて始まるときや、途中のデータが失われたときは、標本のない範囲があります。途中の時刻のずれが5ミリ秒以下なら、
+/// 続いた音とみなします。動画の最初のフレームより前の音声は
 /// 読みません。
 ///
 /// 複数のストリームをつないだファイルでは、部分ごとに音声を映像に合わせます。次の部分の映像が始まると、前の部分の
@@ -98,6 +99,7 @@ fn segments(
                 .ok()?;
             let link = &timing.links[number];
             let window_start = samples_of(link.start);
+            // 最後の部分の音声は、映像より長くても残す。上限は、時刻の計算があふれないように決めた。
             let window_end = (timing.links.get(number + 1))
                 .map_or(i64::MAX as u64, |next| samples_of(next.start));
             let time = i128::from(span.time) - i128::from(samples_of(link.first_time))

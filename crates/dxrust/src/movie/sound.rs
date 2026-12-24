@@ -332,7 +332,7 @@ impl SoundInput {
                     return Ok(None);
                 };
                 let format = sound.format();
-                // 位置は、標本の単位で正確に分かる。
+                // 小さな時刻のずれは`TheoraSound`が取り除くので、返された位置にそのまま置く。
                 (Box::new(sound), format, 0)
             }
         };
