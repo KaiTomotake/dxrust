@@ -323,6 +323,90 @@ fn 壊れたlz圧縮をエラーにする() {
 }
 
 #[test]
+fn lz圧縮で最も短い符号を選ぶ() {
+    // 一致がなければ、そのまま記録する。最も少ない値の0がキーコードになる。
+    let encode = |data: &[u8]| {
+        let mut encoded = dxa_encode(data).unwrap();
+        assert_eq!(encoded[..4], (data.len() as u32).to_le_bytes());
+        assert_eq!(encoded[4..8], (encoded.len() as u32).to_le_bytes());
+        assert_eq!(dxa_decode(&encoded).unwrap(), data);
+        encoded.split_off(8)
+    };
+    assert_eq!(encode(b""), [0]);
+    assert_eq!(encode(b"abc"), b"\0abc");
+    // 長さ4、距離4は、3バイトで表せる。
+    assert_eq!(encode(b"abcdabcd"), b"\0abcd\0\x01\x03");
+    // 長さ3は表せない。
+    assert_eq!(encode(b"abcdabc"), b"\0abcdabc");
+    // 繰り返しは、自分と重なる一致で表す。長さ35は1バイト、36からは2バイトの長さになる。
+    assert_eq!(encode(&[7; 36]), [0, 7, 0, 0xf9, 0]);
+    assert_eq!(encode(&[7; 37]), [0, 7, 0, 0x05, 1, 0]);
+    // 最長は0x2003。残りの長さ4は、別の一致になる。
+    assert_eq!(
+        encode(&[7; 1 + 0x2003 + 4]),
+        [0, 7, 0, 0xfd, 0xff, 0, 0, 1, 0]
+    );
+
+    // すべての値があるときは、キーコードの値を2つ続けて表す。
+    let all: Vec<u8> = (0..=255).collect();
+    let mut expected = vec![0, 0];
+    expected.extend(&all);
+    assert_eq!(encode(&all), expected);
+    // キーコードが小さい制御の値は変わらず、以上の値は1つ大きくなる。
+    let mut data: Vec<u8> = (0..=255).filter(|&byte| byte != 9).collect();
+    let length = data.len();
+    data.extend_from_within(..4);
+    data.push(254);
+    data.extend_from_within(8..13);
+    let encoded = encode(&data);
+    assert_eq!(encoded[0], 9);
+    // 長さ4、距離255は制御の0、長さ5、距離252(259 - 8 + 1)は制御の8。
+    assert_eq!(encoded[1 + length..], [9, 0, 254, 254, 9, 8, 251]);
+    data.remove(length + 4);
+    data.push(1);
+    assert_eq!(encode(&data)[1 + length..], [9, 0, 254, 9, 8, 250, 1]);
+}
+
+#[test]
+fn lz圧縮の距離の大きさを選ぶ() {
+    // キーコードは0。目印は、間を埋める値とは一致しない。
+    let mark = [2, 4, 6, 8, 10, 12];
+    for (distance, distance_code) in [
+        (0x100, &[0xff][..]),
+        (0x101, &[0x00, 0x01]),
+        (0x1_0000, &[0xff, 0xff]),
+        (0x1_0001, &[0x00, 0x00, 0x01]),
+        (0xff_ffff, &[0xfe, 0xff, 0xff]),
+    ] {
+        let data = [&mark[..], &vec![1; distance - mark.len()], &mark].concat();
+        let encoded = dxa_encode(&data).unwrap();
+        // 長さ6。制御の値は、キーコードの0以上なので1を足す。
+        let control = (2 << 3 | (distance_code.len() as u8 - 1)) + 1;
+        let expected = [&[0, control], distance_code].concat();
+        assert!(encoded.ends_with(&expected), "{distance:#x}");
+        assert!(dxa_decode(&encoded).unwrap() == data);
+    }
+    // 参照できる距離を超える。
+    let data = [&mark[..], &vec![1; 0x100_0000 - mark.len()], &mark].concat();
+    let encoded = dxa_encode(&data).unwrap();
+    assert!(encoded.ends_with(&mark));
+    assert!(dxa_decode(&encoded).unwrap() == data);
+}
+
+#[test]
+fn 大きさを調べずにlz圧縮を展開する() {
+    let mut data = builder::lz(b"abcA");
+    data.push(1);
+    assert_eq!(dxa_decode(&data).unwrap(), b"abcA");
+    assert_corrupted(dxa_decode(&data[..3]));
+    assert_corrupted(dxa_decode(&data[..8]));
+    assert_corrupted(dxa_decode(&data[..12]));
+    // ありえない大きさは確保しない。
+    data[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_corrupted(dxa_decode(&data));
+}
+
+#[test]
 fn 原典で作った書庫を読む() {
     for (data, key_string) in [
         (DEFAULT_KEY, KeyString::default()),
