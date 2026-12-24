@@ -1,7 +1,7 @@
-//! 標準ライブラリにないソケットの処理。待たないTCPの接続と、Unicodeの名前の解決。
+//! 標準ライブラリにないソケットの処理。待たないTCPの接続と、Unicodeの名前の解決と、UDPの設定。
 
 use std::{
-    net::{SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream},
+    net::{SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket},
     os::windows::io::{AsRawSocket as _, FromRawSocket as _, RawSocket},
     sync::OnceLock,
 };
@@ -17,6 +17,8 @@ use windows::{
             FreeAddrInfoW,
             GetAddrInfoW,
             IPPROTO_TCP,
+            SIO_UDP_CONNRESET,
+            SIO_UDP_NETRESET,
             SOCK_STREAM,
             SOCKADDR_IN,
             SOCKADDR_IN6,
@@ -29,13 +31,14 @@ use windows::{
             WSADATA,
             WSAEWOULDBLOCK,
             WSAGetLastError,
+            WSAIoctl,
             WSASocketW,
             WSAStartup,
             connect,
             select,
         },
     },
-    core::{HSTRING, PCWSTR},
+    core::{BOOL, HSTRING, PCWSTR},
 };
 
 use crate::{OsError, error::OsResultExt as _};
@@ -177,4 +180,38 @@ pub(super) fn is_connected(stream: &TcpStream) -> Result<bool, OsError> {
         Ok(None) if connected.fd_count > 0 => Ok(true),
         Ok(None) => Err(OsError::new("connect", E_FAIL)),
     }
+}
+
+/// 前に送ったデータが届かなかったことを、次の送受信の失敗として知らせないようにする。
+///
+/// 知らせると、どのデータが届かなかったか分からないうえに、取り除かずに読むときは通知が残り続け、
+/// 後から届いたデータが見えなくなる。
+pub(super) fn ignore_unreachable(socket: &UdpSocket) -> Result<(), OsError> {
+    stop_udp_notification(socket, SIO_UDP_CONNRESET)?;
+    // 転送できる回数を超えたという通知。古いWindowsにはこの設定がないため、失敗は無視する。
+    let _ = stop_udp_notification(socket, SIO_UDP_NETRESET);
+    Ok(())
+}
+
+fn stop_udp_notification(socket: &UdpSocket, code: u32) -> Result<(), OsError> {
+    let enabled = BOOL::from(false);
+    let mut written = 0;
+    // SAFETY: 開いているソケットに、読み取り可能な`BOOL`と、その大きさを渡す。`written`は書き込み可能である。
+    let result = unsafe {
+        WSAIoctl(
+            SOCKET(socket.as_raw_socket() as usize),
+            code,
+            Some((&raw const enabled).cast()),
+            size_of::<BOOL>() as u32,
+            None,
+            0,
+            &mut written,
+            None,
+            None,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return Err(OsError::last("WSAIoctl"));
+    }
+    Ok(())
 }

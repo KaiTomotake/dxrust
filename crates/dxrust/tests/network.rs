@@ -24,6 +24,7 @@ use dxrust::{
     NetWorkState,
     NetworkError,
     UdpReceived,
+    UdpSocket,
     host_ip_by_name,
     host_ip_by_name_ipv6,
     my_ip_address,
@@ -430,6 +431,12 @@ fn リセットされた原因を返す() {
         panic!("原因がありません");
     };
     assert_eq!(win_sock_code(&source), WSAECONNRESET);
+
+    // 受信の関数のエラーで切断を知った後も、`lost_net_work`で返す。
+    let (net_work, peer) = connect_to_std(&dx, &dx_protocol());
+    reset(peer);
+    wait(|| dx.net_work_recv(&net_work, &mut [0]).err());
+    assert_eq!(dx.lost_net_work(), Some(net_work));
 
     // 送れなかったデータの長さは、切断された後も分かる。
     let (net_work, peer) = connect_to_std(&dx, &dx_protocol());
@@ -1240,32 +1247,39 @@ fn udpで送れないデータと相手を拒む() {
 fn udpの不達の通知を受信の失敗にしない() {
     let _lock = common::lock();
     let dx = start();
-    let socket = dx.make_udp_socket(Some(0)).unwrap();
     let closed = {
         let closed = net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         closed.local_addr().unwrap().port()
     };
-    // Windowsは、送ったデータの不達を、次の受信のWSAECONNRESETで知らせる。
-    for _ in 0..3 {
-        dx.net_work_send_udp(&socket, LOCALHOST, Some(closed), b"x")
-            .unwrap();
-    }
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(!dx.check_net_work_recv_udp(&socket).unwrap());
-    for _ in 0..3 {
-        dx.net_work_send_udp(&socket, LOCALHOST, Some(closed), b"x")
-            .unwrap();
-    }
-    dx.net_work_send_udp(&socket, LOCALHOST, None, b"abc")
-        .unwrap();
-    // 通知が残っていても、どの関数も、1回呼べばデータが見つかる。
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(dx.check_net_work_recv_udp(&socket).unwrap());
+    // Windowsは、設定を変えなければ、送ったデータの不達を、次の受信のWSAECONNRESETで知らせる。
+    let send_to_closed = |socket: &UdpSocket| {
+        for _ in 0..3 {
+            dx.net_work_send_udp(socket, LOCALHOST, Some(closed), b"x")
+                .unwrap();
+        }
+    };
     let mut buffer = [0; 10];
-    let peeked = dx.net_work_recv_udp_to_peek(&socket, &mut buffer).unwrap();
-    assert_eq!(peeked.unwrap().length, 3);
-    let received = dx.net_work_recv_udp(&socket, &mut buffer).unwrap().unwrap();
-    assert_eq!(&buffer[..received.length], b"abc");
+    // どの関数も、不達の後に1回呼ぶだけで、届いたデータを見つける。
+    for function in 0..3 {
+        let socket = dx.make_udp_socket(Some(0)).unwrap();
+        send_to_closed(&socket);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!dx.check_net_work_recv_udp(&socket).unwrap());
+        send_to_closed(&socket);
+        dx.net_work_send_udp(&socket, LOCALHOST, None, b"abc")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let received = match function {
+            0 => {
+                assert!(dx.check_net_work_recv_udp(&socket).unwrap());
+                continue;
+            }
+            1 => dx.net_work_recv_udp_to_peek(&socket, &mut buffer),
+            _ => dx.net_work_recv_udp(&socket, &mut buffer),
+        };
+        let length = received.unwrap().unwrap().length;
+        assert_eq!(&buffer[..length], b"abc");
+    }
 }
 
 #[test]

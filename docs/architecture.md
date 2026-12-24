@@ -377,7 +377,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 待たない設定のソケットを、`Inner::process_net_message`のたびに調べます。`process_message`のループと、接続を待つ関数などが呼びます。
 接続を渡す関数は、その接続の`Connection::pump`だけを呼びます。
 ウィンドウへの通知(`WSAAsyncSelect`)や、別のスレッドは使いません。ソケットは標準ライブラリの型で持ち、標準ライブラリにない
-待たない接続とUnicodeの名前の解決だけを、`socket.rs`でWinSockを呼んで行います。
+待たない接続、Unicodeの名前の解決、UDPの設定だけを、`socket.rs`でWinSockを呼んで行います。
 
 1つの接続の送受信は、`Connection::pump`にまとめます。届いたデータはすべて`RecvBuffer`に移すので、切断もここで分かります。
 `Connection`は`Inner`を参照せず、使う関数はどれも利用者のコードを呼びません。

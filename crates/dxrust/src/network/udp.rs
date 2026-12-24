@@ -7,9 +7,9 @@ use std::{
     net::{self, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
-use windows::Win32::Networking::WinSock::{WSAECONNRESET, WSAEMSGSIZE, WSAENETRESET};
+use windows::Win32::Networking::WinSock::WSAEMSGSIZE;
 
-use super::IpData;
+use super::{IpData, socket};
 use crate::{
     Dx,
     Error,
@@ -17,9 +17,6 @@ use crate::{
     OsError,
     handle::{Handle, HandleType, Resource},
 };
-
-/// 1回の送信や受信で、前に送ったデータの不達の通知を読み飛ばす回数。
-const MAX_SKIPS: u32 = 1000;
 
 /// UDPで通信するソケットです。
 ///
@@ -77,19 +74,21 @@ impl Resource for UdpResource {
 }
 
 impl UdpResource {
-    fn new(is_ipv6: bool, recv_port: Option<u16>) -> io::Result<Self> {
+    fn new(is_ipv6: bool, recv_port: Option<u16>) -> Result<Self, OsError> {
+        let bind = |error| OsError::from_io("bind", &error);
         let port = recv_port.unwrap_or(0);
         let address = if is_ipv6 {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))
         } else {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))
         };
-        let socket = net::UdpSocket::bind(address)?;
-        socket.set_nonblocking(true)?;
+        let socket = net::UdpSocket::bind(address).map_err(bind)?;
+        socket::ignore_unreachable(&socket)?;
+        socket.set_nonblocking(true).map_err(bind)?;
         if !is_ipv6 {
-            socket.set_broadcast(true)?;
+            socket.set_broadcast(true).map_err(bind)?;
         }
-        let port = socket.local_addr()?.port();
+        let port = socket.local_addr().map_err(bind)?.port();
         Ok(Self {
             socket: RefCell::new(Some(socket)),
             is_ipv6,
@@ -114,23 +113,11 @@ impl UdpResource {
         }
         let port = port.or(self.recv_port).ok_or(NetworkError::NoSendPort)?;
         let address = ip.with_port(port);
-        let mut skips = 0;
-        loop {
-            let error = match self.with_socket(|socket| socket.send_to(data, address)) {
-                Ok(_) => return Ok(()),
-                Err(error) => error,
-            };
-            if error.kind() == io::ErrorKind::WouldBlock {
-                return Err(NetworkError::NotReady);
-            }
-            if is(&error, WSAEMSGSIZE.0) {
-                return Err(NetworkError::DataTooLarge);
-            }
-            // 前に送ったデータの不達の通知なら、送り直す。
-            if !is_unreachable(&error) || skips == MAX_SKIPS {
-                return Err(OsError::from_io("sendto", &error).into());
-            }
-            skips += 1;
+        match self.with_socket(|socket| socket.send_to(data, address)) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(NetworkError::NotReady),
+            Err(error) if is(&error, WSAEMSGSIZE.0) => Err(NetworkError::DataTooLarge),
+            Err(error) => Err(OsError::from_io("sendto", &error).into()),
         }
     }
 
@@ -145,42 +132,23 @@ impl UdpResource {
 
     fn read(
         &self,
-        mut read: impl FnMut(&net::UdpSocket) -> io::Result<(usize, SocketAddr)>,
+        read: impl FnOnce(&net::UdpSocket) -> io::Result<(usize, SocketAddr)>,
     ) -> Result<Option<UdpReceived>, NetworkError> {
-        for _ in 0..MAX_SKIPS {
-            let error = match self.with_socket(&mut read) {
-                Ok((length, address)) => {
-                    return Ok(Some(UdpReceived {
-                        length,
-                        ip: address.into(),
-                        port: address.port(),
-                    }));
-                }
-                Err(error) => error,
-            };
-            if error.kind() == io::ErrorKind::WouldBlock {
-                return Ok(None);
-            }
-            if is(&error, WSAEMSGSIZE.0) {
-                return Err(NetworkError::BufferTooSmall);
-            }
-            // 前に送ったデータが届かなかったという通知である。どのデータかは分からず、受信とは
-            // 関係がないため、読み飛ばす。通知は、一度読むと取り除かれる。
-            if !is_unreachable(&error) {
-                return Err(OsError::from_io("recvfrom", &error).into());
-            }
+        match self.with_socket(read) {
+            Ok((length, address)) => Ok(Some(UdpReceived {
+                length,
+                ip: address.into(),
+                port: address.port(),
+            })),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) if is(&error, WSAEMSGSIZE.0) => Err(NetworkError::BufferTooSmall),
+            Err(error) => Err(OsError::from_io("recvfrom", &error).into()),
         }
-        Ok(None)
     }
 }
 
 fn is(error: &io::Error, code: i32) -> bool {
     error.raw_os_error() == Some(code)
-}
-
-/// 前に送ったデータが届かなかったという通知か。
-fn is_unreachable(error: &io::Error) -> bool {
-    is(error, WSAECONNRESET.0) || is(error, WSAENETRESET.0)
 }
 
 /// UDPの通信の関数です。
@@ -231,8 +199,7 @@ impl Dx {
         recv_port: Option<u16>,
     ) -> Result<UdpSocket, Error> {
         let inner = self.enter();
-        let resource = UdpResource::new(is_ipv6, recv_port)
-            .map_err(|error| NetworkError::Os(OsError::from_io("bind", &error)))?;
+        let resource = UdpResource::new(is_ipv6, recv_port).map_err(NetworkError::Os)?;
         let handle = Handle::new(inner, resource);
         super::live(&inner.network.udp_sockets);
         inner
