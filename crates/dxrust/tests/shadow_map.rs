@@ -204,7 +204,8 @@ fn init() -> Dx {
 
 /// シャドウマップの画素の期待値。
 enum Recorded {
-    Depth(f64),
+    /// 深度と、頂点の位置の丸めで深度がずれる幅の上限。
+    Depth(f64, f64),
     /// 何も描かれず、最も奥の深度のままになる。
     Empty,
     /// 図形の縁に近く、描かれるかを決められない。
@@ -218,10 +219,13 @@ fn plane_depth(view: LightView, [a, b, c, _]: [VectorD; 4]) -> impl Fn(f64, f64)
     let normal = u.cross(w);
     move |x, y| {
         // 光の向きの直線と、面の交点を求める。
-        let start = view.unproject([x, y, 0.0]);
-        let step = view.unproject([x, y, 1.0]) - start;
-        let z = (a - start).dot(normal) / step.dot(normal);
-        let hit = start + step * z;
+        let depth = |x: f64, y: f64| {
+            let start = view.unproject([x, y, 0.0]);
+            let step = view.unproject([x, y, 1.0]) - start;
+            (a - start).dot(normal) / step.dot(normal)
+        };
+        let z = depth(x, y);
+        let hit = view.unproject([x, y, z]);
         // 縁の内側を正とする、縁までの距離。面の大きさを1とする。
         let distance = [u, w]
             .map(|axis| {
@@ -234,7 +238,10 @@ fn plane_depth(view: LightView, [a, b, c, _]: [VectorD; 4]) -> impl Fn(f64, f64)
         if distance.abs() < 1.0 / 50.0 / 256.0 * 2.0 {
             Recorded::Edge
         } else if distance > 0.0 {
-            Recorded::Depth(z)
+            // Direct3D 11の仕様では、頂点のXとYの位置は、画素の256分の1の単位に丸められ、面が最大でその半分だけずれる。
+            let pixel = 2.0 / f64::from(SIZE);
+            let slope = (depth(x + pixel, y) - z).abs() + (depth(x, y + pixel) - z).abs();
+            Recorded::Depth(z, slope / 256.0 / 2.0)
         } else {
             Recorded::Empty
         }
@@ -251,9 +258,9 @@ fn assert_depths(dx: &Dx, map: &ShadowMap, expected: impl Fn(f64, f64) -> Record
         let (x, y) = (i as u32 % SIZE, i as u32 / SIZE);
         let (px, py) = LightView::pixel_center(SIZE, x, y);
         let kind = match expected(px, py) {
-            Recorded::Depth(expected) => {
+            Recorded::Depth(expected, shift) => {
                 assert!(
-                    (f64::from(actual) - expected).abs() <= DEPTH_TOLERANCE,
+                    (f64::from(actual) - expected).abs() <= DEPTH_TOLERANCE + shift,
                     "画素({x}, {y}) {actual} {expected}"
                 );
                 0
@@ -451,9 +458,9 @@ fn 描く順序と設定によらず最も手前の深度を記録する() {
     let expected = |x: f64, y: f64| {
         let inside = |cx: f64, cy: f64| (x - cx).abs() < 0.31 && (y - cy).abs() < 0.31;
         if inside(-0.2, 0.1) {
-            Recorded::Depth(0.25)
+            Recorded::Depth(0.25, 0.0)
         } else if inside(0.1, 0.0) {
-            Recorded::Depth(0.5)
+            Recorded::Depth(0.5, 0.0)
         } else {
             Recorded::Empty
         }
