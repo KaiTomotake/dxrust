@@ -1467,57 +1467,65 @@ fn テクスチャに入らない量の字形を描く() {
     check_image(&image, &placed, |x, y| [x + 100.0, y + 100.0], (BODY, EDGE));
 }
 
-/// `font_max_width_to_handle`は、原典が字形を保存する正方形の1辺に当たる。それより大きい字形も、欠けずに描く。
+/// 行の高さや次の文字までの幅を越える字形も、欠けずに描く。
+///
+/// `font_max_width_to_handle`は、原典が字形を保存する正方形の1辺に当たる。縦長の字形は、それより大きい。
+/// Wineは、字形の上下を行の高さで切るので、縦長の字形の条件を満たせず、失敗する。
 #[test]
 fn 最大幅より大きい字形を描く() {
-    const NAME: &str = "Dxrust Wide Test";
     let _lock = common::lock();
-    let _font = WideFont::new(NAME, (3000, 600));
-    let dx = init();
-    for edge_size in [0, 2] {
-        let font = dx
-            .create_font_to_handle(&FontOptions {
-                name: Some(NAME.into()),
-                char_set: Some(CharSet::WesternEuropean),
-                size: 40,
-                thickness: 4,
-                edge_size,
-                ..Default::default()
-            })
+    // 1000を文字の大きさとする字形の大きさと、大きさ40のときの画素の数。
+    for (name, shape, (width, height)) in [
+        ("Dxrust Wide Test", (3000, 600), (120, 24)),
+        ("Dxrust Tall Test", (500, 1500), (20, 60)),
+    ] {
+        let _font = WideFont::new(name, shape);
+        let dx = init();
+        for edge_size in [0, 2] {
+            let font = dx
+                .create_font_to_handle(&FontOptions {
+                    name: Some(name.into()),
+                    char_set: Some(CharSet::WesternEuropean),
+                    size: 40,
+                    thickness: 4,
+                    edge_size,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(dx.font_name_to_handle(&font).unwrap(), name);
+            let info = dx.font_char_info(&font, "A").unwrap();
+            let max_width = dx.font_max_width_to_handle(&font).unwrap() as u32;
+            if width > height {
+                assert!(info.size_x as i32 > info.next_char_x, "{info:?}");
+            } else {
+                assert!(info.size_y > max_width, "{info:?}, {max_width}");
+            }
+            let placed = place(&dx, &font, "AA");
+            let dots = (0..placed[0].body.height() as i32)
+                .flat_map(|y| (0..placed[0].body.width() as i32).map(move |x| (x, y)))
+                .filter(|(x, y)| placed[0].body.get_pixel(*x, *y).unwrap().a > 0)
+                .count();
+            assert_eq!(dots, width * height);
+            let image = draw(&dx, || {
+                dx.draw_string_to_handle(20, 10, "AA", colors(), &font)
+            });
+            check_image(&image, &placed, |x, y| [x - 20.0, y - 10.0], (BODY, EDGE));
+            let mut target = padded_image(ColorData::ARGB8, (180, 90), color(BACKGROUND));
+            dx.font_cache_string_draw_to_handle(
+                20,
+                10,
+                "AA",
+                colors(),
+                &mut target,
+                None,
+                &font,
+                false,
+            )
             .unwrap();
-        assert_eq!(dx.font_name_to_handle(&font).unwrap(), NAME);
-        let info = dx.font_char_info(&font, "A").unwrap();
-        let size = dx.font_size_to_handle(&font).unwrap();
-        assert!(
-            info.size_x > size && info.size_x as i32 > info.next_char_x,
-            "{info:?}"
-        );
-        let placed = place(&dx, &font, "AA");
-        // 字形は、幅120、高さ24の長方形になる。
-        let dots = (0..placed[0].body.height() as i32)
-            .flat_map(|y| (0..placed[0].body.width() as i32).map(move |x| (x, y)))
-            .filter(|(x, y)| placed[0].body.get_pixel(*x, *y).unwrap().a > 0)
-            .count();
-        assert_eq!(dots, 120 * 24);
-        let image = draw(&dx, || {
-            dx.draw_string_to_handle(20, 10, "AA", colors(), &font)
-        });
-        check_image(&image, &placed, |x, y| [x - 20.0, y - 10.0], (BODY, EDGE));
-        let mut target = padded_image(ColorData::ARGB8, (180, 60), color(BACKGROUND));
-        dx.font_cache_string_draw_to_handle(
-            20,
-            10,
-            "AA",
-            colors(),
-            &mut target,
-            None,
-            &font,
-            false,
-        )
-        .unwrap();
-        let to_local = |x: i32, y: i32| [f64::from(x) - 19.5, f64::from(y) - 9.5];
-        let clip = target.rect();
-        check_base_image(&target, &placed, to_local, clip, 0.51);
+            let to_local = |x: i32, y: i32| [f64::from(x) - 19.5, f64::from(y) - 9.5];
+            let clip = target.rect();
+            check_base_image(&target, &placed, to_local, clip, 0.51);
+        }
     }
 }
 
@@ -2167,42 +2175,4 @@ fn 基本イメージの範囲の外には描かない() {
         }
     }
     assert!(drawn > 50);
-}
-
-#[test]
-fn 一時的な調査() {
-    let _lock = common::lock();
-    let shapes = [
-        (500, 1500),
-        (500, 3000),
-        (300, 1000),
-        (900, 800),
-        (900, 1500),
-    ];
-    for (i, shape) in shapes.into_iter().enumerate() {
-        let name = format!("Dxrust Probe {i}");
-        let _font = WideFont::new(&name, shape);
-        let dx = init();
-        for (size, italic) in [(40, false), (40, true), (500, false), (500, true)] {
-            let font = dx.create_font_to_handle(&FontOptions {
-                name: Some(name.clone()),
-                char_set: Some(CharSet::WesternEuropean),
-                size,
-                italic,
-                thickness: 4,
-                ..Default::default()
-            });
-            let font = font.unwrap();
-            let placed = place(&dx, &font, "A");
-            let dots = (0..placed[0].body.height() as i32)
-                .flat_map(|y| (0..placed[0].body.width() as i32).map(move |x| (x, y)))
-                .filter(|(x, y)| placed[0].body.get_pixel(*x, *y).unwrap().a > 0)
-                .count();
-            println!(
-                "PROBE {shape:?} {size} {italic} {:?} {:?} {dots}",
-                dx.font_max_width_to_handle(&font),
-                dx.font_char_info(&font, "A")
-            );
-        }
-    }
 }
