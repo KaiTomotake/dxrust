@@ -188,7 +188,7 @@ impl VertexLayout {
 mod sealed {
     use super::{CoreError, D3D11_BIND_FLAG, HandleType};
 
-    /// バッファに入れる値。クレートの外からは、名前を参照できない。
+    /// バッファに入れる値。クレートの外からは、名前を参照できず、実装もできない。項目は内部用で、互換性を保証しない。
     pub trait Element: Copy + 'static {
         /// バッファを作った直後の値。
         const ZERO: Self;
@@ -211,7 +211,7 @@ use sealed::Element;
 
 /// [`VertexBuffer`]に入れられる頂点です。[`Vertex3d`]と[`Vertex3dShader`]が実装しています。
 ///
-/// ほかの型には実装できません。
+/// ほかの型には実装できません。項目は内部用で、互換性を保証しません。
 pub trait BufferVertex: Element {}
 
 impl Element for Vertex3d {
@@ -302,7 +302,7 @@ impl BufferVertex for Vertex3dShader {}
 
 /// [`IndexBuffer`]に入れられる番号です。[`u16`]と[`u32`]が実装しています。
 ///
-/// DxLibの`DX_INDEX_TYPE_…`に当たります。ほかの型には実装できません。
+/// DxLibの`DX_INDEX_TYPE_…`に当たります。ほかの型には実装できません。項目は内部用で、互換性を保証しません。
 #[doc(alias = "DX_INDEX_TYPE_16BIT")]
 #[doc(alias = "DX_INDEX_TYPE_32BIT")]
 pub trait BufferIndex: Element + Into<u32> {
@@ -660,6 +660,25 @@ impl BufferResource<Vertex3d> {
     }
 }
 
+/// `num`個の頂点の`PrimitiveType::TriangleFan`を、三角形ごとの番号に直しても、GPUのバッファに入るかを確かめる。
+fn check_order_size(num: usize) -> Result<(), CoreError> {
+    let indices = primitive_count(PrimitiveType::TriangleFan, num) as u64 * 3;
+    if indices * size_of::<u32>() as u64 > u64::from(u32::MAX) {
+        return Err(CoreError::invalid_argument(
+            "range",
+            "三角形ごとの番号が、4GiBより小さくなる範囲にしてください",
+        ));
+    }
+    Ok(())
+}
+
+/// 番号で描くときに必要な機能レベル。どの機能レベルでも描けるなら`None`。
+fn required_level(primitive_type: PrimitiveType, scan: IndexScan) -> Option<FeatureLevel> {
+    // 機能レベル10.0未満では、点は番号で指定できず、図形を切ることもできない。
+    let draws_points = primitive_type == PrimitiveType::PointList && scan.min_max.is_some();
+    (draws_points || scan.has_cut).then_some(FeatureLevel::Level10_0)
+}
+
 /// `indices`を入れた、1回だけ使う索引バッファを作る。
 fn create_indices(
     device: &Device,
@@ -707,6 +726,7 @@ fn vertex_geometry<V: BufferVertex>(
         geometry.primitive_topology = topology;
     } else {
         // Direct3D 11にない種類は、三角形ごとの番号で描く。
+        check_order_size(num)?;
         let order = primitive_type.order(num);
         let indices: Vec<_> = order.iter().map(|i| (range.start + i) as u32).collect();
         geometry.indices = Some(create_indices(device, &indices)?);
@@ -743,10 +763,9 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
         )
         .into());
     }
-    // 機能レベル10.0未満では、点は番号で指定できず、図形を切ることもできない。
-    let required = FeatureLevel::Level10_0;
-    let needs_level10 = scan.has_cut || primitive_type == PrimitiveType::PointList;
-    if num > 0 && needs_level10 && device.feature_level < required {
+    if let Some(required) = required_level(primitive_type, scan)
+        && device.feature_level < required
+    {
         return Err(GraphicsError::UnsupportedFeatureLevel { required }.into());
     }
     if scan.min_max.is_none() {
@@ -764,6 +783,7 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
     if let Some(topology) = primitive_topology(primitive_type) {
         geometry.primitive_topology = topology;
     } else {
+        check_order_size(num)?;
         let source = &indices.data.borrow()[range];
         let order = primitive_type.order(num);
         let indices: Vec<_> = order
@@ -1013,13 +1033,20 @@ fn check_index_format(level: FeatureLevel, format: DXGI_FORMAT) -> Result<(), Gr
 /// 続けて描く種類([`PrimitiveType::LineStrip`]と[`PrimitiveType::TriangleStrip`])では、番号の型の最大の値
 /// (`u16::MAX`か`u32::MAX`)で図形が切れ、次の番号から新しい図形を始めます。機能レベル10.0以上が必要です。
 ///
+/// Direct3D 11は[`PrimitiveType::TriangleFan`]を扱わないため、描くたびに、三角形ごとの番号に直してGPUへ送ります。
+/// 何度も描くなら、三角形ごとの番号を入れた索引バッファと[`PrimitiveType::TriangleList`]を使う方が速くなります。
+///
 /// 描画は、すぐにGPUへ命令します。後でバッファの内容を変えても、描いたものは変わりません。
 ///
 /// # 通常の描画
 ///
 /// 名前に`to_shader`が付かない関数は、[`Vertex3d`]の頂点バッファを、[`Dx::draw_primitive_3d`]などと同じように描きます。
 /// `graph`と`trans`、カメラ、ライト、マテリアル、フォグなどの設定の扱いも同じです。
-/// 頂点は、[`Dx::set_transform_to_world`]の行列で動かせます。
+/// 頂点は、[`Dx::set_transform_to_world`]の行列で動かせます。原点から遠い場所に描くときは、頂点の座標を大きくせずに、
+/// 行列で動かします。頂点の座標は[`f32`]で計算するので、座標が大きいと位置がずれます。行列は[`f64`]で計算します。
+///
+/// 頂点の色とアルファに輝度などを掛けた結果を、途中で8ビットに丸めません。そのため、[`Dx::set_draw_alpha_test`]の基準の
+/// 近くのアルファでは、描く画素が[`Dx::draw_primitive_3d`]と違うことがあります。
 ///
 /// # 利用者のシェーダーを使う描画
 ///
@@ -1053,6 +1080,7 @@ fn check_index_format(level: FeatureLevel, format: DXGI_FORMAT) -> Result<(), Gr
 /// - `range`がバッファからはみ出すときと、始めが終わりより後のとき: [`CoreError::InvalidArgument`]
 /// - 使う頂点か番号の数が、図形を作れる数でないとき: [`CoreError::InvalidArgument`]。条件は[`Dx::draw_primitive_3d`]と同じです。
 /// - 図形の数が、[`Dx::max_primitive_count`]より多いとき: [`CoreError::InvalidArgument`]
+/// - [`PrimitiveType::TriangleFan`]の図形の数が357913941を超えるとき: [`CoreError::InvalidArgument`]
 /// - 番号に`base_vertex`を足した値が、負の値か、頂点バッファの頂点の数以上のとき: [`CoreError::InvalidArgument`]。
 ///   図形を切る番号は除きます。
 /// - デバイスの機能レベルが10.0未満で、番号で図形を切るときと、索引バッファで[`PrimitiveType::PointList`]を描くとき:
@@ -1278,6 +1306,45 @@ mod tests {
                 "{primitive_type:?} {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn 三角形ごとの番号の大きさを確かめる() {
+        // 1つの三角形は12バイトになる。
+        const MAX_TRIANGLES: usize = u32::MAX as usize / 12;
+        assert_eq!(MAX_TRIANGLES, 357_913_941);
+        for num in [0, 3, MAX_TRIANGLES + 2] {
+            assert_eq!(check_order_size(num), Ok(()));
+        }
+        for num in [MAX_TRIANGLES + 3, u32::MAX as usize] {
+            let error = check_order_size(num).unwrap_err();
+            assert!(
+                matches!(error, CoreError::InvalidArgument { name: "range", .. }),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 番号で描くときに必要な機能レベル() {
+        use PrimitiveType::*;
+        let scan = |min_max, has_cut| IndexScan { min_max, has_cut };
+        let level = Some(FeatureLevel::Level10_0);
+        for primitive_type in [
+            LineList,
+            LineStrip,
+            TriangleList,
+            TriangleStrip,
+            TriangleFan,
+        ] {
+            let required = |scan| required_level(primitive_type, scan);
+            assert_eq!(required(scan(Some((0, 2)), false)), None);
+            assert_eq!(required(scan(Some((0, 2)), true)), level);
+            assert_eq!(required(scan(None, true)), level);
+            assert_eq!(required(scan(None, false)), None);
+        }
+        assert_eq!(required_level(PointList, scan(Some((0, 2)), false)), level);
+        assert_eq!(required_level(PointList, scan(None, false)), None);
     }
 
     #[test]

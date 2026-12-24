@@ -331,21 +331,19 @@ fn 負の値を番号に足す() {
     }
 }
 
-/// `draw_primitive_3d`と、頂点バッファの2つの関数で描いた画面を比べる。
+/// 頂点バッファの2つの関数で描いた画面を、`draw_polygon_3d`と比べる。
+///
+/// `draw_polygon_3d`が設定したライトなどに頼っていないことも確かめるため、頂点バッファを先に描く。
 #[track_caller]
 fn compare(dx: &Dx, graph: Option<&Graph>, trans: bool, label: &str) {
     let vertices = varied_vertices();
     let buffer = vertex_buffer(dx, &vertices);
     let indices: Vec<_> = (0..12_u16).collect();
     let indices = index_buffer(dx, &indices);
-    // カリングの試験で一部が残るように、表と裏の三角形が交互になる種類にする。
-    let primitive_type = PrimitiveType::TriangleList;
-    let expected = render(dx, || {
-        dx.draw_primitive_3d(&vertices, primitive_type, graph, trans)
-    });
     let actual = render(dx, || {
-        dx.draw_primitive_3d_use_vertex_buffer(&buffer, primitive_type, .., graph, trans)
+        dx.draw_polygon_3d_use_vertex_buffer(&buffer, graph, trans)
     });
+    let expected = render(dx, || dx.draw_polygon_3d(&vertices, graph, trans));
     assert_same(&actual, &expected, label);
     let actual = render(dx, || {
         dx.draw_polygon_indexed_3d_use_vertex_buffer(&buffer, &indices, graph, trans)
@@ -465,6 +463,30 @@ fn ワールド行列とカメラとフォグに従う() {
     dx.set_vertical_fog_start_end(-30.0, 30.0).unwrap();
     compare(&dx, None, false, "両方のフォグ");
     dx.set_fog_enable(false);
+    compare(&dx, None, false, "高さのフォグ");
+}
+
+/// ビュー行列に回転があるカメラを使う。
+#[test]
+fn 傾いたカメラとフォグとライトに従う() {
+    let _lock = common::lock();
+    let dx = init();
+    set_perspective_camera(&dx, 1.0, 1000.0);
+    dx.set_camera_position_and_target_up_vec_y(v(30.0, 25.0, -20.0), v(0.0, 0.0, 40.0))
+        .unwrap();
+    let world = MatrixD::scaling(v(1.0, 1.3, 0.4)) * MatrixD::translation(v(3.0, -2.0, 40.0));
+    dx.set_transform_to_world(world).unwrap();
+    compare(&dx, None, false, "フォグなし");
+    dx.set_use_lighting(true);
+    for pixel_lighting in [true, false] {
+        dx.set_use_pixel_lighting(pixel_lighting);
+        compare(&dx, None, false, "ライト");
+    }
+    dx.set_use_lighting(false);
+    dx.set_vertical_fog_enable(true);
+    dx.set_vertical_fog_mode(FogMode::Linear);
+    dx.set_vertical_fog_color(20, 200, 250);
+    dx.set_vertical_fog_start_end(-30.0, 30.0).unwrap();
     compare(&dx, None, false, "高さのフォグ");
 }
 
@@ -780,6 +802,34 @@ fn 番号は使う範囲だけを今の内容で確かめる() {
     assert_invalid(draw(1..4), "base_vertex");
 }
 
+/// 図形を切る番号かどうかは種類で変わるので、同じ範囲でも、種類ごとに調べる。
+#[test]
+fn 同じ番号を種類を替えて描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let buffer = vertex_buffer(&dx, &varied_vertices());
+    let (strip, list) = (PrimitiveType::TriangleStrip, PrimitiveType::TriangleList);
+    for order in [[strip, list], [list, strip]] {
+        let indices = index_buffer(&dx, &[0_u16, 1, u16::MAX]);
+        for primitive_type in order {
+            let result = dx.draw_primitive_indexed_3d_use_vertex_buffer(
+                &buffer,
+                &indices,
+                primitive_type,
+                0,
+                ..,
+                None,
+                false,
+            );
+            if primitive_type == strip {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_invalid(result, "base_vertex");
+            }
+        }
+    }
+}
+
 fn shader_vertex(seed: f32) -> Vertex3dShader {
     Vertex3dShader {
         position: Vector::new(seed, 1.0, 2.0),
@@ -1075,6 +1125,12 @@ fn 位置を表せないほど遠くなる描画を拒む() {
     dx.set_transform_to_world(MatrixD::scaling(v(1.0, 1.0, 1.0)))
         .unwrap();
     assert_eq!(draw(), Ok(()));
+    // 座標の絶対値が1より小さくても、行列の値は`f32`で表せなければならない。
+    let small = vertex_buffer(&dx, &[vertex(v(0.01, 0.01, 0.01), RED); 3]);
+    dx.set_transform_to_world(MatrixD::scaling(v(1e39, 1.0, 1.0)))
+        .unwrap();
+    let result = dx.draw_polygon_3d_use_vertex_buffer(&small, None, false);
+    assert_invalid(result, "vertex_buffer");
     // 頂点を変えると、調べ直す。
     dx.set_transform_to_world(MatrixD::scaling(v(1.0, 1.0, 1e20)))
         .unwrap();

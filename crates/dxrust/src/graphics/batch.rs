@@ -12,7 +12,7 @@ use std::{
 use dxrust_core::{ColorU8, math::VectorD};
 use windows::{
     Win32::{
-        Foundation::RECT,
+        Foundation::{E_INVALIDARG, RECT},
         Graphics::{
             Direct3D::{
                 D3D_PRIMITIVE_TOPOLOGY,
@@ -1089,7 +1089,7 @@ fn create_white(device: &Device) -> Result<ID3D11ShaderResourceView, GraphicsErr
     Ok(required(view, "CreateShaderResourceView")?)
 }
 
-/// バッファを作る。`dynamic`なら、CPUから`Map`で書き込めるようにする。
+/// `bytes`バイトのバッファを作る。4GiB以上なら`Error`を返す。`dynamic`なら、CPUから`Map`で書き込めるようにする。
 pub(super) fn create_buffer(
     device: &Device,
     bytes: usize,
@@ -1102,7 +1102,9 @@ pub(super) fn create_buffer(
         (D3D11_USAGE_DEFAULT, 0)
     };
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: bytes as u32,
+        ByteWidth: bytes
+            .try_into()
+            .map_err(|_| OsError::new("CreateBuffer", E_INVALIDARG))?,
         Usage: usage,
         BindFlags: bind.0 as u32,
         CPUAccessFlags: access,
