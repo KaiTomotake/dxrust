@@ -254,6 +254,10 @@ pub(super) fn utf16_range(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "範囲を1つだけ持つ列を使うため"
+)]
 mod tests {
     use windows::Win32::UI::Input::Ime::{
         ATTR_CONVERTED,
@@ -446,6 +450,8 @@ mod tests {
         // 範囲の外と、サロゲートペアの途中と、逆の範囲。
         assert_eq!(utf16_range(text, 4..99), 8..11);
         assert_eq!(utf16_range(text, 2..3), 1..5);
-        assert_eq!(utf16_range(text, 3..1), 5..5);
+        #[expect(clippy::reversed_empty_ranges, reason = "逆の範囲を渡すため")]
+        let reversed = 3..1;
+        assert_eq!(utf16_range(text, reversed), 5..5);
     }
 }

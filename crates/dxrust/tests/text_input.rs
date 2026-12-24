@@ -938,6 +938,26 @@ fn カーソルが見えるようにずらして描く() {
     dx.set_key_input_cursor_position(1, &input).unwrap();
     drawn(&dx, draw);
     assert_eq!(dx.key_input_draw_start_pos(&input).unwrap(), 1);
+    // カーソルまでが範囲の幅にちょうど収まるときは、右端に寄せる。
+    dx.set_key_input_cursor_position(6, &input).unwrap();
+    dx.set_key_input_draw_area(Some(Rect::new(30, 20, 70, 42)), &input)
+        .unwrap();
+    let actual = drawn(&dx, draw);
+    let expected = drawn(&dx, || {
+        cell(&dx, (68, 20), 2, WHITE);
+        letters(&dx, &font, (30, 20), "cdef", WHITE);
+    });
+    assert_same(&actual, &expected);
+    // 次の行があれば、その左端に置く。
+    dx.set_key_input_string("abcd", &input).unwrap();
+    dx.set_key_input_draw_area(Some(Rect::new(30, 20, 70, 90)), &input)
+        .unwrap();
+    let actual = drawn(&dx, draw);
+    let expected = drawn(&dx, || {
+        cell(&dx, (30, 46), 2, WHITE);
+        letters(&dx, &font, (30, 20), "abcd", WHITE);
+    });
+    assert_same(&actual, &expected);
     // すべてが入る範囲なら、先頭から描く。
     dx.set_key_input_draw_area(None, &input).unwrap();
     drawn(&dx, draw);

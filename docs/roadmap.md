@@ -834,6 +834,7 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 | クレート | 版 | ライセンス | 開発元 | DL | 最終公開 | 用途 |
 |---|---|---|---|---:|---|---|
 | `windows` | 0.101 | MIT OR Apache-2.0 | Microsoft | 1.46億 | 2026-11 | Win32、COM、Direct3D 11、Media Foundation |
+| `windows-core` | 0.101 | MIT OR Apache-2.0 | Microsoft | 2.16億 | 2026-11 | `windows`の`#[implement]`が作るコードが参照する。`windows`の間接的な依存と同じ版 |
 | `thiserror` | 2 | MIT OR Apache-2.0 | dtolnay | 6.96億 | 2026-12 | エラー型の導出 |
 | `bitflags` | 2 | MIT OR Apache-2.0 | bitflags | 7.52億 | 2026-09 | 組み合わせられるフラグ |
 | `bytemuck` | 1 | Zlib OR Apache-2.0 OR MIT | Lokathor | 1.93億 | 2026-07 | 頂点や画素とバイト列の安全な変換 |

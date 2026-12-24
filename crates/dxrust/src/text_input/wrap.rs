@@ -207,8 +207,11 @@ mod tests {
         Wrap::new(position, 12, area, clip).unwrap()
     }
 
+    /// 文字と、そのX座標とY座標。
+    type Placed = (String, i64, i64);
+
     /// 並べた文字を、位置とともに返す。
-    fn arrange(wrap: &Wrap, text: &str) -> (Vec<(String, i64, i64)>, (i64, i64, usize)) {
+    fn arrange(wrap: &Wrap, text: &str) -> (Vec<Placed>, (i64, i64, usize)) {
         let mut placed = Vec::new();
         let Ok(end) = wrap.arrange(text, width, |letter| {
             assert!(text[letter.index..].starts_with(letter.letter));

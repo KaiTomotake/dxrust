@@ -1,6 +1,6 @@
 //! 入力欄と、IMEで入力中の文字列の描画。
 
-use dxrust_core::Rect;
+use dxrust_core::{ColorU8, Rect};
 
 #[cfg(feature = "testing")]
 use super::ImeInputMode;
@@ -42,6 +42,18 @@ fn scroll<E>(
         }
     }
     Ok(cursor)
+}
+
+/// カーソルを描く位置。右端をはみ出すなら次の行の左端に置き、次の行が入らなければ、右端に寄せる。
+fn cursor_position((x, y): (i64, i64), size_y: i64, line_height: i64, area: Rect) -> (i64, i64) {
+    let [left, right, bottom] = [area.left, area.right, area.bottom].map(i64::from);
+    if x + CURSOR_WIDTH <= right {
+        (x, y)
+    } else if y + line_height + size_y <= bottom {
+        (left, y + line_height)
+    } else {
+        ((right - CURSOR_WIDTH).max(left), y)
+    }
 }
 
 /// 入力欄とIMEを描く関数です。
@@ -132,9 +144,7 @@ impl Dx {
             .is_some_and(|active| active.same_resource(input.handle()));
         let cursor = letters.measure_wrapped(&wrap, &text[start..index])?;
         if is_active && inner.text_input.shows_cursor() {
-            let (x, y) = (cursor.x, cursor.y);
-            let rect = [x, y, x + CURSOR_WIDTH, y + letters.size_y];
-            self.fill_box(rect, color.normal_cursor)?;
+            self.draw_cursor((cursor.x, cursor.y), letters, color.normal_cursor)?;
         }
         let select = select.map(|range| StringSelect {
             range: range.start.saturating_sub(start)..range.end.saturating_sub(start),
@@ -143,6 +153,21 @@ impl Dx {
         });
         letters.draw_wrapped(&wrap, &text[start..], color.normal_str, select.as_ref())?;
         Ok(is_active.then(|| (saturate(cursor.x), saturate(cursor.y))))
+    }
+
+    fn draw_cursor(
+        &self,
+        position: (i64, i64),
+        letters: &Letters<'_>,
+        color: ColorU8,
+    ) -> Result<(), Error> {
+        let (x, y) = cursor_position(
+            position,
+            letters.size_y,
+            letters.line_height(),
+            self.draw_area(),
+        );
+        self.fill_box([x, y, x + CURSOR_WIDTH, y + letters.size_y], color)
     }
 
     /// IMEで入力中の文字列、カーソル、下線、変換候補を描く。
@@ -196,9 +221,7 @@ impl Dx {
             letters.draw((letter.x, letter.y), letter.letter, color)?;
         }
         if state.shows_cursor() {
-            let (x, y) = layout.cursor;
-            let rect = [x, y, x + CURSOR_WIDTH, y + letters.size_y];
-            self.fill_box(rect, color.ime_cursor)?;
+            self.draw_cursor(layout.cursor, letters, color.ime_cursor)?;
         }
         for line in layout.lines {
             self.fill_box(line, color.ime_line)?;
@@ -422,6 +445,18 @@ mod tests {
     fn 一行も入らなければカーソルから描き始める() {
         let Ok(start) = scroll("abc", 2, 0, 0, |_| Ok::<_, Infallible>(1));
         assert_eq!(start, 2);
+    }
+
+    #[test]
+    fn カーソルを範囲に収める() {
+        let position = |position, area| cursor_position(position, 20, 26, area);
+        let area = Rect::new(10, 20, 110, 66);
+        assert_eq!(position((108, 20), area), (108, 20));
+        assert_eq!(position((109, 20), area), (10, 46));
+        // 次の行が入らなければ、右端に寄せる。
+        assert_eq!(position((110, 46), area), (108, 46));
+        assert_eq!(position((110, 20), Rect::new(10, 20, 110, 65)), (108, 20));
+        assert_eq!(position((11, 0), Rect::new(10, 0, 11, 20)), (10, 0));
     }
 
     #[test]

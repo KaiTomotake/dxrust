@@ -66,7 +66,7 @@ impl ImmContext {
 
     pub(super) fn set_open(&self, open: bool) {
         // SAFETY: 取得している入力コンテキストである。IMEによっては対応していないため、失敗は無視する。
-        let _ = unsafe { ImmSetOpenStatus(self.context, open.into()) };
+        let _ = unsafe { ImmSetOpenStatus(self.context, open) };
     }
 
     pub(super) fn conversion_mode(&self) -> Option<IME_CONVERSION_MODE> {

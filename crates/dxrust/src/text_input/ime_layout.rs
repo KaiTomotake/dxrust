@@ -199,6 +199,10 @@ impl CandidateWindow {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "範囲を1つだけ持つ列を使うため"
+)]
 mod tests {
     use std::convert::Infallible;
 

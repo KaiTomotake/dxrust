@@ -36,6 +36,7 @@
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
 | `crates/dxrust/src/window/full_screen.rs` | フルスクリーンのための、画面モードの変更と復元 |
 | `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
+| `crates/dxrust/src/text_input/` | 文字列入力とIME。編集は`editor.rs`、描く位置の計算は`wrap.rs`と`ime_layout.rs`、IMEの関数の呼び出しは`ime/`に書く |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
 | `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
 | `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`とテクスチャ`GraphTexture`、画像の読み込みと塗りつぶし、変形しない描画 |
@@ -146,6 +147,20 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 操作の履歴とホイールの回転量は、メッセージが届いたときに記録します。
 
 入力を取得する関数は、`Inner::input`から始めます。`not_input`と`not_win`の設定のときに`Error`になります。
+
+### 文字列入力とIME
+
+入力された文字は、次の順に進みます。
+
+1. ウィンドウメッセージを`text_input::handle_message`が受け取り、`CharBuffer`に保管します。ShiftキーとCtrlキーの状態も、ここで一緒に保管します。IMEが確定した文字列も、同じ場所に入ります。
+2. `Dx::process_message`が`Inner::process_key_input`を呼び、アクティブな入力欄の`Editor`に渡します。クリップボードが必要な操作は、`Action`で返します。
+3. 描く関数が、`Wrap`か`ImeLayout`で位置を計算し、`Letters`で1文字ずつ描きます。
+
+IMEの関数の多くは、処理の中でウィンドウにメッセージを送ります。`Inner`のIMEのメソッドを呼ぶ間は、`RefCell`の借用を残しません。
+IMEから得た値は、`ime/composition.rs`で`&str`の位置に変えます。この変換と`ime_layout.rs`は、OSの関数を呼ばずに試験できます。
+IMEの状態を試験で作るには、`testing::set_ime_composition`を使います。
+
+1文字は、異体字の番号を含む単位(`letter.rs`)で数えます。
 
 ### ハンドル
 
