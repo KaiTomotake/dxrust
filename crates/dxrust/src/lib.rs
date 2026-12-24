@@ -119,6 +119,8 @@ pub use dxrust_core::{
     SampleFormat,
     ScanfArg,
     ShavedMode,
+    SoftSound,
+    SoftSoundPlayerStock,
     SoundCurrentTimeType,
     SoundDataError,
     SoundFormat,
@@ -194,7 +196,7 @@ pub use input::{
     TouchInputPoint,
 };
 pub use soft_image::SoftImage;
-pub use sound::{ReadSoundFunction, Sound};
+pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
 pub use system::{
     PcInfo,
     ResourceId,

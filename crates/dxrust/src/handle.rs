@@ -21,6 +21,12 @@ pub enum HandleType {
     /// 音([`Sound`](crate::Sound))。
     #[doc(alias = "DX_HANDLETYPE_SOUND")]
     Sound,
+    /// 標本を追加しながら再生するプレイヤー([`SoftSoundPlayer`](crate::SoftSoundPlayer))。
+    ///
+    /// 原典では、標本を操作できる音も同じ種類として数えます。[`SoftSound`](crate::SoftSound)は
+    /// ハンドルではないため、数えません。
+    #[doc(alias = "DX_HANDLETYPE_SOFTSOUND")]
+    SoftSoundPlayer,
 }
 
 /// ハンドルが持つ資源。

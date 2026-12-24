@@ -5,18 +5,25 @@
 
 mod clock;
 mod error;
+mod fft;
 mod format;
+mod frames;
 mod level;
 mod loop_area;
 mod mixer;
 mod pcm;
+mod player;
+mod resample;
+mod soft_sound;
 mod source;
+mod stretch;
 mod voice;
 mod wav;
 
 pub use clock::OutputClock;
 pub use error::SoundDataError;
 pub use format::{SampleFormat, SoundFormat};
+pub use frames::StereoFrames;
 pub use level::{
     MIN_VOLUME,
     VolumeCurve,
@@ -28,5 +35,7 @@ pub use level::{
 pub use loop_area::LoopArea;
 pub use mixer::{Mixer, MixerSound, SoundId};
 pub use pcm::PcmSound;
+pub use player::{SamplePlayer, SoftSoundPlayerStock};
+pub use soft_sound::SoftSound;
 pub use source::{MAX_CHANNELS, SampleSource};
 pub use voice::{PlayType, SoundCurrentTimeType};
