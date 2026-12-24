@@ -22,6 +22,11 @@ impl BitWriter {
     pub fn flag(&mut self, value: bool) {
         self.put(value.into(), 1);
     }
+
+    /// 書いたビットの数。
+    pub fn bit_len(&self) -> usize {
+        self.bytes.len() * 8 - (8 - self.used as usize) % 8
+    }
 }
 
 pub fn ilog(value: u32) -> u32 {

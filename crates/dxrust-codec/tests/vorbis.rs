@@ -4,10 +4,29 @@
 
 mod common;
 
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::{
+    cell::Cell,
+    io::{self, Cursor, Read, Seek, SeekFrom},
+    rc::Rc,
+};
 
 use common::{
-    ogg::{Book, CONTINUED, Config, FIRST, Floor, LAST, Lookup, Mapping, Page, Random, Residue},
+    ogg::{
+        BitWriter,
+        Book,
+        CONTINUED,
+        Config,
+        FIRST,
+        Floor,
+        LAST,
+        LineClass,
+        Lookup,
+        Mapping,
+        Page,
+        Random,
+        Residue,
+        packed_float,
+    },
     random_vorbis::random_stream,
 };
 use dxrust_codec::vorbis::{OggComment, VorbisReader, read_comments, read_sound};
@@ -144,8 +163,8 @@ fn small_config() -> Config {
                 ordered: false,
                 lookup: Some(Lookup {
                     kind: 1,
-                    minimum: common::ogg::packed_float(-1, 0),
-                    delta: common::ogg::packed_float(2, 0),
+                    minimum: packed_float(-1, 0),
+                    delta: packed_float(2, 0),
                     value_bits: 1,
                     sequence: false,
                     values: vec![0, 1],
@@ -711,6 +730,125 @@ fn パケットが途中で終わったら残りを0とする() {
     assert!(samples.iter().any(|&sample| sample.abs() > 0.001));
 }
 
+/// すべての段で同じ値を持つ、`small_config`のブロックを3つ復号する。`write`は包絡線を書く。
+fn decode_floor(floor: Floor, write: impl Fn(&mut BitWriter)) -> Vec<f32> {
+    let mut config = small_config();
+    // 番号そのものを値とする表と、1つの値だけの表。
+    config.books.push(Book::scalar(&[8; 256]));
+    let mut constant = config.books[1].clone();
+    constant.lookup.as_mut().unwrap().delta = packed_float(1, 0);
+    config.books.push(constant);
+    config.floors = vec![floor];
+    let packet = config.packet(1, |bits| {
+        write(bits);
+        for byte in Random(9).bytes(40) {
+            bits.put(byte.into(), 8);
+        }
+    });
+    let samples = decode(&Page::join(&config.pages(1, &vec![(1, packet); 3])));
+    assert!(samples.iter().any(|&sample| sample != 0.0));
+    samples
+}
+
+#[test]
+fn 範囲を超える高さを最大の高さとする() {
+    // 倍率が3のときの高さは0から85までだが、7ビットで書くため、127まで表せる。
+    let ends = |left, right| {
+        let floor = Floor::Line {
+            partitions: Vec::new(),
+            classes: Vec::new(),
+            multiplier: 3,
+            range_bits: 7,
+            positions: Vec::new(),
+        };
+        decode_floor(floor, |bits| {
+            bits.flag(true);
+            bits.put(left, 7);
+            bits.put(right, 7);
+        })
+    };
+    assert_eq!(ends(127, 60), ends(85, 60));
+    assert_eq!(ends(60, 86), ends(60, 85));
+    assert_ne!(ends(84, 60), ends(85, 60));
+
+    // 両端の高さが0なら、差がそのまま高さになる。倍率が4のときの高さは63まで。
+    let middle = |difference: u32| {
+        let floor = Floor::Line {
+            partitions: vec![0],
+            classes: vec![LineClass {
+                dimensions: 1,
+                subclass_bits: 0,
+                master_book: 0,
+                books: vec![Some(2)],
+            }],
+            multiplier: 4,
+            range_bits: 7,
+            positions: vec![50],
+        };
+        decode_floor(floor, |bits| {
+            bits.flag(true);
+            bits.put(0, 6);
+            bits.put(0, 6);
+            // 符号は最上位のビットから書く。
+            bits.put(difference.reverse_bits() >> 24, 8);
+        })
+    };
+    assert_eq!(middle(64), middle(63));
+    assert_eq!(middle(255), middle(63));
+    assert_ne!(middle(62), middle(63));
+}
+
+#[test]
+fn 大きなビット数の振幅を読む() {
+    let lsp = |amplitude_bits, amplitude: u64| {
+        let floor = Floor::Lsp {
+            order: 2,
+            rate: 8000,
+            bark_map_size: 64,
+            amplitude_bits,
+            amplitude_offset: 60,
+            books: vec![3],
+        };
+        decode_floor(floor, |bits| {
+            bits.put(amplitude as u32, amplitude_bits.min(32));
+            bits.put((amplitude >> 32) as u32, amplitude_bits.saturating_sub(32));
+            // 係数の表の番号と、符号。
+            bits.put(0, 1);
+            bits.put(1, 2);
+        })
+    };
+    // 振幅は、最大の値との比で決まる。
+    let expected = lsp(8, 255);
+    for bits in [31, 32, 33, 40, 63] {
+        assert_eq!(lsp(bits, (1 << bits) - 1), expected, "{bits}");
+    }
+    let third = lsp(8, 85);
+    assert_ne!(third, expected);
+    assert_eq!(lsp(40, ((1 << 40) - 1) / 3), third);
+}
+
+#[test]
+fn 読み込みの区切りがページの始まりと重なっても読める() {
+    let pages = small_config().pages(1, &small_packets(&[1; 6]));
+    let expected = decode(&Page::join(&pages));
+    for garbage in 0..80 {
+        let bytes: Vec<u8> = pages
+            .iter()
+            .flat_map(|page| [vec![b'O'; garbage], page.bytes()].concat())
+            .collect();
+        // 1回に読める量がヘッダーより少し大きいと、区切りがさまざまな所に来る。
+        for chunk in [28, 31] {
+            let source = Failing {
+                source: Cursor::new(&bytes),
+                rest: usize::MAX,
+                chunk,
+            };
+            let mut reader = VorbisReader::new(source).unwrap();
+            assert_eq!(read_all(&mut reader), expected, "{garbage} {chunk}");
+        }
+    }
+}
+
 #[test]
 fn コメントを読む() {
     let comment = |name: &str, comment: &str| OggComment {
@@ -823,8 +961,8 @@ fn すべてを16ビットの音にする() {
 fn 範囲を超える標本を端に収める() {
     let mut config = small_config();
     let book = config.books[1].lookup.as_mut().unwrap();
-    book.minimum = common::ogg::packed_float(-3, 0);
-    book.delta = common::ogg::packed_float(6, 0);
+    book.minimum = packed_float(-3, 0);
+    book.delta = packed_float(6, 0);
     let packet = config.packet(1, |bits| {
         bits.flag(true);
         bits.put(255, 8);
@@ -852,7 +990,7 @@ fn 範囲を超える標本を端に収める() {
 #[test]
 fn 無限大になる標本は0とする() {
     let mut config = small_config();
-    config.books[1].lookup.as_mut().unwrap().delta = common::ogg::packed_float(1, 200);
+    config.books[1].lookup.as_mut().unwrap().delta = packed_float(1, 200);
     let bytes = Page::join(&config.pages(1, &small_packets(&[1, 1, 1])));
     let samples = decode(&bytes);
     assert_eq!(samples.len(), 256);
@@ -949,7 +1087,7 @@ fn 設定の不正な値を拒否する() {
         else {
             unreachable!()
         };
-        let class = common::ogg::LineClass {
+        let class = LineClass {
             dimensions: 4,
             subclass_bits: 0,
             master_book: 0,
@@ -1079,7 +1217,7 @@ fn 設定の不正な値を拒否する() {
             };
             // 2つの端と合わせて65になる。
             partitions.push(1);
-            classes.push(common::ogg::LineClass {
+            classes.push(LineClass {
                 dimensions: 3,
                 ..classes[0].clone()
             });
@@ -1099,6 +1237,54 @@ fn 設定の不正な値を拒否する() {
     for (name, change) in valid_changes {
         println!("{name}");
         assert_eq!(open_config(change).unwrap().len(), 256);
+    }
+}
+
+#[test]
+fn 設定の決められた値を確かめる() {
+    let config = small_config();
+    let [identification, comments, setup] = config.headers();
+    let open_with = |setup: &[u8]| {
+        open(&Page::join(&[
+            Page::new(FIRST, 0, 1, 0, &[&identification]),
+            Page::new(LAST, 0, 1, 1, &[&comments, setup]),
+        ]))
+        .map(|_| ())
+    };
+    assert_eq!(open_with(&setup), Ok(()));
+
+    let mut books = BitWriter::default();
+    for book in &config.books {
+        book.write(&mut books);
+    }
+    // 種類と文字の7バイトと、符号表の数の1バイトに続く。
+    let time = 64 + books.bit_len() + 6;
+    let floor = time + 16 + 6;
+    // 最後の1のビットが、終わりの印。その前に、41ビットのブロックの種類が2つある。
+    let end = setup.len() * 8 - 1 - setup.last().unwrap().leading_zeros() as usize;
+    let modes = [end - 82, end - 41];
+    // 数を表す6ビットの前に、44ビットのmappingがある。
+    let mapping = modes[0] - 6 - 44;
+    let fields = [
+        ("符号表の始まりの印", 64, 24),
+        ("時間領域の変換", time, 16),
+        // 下位の1ビットだけを変えると、別の種類になる。
+        ("floorの種類", floor + 1, 15),
+        ("mappingの種類", mapping, 16),
+        ("mappingの予約", mapping + 18, 2),
+        ("窓の種類", modes[0] + 1, 16),
+        ("変換の種類", modes[0] + 17, 16),
+        ("2つ目の窓の種類", modes[1] + 1, 16),
+        ("2つ目の変換の種類", modes[1] + 17, 16),
+        ("終わりの印", end, 1),
+    ];
+    for (name, start, count) in fields {
+        for bit in start..start + count {
+            let mut setup = setup.clone();
+            setup[bit / 8] ^= 1 << (bit % 8);
+            println!("{name} {}", bit - start);
+            invalid(open_with(&setup));
+        }
     }
 }
 
@@ -1225,10 +1411,64 @@ fn 読み込み元のエラーを返す() {
     }
 }
 
+/// 読んだバイト数を数える読み込み元。
+struct Counting<'a> {
+    source: Cursor<&'a [u8]>,
+    count: Rc<Cell<usize>>,
+}
+
+impl Read for Counting<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let len = self.source.read(buffer)?;
+        self.count.set(self.count.get() + len);
+        Ok(len)
+    }
+}
+
+impl Seek for Counting<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.source.seek(position)
+    }
+}
+
+#[test]
+fn 必要な部分だけを読む() {
+    // 1度に読む量より十分に大きなファイル。
+    let bytes = Page::join(&small_config().pages(1, &small_packets(&[0; 8000])));
+    let margin = 100_000;
+    assert!(bytes.len() > margin * 3);
+    let source = || Counting {
+        source: Cursor::new(&bytes),
+        count: Rc::default(),
+    };
+
+    let comments = source();
+    let count = comments.count.clone();
+    read_comments(comments).unwrap();
+    assert!(count.get() <= margin, "{}", count.get());
+
+    let source = source();
+    let count = source.count.clone();
+    let mut reader = VorbisReader::new(source).unwrap();
+    // 続けて読むときは、読み直さない。
+    count.set(0);
+    let mut samples = [0.0; 1000];
+    while reader.read(&mut samples).unwrap() > 0 {}
+    assert_eq!(reader.position(), reader.total_samples());
+    assert!(count.get() <= bytes.len() + margin, "{}", count.get());
+    // 位置を変えたときは、その近くだけを読む。
+    for position in [reader.total_samples() - 1, reader.total_samples() / 2, 0] {
+        count.set(0);
+        reader.seek(position).unwrap();
+        assert_eq!(reader.read(&mut samples[..1]), Ok(1));
+        assert!(count.get() <= margin, "{position}: {}", count.get());
+    }
+}
+
 /// 開いた後に内容が短くなる読み込み元。
 struct Shrinking<'a> {
     source: Cursor<&'a [u8]>,
-    len: std::rc::Rc<std::cell::Cell<usize>>,
+    len: Rc<Cell<usize>>,
 }
 
 impl Read for Shrinking<'_> {
@@ -1250,7 +1490,7 @@ impl Seek for Shrinking<'_> {
 
 #[test]
 fn 読んでいる間に内容が変わったらエラーを返す() {
-    let len = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+    let len = Rc::new(Cell::new(usize::MAX));
     let mut reader = VorbisReader::new(Shrinking {
         source: Cursor::new(MONO),
         len: len.clone(),
