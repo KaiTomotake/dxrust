@@ -393,7 +393,7 @@ impl<T: Element> Resource for BufferResource<T> {
     const HANDLE_TYPE: Option<HandleType> = Some(T::HANDLE_TYPE);
 
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}個", T::NAME, self.data.borrow().len())
+        write!(f, "{} {}個", T::NAME, self.len())
     }
 }
 
@@ -419,6 +419,11 @@ impl<T: Element> BufferResource<T> {
             extent: Cell::new(None),
             scans: RefCell::default(),
         })
+    }
+
+    /// 値の数。
+    fn len(&self) -> usize {
+        self.data.borrow().len()
     }
 
     /// `start`番目から、`values`に替える。範囲は、呼び出し側が確かめる。
@@ -492,7 +497,7 @@ impl Dx {
         values: &[T],
     ) -> Result<(), Error> {
         let graphics = self.enter().graphics.get()?;
-        let len = resource.data.borrow().len();
+        let len = resource.len();
         let fits = start
             .checked_add(values.len())
             .is_some_and(|end| end <= len);
@@ -516,12 +521,9 @@ impl Dx {
         f: impl FnOnce(&mut [T]) -> R,
     ) -> Result<R, Error> {
         self.enter().graphics.get()?;
-        // `f`が同じバッファを使えるように、借用を残さず、複製を書き換えさせる。
-        let (range, mut values) = {
-            let data = resource.data.borrow();
-            let range = check_range("range", &range, data.len())?;
-            (range.clone(), data[range].to_vec())
-        };
+        // `range`と`f`の処理が同じバッファを使えるように、借用を残さず、複製を書き換えさせる。
+        let range = check_range("range", &range, resource.len())?;
+        let mut values = resource.data.borrow()[range.clone()].to_vec();
         let result = f(&mut values);
         self.set_buffer_data(resource, range.start, &values)?;
         Ok(result)
@@ -660,23 +662,37 @@ impl BufferResource<Vertex3d> {
     }
 }
 
-/// `num`個の頂点の`PrimitiveType::TriangleFan`を、三角形ごとの番号に直しても、GPUのバッファに入るかを確かめる。
-fn check_order_size(num: usize) -> Result<(), CoreError> {
-    let indices = primitive_count(PrimitiveType::TriangleFan, num) as u64 * 3;
+/// `num`個の頂点を、`PrimitiveType::order`の順の番号に直しても、GPUのバッファに入るかを確かめる。
+///
+/// 続けて描く種類のうち、番号に直すのは`TriangleFan`だけなので、ほかの種類では番号が増えないとみなす。
+fn check_order_size(primitive_type: PrimitiveType, num: usize) -> Result<(), CoreError> {
+    let indices = if primitive_type == PrimitiveType::TriangleFan {
+        primitive_count(primitive_type, num) as u64 * 3
+    } else {
+        num as u64
+    };
     if indices * size_of::<u32>() as u64 > u64::from(u32::MAX) {
         return Err(CoreError::invalid_argument(
             "range",
-            "三角形ごとの番号が、4GiBより小さくなる範囲にしてください",
+            "GPUに送る番号が、4GiBより小さくなる範囲にしてください",
         ));
     }
     Ok(())
 }
 
-/// 番号で描くときに必要な機能レベル。どの機能レベルでも描けるなら`None`。
-fn required_level(primitive_type: PrimitiveType, scan: IndexScan) -> Option<FeatureLevel> {
+/// `scan`の番号で描ける機能レベルかを確かめる。
+fn check_index_level(
+    level: FeatureLevel,
+    primitive_type: PrimitiveType,
+    scan: IndexScan,
+) -> Result<(), GraphicsError> {
     // 機能レベル10.0未満では、点は番号で指定できず、図形を切ることもできない。
+    let required = FeatureLevel::Level10_0;
     let draws_points = primitive_type == PrimitiveType::PointList && scan.min_max.is_some();
-    (draws_points || scan.has_cut).then_some(FeatureLevel::Level10_0)
+    if (draws_points || scan.has_cut) && level < required {
+        return Err(GraphicsError::UnsupportedFeatureLevel { required });
+    }
+    Ok(())
 }
 
 /// `indices`を入れた、1回だけ使う索引バッファを作る。
@@ -692,11 +708,14 @@ fn create_indices(
         upload(device, &buffer, 0, indices);
         Ok((buffer, I::FORMAT))
     }
-    // 機能レベル9.1でも使えるように、できるだけ16ビットにする。
-    let small: Result<Vec<u16>, _> = indices.iter().map(|&index| index.try_into()).collect();
+    // 機能レベル9.1でも使えるように、できるだけ16ビットにする。図形を切る番号は、頂点の番号として使えない。
+    let small: Option<Vec<u16>> = indices
+        .iter()
+        .map(|&index| index.try_into().ok().filter(|&index| index != u16::MAX))
+        .collect();
     match small {
-        Ok(indices) => create(device, &indices),
-        Err(_) => create(device, indices),
+        Some(indices) => create(device, &indices),
+        None => create(device, indices),
     }
 }
 
@@ -707,7 +726,7 @@ fn vertex_geometry<V: BufferVertex>(
     primitive_type: PrimitiveType,
     range: &impl RangeBounds<usize>,
 ) -> Result<Option<Geometry>, Error> {
-    let range = check_range("range", range, vertices.data.borrow().len())?;
+    let range = check_range("range", range, vertices.len())?;
     let num = range.len();
     Limits::new(device.feature_level).check("range", primitive_type, num)?;
     if num == 0 {
@@ -726,7 +745,7 @@ fn vertex_geometry<V: BufferVertex>(
         geometry.primitive_topology = topology;
     } else {
         // Direct3D 11にない種類は、三角形ごとの番号で描く。
-        check_order_size(num)?;
+        check_order_size(primitive_type, num)?;
         let order = primitive_type.order(num);
         let indices: Vec<_> = order.iter().map(|i| (range.start + i) as u32).collect();
         geometry.indices = Some(create_indices(device, &indices)?);
@@ -744,7 +763,7 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
     base_vertex: i32,
     range: &impl RangeBounds<usize>,
 ) -> Result<Option<Geometry>, Error> {
-    let range = check_range("range", range, indices.data.borrow().len())?;
+    let range = check_range("range", range, indices.len())?;
     let num = range.len();
     Limits::new(device.feature_level).check("range", primitive_type, num)?;
     let strip = matches!(
@@ -752,7 +771,7 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
         PrimitiveType::LineStrip | PrimitiveType::TriangleStrip
     );
     let scan = indices.scan(range.clone(), strip);
-    let vertex_num = vertices.data.borrow().len() as i64;
+    let vertex_num = vertices.len() as i64;
     let base = i64::from(base_vertex);
     if let Some((min, max)) = scan.min_max
         && !(i64::from(min) + base >= 0 && i64::from(max) + base < vertex_num)
@@ -763,14 +782,10 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
         )
         .into());
     }
-    if let Some(required) = required_level(primitive_type, scan)
-        && device.feature_level < required
-    {
-        return Err(GraphicsError::UnsupportedFeatureLevel { required }.into());
-    }
-    if scan.min_max.is_none() {
+    check_index_level(device.feature_level, primitive_type, scan)?;
+    let Some((_, max)) = scan.min_max else {
         return Ok(None);
-    }
+    };
     let mut geometry = Geometry {
         vertices: Some((vertices.buffer.clone(), V::BYTE as u32)),
         indices: Some((indices.buffer.clone(), I::FORMAT)),
@@ -780,10 +795,13 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
         start: range.start as u32,
         base_vertex,
     };
-    if let Some(topology) = primitive_topology(primitive_type) {
+    let topology = primitive_topology(primitive_type);
+    if let Some(topology) = topology {
         geometry.primitive_topology = topology;
-    } else {
-        check_order_size(num)?;
+    }
+    // 図形を切る番号は、続けて描かない種類でも、頂点の番号として使えない。32ビットでは、頂点がこの番号に届かない。
+    if topology.is_none() || max == I::CUT {
+        check_order_size(primitive_type, num)?;
         let source = &indices.data.borrow()[range];
         let order = primitive_type.order(num);
         let indices: Vec<_> = order
@@ -1046,7 +1064,8 @@ fn check_index_format(level: FeatureLevel, format: DXGI_FORMAT) -> Result<(), Gr
 /// 行列で動かします。頂点の座標は[`f32`]で計算するので、座標が大きいと位置がずれます。行列は[`f64`]で計算します。
 ///
 /// 頂点の色とアルファに輝度などを掛けた結果を、途中で8ビットに丸めません。そのため、[`Dx::set_draw_alpha_test`]の基準の
-/// 近くのアルファでは、描く画素が[`Dx::draw_primitive_3d`]と違うことがあります。
+/// 近くのアルファや、[`BlendMode::Alpha`](crate::BlendMode::Alpha)などで捨てられる0に近いアルファでは、描く画素が
+/// [`Dx::draw_primitive_3d`]と違うことがあります。
 ///
 /// # 利用者のシェーダーを使う描画
 ///
@@ -1309,15 +1328,24 @@ mod tests {
     }
 
     #[test]
-    fn 三角形ごとの番号の大きさを確かめる() {
+    fn 並べ直した番号の大きさを確かめる() {
         // 1つの三角形は12バイトになる。
         const MAX_TRIANGLES: usize = u32::MAX as usize / 12;
         assert_eq!(MAX_TRIANGLES, 357_913_941);
         for num in [0, 3, MAX_TRIANGLES + 2] {
-            assert_eq!(check_order_size(num), Ok(()));
+            assert_eq!(check_order_size(PrimitiveType::TriangleFan, num), Ok(()));
         }
-        for num in [MAX_TRIANGLES + 3, u32::MAX as usize] {
-            let error = check_order_size(num).unwrap_err();
+        const MAX_INDICES: usize = u32::MAX as usize / 4;
+        assert_eq!(
+            check_order_size(PrimitiveType::LineList, MAX_INDICES),
+            Ok(())
+        );
+        for (primitive_type, num) in [
+            (PrimitiveType::TriangleFan, MAX_TRIANGLES + 3),
+            (PrimitiveType::TriangleFan, u32::MAX as usize),
+            (PrimitiveType::LineList, MAX_INDICES + 1),
+        ] {
+            let error = check_order_size(primitive_type, num).unwrap_err();
             assert!(
                 matches!(error, CoreError::InvalidArgument { name: "range", .. }),
                 "{error:?}"
@@ -1326,25 +1354,36 @@ mod tests {
     }
 
     #[test]
-    fn 番号で描くときに必要な機能レベル() {
+    fn 点の番号と図形を切る番号は機能レベル10_0以上で使える() {
+        use FeatureLevel::*;
         use PrimitiveType::*;
-        let scan = |min_max, has_cut| IndexScan { min_max, has_cut };
-        let level = Some(FeatureLevel::Level10_0);
-        for primitive_type in [
-            LineList,
-            LineStrip,
-            TriangleList,
-            TriangleStrip,
-            TriangleFan,
+        let used = Some((0, 2));
+        for level in [
+            Level9_1, Level9_2, Level9_3, Level10_0, Level10_1, Level11_0, Level11_1,
         ] {
-            let required = |scan| required_level(primitive_type, scan);
-            assert_eq!(required(scan(Some((0, 2)), false)), None);
-            assert_eq!(required(scan(Some((0, 2)), true)), level);
-            assert_eq!(required(scan(None, true)), level);
-            assert_eq!(required(scan(None, false)), None);
+            let required = Level10_0;
+            let limited = if level < required {
+                Err(GraphicsError::UnsupportedFeatureLevel { required })
+            } else {
+                Ok(())
+            };
+            let check = |primitive_type, min_max, has_cut| {
+                check_index_level(level, primitive_type, IndexScan { min_max, has_cut })
+            };
+            for primitive_type in [
+                LineList,
+                LineStrip,
+                TriangleList,
+                TriangleStrip,
+                TriangleFan,
+            ] {
+                assert_eq!(check(primitive_type, used, false), Ok(()), "{level:?}");
+                assert_eq!(check(primitive_type, used, true), limited, "{level:?}");
+                assert_eq!(check(primitive_type, None, true), limited, "{level:?}");
+            }
+            assert_eq!(check(PointList, used, false), limited, "{level:?}");
+            assert_eq!(check(PointList, None, false), Ok(()), "{level:?}");
         }
-        assert_eq!(required_level(PointList, scan(Some((0, 2)), false)), level);
-        assert_eq!(required_level(PointList, scan(None, false)), None);
     }
 
     #[test]

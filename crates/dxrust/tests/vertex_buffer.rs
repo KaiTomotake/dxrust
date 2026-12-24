@@ -488,6 +488,8 @@ fn 傾いたカメラとフォグとライトに従う() {
     dx.set_vertical_fog_color(20, 200, 250);
     dx.set_vertical_fog_start_end(-30.0, 30.0).unwrap();
     compare(&dx, None, false, "高さのフォグ");
+    dx.set_use_lighting(true);
+    compare(&dx, None, false, "高さのフォグとライト");
 }
 
 #[test]
@@ -1135,6 +1137,13 @@ fn 位置を表せないほど遠くなる描画を拒む() {
     dx.set_transform_to_world(MatrixD::scaling(v(1.0, 1.0, 1e20)))
         .unwrap();
     assert_eq!(draw(), Ok(()));
+    let axes: [fn(&mut Vector) -> &mut f32; 3] = [|p| &mut p.x, |p| &mut p.y, |p| &mut p.z];
+    for axis in axes {
+        let old = std::mem::replace(axis(&mut vertices[2].position), -1e20);
+        dx.set_vertex_buffer_data(0, &vertices, &buffer).unwrap();
+        assert_invalid(draw(), "vertex_buffer");
+        *axis(&mut vertices[2].position) = old;
+    }
     vertices[2].position.y = -1e20;
     dx.set_vertex_buffer_data(0, &vertices, &buffer).unwrap();
     assert_invalid(draw(), "vertex_buffer");
@@ -1223,6 +1232,92 @@ fn 大きいバッファの離れた頂点を描く() {
         });
         assert_pixels(&image, expected);
     }
+}
+
+/// 16ビットで図形を切る番号になる65535の頂点も、続けて描かない種類では、普通の頂点として描く。
+#[test]
+fn 番号が65535の頂点を描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let mut vertices = vec![vertex(ortho(-50.0, -50.0, 10.0), BLUE); 65_536];
+    vertices[..2].copy_from_slice(&flat(&TRIANGLE[..2], RED));
+    vertices[65_533..].copy_from_slice(&flat(&TRIANGLE, RED));
+    let buffer = vertex_buffer(&dx, &vertices);
+    let expected = |x, y| {
+        if in_polygon(&TRIANGLE, x, y) {
+            RED
+        } else {
+            BACK
+        }
+    };
+    let small = index_buffer(&dx, &[9, 0, 1, u16::MAX]);
+    let large = index_buffer(&dx, &[9, 0, 1, 65_535_u32]);
+    for primitive_type in [PrimitiveType::TriangleList, PrimitiveType::TriangleFan] {
+        let image = render(&dx, || {
+            let range = 65_533..;
+            dx.draw_primitive_3d_use_vertex_buffer(&buffer, primitive_type, range, None, false)
+        });
+        assert_pixels(&image, expected);
+        let image = render(&dx, || {
+            dx.draw_primitive_indexed_3d_use_vertex_buffer(
+                &buffer,
+                &small,
+                primitive_type,
+                0,
+                1..,
+                None,
+                false,
+            )
+        });
+        assert_pixels(&image, expected);
+        let image = render(&dx, || {
+            dx.draw_primitive_indexed_3d_use_vertex_buffer(
+                &buffer,
+                &large,
+                primitive_type,
+                0,
+                1..,
+                None,
+                false,
+            )
+        });
+        assert_pixels(&image, expected);
+    }
+    // 65535番の頂点は、線の終わりと点でも使える。
+    let indices = index_buffer(&dx, &[0, u16::MAX]);
+    let points = flat(&[TRIANGLE[0], TRIANGLE[2]], RED);
+    for primitive_type in [PrimitiveType::LineList, PrimitiveType::PointList] {
+        let actual = render(&dx, || {
+            dx.draw_primitive_indexed_3d_use_vertex_buffer(
+                &buffer,
+                &indices,
+                primitive_type,
+                0,
+                ..,
+                None,
+                false,
+            )
+        });
+        let expected = render(&dx, || {
+            dx.draw_primitive_3d(&points, primitive_type, None, false)
+        });
+        assert_same(&actual, &expected, &format!("{primitive_type:?}"));
+    }
+    // 値を足した後の番号が小さくても、索引バッファの番号は65535のままになる。
+    let vertices = vertex_buffer(&dx, &flat(&TRIANGLE, RED));
+    let indices = index_buffer(&dx, &[65_533, 65_534, u16::MAX]);
+    let image = render(&dx, || {
+        dx.draw_primitive_indexed_3d_use_vertex_buffer(
+            &vertices,
+            &indices,
+            PrimitiveType::TriangleList,
+            -65_533,
+            ..,
+            None,
+            false,
+        )
+    });
+    assert_pixels(&image, expected);
 }
 
 #[test]
