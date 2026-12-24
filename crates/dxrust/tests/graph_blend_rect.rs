@@ -470,6 +470,86 @@ fn 最も近い画素で半分に縮小しても間隔が揃う() {
     }
 }
 
+/// 境界に当たらない画素が、隣の画素を選ばない。
+#[test]
+fn 最も近い画素で大きく拡大しても間隔が揃う() {
+    let _lock = common::lock();
+    let dx = init(4, 4);
+    dx.set_graph_blend_scaling_filter_mode(GraphBlendScalingFilterMode::Nearest);
+    for scale in [60, 64, 160, 640] {
+        let position = |x: u32, y: u32| [(x * 60) as u8, (y * 60) as u8, 7, 255];
+        for (width, height) in [(4, 1), (1, 4)] {
+            let (w, h) = if width > height {
+                (width * scale, 2)
+            } else {
+                (2, height * scale)
+            };
+            let source = graph_of(&dx, w, h, |_, _| BACK);
+            let blend = graph_of(&dx, width, height, position);
+            let dest = screen_of(&dx, w, h, |_, _| BACK);
+            dx.graph_blend_blt(&source, &blend, &dest, 255, COPY)
+                .unwrap();
+            assert_texture(&dx, &dest, |x, y| position(x * width / w, y * height / h));
+        }
+    }
+}
+
+/// 細長い画像や、大きなテクスチャの小さな範囲でも、同じ位置の画素を使う。
+#[test]
+fn 等倍なら画像の形によらず同じ位置の画素を使う() {
+    let _lock = common::lock();
+    let dx = init(4, 4);
+    let position = |x: u32, y: u32| [x as u8, y as u8, 7, 255];
+    for mode in [
+        GraphBlendScalingFilterMode::Nearest,
+        GraphBlendScalingFilterMode::Bilinear,
+    ] {
+        dx.set_graph_blend_scaling_filter_mode(mode);
+        for (width, height) in [(200, 1), (1, 200)] {
+            let source = graph_of(&dx, width, height, |_, _| BACK);
+            let blend = graph_of(&dx, width, height, position);
+            let dest = screen_of(&dx, width, height, |_, _| BACK);
+            dx.graph_blend_blt(&source, &blend, &dest, 255, COPY)
+                .unwrap();
+            assert_texture(&dx, &dest, position);
+        }
+        let sheet = graph_of(&dx, 200, 200, position);
+        let part = dx
+            .derivation_graph(&sheet, Rect::new(20, 30, 22, 32))
+            .unwrap();
+        let source = graph_of(&dx, 2, 2, |_, _| BACK);
+        let dest = screen_of(&dx, 2, 2, |_, _| BACK);
+        dx.graph_blend_blt(&source, &part, &dest, 255, COPY)
+            .unwrap();
+        assert_texture(&dx, &dest, |x, y| position(x + 20, y + 30));
+    }
+}
+
+/// 補間するときは、読む位置をずらさない。
+#[test]
+fn 補間して拡大した値が左右と上下で対称になる() {
+    let _lock = common::lock();
+    let dx = init(4, 4);
+    let gray = |value: u8| [value, value, value, 255];
+    for (width, height) in [(2, 1), (1, 2)] {
+        let (w, h) = (width * width * width, height * height * height);
+        let source = graph_of(&dx, w, h, |_, _| BACK);
+        let blend = graph_of(&dx, width, height, |x, y| gray((x + y) as u8 * 255));
+        let dest = screen_of(&dx, w, h, |_, _| BACK);
+        dx.graph_blend_blt(&source, &blend, &dest, 255, COPY)
+            .unwrap();
+        for (i, [actual, ..]) in (0..).zip(pixels(&dx, &dest)) {
+            let position = (f64::from(i) + 0.5) / 4.0 - 0.5;
+            let expected = position.clamp(0.0, 1.0) * 255.0;
+            // 8ビットへの変換の誤差0.6と、補間の割合の精度1/256。
+            assert!(
+                (f64::from(actual) - expected).abs() <= 0.6 + 255.0 / 256.0,
+                "{width}×{height}の{i}番目: {actual}、期待値 {expected}"
+            );
+        }
+    }
+}
+
 #[test]
 fn 範囲を指定しても影響度を使う() {
     let _lock = common::lock();

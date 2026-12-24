@@ -25,7 +25,9 @@ use super::{
 };
 use crate::{Dx, Error, Rect};
 
-/// 最も近い画素を選ぶときに、読む位置をずらす画素の数。サンプラーの位置の精度(1/256画素)と、計算の誤差より大きくする。
+/// 最も近い画素を選ぶときに、読む位置をずらす画素の数の上限。シェーダーの計算の誤差より大きくする。
+///
+/// 境界の手前の、これより近い位置でも、右か下の画素を選ぶ。
 const NEAREST_BIAS: f64 = 1.0 / 128.0;
 
 /// 2つの画像を合成する方法です。[`Dx::graph_blend`]などに渡します。DxLibの`DX_GRAPH_BLEND_…`に当たります。
@@ -320,12 +322,12 @@ impl GraphBlend {
             Self::RgbaSelectMix { r, g, b, a, .. } => {
                 for (i, select) in [r, g, b, a].into_iter().enumerate() {
                     let (graph, blend, offset) = select.weights();
-                    constants[2 + i] = graph;
-                    constants[6 + i] = blend;
-                    constants[10][i] = offset;
+                    constants[3 + i] = graph;
+                    constants[7 + i] = blend;
+                    constants[11][i] = offset;
                 }
             }
-            _ => constants[2][0] = f32::from(blend_ratio) / 255.0,
+            _ => constants[3][0] = f32::from(blend_ratio) / 255.0,
         }
     }
 }
@@ -423,18 +425,20 @@ fn pass(
         GraphBlendScalingFilterMode::Bilinear if !same_size => DrawMode::Bilinear,
         _ => DrawMode::Nearest,
     };
-    // 2つの画素の境界に当たったとき、計算の誤差によらず右下の画素を選ぶように、わずかにずらす。
-    let bias = |size: u32| match draw_mode {
-        DrawMode::Nearest => (NEAREST_BIAS / f64::from(size)) as f32,
-        _ => 0.0,
-    };
     let mut constants = EffectConstants::default();
-    constants[0] = [
-        scale_x,
-        scale_y,
-        offset_x + bias(blend_texture.width),
-        offset_y + bias(blend_texture.height),
-    ];
+    constants[0] = [scale_x, scale_y, offset_x, offset_y];
+    if draw_mode == DrawMode::Nearest {
+        // 2つの画素の境界に当たったとき、計算の誤差によらず右下の画素を選ぶように、わずかにずらす。
+        // 拡大するときは、境界に当たらない画素が隣の画素を選ばないように、書き込む画素の間隔より十分小さくする。
+        let bias = |axis: Axis, size: u32| {
+            (NEAREST_BIAS.min(axis.scale().abs() / 8.0) / f64::from(size)) as f32
+        };
+        let (width, height) = (blend_texture.width, blend_texture.height);
+        constants[0][2] += bias(horizontal, width);
+        constants[0][3] += bias(vertical, height);
+        let (width, height) = (width as f32, height as f32);
+        constants[2] = [width, height, 1.0 / width, 1.0 / height];
+    }
     constants[1] = [
         (blend_area.left, 0.5, blend_texture.width),
         (blend_area.top, 0.5, blend_texture.height),
