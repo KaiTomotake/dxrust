@@ -90,7 +90,7 @@ impl Vertex {
 }
 
 /// `base.hlsl`の`Constants`と同じ並びの値。
-type Constants = [[f32; 4]; 4];
+type Constants = [[f32; 4]; 7];
 
 fn constants(state: &DrawState, (width, height): (u32, u32)) -> Constants {
     let flag = |value: bool| f32::from(u8::from(value));
@@ -99,6 +99,8 @@ fn constants(state: &DrawState, (width, height): (u32, u32)) -> Constants {
         .map(|value| (f64::from(value) / 255.0) as f32);
     let ([less, equal, greater], alpha_ref) = state.alpha_test;
     let shader = state.shader;
+    let [transform_x, transform_y, transform_origin] =
+        state.transform_2d.map(|[x, y, w]| [x, y, w, 0.0]);
     [
         [
             2.0 / width as f32,
@@ -119,6 +121,9 @@ fn constants(state: &DrawState, (width, height): (u32, u32)) -> Constants {
             flag(state.ignore_graph_alpha),
             flag(shader.mul),
         ],
+        transform_x,
+        transform_y,
+        transform_origin,
     ]
 }
 

@@ -33,9 +33,9 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 
 | DxLib | dxrust | 理由 |
 |---|---|---|
-| `SetGraphMode`で色のビット数とリフレッシュレートも指定する | 大きさだけを指定する | Direct3D 11の画面は常に各色8ビットのため。リフレッシュレートは、専有フルスクリーンを扱う`u16-display`で指定する |
+| `SetGraphMode`で色のビット数とリフレッシュレートも指定する | 大きさだけを指定する | Direct3D 11の画面は常に各色8ビットのため。リフレッシュレートは、使うときだけ`full_screen_refresh_rate`で指定する |
 | `SetGraphMode`と`ChangeWindowMode`の後は、読み込んだ画像などが使えなくなる | そのまま使える | 作り直すのは画面だけのため |
-| ウィンドウの大きさやモードを変えると、プライマリか指定したディスプレイの中央に置く | ウィンドウがあるディスプレイの中央に置く | 利用者が別のディスプレイに移したウィンドウを、元のディスプレイに戻さないため |
+| ウィンドウの大きさやモードを変えると、プライマリか、`SetUseDisplayIndex`で指定したディスプレイの中央に置く | ウィンドウがあるディスプレイの中央に置く。`set_use_display_index`は、呼んだときにウィンドウを移す | 利用者が別のディスプレイに移したウィンドウを、元のディスプレイに戻さないため |
 | クライアント領域がディスプレイの左や上にはみ出すときだけ、位置を直す | 右や下だけにはみ出すときも、収まる位置に動かす | ディスプレイに収まる大きさなら、画面全体が見えるようにするため |
 | 最小化中に大きさを変えると、元に戻したときに大きさを合わせ直す | 変えた時点で、元に戻したときの位置と大きさを設定する | 設定の失敗を、変更した関数から返せるようにするため |
 | 初期化直後の描画先は表画面 | 裏画面だけに描き、`screen_flip`で表示する | ちらつきのない書き方を既定にするため。表画面への描画は`u24-render-target`で扱う |
@@ -45,6 +45,31 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `WaitVSync`は負の値も受け取る | 回数を`u32`で受け取る | 同上 |
 | 描画を使わない設定で描画の関数を呼ぶと、関数によって成功か-1を返す | どれも`GraphicsError::Disabled`を返す | 設定の間違いに気付けるようにするため |
 | デバイスが失われると、`ScreenFlip`が復旧を試みて成功を返す | `GraphicsError::DeviceLost`を返す | 復旧は`u43-device-interop`で実装する |
+
+## 画面モードとディスプレイ
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| Direct3D 11版では、DXGIの専有フルスクリーンで画面モードを変える | `ChangeDisplaySettingsExW`の一時的な変更で画面モードを変え、ディスプレイを覆うウィンドウで表示する | WARPやどの`SwapEffect`でも同じ手順で動かし、解放の順序によらず元の画面モードに戻すため |
+| `SetGraphMode`のリフレッシュレートは、省略しても0でも60になる | 指定しなければ、変える前と同じ値、次に高い値を優先する | 60Hz以外のディスプレイで、値を変えないようにするため |
+| `DX_FSRESOLUTIONMODE_MAXIMUM`では、最初のディスプレイの画面モードの数だけ、使用するディスプレイの画面モードを調べる | 使用するディスプレイの画面モードをすべて調べる | ディスプレイごとに画面モードの数が異なるため |
+| `SetFullScreenScalingMode`の`FitScaling` | 設けない | Direct3D 11版では使われないため |
+| `SetEmulation320x240`を設定した後は、`SetGraphMode`の大きさを無視する | 初期化前の`graph_mode`は無視し、初期化後の`set_graph_mode`は320×240以外を`Error`にする | 反映されないことに気付けるようにするため |
+| `SetEmulation320x240`は、先に呼んだ`SetFullScreenScalingMode`の設定を上書きする | ビルダーで設定した方法を優先する | 設定の順序で結果が変わらないようにするため |
+| `SetEmulation320x240`のウィンドウモードでは画面を2倍で表示するが、`GetMousePoint`と`SetMousePoint`はそれを考慮しない | 表示に合わせて座標を変換する | 見えている位置と座標を一致させるため |
+| `SetEmulation320x240`のウィンドウモードでは、`SetGraphDisplayArea`を無視する | どちらも反映する | 組み合わせによって、設定が無視されないようにするため |
+| `SetGraphDisplayArea`の範囲が空なら、設定を無効にして-1を返す。画面と重ならないと、`ScreenFlip`が失敗する | どちらも、初期化か`set_graph_mode`で`Error`にする | 表示できない設定に、早く気付けるようにするため |
+| `SetGraphDisplayArea`を設定しても、マウスの座標は画面の全体を表示しているものとして計算する | 表示している範囲に合わせて計算する | 見えている位置と座標を一致させるため |
+| 拡大すると、`SetGraphDisplayArea`の範囲の外の画素が、境界の色に混ざる | 混ざらない | 範囲の中だけを表示するため |
+| `SetUserScreenImage`でメモリのアドレスと形式を設定し、`ScreenFlip`で表示する | `screen_flip_user_screen_image`に基本イメージを渡す。形式と、初期化前に設定する制限はない | 無効になったメモリを参照しないようにするため |
+| `SetUserScreenImage`の`R5G6B5`と`X8R8G8B8`では、描画の関数がそのメモリに描く | 描画の関数は、常に描画画面に描く | ソフトウェア描画を実装しないため |
+| `SetChangeScreenModeGraphicsSystemResetFlag` | 設けない | 画面を変えても、画像などのハンドルと描画の設定が常に残るため |
+| `GetScreenBitDepth`と`GetColorBitDepth`は、`SetGraphMode`で設定した値(既定値は16)を返す | `color_bit_depth`は常に32を返す | 画面の形式が、常に32ビットのため |
+| `GetVideoMemorySize`は、`int`で表せない大きさを最大値にする | `video_memory_size`が、`u64`で`GetVideoMemorySizeEx`の値も含めて返す | 2GB以上の大きさを表すため |
+| `GetRefreshRate`は、20未満なら-1を返す | OSが値を持たないことを表す0と1だけを`None`にする | 実際の値を返すため |
+| 調べたディスプレイの情報を、画面モードを変えるか終了するまで使い続ける | 呼ばれるたびに調べる | 実行中の接続と設定の変更を反映するため |
+| `GetDisplayModeNum`と`GetDisplayMode`で、画面モードを1つずつ得る | `display_modes`が一覧を返す | 数と内容を、同じ時点の情報にするため |
+| `SetFullScreenResolutionMode`は、画面モードを変えられなくても成功を返す | `set_full_screen_resolution_mode`は`WindowError::ChangeDisplayMode`を返し、元の設定に戻す | 失敗に気付けるようにするため |
 
 ## ウィンドウの基本操作
 
@@ -111,7 +136,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | 画面を拡大しているときに`SetMousePoint`で動かし、`GetMousePoint`で調べると、1小さくなることがある | 同じ値になる | 設定した位置をそのまま取得できるようにするため |
 | ウィンドウモードとフルスクリーンを切り替えると、`SetMouseDispFlag`の設定を上書きする | 設定した後は、どちらのモードでもその設定に従う | 利用者の設定を守るため |
 | `ShowCursor`の表示カウンターを増減して、カーソルを隠す | クライアント領域の上にあるときだけ、カーソルの形を「なし」にする | ウィンドウの枠や、ほかのウィンドウの上でも隠れるのを防ぐため |
-| `SetValidMousePointerWindowOutClientAreaMoveFlag`は、仮想の全画面(`DX_FSRESOLUTIONMODE_BORDERLESS_WINDOW`)以外のフルスクリーンでは効果がない | フルスクリーンでも、カーソルをそのディスプレイに閉じ込める | フルスクリーンも、ディスプレイを覆うウィンドウで表示するため |
+| `SetValidMousePointerWindowOutClientAreaMoveFlag`は、仮想の全画面(`DX_FSRESOLUTIONMODE_BORDERLESS_WINDOW`)以外のフルスクリーンでは効果がない | フルスクリーンでも、カーソルをそのディスプレイに閉じ込める | どの方法のフルスクリーンも、ディスプレイを覆うウィンドウで表示するため |
 | 閉じ込めた後にウィンドウを動かしても、範囲は変わらない。ほかのアプリが設定した制限も解除する | ウィンドウに合わせて動かす。解除するのは、自分が設定した制限だけ | 範囲がウィンドウからずれるのを防ぎ、ほかのアプリの動作を変えないため |
 | DirectInputのホイールは、逆に回しても、それまでの回転量に加える | 標準の機能と同じく、数え直す | どちらを使っても同じ結果にするため |
 | DirectInputのホイールは、`GetMouseInput`などを呼ぶたびに取得する | `process_message`で取得する | 状態の取得を1か所にまとめるため |
@@ -151,7 +176,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 |---|---|---|
 | Direct3D 11を使えないと、Direct3D 9、ソフトウェア描画の順に切り替える | アダプターを指定していなければWARPに切り替え、`direct3d11_warp_driver`で確認できる | 対象をDirect3D 11に限るため、代わりにDirect3D 11のソフトウェア描画を使う |
 | ディスプレイにつながっていないアダプターは指定できない。番号では失敗し、LUIDでは指定が無視される | どちらでも指定できる | 複数のGPUを持つPCでは、描画用のGPUにディスプレイがつながっていないことがあるため |
-| アダプターを指定すると、表示するディスプレイも変わる | 変わらない | 描画に使うGPUと表示位置は、独立して選べるため。ディスプレイの指定は`u16-display`で扱う |
+| アダプターを指定すると、表示するディスプレイも変わる | 変わらない | 描画に使うGPUと表示位置は、独立して選べるため。ディスプレイは`use_display_index`で指定する |
 | WARPとアダプターの両方を指定すると、WARPを使う | `Error`を返す | 片方の指定が無視されるのを防ぐため |
 | `GetUseDirect3D11AdapterLUID`は、指定していなければ0を返す | 実際に使っているアダプターの値を返す | 自動で選んだ場合も分かるようにするため |
 | デバイスをシングルスレッド専用で作る | 専用にしない | 参照数の操作が別のスレッドで起きても安全にするため |
@@ -254,6 +279,56 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `GetFPS`は、`ScreenFlip`を2回呼ぶまで意味のない値を返す | `None`を返す | まだ測れないことを区別するため |
 
 `GetGraphSize`に`DX_SCREEN_BACK`を渡して画面の大きさを得る使い方と、裏画面以外への描画は、`u24-render-target`で扱います。
+
+## カメラと座標変換
+
+`f32`版と`f64`版(末尾が`D`の関数)は、1つの関数にまとめています。同じ行列を扱う次の関数も、1つにまとめています。
+
+| DxLib | dxrust |
+|---|---|
+| `SetTransformToView`、`SetCameraViewMatrix` | `set_transform_to_view` |
+| `GetTransformToViewMatrix`、`GetCameraViewMatrix` | `transform_to_view_matrix` |
+| `SetTransformToProjection`、`SetupCamera_ProjectionMatrix` | `set_transform_to_projection` |
+| `GetTransformToProjectionMatrix`、`GetCameraProjectionMatrix` | `transform_to_projection_matrix` |
+| `GetTransformToViewportMatrix`、`GetCameraViewportMatrix` | `transform_to_viewport_matrix` |
+| `GetTransformToAPIViewportMatrix`、`GetCameraAPIViewportMatrix` | `transform_to_api_viewport_matrix` |
+
+### カメラ
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| 射影行列やビュー行列を作れない値を設定しても、成功を返す | `Error`を返し、何も変えない | 不正な値を含む行列が、描画まで伝わるのを防ぐため |
+| `SetCameraPositionAndTarget_UpVecY`で真上や真下を向くと、使えない行列を設定して成功を返す | `Error`を返す。真上や真下を向くには`set_camera_position_and_target_and_up_vec`を使う | 画面の上の向きが決まらないため |
+| `SetCameraViewMatrix`と`SetTransformToView`で設定すると、`GetCameraPosition`や`GetCameraFrontVector`などは以前の値を返す | 設定した行列から求めた値を返す。注視点は、視点から正面に1だけ離れた位置にする | 取得する値と、実際の視点を一致させるため |
+| `SetCameraViewMatrix`と`SetTransformToView`は、4列目が(0, 0, 0, 1)でない行列も受け取る | `Error`を返す | 視点を原点とする座標への変換にならず、視点の位置が決まらないことがあるため |
+| `SetCameraDotAspect`に負の値を渡すと、設定した値の代わりに画面の縦横比だけを使う | 0以下は`Error`にする | 指定した値と違う値を、黙って使わないため |
+| `SetTransformToViewport`で設定しても、`GetCameraScreenCenter`は以前の値を返す | 設定した行列から求めた値を返す | 同上 |
+| 既定のカメラの視点からz = 0の面までの距離は、画面の高さの半分を整数に切り捨てて求める | 切り捨てない | 高さが奇数の画面でも、z = 0の面の座標と画素の位置を一致させるため |
+| `GetCameraBillboardMatrix`は、4行4列目が0の行列を返す | 4行4列目を1にする | 平行移動の行列を掛けて、そのまま使えるようにするため |
+| `SetDefTransformMatrix`で戻したカメラは、初期化直後のカメラと少し違う | 初期化直後と同じ状態に戻す | 既定の状態を1つにするため |
+
+### 座標の変換
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `ConvWorldPosToScreenPos`、`ConvWorldPosToScreenPosPlusW`、`ConvScreenPosToWorldPos`、`ConvScreenPosToWorldPos_ZLinear`、`CheckCameraViewClip`とその派生、`GetBillboardPixelSize`は、`SetTransformToWorld`の行列も掛ける | 掛けない。ローカル座標を変換するには`transform_position`を使う | 名前どおりにワールド座標を扱い、`ConvWorldPosToViewPos`と揃えるため |
+| 変換できないとき、全成分が-1の座標や、無限大を含む座標を返す | `None`を返す | 失敗と正しい結果を区別するため |
+| `GetTransformPosition`は、視点の後ろの座標にも成功を返し、上下左右が反転した位置を求める | `None`を返す | 映らないものを、画面の中にあるように扱わないようにするため |
+| `ConvScreenPosToWorldPos_ZLinear`は、奥行きを二分探索で近似する | 式で求める | 誤差をなくし、`set_transform_to_projection`で設定した射影行列でも使えるようにするため |
+| `ConvScreenPosToWorldPos_ZLinear`は、Z座標を0から1に収める | 収めず、クリップ面の外側の位置を返す | `ConvScreenPosToWorldPos`と揃えるため |
+| `SetUseRightHandClippingProcess`と`GetUseRightHandClippingProcess`で、視界の判定を右手座標系に対応させる | 設けない。常に、左手座標系と右手座標系のどちらでも正しく判定する | GPUと同じ計算で判定すると、区別がいらないため。原典では、設定しても、右手座標系で映る位置の多くを視界の外と判定する |
+| 描く範囲を変えても、カメラを設定し直すまで視界の判定に反映しない | すぐに反映する | 描かれる範囲と判定を一致させるため |
+| 描く範囲が空のときにカメラを設定すると、すべての座標を視界の中と判定する | 視界の外と判定する。範囲の縁に重なる座標だけは、中と判定する | 何も描かれないため |
+| 描く範囲を空にすると、`GetTransformToAPIViewportMatrix`は以前の範囲の行列を返す | 空の範囲の行列を返す | 描かれる範囲と一致させるため |
+| `CheckCameraViewClip`と`CheckCameraViewClip_Dir`は、非数を含む座標を視界の中と判定する | 視界の外と判定する | 描かれないため |
+| `SetUseLarge3DPositionSupport`で、3D描画の座標の計算を`f64`に切り替える | 設けない。座標変換は常に`f64`で計算する | 設定し忘れによる誤差をなくすため。3D描画での扱いは、`u37-primitive3d`と`u58-model-draw`で実装する |
+| `SetDraw3DScale`は、0に近い値を1とみなす | 0と有限でない値を`Error`にし、ほかはそのまま使う | 指定した値と違う値を、黙って使わないため |
+
+### 2D描画の変換行列
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `SetTransformTo2D`の行列の3行目と3列目も使う。`SetDrawZ`の値と合わせた結果が0から1の外になると、描かれない | 3行目と3列目は使わない | 2D描画が、見えないZ座標のために消えるのを防ぐため |
 
 ## 色情報
 
@@ -560,8 +635,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | CPUの動作周波数を、初期化中に0.1秒かけて測る | OSが記録している値を返す | 初期化を遅らせないため |
 | Direct3D 11では、ビデオメモリの大きさが0、ドライバーのファイル名が空になる | ビデオメモリは実際の値を返す。ファイル名は提供しない | ファイル名は、Direct3D 11から取得できないため |
 | DirectXの名前として、常に「DirectX 11」を返す | 提供しない | 値が変わらないため |
-| `GetMonitorDpi`は、番号が負なら使用するディスプレイかプライマリディスプレイを調べる | `None`ならプライマリモニターを調べる | 使用するディスプレイの指定は、`u16-display`で扱うため |
-| 初期化のときに、プロセスをDPI対応(システムのDPI)に設定する | 設定しないため、対応を宣言していないアプリでは`monitor_dpi`が常に96を返す | ウィンドウの大きさにも影響するため、画面モードを扱う`u16-display`で決める |
+| `GetMonitorDpi`は、番号が負なら使用するディスプレイかプライマリディスプレイを調べる | `None`ならプライマリモニターを調べる | 使用するディスプレイを、固定の設定として持たないため |
 | `GetMonitorDpi`は、OSが失敗しても成功を返す | `Error`を返す | 失敗に気付けるようにするため |
 | 電池の残量が分からないときと、取得に失敗したときに-1を返す | `Ok(None)`と`Err`を返す | 2つを区別するため |
 

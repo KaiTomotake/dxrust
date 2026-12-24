@@ -3,15 +3,10 @@
 use windows::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
-        Foundation::{HINSTANCE, LPARAM, POINT, RECT},
+        Foundation::{HINSTANCE, POINT},
         Graphics::{
-            Dxgi::{
-                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                DXGI_QUERY_VIDEO_MEMORY_INFO,
-                IDXGIAdapter3,
-                IDXGIDevice,
-            },
-            Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
+            Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO,
+            Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
         },
         System::{
             Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
@@ -26,7 +21,7 @@ use windows::{
         },
         UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
     },
-    core::{BOOL, Interface as _, PCWSTR, w},
+    core::{PCWSTR, w},
 };
 
 use crate::{
@@ -36,7 +31,7 @@ use crate::{
     OsError,
     SystemError,
     error::OsResultExt as _,
-    graphics::Graphics,
+    graphics::{Graphics, monitor_at, query_video_memory},
     window::instance,
 };
 
@@ -145,18 +140,7 @@ pub struct VideoInfo {
 
 impl VideoInfo {
     fn new(graphics: &Graphics) -> Result<Self, GraphicsError> {
-        let device: IDXGIDevice = graphics.device.device.cast().os("IDXGIDeviceの取得")?;
-        // SAFETY: 引数はなく、有効なデバイスから取得する。
-        let adapter: IDXGIAdapter3 = unsafe { device.GetAdapter() }
-            .os("IDXGIDevice::GetAdapter")?
-            .cast()
-            .os("IDXGIAdapter3の取得")?;
-        // SAFETY: 引数はなく、有効なアダプターから取得する。
-        let desc = unsafe { adapter.GetDesc() }.os("IDXGIAdapter::GetDesc")?;
-        let mut memory = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: `memory`は書き込み可能である。番号0のノードは必ずある。
-        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory) }
-            .os("IDXGIAdapter3::QueryVideoMemoryInfo")?;
+        let (desc, memory) = query_video_memory(&graphics.device.device)?;
         Ok(Self {
             name: until_nul(&desc.Description),
             free_memory: free_video_memory(&memory),
@@ -310,25 +294,6 @@ pub fn task_instance() -> Result<HINSTANCE, Error> {
     Ok(instance()?)
 }
 
-/// 接続されているモニターを、OSが列挙する順に返す。
-fn monitors() -> Result<Vec<HMONITOR>, OsError> {
-    /// `data`は、`EnumDisplayMonitors`の呼び出しの間有効な`Vec<HMONITOR>`を指す。
-    unsafe extern "system" fn push(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
-        // SAFETY: 呼び出し側の約束により有効で、列挙の間はほかから参照されない。
-        unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) }.push(monitor);
-        true.into()
-    }
-
-    let mut monitors: Vec<HMONITOR> = Vec::new();
-    // SAFETY: コールバックは呼び出しの間だけ使われ、渡したアドレスはその間有効である。
-    let enumerated =
-        unsafe { EnumDisplayMonitors(None, None, Some(push), LPARAM(&raw mut monitors as isize)) };
-    if !enumerated.as_bool() {
-        return Err(OsError::last("EnumDisplayMonitors"));
-    }
-    Ok(monitors)
-}
-
 /// PCの情報の関数です。
 impl Dx {
     /// PCの情報を返します。`GetPcInfo`に当たります。
@@ -361,8 +326,9 @@ impl Dx {
     /// `monitor_index`は、OSが列挙する順に0から始まる番号です。`None`ではプライマリモニターを調べます。
     /// 拡大率が100%のときのDPIは96です。
     ///
-    /// 値は、プロセスのDPI対応の設定で変わります。対応していないプロセスでは、拡大率にかかわらず96です。
-    /// dxrustはこの設定を変えないため、拡大率に応じた値が必要なら、マニフェストなどで対応を宣言してください。
+    /// 値は、プロセスのDPI対応の設定で変わります。dxrustは、初期化のときに、プロセスをシステムのDPIに対応する
+    /// 設定にします。このときは、どのモニターでも、OSにサインインしたときのプライマリモニターのDPIを返します。
+    /// マニフェストなどで設定していれば、その設定に従います。対応しない設定では、拡大率にかかわらず96です。
     ///
     /// # Errors
     ///
@@ -373,10 +339,7 @@ impl Dx {
         let monitor = match monitor_index {
             // SAFETY: 座標を調べるだけで、必ずプライマリモニターが返る。
             None => unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) },
-            Some(index) => *monitors()
-                .map_err(SystemError::from)?
-                .get(index)
-                .ok_or(SystemError::MonitorNotFound)?,
+            Some(index) => monitor_at(index)?,
         };
         let (mut x, mut y) = (0, 0);
         // SAFETY: `x`と`y`は書き込み可能である。

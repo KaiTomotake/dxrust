@@ -6,7 +6,9 @@
 
 mod batch;
 mod blend;
+mod camera;
 mod device;
+mod display;
 mod frame;
 mod graph;
 mod graph_create;
@@ -21,6 +23,7 @@ mod shader;
 mod state;
 mod surfaces;
 mod swap_chain;
+mod transform;
 
 use std::{
     cell::{Cell, RefCell},
@@ -43,10 +46,21 @@ use self::{
     presenter::Presenter,
     state::{DrawSetting, DrawState},
     swap_chain::SwapChain,
+    transform::Transform,
 };
 pub use self::{
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
+    camera::CameraClip,
     device::{AdapterLuid, FeatureLevel},
+    display::{
+        DisplayInfo,
+        DisplayMode,
+        FullScreenResolutionMode,
+        FullScreenScalingMode,
+        ScreenState,
+        UseDisplay,
+        VideoMemorySize,
+    },
     graph::Graph,
     graph_div::GraphDivision,
     graph_lock::GraphLock,
@@ -55,8 +69,23 @@ pub use self::{
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
-pub(crate) use self::{layout::ImageView, screen::Screen};
+pub(crate) use self::{
+    display::{
+        DeviceName,
+        current_mode,
+        device_modes,
+        enable_dpi_awareness,
+        monitor_at,
+        monitor_info,
+        monitors,
+        query_video_memory,
+        select_display_mode,
+    },
+    layout::{ImageView, visible_area},
+    screen::Screen,
+};
 use crate::{
+    CoreError,
     Dx,
     DxBuilder,
     Error,
@@ -77,6 +106,9 @@ pub(crate) struct GraphicsConfig {
     wait_vsync: bool,
     device: device::DeviceConfig,
     swap_effect: SwapEffect,
+    /// 設定していなければ`None`。
+    scaling: Option<FullScreenScalingMode>,
+    emulation_320x240: bool,
 }
 
 impl Default for GraphicsConfig {
@@ -86,6 +118,8 @@ impl Default for GraphicsConfig {
             wait_vsync: true,
             device: device::DeviceConfig::default(),
             swap_effect: SwapEffect::default(),
+            scaling: None,
+            emulation_320x240: false,
         }
     }
 }
@@ -93,6 +127,14 @@ impl Default for GraphicsConfig {
 impl GraphicsConfig {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         self.device.validate()
+    }
+
+    fn scaling(&self) -> FullScreenScalingMode {
+        self.scaling.unwrap_or(if self.emulation_320x240 {
+            FullScreenScalingMode::Nearest
+        } else {
+            FullScreenScalingMode::Bilinear
+        })
     }
 }
 
@@ -102,19 +144,23 @@ pub(crate) struct GraphicsState {
     graphics: RefCell<Option<Rc<Graphics>>>,
     background: Cell<[u8; 4]>,
     wait_vsync: Cell<bool>,
+    scaling: Cell<FullScreenScalingMode>,
     draw_setting: Cell<DrawSetting>,
+    transform: RefCell<Transform>,
     frame: Cell<FrameInfo>,
 }
 
 impl GraphicsState {
-    pub(crate) fn new(config: &GraphicsConfig) -> Self {
-        Self {
+    pub(crate) fn new(config: &GraphicsConfig, screen_size: (u32, u32)) -> Result<Self, CoreError> {
+        Ok(Self {
             graphics: RefCell::new(None),
             background: Cell::new([0; 4]),
             wait_vsync: Cell::new(config.wait_vsync),
+            scaling: Cell::new(config.scaling()),
             draw_setting: Cell::default(),
+            transform: RefCell::new(Transform::new(screen_size)?),
             frame: Cell::default(),
-        }
+        })
     }
 
     /// 描画の資源を返す。借用を残さないように、共有の値を返す。
@@ -139,7 +185,13 @@ impl GraphicsState {
     }
 
     /// 描画画面を、`prepare_screen`が作ったものに替える。描く範囲は、画面の全体に戻す。
-    pub(crate) fn replace_screen(&self, screen: Option<Screen>) {
+    /// 画面の大きさによって決まるため、カメラも既定の状態に戻す。
+    pub(crate) fn replace_screen(
+        &self,
+        screen: Option<Screen>,
+        screen_size: (u32, u32),
+    ) -> Result<(), CoreError> {
+        self.transform.borrow_mut().reset(screen_size)?;
         let mut setting = self.draw_setting.get();
         setting.reset_area();
         self.draw_setting.set(setting);
@@ -148,7 +200,9 @@ impl GraphicsState {
             graphics.batch.discard();
             graphics.screen.replace(screen);
             graphics.fill.replace(None);
+            graphics.user_image.replace(None);
         }
+        Ok(())
     }
 
     /// 描画の資源を手放す。
@@ -162,12 +216,23 @@ impl GraphicsState {
     }
 }
 
+/// 描画画面の表示方法。
+pub(crate) struct Composition {
+    /// 描画画面のうち、表示する範囲。`None`なら全体。
+    pub(crate) display_area: Option<Rect>,
+    /// `Some`なら、その大きさにして左上に合わせる。`None`なら、縦横比を保って収まる大きさにし、中央に置く。
+    pub(crate) image: Option<(u32, u32)>,
+    pub(crate) scaling: FullScreenScalingMode,
+}
+
 /// 描画の資源。
 pub(crate) struct Graphics {
     pub(crate) device: Device,
     screen: RefCell<Screen>,
     /// 矩形を塗るときの複製元。最初に使うときに、画面と同じ大きさで作る。
     fill: RefCell<Option<Screen>>,
+    /// 描画画面の代わりに表示する、利用者の画像。最初に使うときに、画面と同じ大きさで作る。
+    user_image: RefCell<Option<Screen>>,
     batch: Batch,
     presenter: Presenter,
     swap_chain: SwapChain,
@@ -205,19 +270,30 @@ impl Graphics {
         self.batch.render(&self.device, &self.screen.borrow())
     }
 
-    /// 描画画面を`target`へ転送する。
-    ///
-    /// `image`があれば、その大きさにして左上に合わせる。なければ、縦横比を保って収まる大きさにし、中央に置く。
+    /// 描画画面と同じ大きさの`source`のうち、`view`の範囲を`target`へ転送する。
     pub(crate) fn compose(
         &self,
+        source: &Screen,
         target: &Screen,
-        image: Option<(u32, u32)>,
+        view: &Composition,
         background: &[f32; 4],
     ) -> Result<(), GraphicsError> {
-        let screen = self.screen()?;
-        let layout = layout::image_rect(screen.size(), target.size(), image);
-        self.presenter
-            .draw(&self.device, &screen, target, layout, background)
+        let (width, height) = source.size();
+        // 画面の大きさを変えている途中でも、`source`からはみ出さないように、`source`の大きさから求める。
+        let area = layout::visible_area((width, height), view.display_area).unwrap_or(Rect::new(
+            0,
+            0,
+            width as i32,
+            height as i32,
+        ));
+        let dest = layout::image_rect((width, height), target.size(), view.image);
+        self.presenter.draw(
+            &self.device,
+            (source, area),
+            (target, dest),
+            view.scaling,
+            background,
+        )
     }
 
     /// 描画画面の`rect`を`color`で塗る。`rect`は画面の内側になければならない。
@@ -293,6 +369,7 @@ impl Inner {
             device,
             screen: RefCell::new(screen),
             fill: RefCell::new(None),
+            user_image: RefCell::new(None),
             batch,
             presenter,
             swap_chain,
@@ -301,6 +378,21 @@ impl Inner {
     }
 
     fn screen_flip(&self) -> Result<(), Error> {
+        let screen = self.graphics.get()?.screen()?;
+        self.present_screen(&screen)
+    }
+
+    /// 大きさが`target`の表示先に、描画画面を表示する方法を返す。
+    pub(crate) fn composition(&self, target: (u32, u32)) -> Composition {
+        Composition {
+            display_area: self.window.display_area(),
+            image: self.window.fixed_image_size(target),
+            scaling: self.graphics.scaling.get(),
+        }
+    }
+
+    /// 描画画面と同じ大きさの`source`を表示する。
+    fn present_screen(&self, source: &Screen) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
         // ウィンドウがなくなっていれば、ここで`Error`になる。
         let client = self.window.client_size()?;
@@ -308,8 +400,9 @@ impl Inner {
 
         let target = graphics.swap_chain.buffer(&graphics.device, client)?;
         graphics.compose(
+            source,
             &target,
-            self.window.fixed_image_size(target.size()),
+            &self.composition(target.size()),
             &self.graphics.background_color(),
         )?;
         drop(target);
@@ -565,5 +658,17 @@ mod tests {
             config.device.min_feature_level,
             Some(FeatureLevel::Level10_1)
         );
+    }
+
+    #[test]
+    fn 拡大する方法の既定値() {
+        use FullScreenScalingMode::{Bilinear, Nearest};
+        let builder = DxBuilder::default();
+        assert_eq!(builder.graphics.scaling(), Bilinear);
+        let emulation = builder.emulation_320x240(true);
+        assert_eq!(emulation.graphics.scaling(), Nearest);
+        // 設定した順によらず、設定した方法を優先する。
+        let bilinear = emulation.full_screen_scaling_mode(Bilinear);
+        assert_eq!(bilinear.graphics.scaling(), Bilinear);
     }
 }

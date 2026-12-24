@@ -164,10 +164,15 @@ pub use graphics::{
     BlendMode,
     BlendOp,
     BmpImage,
+    CameraClip,
     CmpType,
     CustomBlend,
+    DisplayInfo,
+    DisplayMode,
     DrawMode,
     FeatureLevel,
+    FullScreenResolutionMode,
+    FullScreenScalingMode,
     Graph,
     GraphColorBitDepth,
     GraphData,
@@ -176,8 +181,11 @@ pub use graphics::{
     GraphOptions,
     GraphSource,
     ResourceGraph,
+    ScreenState,
     SwapEffect,
     TransColor,
+    UseDisplay,
+    VideoMemorySize,
 };
 pub use handle::HandleType;
 pub use input::{

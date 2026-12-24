@@ -11,12 +11,9 @@ use windows::{
             DeleteDC,
             GET_DEVICE_CAPS_INDEX,
             GetDeviceCaps,
-            GetMonitorInfoW,
             HMONITOR,
             HORZRES,
             MONITOR_DEFAULTTOPRIMARY,
-            MONITORINFO,
-            MONITORINFOEXW,
             MonitorFromPoint,
             PLANES,
             VERTRES,
@@ -32,6 +29,7 @@ use crate::{
     Error,
     WindowError,
     error::{OsError, OsResultExt as _},
+    graphics::{enable_dpi_awareness, monitor_info},
 };
 
 /// 拡大率が100%のときのDPI。
@@ -67,12 +65,14 @@ pub struct DefaultState {
 impl Dx {
     /// プライマリディスプレイの、デスクトップの画面の情報を返します。`GetDefaultState`に当たります。
     ///
-    /// 初期化する前にも呼べるため、画面の大きさを決めるために使えます。
+    /// 初期化する前にも呼べるため、画面の大きさを決めるために使えます。最初に呼ばれたときに、[`DxBuilder::init`](crate::DxBuilder::init)と同じく、
+    /// プロセスをシステムのDPIに対応する設定にします。
     ///
     /// # Errors
     ///
     /// ディスプレイの情報を取得できないときは[`Error::Window`]を返します。
     pub fn default_state() -> Result<DefaultState, Error> {
+        enable_dpi_awareness();
         // SAFETY: 座標を調べるだけで、必ずプライマリモニターが返る。
         let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
         Ok(monitor_state(monitor).map_err(WindowError::from)?)
@@ -80,12 +80,7 @@ impl Dx {
 }
 
 fn monitor_state(monitor: HMONITOR) -> Result<DefaultState, OsError> {
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: `info`は書き込み可能で、拡張した構造体の大きさを設定してある。
-    if !unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
-        return Err(OsError::last("GetMonitorInfoW"));
-    }
+    let info = monitor_info(monitor)?;
     let (dpi_x, dpi_y) = monitor_dpi(monitor)?;
 
     let device = PCWSTR(info.szDevice.as_ptr());

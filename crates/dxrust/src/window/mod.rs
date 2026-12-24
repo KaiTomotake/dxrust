@@ -5,6 +5,7 @@
 
 mod basic;
 mod desktop;
+mod full_screen;
 mod message;
 mod placement;
 mod sizing;
@@ -25,11 +26,9 @@ use windows::{
             GetStockObject,
             HBRUSH,
             HMONITOR,
-            MONITOR_DEFAULTTONEAREST,
             MONITOR_DEFAULTTOPRIMARY,
             MONITORINFO,
             MonitorFromPoint,
-            MonitorFromWindow,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
@@ -85,6 +84,7 @@ use windows::{
 pub(crate) use self::message::Message;
 use self::{
     basic::WindowIcon,
+    full_screen::{FullScreen, FullScreenConfig, find_monitor},
     placement::{Layout, Placement, Position},
     task_switch::TaskSwitchBlock,
 };
@@ -97,15 +97,20 @@ use crate::{
     DxBuilder,
     Error,
     Rect,
+    UseDisplay,
     WindowError,
     app::Inner,
     error::{OsError, OsResultExt as _},
+    graphics::monitor_info,
 };
 
 /// Direct3D 11が扱えるテクスチャの最大の大きさ(`D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION`)。
 const MAX_SCREEN_SIZE: u32 = 16384;
 /// 終端を除いたウィンドウクラス名の最大の長さ。UTF-16の要素数で数える。
 const MAX_CLASS_NAME: usize = 255;
+
+/// `emulation_320x240`での描画画面の大きさ。
+const EMULATION_SIZE: (u32, u32) = (320, 240);
 
 /// 配置や表示のたびに設定を変えるコールバックがあっても、終わるようにするための回数の上限。
 const MAX_ATTEMPTS: u32 = 8;
@@ -137,6 +142,10 @@ pub(crate) struct WindowConfig {
     visible: bool,
     minimized: bool,
     icon: WindowIcon,
+    pub(crate) full_screen: FullScreenConfig,
+    pub(crate) emulation_320x240: bool,
+    pub(crate) display_area: Option<Rect>,
+    pub(crate) display: Option<UseDisplay>,
 }
 
 impl Default for WindowConfig {
@@ -163,6 +172,10 @@ impl Default for WindowConfig {
             visible: true,
             minimized: false,
             icon: WindowIcon::default(),
+            full_screen: FullScreenConfig::default(),
+            emulation_320x240: false,
+            display_area: None,
+            display: None,
         }
     }
 }
@@ -193,13 +206,26 @@ impl WindowConfig {
             validate_screen_size(width, height)?;
         }
         self.icon.validate()?;
+        self.full_screen.validate()?;
+        visible_area(&self.layout())?;
         Ok(())
+    }
+
+    /// 描画画面の大きさを返す。`emulation_320x240`では、`graph_mode`の設定と異なる。
+    pub(crate) fn draw_screen_size(&self) -> (u32, u32) {
+        if self.emulation_320x240 {
+            EMULATION_SIZE
+        } else {
+            self.screen_size
+        }
     }
 
     fn layout(&self) -> Layout {
         let mut layout = Layout {
             window_mode: self.window_mode,
-            screen_size: self.screen_size,
+            screen_size: self.draw_screen_size(),
+            emulation_320x240: self.emulation_320x240,
+            display_area: self.display_area,
             style: self.style,
             resizable: self.resizable,
             fit_screen: self.fit_screen,
@@ -227,6 +253,16 @@ fn validate_extend_rate(x: f64, y: f64) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+/// 描画画面のうち、表示する範囲を返す。設定した範囲が画面と重ならなければ`Error`にする。
+fn visible_area(layout: &Layout) -> Result<Rect, CoreError> {
+    layout.visible_area().ok_or_else(|| {
+        CoreError::invalid_argument(
+            "graph_display_area",
+            "描画画面と重なる、空でない範囲にしてください",
+        )
+    })
 }
 
 fn validate_screen_size(width: u32, height: u32) -> Result<(), CoreError> {
@@ -289,6 +325,7 @@ pub(crate) struct WindowState {
     paused: Cell<bool>,
     active_callback: RefCell<Option<ActiveCallback>>,
     task_switch: RefCell<Option<TaskSwitchBlock>>,
+    full_screen: FullScreen,
     /// メインループの終了が決まったか。
     quit: Cell<bool>,
     user_close_enabled: Cell<bool>,
@@ -321,6 +358,7 @@ impl WindowState {
             paused: Cell::new(false),
             active_callback: RefCell::new(None),
             task_switch: RefCell::new(None),
+            full_screen: FullScreen::new(config.full_screen),
             quit: Cell::new(false),
             user_close_enabled: Cell::new(config.user_close_enabled),
             user_close_requested: Cell::new(false),
@@ -351,6 +389,11 @@ impl WindowState {
     /// 描画画面の大きさを返す。
     pub(crate) fn screen_size(&self) -> (u32, u32) {
         self.layout.get().screen_size
+    }
+
+    /// 設定した、描画画面のうち表示する範囲を返す。
+    pub(crate) fn display_area(&self) -> Option<Rect> {
+        self.layout.get().display_area
     }
 
     /// ウィンドウモードなら`true`、フルスクリーンなら`false`を返す。
@@ -513,8 +556,11 @@ impl Inner {
         // `Vec`を移動しても、`class_name_ptr`が指すヒープ上の位置は変わらない。
         self.window.class_name.set(Some(class_name));
 
-        // SAFETY: 座標を調べるだけで、必ずプライマリモニターが返る。
-        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        let mut monitor = match config.display {
+            Some(display) => display.monitor()?,
+            // SAFETY: 座標を調べるだけで、必ずプライマリモニターが返る。
+            None => unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) },
+        };
         if config.extend_rate.is_none() && config.client_size.is_none() {
             // 原典と同じく、大きさの指定がなければ、ディスプレイの拡大率に合わせる。
             let dpi = desktop::monitor_dpi(monitor).map_err(WindowError::from)?;
@@ -522,6 +568,17 @@ impl Inner {
                 layout.extend_rate = desktop::dpi_scale(dpi);
                 layout.client_size = layout.image_size();
             });
+        }
+        // 最小化して始めるときは、元に戻したときに画面モードを変える。
+        if !config.minimized {
+            let device = monitor_info(monitor).map_err(WindowError::from)?.szDevice;
+            let changed = self
+                .window
+                .with_destination(device, || self.settle_display_mode())?;
+            // 画面モードを変えると、`HMONITOR`が変わることがある。
+            if changed && let Some(found) = find_monitor(&device).map_err(WindowError::from)? {
+                monitor = found;
+            }
         }
         let layout = self.window.layout.get();
         let origin = match self.window.position.get() {
@@ -585,6 +642,10 @@ impl Inner {
         self.window.position.set(Position::Center);
         // 原典と同じく、作成した直後はアクティブとして扱う。
         self.window.active.set(true);
+        if hwnd.is_some() && config.minimized {
+            // 使う画面モードを選ぶ。最小化しているため、まだ変えない。
+            self.settle_display_mode()?;
+        }
         self.window
             .end_post_quit_message
             .set(config.end_post_quit_message && !config.not_win);
@@ -603,7 +664,9 @@ impl Inner {
         let mut result = Ok(());
         if let Some(hwnd) = self.window.hwnd.get() {
             // SAFETY: `Dx`は`!Send`なので、ウィンドウを作ったスレッドから呼んでいる。
-            result = unsafe { DestroyWindow(hwnd) }.os("DestroyWindow");
+            result = unsafe { DestroyWindow(hwnd) }
+                .os("DestroyWindow")
+                .map_err(WindowError::from);
             if result.is_err() {
                 // ウィンドウが残っても、解放後の`Inner`を参照しないようにする。
                 // SAFETY: このウィンドウのユーザーデータは、`window_proc`だけが使う。
@@ -611,21 +674,23 @@ impl Inner {
             }
             self.window.hwnd.set(None);
         }
+        result = result.and(self.release_display_mode());
         if let Some(class_name) = self.window.class_name.take() {
             // SAFETY: `class_name`は終端付きで、呼び出しの間有効である。
             let unregistered =
                 unsafe { UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(instance()?)) }
-                    .os("UnregisterClassW");
+                    .os("UnregisterClassW")
+                    .map_err(WindowError::from);
             result = result.and(unregistered);
         }
         if self.window.end_post_quit_message.take() {
             // SAFETY: 呼び出したスレッドのキューに終了を記録するだけで、前提条件はない。
             unsafe { PostQuitMessage(0) };
         }
-        result.map_err(|error| WindowError::from(error).into())
+        Ok(result?)
     }
 
-    /// 設定を変え、ウィンドウモードなら反映する。失敗したときは元の設定に戻す。
+    /// 設定を変え、ウィンドウモードと、画面モードが変わるときは反映する。失敗したときは元の設定に戻す。
     fn relayout(
         &self,
         position: Position,
@@ -640,16 +705,19 @@ impl Inner {
         if old.window_mode || matches!(position, Position::At(..)) {
             self.window.position.set(position);
         }
-        if old.window_mode
-            && let Err(error) = self.apply_placement()
-        {
-            // 途中で呼ばれたコールバックが設定を変えていれば、その設定を消さないように、戻さない。
-            if self.window.revision.get() == revision {
-                self.window.layout.set(old);
+        let result = self.settle_display_mode().and_then(|changed| {
+            if old.window_mode || changed {
+                self.apply_placement()
+            } else {
+                Ok(())
             }
-            return Err(error);
+        });
+        // 途中で呼ばれたコールバックが設定を変えていれば、その設定を消さないように、戻さない。
+        if result.is_err() && self.window.revision.get() == revision {
+            self.window.layout.set(old);
+            self.recover_display_mode();
         }
-        Ok(())
+        result
     }
 
     /// 現在の設定に合わせて、ウィンドウの様式、位置、大きさを変える。
@@ -672,9 +740,7 @@ impl Inner {
     fn place_window(&self) -> Result<(), WindowError> {
         let hwnd = self.window.hwnd()?;
         let layout = self.window.layout.get();
-        // SAFETY: ウィンドウの位置を調べるだけで、必ずいずれかのモニターが返る。
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let (area, work) = monitor_areas(monitor)?;
+        let (area, work) = monitor_areas(self.window.target_monitor()?)?;
         let zoomed = self.window.is_zoomed();
         let minimized = self.window.is_minimized();
         // SAFETY: 様式を読むだけである。
@@ -785,13 +851,23 @@ impl Inner {
         }
         self.window
             .update_layout(|layout| layout.window_mode = window_mode);
-        self.window.revision.update(|value| value.wrapping_add(1));
+        let revision = self.window.revision.get().wrapping_add(1);
+        self.window.revision.set(revision);
+        let position = self.window.position.get();
         if !window_mode {
             self.window.position.set(Position::Center);
         }
-        if let Err(error) = self.apply_placement() {
+        let applied = self
+            .settle_display_mode()
+            .and_then(|_| self.apply_placement());
+        if let Err(error) = applied {
             self.window
                 .update_layout(|layout| layout.window_mode = old.window_mode);
+            // 途中で呼ばれたコールバックが変えた位置は、そのまま残す。
+            if self.window.revision.get() == revision {
+                self.window.position.set(position);
+            }
+            self.recover_display_mode();
             return Err(error.into());
         }
         // フルスクリーンでは、奥行きの設定によらず手前に出す。
@@ -812,6 +888,18 @@ impl Inner {
         if old == (width, height) {
             return Ok(());
         }
+        let layout = self.window.layout.get();
+        if layout.emulation_320x240 {
+            return Err(CoreError::invalid_argument(
+                "width, height",
+                "`emulation_320x240`の設定では、320×240から変えられません",
+            )
+            .into());
+        }
+        visible_area(&Layout {
+            screen_size: (width, height),
+            ..layout
+        })?;
         let screen = self.graphics.prepare_screen(width, height)?;
         let applied = self.relayout(Position::Center, |layout| {
             layout.screen_size = (width, height);
@@ -819,7 +907,7 @@ impl Inner {
         // 途中で呼ばれたコールバックが大きさを変えていれば、後から設定された方を残す。
         // 失敗したときは、設定が元に戻っていなければ、画面も合わせる。
         if self.window.screen_size() == (width, height) {
-            self.graphics.replace_screen(screen);
+            self.graphics.replace_screen(screen, (width, height))?;
         }
         Ok(applied?)
     }
@@ -943,7 +1031,8 @@ impl DxBuilder {
     /// ウィンドウモードで起動するかを設定します。`ChangeWindowMode`に当たります。
     ///
     /// 既定値は、DxLibと同じ`false`(フルスクリーン)です。フルスクリーンでは、枠のないウィンドウを
-    /// モニター全体に広げ、縦横比を保って拡大します。
+    /// モニター全体に広げ、縦横比を保って拡大します。画面モードを変える方法は、
+    /// [`DxBuilder::full_screen_resolution_mode`]で選べます。
     pub fn window_mode(mut self, window_mode: bool) -> Self {
         self.window.window_mode = window_mode;
         self
@@ -1015,7 +1104,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// メッセージを待てないときは[`Error::Window`]、キーやマウスの状態を取得できないときは[`Error::Input`]を返します。
+    /// - メッセージを待てないときと、フルスクリーンの画面モードを変えられないときは[`Error::Window`]。
+    /// - キーやマウスの状態を取得できないときは[`Error::Input`]。
     pub fn process_message(&self) -> Result<bool, Error> {
         let running = self.enter().process_message();
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。
@@ -1069,10 +1159,12 @@ impl Dx {
     ///
     /// 今と同じ大きさなら何もしません。異なる大きさにすると、画面の内容は消え、透明な黒になります。
     /// ウィンドウは画面の中央に移ります。DxLibと異なり、作成済みの画像などのハンドルはそのまま使えます。
+    /// カメラとワールド行列は、[`Dx::set_def_transform_matrix`]と同じ状態に戻ります。
     ///
     /// # Errors
     ///
-    /// - 幅と高さが1以上16384以下でないときは[`Error::Core`]。
+    /// - 幅と高さが1以上16384以下でないときと、[`DxBuilder::graph_display_area`]の範囲と重ならない大きさのとき、
+    ///   [`DxBuilder::emulation_320x240`]の設定で320×240以外にするときは[`Error::Core`]。
     /// - ウィンドウがないときと、大きさを変えられないときは[`Error::Window`]。
     /// - 画面を作れないときは[`Error::Graphics`]。
     ///

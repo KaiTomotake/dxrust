@@ -501,7 +501,7 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 - 対象機能: `DrawPixel3D`、`DrawPixel3DD`、`DrawLine3D`、`DrawLine3DD`、`DrawTriangle3D`、`DrawTriangle3DD`など。全体は割り当て表の`u37-primitive3d`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsD3D11.cpp`
 - 主なファイル: `crates/dxrust/src/graphics/{shape3d,polygon,billboard}.rs`
-- 完了条件: 球、カプセル、円柱、円錐、管、ビルボード、索引付き・索引なしのポリゴンを試験する。索引の範囲外を`Error`にする。
+- 完了条件: 球、カプセル、円柱、円錐、管、ビルボード、索引付き・索引なしのポリゴンを試験する。索引の範囲外を`Error`にする。原点から遠い座標でも、カメラからの相対位置が`f64`の精度で決まることを試験する(`SetUseLarge3DPositionSupport`に当たる動作)。
 
 ### u38-light
 
@@ -690,7 +690,7 @@ Ogg Theora動画の再生
 - 対象機能: `MV1DrawModel`、`MV1DrawFrame`、`MV1DrawMesh`、`MV1DrawTriangleList`、`MV1DrawModelDebug`、`MV1SetUseOrigShader`など。全体は割り当て表の`u58-model-draw`を参照
 - 原典: `DxModel.cpp`、`Windows/DxModelD3D11.cpp`、`Windows/DxModelWin.cpp`
 - 主なファイル: `crates/dxrust/src/model/{draw,control}.rs`、`crates/dxrust/shaders/model.hlsl`
-- 完了条件: 位置、回転、拡大、スキニング、半透明の順序、ライト、影、輪郭線を画素比較する。利用者シェーダーで描ける。試験用のモデルは、頂点と行列が手計算できる大きさで組み立て、期待値は手計算と原典の式から求める。
+- 完了条件: 位置、回転、拡大、スキニング、半透明の順序、ライト、影、輪郭線を画素比較する。利用者シェーダーで描ける。原点から遠い座標でも、カメラからの相対位置が`f64`の精度で決まる。試験用のモデルは、頂点と行列が手計算できる大きさで組み立て、期待値は手計算と原典の式から求める。
 
 ### u59-model-frame
 

@@ -29,8 +29,10 @@
 | `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
+| `crates/dxrust/src/window/full_screen.rs` | フルスクリーンのための、画面モードの変更と復元 |
 | `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
+| `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
 | `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`とテクスチャ`GraphTexture`、画像の読み込みと塗りつぶし、変形しない描画 |
 | `crates/dxrust/src/graphics/graph_source.rs` | 画像の作成元のトレイト`GraphSource`と、その実装 |
 | `crates/dxrust/src/graphics/graph_create.rs` | 作成元からの画像の作成、作り直し、転送 |
@@ -41,6 +43,8 @@
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
+| `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示に使う |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
@@ -92,6 +96,12 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 表示する画像の大きさは、`WindowState::fixed_image_size`が決めます。`None`のときは、縦横比を保って中央に表示します。
 マウスやタッチの座標を描画画面の座標に直すときは、`WindowState::image_view`が返す`ImageView`を使います。表示と
 同じ計算(`graphics/layout.rs`)で変換します。最小化などで表示していない間は`None`です。
+描画画面のうち表示する範囲は`Layout::visible_area`、比率が1のときの大きさは`Layout::base_size`が返します。
+
+ディスプレイの画面モードは、`Inner::settle_display_mode`が、設定、アクティブ状態、表示の状態に合わせて変えます。
+これらに関わる設定を変えたら、`settle_display_mode`、`apply_placement`の順に呼びます。メッセージで変わった
+状態には、メインループのたびに`Inner::update_display_mode`が合わせます。変えた画面モードは`ModeChange`が持ち、
+破棄すると元に戻ります。
 
 ### 入力
 
@@ -158,6 +168,18 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 `Batch`は、描くたびに必要な状態をすべて設定し、ほかの処理が設定した状態に頼りません。
 `screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。コンテキストを直接使う側も、必要な状態をすべて設定します。
+
+### 座標変換
+
+3D描画に使う行列は、`GraphicsState::transform`で読める`Transform`にすべて集めています。行列を変えるときは
+`GraphicsState::update_transform`を使います。失敗したときに何も変えないように、値を確かめてから書き換えます。
+
+行列は`f64`で持ちます。3Dの頂点は、CPUで`f64`のままビュー座標まで変換するか、ワールド行列とビュー行列を`f64`で
+掛けてから`f32`にしてシェーダーに渡します。原点から遠い座標を`f32`のワールド座標にすると、位置がずれるためです。
+DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
+
+2D描画の変換行列は、`DrawSetting`から`DrawState`に渡り、`base.hlsl`の頂点シェーダーで掛けます。
+変換が違う三角形は、別の命令に分かれます。
 
 ### 音
 
