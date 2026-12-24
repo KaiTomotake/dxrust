@@ -46,6 +46,7 @@
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/glyph.rs` | 字形を置くテクスチャ`GlyphTexture`と、字形の四角形の描画 |
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs` |
@@ -53,6 +54,10 @@
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
 | `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
+| `crates/dxrust/src/font/atlas.rs` | 字形をテクスチャに並べる`Atlas` |
+| `crates/dxrust/src/font/placement.rs` | 拡大、回転、自由変形した文字列の、字形の四角形の計算。OSの機能を使わない |
+| `crates/dxrust/src/font/draw.rs` | 文字列を描画する関数 |
+| `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -224,7 +229,11 @@ Zバッファを直接読み書きする処理では、`Device::depth`で値を�
 
 文字列を並べる位置は、`FontResource::layout`で計算します。描画や計測でも、同じ結果になるように、この関数を使います。計測に要る最終位置など、足りない値は、この関数が返すようにします。
 
-`Font`はテクスチャを持ちません。描画の処理は、`Glyph`の画像からテクスチャを作ります。字形は、`font_max_width_to_handle`の値より大きいことがあります。
+字形のテクスチャは、フォントごとの`Atlas`が持ちます。字形は、`font_max_width_to_handle`の値より大きいことがあるので、大きさに合わせて場所を取ります。
+場所が足りなければテクスチャを大きくし、上限に達したら、`Graphics::render_vertex`で描画済みの分を描いてから空にします。空にするたびに世代番号が変わり、`Glyph::slot`に覚えた場所は無効になります。
+字形のテクスチャは常に32ビットの形式で、字形の間には透明な画素を1つ置きます。
+
+文字列の描画は、`draw.rs`の`DrawString`にまとめます。位置と変形は`Placement`、描画の設定は`DrawSetting`で渡すので、設定を変えずに描く処理(`draw_plain_string`)や、Zバッファへの書き込み(`DrawSetting::to_z_buffer`)も、同じ処理を使います。
 
 ### 座標変換
 

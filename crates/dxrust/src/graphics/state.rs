@@ -4,7 +4,14 @@ use dxrust_core::ColorU8;
 
 use super::{
     blend::{BlendMode, CustomBlend, ShaderBlend},
-    depth_fog::{DepthFogSetting, DepthKey, RasterizerKey, State3d, TextureAddressMode},
+    depth_fog::{
+        DepthFogSetting,
+        DepthKey,
+        RasterizerKey,
+        State3d,
+        TextureAddressMode,
+        WriteZMode,
+    },
     transform::{IDENTITY_2D, Matrix2d},
 };
 use crate::{Dx, Error, Rect};
@@ -297,6 +304,59 @@ impl DrawSetting {
             z: self.depth_fog.draw_z,
             transform_2d: self.transform_2d,
             three_d: None,
+        }
+    }
+
+    /// 単色の図形の頂点の色。輝度を掛け、不透明度に`color`のアルファを掛ける。
+    ///
+    /// 色を反転するブレンドモードでは、反転しておく。原典の`SETUP32BITCOLOR`に当たる。
+    pub(crate) fn shape_color(&self, color: ColorU8) -> ColorU8 {
+        let multiply = |a: u8, b: u8| (u16::from(a) * u16::from(b) / 255) as u8;
+        let diffuse = self.diffuse_color();
+        let inverse = self.blend_mode.preset().shader.inverse;
+        let channel = |value, bright| {
+            let value = multiply(value, bright);
+            if inverse { 255 - value } else { value }
+        };
+        ColorU8::new(
+            channel(color.r, diffuse.r),
+            channel(color.g, diffuse.g),
+            channel(color.b, diffuse.b),
+            multiply(color.a, diffuse.a),
+        )
+    }
+
+    /// 字形の画像に、`shape_color`の色を付けて描くときの状態。`integer`の意味は、`graph_state`と同じ。
+    ///
+    /// `premul`は、画像の色にアルファが掛けてあるか。掛けていなければ、画像の色は白とみなす。
+    pub(crate) fn glyph_state(
+        &self,
+        transparency: Transparency,
+        integer: bool,
+        premul: bool,
+    ) -> DrawState {
+        let state = self.graph_state(Some(transparency), integer);
+        DrawState {
+            ignore_graph_color: state.ignore_graph_color || !premul,
+            // 反転は、`shape_color`で済んでいる。
+            shader: ShaderBlend {
+                inverse: false,
+                ..state.shader
+            },
+            ..state
+        }
+    }
+
+    /// 色を変えずに、描いた画素のZ値だけを書き込む設定。描く範囲と変換行列は変えない。
+    ///
+    /// 透明な画素では書き込まない。原典の`DrawZBuffer_Pre`に当たる。
+    pub(crate) fn to_z_buffer(self, write_z_mode: WriteZMode) -> Self {
+        Self {
+            blend_mode: BlendMode::DestColor,
+            blend_param: 255,
+            alpha_test: Some((CmpType::Greater, 0)),
+            depth_fog: self.depth_fog.write_only(write_z_mode),
+            ..self
         }
     }
 }

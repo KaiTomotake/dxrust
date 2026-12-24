@@ -12,6 +12,7 @@ mod device;
 mod display;
 mod filter;
 mod frame;
+mod glyph;
 mod graph;
 mod graph_create;
 mod graph_div;
@@ -45,14 +46,14 @@ use self::{
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
-    state::{DrawSetting, DrawState},
+    state::DrawState,
     swap_chain::SwapChain,
     transform::Transform,
 };
 pub use self::{
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
     camera::CameraClip,
-    depth_fog::{Culling, FogMode, TextureAddressMode},
+    depth_fog::{Culling, FogMode, TextureAddressMode, WriteZMode},
     device::{AdapterLuid, FeatureLevel},
     display::{
         DisplayInfo,
@@ -87,8 +88,10 @@ pub(crate) use self::{
         query_video_memory,
         select_display_mode,
     },
+    glyph::{Corner, GlyphTexture},
     layout::{ImageView, visible_area},
     screen::Screen,
+    state::{DrawSetting, Transparency},
 };
 use crate::{
     CoreError,
@@ -191,11 +194,14 @@ impl GraphicsState {
             .ok_or(GraphicsError::Disabled)
     }
 
+    pub(crate) fn draw_setting(&self) -> DrawSetting {
+        self.draw_setting.get()
+    }
+
     /// 扱えるテクスチャの大きさの上限を返す。描画を使わない設定では、`u32::MAX`を返す。
     pub(crate) fn max_texture_size(&self) -> u32 {
-        self.get().map_or(u32::MAX, |graphics| {
-            graph::max_texture_size(graphics.device.feature_level)
-        })
+        self.get()
+            .map_or(u32::MAX, |graphics| graphics.max_texture_size())
     }
 
     /// 新しい大きさの描画画面を作る。描画を使わない設定では`None`を返す。
@@ -354,6 +360,11 @@ impl Graphics {
         self.swap_chain.raw()
     }
 
+    /// 扱えるテクスチャの大きさの上限。
+    pub(crate) fn max_texture_size(&self) -> u32 {
+        graph::max_texture_size(self.device.feature_level)
+    }
+
     fn context(&self) -> &ID3D11DeviceContext1 {
         &self.device.context
     }
@@ -394,8 +405,11 @@ impl Inner {
     }
 
     fn screen_flip(&self) -> Result<(), Error> {
-        let screen = self.graphics.get()?.main_screen()?;
-        self.present_screen(&screen)
+        let graphics = self.graphics.get()?;
+        // ログを描けなくても、描画済みの画面は表示する。
+        let log_result = self.draw_log(&graphics);
+        self.present_screen(&graphics.main_screen()?)?;
+        log_result
     }
 
     /// 大きさが`target`の表示先に、描画画面を表示する方法を返す。
@@ -537,6 +551,9 @@ impl Dx {
     /// 裏画面の内容を表示します。`ScreenFlip`と`ScreenCopy`に当たります。
     ///
     /// 裏画面の内容は、呼び出した後も残ります。画像を描画先にしているときも、裏画面を表示します。
+    ///
+    /// [`Dx::printf_dx`]などで書いた文字列があれば、表示する前に、裏画面の最も手前に描きます。
+    /// 文字列を描くのに失敗したときは、画面を表示してから、そのエラーを返します。
     ///
     /// # Errors
     ///

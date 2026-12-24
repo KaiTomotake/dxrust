@@ -66,6 +66,21 @@ pub enum FogMode {
     Linear,
 }
 
+/// `…_to_z_buffer`の関数で、Zバッファに書き込む値の種類です。DxLibの`DX_ZWRITE_…`に当たります。
+///
+/// 後から[`Dx::set_use_z_buffer_flag`]を`true`にして描くものが、書き込んだ部分に描かれるかを決めます。
+/// 描くもののZ値([`Dx::set_draw_z`]、既定値は0.2)と、比べ方([`Dx::set_z_buffer_cmp_type`])は、
+/// 既定のままとします。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WriteZMode {
+    /// 最も手前の0.0を書き込みます。書き込んだ部分には、描かれなくなります。
+    #[doc(alias = "DX_ZWRITE_MASK")]
+    Mask,
+    /// 奥に近い0.9を書き込みます。[`WriteZMode::Mask`]で覆った部分のうち、書き込んだ部分だけに描けるようになります。
+    #[doc(alias = "DX_ZWRITE_CLIP")]
+    Clip,
+}
+
 /// Zバッファの設定。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ZSetting {
@@ -233,6 +248,25 @@ impl Default for DepthFogSetting {
             texture_transform: IDENTITY_TEXTURE_TRANSFORM,
             fog,
             vertical_fog: FogSetting { end: 1.0, ..fog },
+        }
+    }
+}
+
+impl DepthFogSetting {
+    /// 2D描画で、Zバッファの内容によらずに、`mode`の値を書き込む設定にする。
+    pub(super) fn write_only(self, mode: WriteZMode) -> Self {
+        Self {
+            z_2d: ZSetting {
+                use_buffer: true,
+                write: true,
+                cmp_type: CmpType::Always,
+                bias: 0,
+            },
+            draw_z: match mode {
+                WriteZMode::Mask => 0.0,
+                WriteZMode::Clip => 0.9,
+            },
+            ..self
         }
     }
 }
