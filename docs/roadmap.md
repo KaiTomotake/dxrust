@@ -356,7 +356,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 
 - 対象機能: `DerivationGraph`、`DerivationGraphF`、`DeleteSharingGraph`、`BltBmpToGraph`、`BltBmpToDivGraph`、`BltBmpOrGraphImageToGraph`など。全体は割り当て表の`u21-graph-create`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsWin.cpp`
-- 主なファイル: `crates/dxrust/src/graphics/{graph_create,graph_div}.rs`
+- 主なファイル: `crates/dxrust/src/graphics/{graph_source,graph_create,graph_div,graph_lock}.rs`
 - 完了条件: ファイル、メモリ、リソース、各画像型からの作成を1つのトレイトでまとめる。分割、派生、再作成、ロックを試験する。分割数と寸法の不正が`Error`になる。
 
 ### u22-sprite

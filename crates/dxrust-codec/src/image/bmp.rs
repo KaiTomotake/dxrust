@@ -231,7 +231,20 @@ impl BmpHeader {
 /// ファイルのヘッダーと、画素のデータを読む位置。
 fn read_header(data: &[u8]) -> Result<(BmpHeader, Reader<'_>), ImageFileError> {
     let offset = Reader::at(FORMAT, data, 10_usize)?.u32()?;
-    let mut reader = Reader::at(FORMAT, data, FILE_HEADER_SIZE)?;
+    let reader = Reader::at(FORMAT, data, FILE_HEADER_SIZE)?;
+    // `BITMAPFILEHEADER`からの位置を、その直後からの位置に直す。
+    let offset = u64::from(offset).saturating_sub(FILE_HEADER_SIZE as u64);
+    read_info(reader.rest(), Some(offset), PackedFormat::ARGB8)
+}
+
+/// `BITMAPINFO`と、画素のデータを読む位置。`offset`は`data`の先頭から画素のデータまでのバイト数で、
+/// `None`なら、画素のデータはパレットの直後にある。
+fn read_info(
+    data: &[u8],
+    offset: Option<u64>,
+    rgb32: PackedFormat,
+) -> Result<(BmpHeader, Reader<'_>), ImageFileError> {
+    let mut reader = Reader::new(FORMAT, data);
     let header_size = reader.u32()?;
     let core = header_size == CORE_HEADER_SIZE;
     let (width, height) = if core {
@@ -253,23 +266,30 @@ fn read_header(data: &[u8]) -> Result<(BmpHeader, Reader<'_>), ImageFileError> {
         reader.take(4)?;
     }
     let mut masks = [0; 4];
+    let mut mask_byte = 0;
     if compression == BI_BITFIELDS {
         // アルファのマスクは、`BITMAPV3INFOHEADER`以降だけにある。
         let count = if header_size >= 56 { 4 } else { 3 };
         for mask in &mut masks[..count] {
             *mask = reader.u32()?;
         }
+        // `BITMAPINFOHEADER`では、マスクがヘッダーの後に続く。
+        if header_size == INFO_HEADER_SIZE {
+            mask_byte = 12;
+        }
     }
+    let start = u64::from(header_size);
+    let color_size = if core { 3 } else { 4 };
+    let color_count = match (bit_count, color_count) {
+        (0..=8, 0) => 1_u64 << bit_count,
+        (0..=8, count) => (1_u64 << bit_count).min(count.into()),
+        // パレットを使わない形式でも、表示用の色が並んでいることがある。
+        (_, count) => count.into(),
+    };
+    let offset = offset.unwrap_or(start + mask_byte + color_count * color_size);
     let colors = if bit_count <= 8 {
-        let start = FILE_HEADER_SIZE as u64 + u64::from(header_size);
-        let color_size = if core { 3 } else { 4 };
-        let max = 1_u64 << bit_count;
-        let count = match color_count {
-            0 => max,
-            count => max.min(count.into()),
-        };
         // 画素のデータと重なる部分は、パレットではない。
-        let count = count.min(u64::from(offset).saturating_sub(start) / color_size);
+        let count = color_count.min(offset.saturating_sub(start) / color_size);
         let mut colors = Reader::at(FORMAT, data, start)?;
         colors
             .take((count * color_size) as usize)?
@@ -286,9 +306,9 @@ fn read_header(data: &[u8]) -> Result<(BmpHeader, Reader<'_>), ImageFileError> {
         compression,
         masks,
         colors: &colors,
-        rgb32: PackedFormat::ARGB8,
+        rgb32,
     })?;
-    if u64::from(offset) < FILE_HEADER_SIZE as u64 + u64::from(header_size) {
+    if offset < start {
         return Err(invalid("画素のデータの位置がヘッダーと重なっています"));
     }
     Ok((header, Reader::at(FORMAT, data, offset)?))
@@ -302,6 +322,22 @@ pub(super) fn size(data: &[u8]) -> Result<(u32, u32), ImageFileError> {
 pub(super) fn load(data: &[u8]) -> Result<GraphImage, ImageFileError> {
     let (header, reader) = read_header(data)?;
     Ok(header.decode(reader.rest())?.into())
+}
+
+/// `BITMAPINFO`の直後に画素のデータが続くデータから、イメージを作ります。
+///
+/// ビットマップ(`RT_BITMAP`)のリソースと、クリップボードの`CF_DIB`の形式です。
+/// BMPファイルから、先頭の`BITMAPFILEHEADER`を除いたものに当たります。
+/// `BI_RGB`の32ビットの形式は、[`ColorData::XRGB8`]になります。
+///
+/// # Errors
+///
+/// - ヘッダーか画素のデータが不正なとき: [`BmpHeader::new`]と同じエラー
+/// - データが足りないとき: [`ImageFileError::Truncated`]
+/// - メモリが足りないとき: [`ImageFileError::Image`]
+pub fn load_dib(data: &[u8]) -> Result<BaseImage, ImageFileError> {
+    let (header, reader) = read_info(data, None, PackedFormat::XRGB8)?;
+    header.decode(reader.rest())
 }
 
 /// イメージを、BMPファイルの内容に変換します。
