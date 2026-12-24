@@ -1,6 +1,7 @@
 // 描画の基本のシェーダー。`DRAW_3D`を定義すると、3D描画用になる。
 // さらに`VERTEX_LIGHTING`か`PIXEL_LIGHTING`を定義し、`lighting.hlsl`を前に置くと、頂点か画素ごとにライトを計算する。
-// 原典の`Base_PS.hlsl`の`ps_normal`の種類を、定数で切り替える。計算の順序は原典と同じ。
+// `BLEND_GRAPH`を定義すると、2D描画で、画像にブレンド画像を合成する。`DRAW_3D`と同時には定義しない。
+// 原典の`Base_PS.hlsl`の`ps_normal`と`ps_blend_…`の種類を、定数で切り替える。計算の順序は、`ps_normal`と同じ。
 // ただし3D描画でも、アルファが掛かった色の計算は、2D描画と同じにする。
 
 cbuffer Constants : register(b0)
@@ -56,6 +57,21 @@ cbuffer Constants : register(b0)
     // 0より大きければ、指数を2乗する。
     float2 FogSquare;
 #endif
+#ifdef BLEND_GRAPH
+    // 画像の座標か画面の座標を、ブレンド画像の座標にするために、掛ける値と足す値。
+    float2 BlendScale;
+    float2 BlendOffset;
+    // ブレンド画像の座標の範囲。
+    float2 BlendMin;
+    float2 BlendMax;
+    // 画像の色とアルファを、ブレンド画像に置き換える割合。
+    float BlendRatio;
+    // ブレンド画像のアルファから、描く割合を求めるために、掛ける値と足す値。
+    float RateScale;
+    float RateOffset;
+    // 0より大きければ、ブレンド画像の座標を、画面の座標から求める。
+    float BlendScreen;
+#endif
 };
 
 // 等しいとみなすアルファの差。形式の変換の誤差より大きく、8ビットの値の積の最小の差(1/65025)より小さい。
@@ -63,6 +79,9 @@ static const float ALPHA_EPSILON = 0.000001f;
 
 Texture2D Graph : register(t0);
 SamplerState GraphSampler : register(s0);
+#ifdef BLEND_GRAPH
+Texture2D BlendGraph : register(t1);
+#endif
 
 struct Vertex
 {
@@ -86,6 +105,10 @@ struct Pixel
     // 機能レベル10.0未満で1より大きい値を渡せるように、`COLOR`を使わない。
     float4 diffuse : TEXCOORD2;
 #else
+#ifdef BLEND_GRAPH
+    // ブレンド画像の座標。
+    float2 blend_uv : TEXCOORD1;
+#endif
     float4 diffuse : COLOR0;
 #endif
 #ifdef LIGHTING
@@ -113,6 +136,9 @@ Pixel vs_main(Vertex input)
     // Wで割った後のZ値を、変換行列によらず、頂点の値にする。
     output.position.z = input.position.z * output.position.w;
     output.uv = input.uv;
+#ifdef BLEND_GRAPH
+    output.blend_uv = (BlendScreen > 0.0f ? input.position.xy : input.uv) * BlendScale + BlendOffset;
+#endif
     output.diffuse = input.diffuse;
 #endif
 #ifdef LIGHTING
@@ -133,6 +159,15 @@ Pixel vs_main(Vertex input)
 float4 ps_main(Pixel input) : SV_Target
 {
     float4 graph = Graph.Sample(GraphSampler, input.uv);
+    // 描く割合。不透明度に掛ける。
+    float rate = 1.0f;
+#ifdef BLEND_GRAPH
+    float4 blend = BlendGraph.Sample(GraphSampler, clamp(input.blend_uv, BlendMin, BlendMax));
+    graph = lerp(graph, blend, BlendRatio);
+    rate = saturate(blend.a * RateScale + RateOffset);
+    // アルファを使わない混ぜ方でも、描かない部分が残らないようにする。8ビットの最小の値の半分を境にする。
+    clip(rate - 0.5f / 255.0f);
+#endif
     graph.rgb = IgnoreGraphColor > 0.0f ? float3(1.0f, 1.0f, 1.0f) : graph.rgb;
     graph.rgb = Inverse > 0.0f ? 1.0f - graph.rgb : graph.rgb;
 
@@ -147,7 +182,7 @@ float4 ps_main(Pixel input) : SV_Target
 #endif
 
     float4 color = graph * input.diffuse;
-    color.a = IgnoreGraphAlpha > 0.0f ? input.diffuse.a : color.a;
+    color.a = (IgnoreGraphAlpha > 0.0f ? input.diffuse.a : color.a) * rate;
 #ifdef LIGHTING
     color.rgb += input.specular * coverage;
 #endif
@@ -170,6 +205,6 @@ float4 ps_main(Pixel input) : SV_Target
 #endif
 
     color.rgb += PremulAlpha > 0.0f ? AddColor * graph.a : AddColor;
-    color.rgb *= PremulAlpha > 0.0f ? input.diffuse.a : 1.0f;
+    color.rgb *= PremulAlpha > 0.0f ? input.diffuse.a * rate : 1.0f;
     return color;
 }

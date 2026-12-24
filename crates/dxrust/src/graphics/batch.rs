@@ -3,7 +3,7 @@
 mod user_shader;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     hash::Hash,
 };
@@ -106,6 +106,11 @@ use crate::{
 
 /// 2D描画のシェーダー。
 pub(super) const SHADER: &str = include_str!("../../shaders/base.hlsl");
+/// ブレンド画像を合成する、2D描画のシェーダー。
+pub(super) const SHADER_BLEND_GRAPH: &str = concat!(
+    "#define BLEND_GRAPH\n",
+    include_str!("../../shaders/base.hlsl")
+);
 /// 3D描画のシェーダー。
 pub(super) const SHADER_3D: &str =
     concat!("#define DRAW_3D\n", include_str!("../../shaders/base.hlsl"));
@@ -284,6 +289,8 @@ impl<'a> Output<'a> {
 
 /// `base.hlsl`の`Constants`と同じ並びの値。
 type Constants = [[f32; 4]; 16];
+/// `Constants`のうち、ブレンド画像の値の位置。3D描画の値と重なる。
+const BLEND_GRAPH_CONSTANTS: std::ops::Range<usize> = 8..11;
 
 fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -> Constants {
     let flag = |value: bool| f32::from(u8::from(value));
@@ -360,6 +367,14 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
     constants
 }
 
+/// 描く画像に合成する画像。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BlendTexture {
+    pub(super) view: ID3D11ShaderResourceView,
+    /// `BLEND_GRAPH`を定義した`base.hlsl`の、定数の最後の部分。
+    pub(super) constants: [[f32; 4]; 3],
+}
+
 /// `EffectShader`の定数バッファの内容。使わない部分は0にする。
 pub(super) type EffectConstants = [[f32; 4]; 16];
 
@@ -372,6 +387,22 @@ pub(super) struct Effect<'a> {
     /// 画素の間の色の決め方。
     pub(super) draw_mode: DrawMode,
     pub(super) blend: CustomBlend,
+}
+
+/// 2つ目の画像を使う描き方。
+#[derive(Clone, Copy)]
+enum Extra<'a> {
+    Effect(&'a Effect<'a>),
+    /// 2D描画だけで使う。
+    BlendGraph(&'a BlendTexture),
+}
+
+/// まとめて描けるかを決めるもの。
+#[derive(PartialEq)]
+struct Material {
+    state: DrawState,
+    texture: ID3D11ShaderResourceView,
+    blend: Option<BlendTexture>,
 }
 
 /// 画像の一部を、大きさを変えて写す範囲。
@@ -388,8 +419,8 @@ pub(super) struct Blit<'a> {
 /// まだGPUに渡していない図形。
 #[derive(Default)]
 struct Pending {
-    /// 描画の状態と画像。`vertices`が空なら`None`。
-    state: Option<(DrawState, ID3D11ShaderResourceView)>,
+    /// `vertices`が空なら`None`。
+    material: Option<Material>,
     /// `DrawState::topology`の図形ごとに並ぶ。長さは`VERTEX_NUM`以下。
     vertices: Vec<Vertex>,
 }
@@ -406,6 +437,8 @@ struct Shaders {
 pub(super) struct Batch {
     shaders_2d: Shaders,
     shaders_3d: Shaders,
+    /// 最初に使うときに作る。
+    shaders_blend_graph: OnceCell<Shaders>,
     /// ライトを計算する3D描画のシェーダー。最初に使うときに作る。
     lighting_shaders: RefCell<HashMap<LightingMode, Shaders>>,
     /// 1画素の白い画像。
@@ -499,6 +532,7 @@ impl Batch {
         Ok(Self {
             shaders_2d: Shaders::new(device, SHADER)?,
             shaders_3d: Shaders::new(device, SHADER_3D)?,
+            shaders_blend_graph: OnceCell::new(),
             lighting_shaders: RefCell::default(),
             white: create_white(device)?,
             constants: create_buffer(
@@ -538,6 +572,14 @@ impl Batch {
         })
     }
 
+    fn shaders_blend_graph(&self, device: &Device) -> Result<&Shaders, GraphicsError> {
+        if let Some(shaders) = self.shaders_blend_graph.get() {
+            return Ok(shaders);
+        }
+        let shaders = Shaders::new(device, SHADER_BLEND_GRAPH)?;
+        Ok(self.shaders_blend_graph.get_or_init(|| shaders))
+    }
+
     /// `Surface::lighting`を使う図形の、ライトの計算の値を設定する。図形を追加する前に呼ぶ。
     ///
     /// 値が変わるなら、前の値を使う図形を、先に`destination`に描く。
@@ -550,8 +592,8 @@ impl Batch {
             return Ok(());
         }
         let mut pending = self.pending.borrow_mut();
-        let uses_lighting = (pending.state.as_ref())
-            .and_then(|(state, _)| state.three_d.as_ref())
+        let uses_lighting = (pending.material.as_ref())
+            .and_then(|material| material.state.three_d.as_ref())
             .is_some_and(|state| state.surface.lighting.is_some());
         if uses_lighting {
             self.flush(&mut pending, destination)?;
@@ -573,14 +615,16 @@ impl Batch {
 
     /// 図形を追加する。状態か画像が直前と違うか、上限に達したら、先にある分を`destination`に描く。
     ///
-    /// `vertices`には、`state.topology`の図形ごとに頂点を並べる。
+    /// `vertices`には、`state.topology`の図形ごとに頂点を並べる。`blend`は、2D描画の画像に合成する画像。
     pub(super) fn push(
         &self,
         destination: &Destination<'_>,
         state: &DrawState,
         texture: &ID3D11ShaderResourceView,
+        blend: Option<&BlendTexture>,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
+        debug_assert!(blend.is_none() || state.three_d.is_none());
         debug_assert!(vertices.len().is_multiple_of(state.topology.vertex_num()));
         if state.area_in(destination.screen.size()).is_empty() {
             return Ok(());
@@ -590,13 +634,16 @@ impl Batch {
         let z = state.z.take();
         for vertices in vertices.chunks(VERTEX_NUM) {
             let mut pending = self.pending.borrow_mut();
-            let same_state = pending
-                .state
-                .as_ref()
-                .is_some_and(|(last, last_texture)| *last == state && last_texture == texture);
-            if !same_state || pending.vertices.len() + vertices.len() > VERTEX_NUM {
+            let same_material = pending.material.as_ref().is_some_and(|last| {
+                last.state == state && last.texture == *texture && last.blend.as_ref() == blend
+            });
+            if !same_material || pending.vertices.len() + vertices.len() > VERTEX_NUM {
                 self.flush(&mut pending, destination)?;
-                pending.state = Some((state, texture.clone()));
+                pending.material = Some(Material {
+                    state,
+                    texture: texture.clone(),
+                    blend: blend.cloned(),
+                });
             }
             if state.three_d.is_some() {
                 pending.vertices.extend_from_slice(vertices);
@@ -631,9 +678,14 @@ impl Batch {
         pending: &mut Pending,
         destination: &Destination<'_>,
     ) -> Result<(), GraphicsError> {
-        let Some((state, texture)) = pending.state.take() else {
+        let Some(material) = pending.material.take() else {
             return Ok(());
         };
+        let Material {
+            state,
+            texture,
+            blend,
+        } = material;
         let z_buffer = state.depth.and_then(|_| (destination.z_buffer)());
         let output = Output {
             z_buffer: z_buffer.as_ref(),
@@ -644,7 +696,7 @@ impl Batch {
             &output,
             &state,
             texture,
-            None,
+            blend.as_ref().map(Extra::BlendGraph),
             &pending.vertices,
         );
         pending.vertices.clear();
@@ -719,12 +771,13 @@ impl Batch {
             state.sampler.largest_mip_map = true;
         }
         let output = Output::color(screen);
+        let extra = effect.map(Extra::Effect);
         self.draw(
             device,
             &output,
             &state,
             blit.texture.clone(),
-            effect,
+            extra,
             &vertices,
         )
     }
@@ -760,16 +813,21 @@ impl Batch {
         self.draw(device, &output, &state, self.white.clone(), None, &vertices)
     }
 
-    /// `vertices`のZバッファの値は、そのまま使う。`effect`は、2D描画の`state`とだけ組み合わせる。
+    /// `vertices`のZバッファの値は、そのまま使う。`extra`は、2D描画の`state`とだけ組み合わせる。
     fn draw(
         &self,
         device: &Device,
         output: &Output<'_>,
         state: &DrawState,
         texture: ID3D11ShaderResourceView,
-        effect: Option<&Effect<'_>>,
+        extra: Option<Extra<'_>>,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
+        let (effect, blend) = match extra {
+            Some(Extra::Effect(effect)) => (Some(effect), None),
+            Some(Extra::BlendGraph(blend)) => (None, Some(blend)),
+            None => (None, None),
+        };
         let effect_shader = effect
             .map(|effect| {
                 cached(device, &self.effect_shaders, effect.shader, |shader| {
@@ -777,7 +835,10 @@ impl Batch {
                 })
             })
             .transpose()?;
-        let sub_texture = effect.and_then(|effect| effect.sub_texture.cloned());
+        let sub_texture = effect
+            .and_then(|effect| effect.sub_texture)
+            .or(blend.map(|blend| &blend.view))
+            .cloned();
         let blend_state = cached(device, &self.blend_states, state.blend, |key| {
             create_blend_state(device, key)
         })?;
@@ -805,10 +866,11 @@ impl Batch {
                 })
             })
             .transpose()?;
-        let shaders = match (&lighting_shaders, &state.three_d) {
-            (Some(shaders), _) => shaders,
-            (None, Some(_)) => &self.shaders_3d,
-            (None, None) => &self.shaders_2d,
+        let shaders = match (&lighting_shaders, &state.three_d, blend) {
+            (Some(shaders), ..) => shaders,
+            (None, Some(_), _) => &self.shaders_3d,
+            (None, None, Some(_)) => self.shaders_blend_graph(device)?,
+            (None, None, None) => &self.shaders_2d,
         };
         let (pixel_shader, pixel_constants) = match &effect_shader {
             Some(shader) => (shader, &self.effect_constants),
@@ -816,7 +878,10 @@ impl Batch {
         };
         let start = self.write_vertices(device, vertices)?;
 
-        let constants = constants(state, output.size, device.reversed_z);
+        let mut constants = constants(state, output.size, device.reversed_z);
+        if let Some(blend) = blend {
+            constants[BLEND_GRAPH_CONSTANTS].copy_from_slice(&blend.constants);
+        }
         let scissor = scissor_rect(state.area_in(output.size));
         let context = &device.context;
         // SAFETY: 資源はすべて同じデバイスで作った。配列と定数は、呼び出しの間有効である。
