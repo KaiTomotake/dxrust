@@ -311,15 +311,22 @@ impl Reader {
         self.apply_output()
     }
 
-    /// 音声を、32ビットの浮動小数点数で受け取るようにする。
-    fn set_audio_type(&mut self) -> Result<(), OsError> {
+    /// 音声を浮動小数点数で受け取るようにして、標本のビット数(32か64)を返す。
+    fn set_audio_type(&mut self) -> Result<u32, OsError> {
+        let native = self.native_type()?;
+        let native_bits = number(&native, &MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0);
+        // Windowsは、64ビットの浮動小数点数を変換できない。記録されたまま受け取る。
+        let bits = if subtype(&native)? == MFAudioFormat_Float && native_bits == F64_BITS {
+            F64_BITS
+        } else {
+            F32_BITS
+        };
         let media_type = (self.platform).media_type(&MFMediaType_Audio, &MFAudioFormat_Float)?;
-        // ビット数を求めなければ、64ビットの浮動小数点数の音声は、変換されずに届く。
         // SAFETY: 渡す参照は有効である。
-        unsafe { media_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, SAMPLE_BITS) }
-            .os("SetUINT32")?;
+        unsafe { media_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bits) }.os("SetUINT32")?;
         self.output = Some(media_type);
-        self.apply_output()
+        self.apply_output()?;
+        Ok(bits)
     }
 
     fn apply_output(&self) -> Result<(), OsError> {
@@ -804,8 +811,9 @@ impl MovieDecoder for VideoDecoder {
 /// 音声の周波数の上限。1秒分の標本を溜めるので、壊れたファイルで大量のメモリを使わないようにする。
 const MAX_SAMPLES_PER_SEC: u32 = 768_000;
 
-/// 受け取る標本のビット数。`f32`と同じ。
-const SAMPLE_BITS: u32 = 32;
+/// 受け取る標本のビット数。
+const F32_BITS: u32 = 32;
+const F64_BITS: u32 = 64;
 
 /// 音声の形式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -831,10 +839,10 @@ impl AudioFormat {
         }
     }
 
-    /// 標本が32ビットの浮動小数点数でなければ失敗する。
-    fn of_media_type(media_type: &IMFMediaType) -> Result<Self, OsError> {
-        let bits = number(media_type, &MF_MT_AUDIO_BITS_PER_SAMPLE).os("GetUINT32")?;
-        if subtype(media_type)? != MFAudioFormat_Float || bits != SAMPLE_BITS {
+    /// 標本が`bits`ビットの浮動小数点数でなければ失敗する。
+    fn of_media_type(media_type: &IMFMediaType, bits: u32) -> Result<Self, OsError> {
+        let actual_bits = number(media_type, &MF_MT_AUDIO_BITS_PER_SAMPLE).os("GetUINT32")?;
+        if subtype(media_type)? != MFAudioFormat_Float || actual_bits != bits {
             return Err(OsError::new("音声の形式の取得", MF_E_INVALIDMEDIATYPE));
         }
         Self::new(
@@ -860,6 +868,8 @@ pub(super) struct AudioDecoder {
     first: Option<Sample>,
     reader: Reader,
     pub(super) format: AudioFormat,
+    /// 受け取る標本のビット数。`F32_BITS`か`F64_BITS`。
+    bits: u32,
 }
 
 impl AudioDecoder {
@@ -872,14 +882,15 @@ impl AudioDecoder {
     }
 
     fn with_reader(mut reader: Reader) -> Result<Self, OsError> {
-        reader.set_audio_type()?;
+        let bits = reader.set_audio_type()?;
         // AACの拡張(SBRとPS)のように、復号して初めて、周波数とチャンネルの数が分かる形式がある。
         let first = reader.read()?;
-        let format = AudioFormat::of_media_type(&reader.current_type()?)?;
+        let format = AudioFormat::of_media_type(&reader.current_type()?, bits)?;
         Ok(Self {
             first,
             reader,
             format,
+            bits,
         })
     }
 
@@ -902,7 +913,9 @@ impl AudioDecoder {
                 if sample.format_changed {
                     // 形式が同じだと分かるまでは、続きを読めない。
                     self.reader.is_broken = true;
-                    if AudioFormat::of_media_type(&self.reader.current_type()?)? != self.format {
+                    if AudioFormat::of_media_type(&self.reader.current_type()?, self.bits)?
+                        != self.format
+                    {
                         return Err(OsError::new("音声の形式の変更", MF_E_INVALIDMEDIATYPE));
                     }
                     self.reader.is_broken = false;
@@ -922,8 +935,16 @@ impl AudioDecoder {
         } else {
             // SAFETY: ロックしている間、`data`は`len`バイトの読み取り可能な領域である。
             let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
-            let (samples, _) = bytes.as_chunks::<4>();
-            let mut samples: Vec<_> = samples.iter().copied().map(f32::from_le_bytes).collect();
+            let mut samples: Vec<_> = if self.bits == F64_BITS {
+                let (samples, _) = bytes.as_chunks::<8>();
+                let samples = samples.iter().copied();
+                samples
+                    .map(|sample| f64::from_le_bytes(sample) as f32)
+                    .collect()
+            } else {
+                let (samples, _) = bytes.as_chunks::<4>();
+                samples.iter().copied().map(f32::from_le_bytes).collect()
+            };
             samples.truncate(samples.len() - samples.len() % usize::from(self.format.channels));
             samples
         };

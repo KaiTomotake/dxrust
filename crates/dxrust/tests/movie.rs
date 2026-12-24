@@ -1358,7 +1358,12 @@ fn 映像より長い音声は動画の長さで終わる() {
 #[test]
 fn 周波数とチャンネルの数と標本の形式が違う音声を鳴らす() {
     let _lock = common::lock();
-    let (dx, output) = manual();
+    let dir = TempDir::new();
+    let (dx, output) = manual_with(
+        common::builder()
+            .out_application_log_valid_flag(true)
+            .application_log_save_directory(&dir.0),
+    );
     for bits in [16, 24, 32, 64] {
         let sound = Sound {
             bits,
@@ -1374,6 +1379,9 @@ fn 周波数とチャンネルの数と標本の形式が違う音声を鳴ら�
                 ..SILENT
             },
         );
+        // 音声だけを使えないときは、開く処理が成功するので、ログで確かめる。
+        let log = std::fs::read_to_string(dir.0.join("Log.txt")).unwrap();
+        assert!(!log.contains("使えません"), "{bits}: {log}");
         dx.seek_movie_to_graph(&movie, 300).unwrap();
         dx.set_play_speed_rate_movie_to_graph(&movie, 2.0).unwrap();
         dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
