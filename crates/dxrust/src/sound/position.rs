@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use dxrust_core::{LoopArea, MixerSound, SoundCurrentTimeType, SoundDataError};
+#[cfg(doc)]
+use dxrust_core::SoundDataError;
+use dxrust_core::{LoopArea, MixerSound, PlanChange, SoundCurrentTimeType};
 
 use super::Sound;
 use crate::{Dx, Error};
@@ -23,15 +25,18 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 音の長さ以上の位置を指定したときは[`SoundDataError::PositionOutOfRange`]。
+    /// - 音の長さ以上の位置を指定したときは[`SoundDataError::PositionOutOfRange`]。
+    /// - 再生しながら読む音([`SoundDataType`](crate::SoundDataType)を参照)で、新しい位置の標本を読めないときは、
+    ///   その原因の[`SoundDataError`]。位置は変えません。
     pub fn set_current_position_sound_mem(
         &self,
         sample_position: u64,
         sound: &Sound,
     ) -> Result<(), Error> {
-        let result = sound.with_mixer(self.enter(), |mixer, id| {
-            mixer.set_position(id, sample_position)
-        })?;
+        let inner = self.enter();
+        let _prepared = sound.prepare(inner, PlanChange::Position(sample_position))?;
+        let result =
+            sound.with_mixer(inner, |mixer, id| mixer.set_position(id, sample_position))?;
         Ok(result?)
     }
 
@@ -72,7 +77,7 @@ impl Dx {
     }
 
     fn block_align(&self, sound: &Sound) -> Result<u64, Error> {
-        Ok(sound.0.get(self.enter())?.data.format().block_align() as u64)
+        Ok(sound.0.get(self.enter())?.format.block_align() as u64)
     }
 
     /// 再生位置をミリ秒で設定します。`SetSoundCurrentTime`に当たります。
@@ -142,7 +147,8 @@ impl Dx {
 ///
 /// どの関数も、別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]を返します。
 /// 設定する関数は、位置が音の長さを超えるときに[`SoundDataError::PositionOutOfRange`]、範囲の始まりが終わりより
-/// 前にないときに[`SoundDataError::EmptyLoopArea`]を返し、前の設定を変えません。
+/// 前にないときに[`SoundDataError::EmptyLoopArea`]を返し、前の設定を変えません。再生しながら読む音
+/// ([`SoundDataType`](crate::SoundDataType)を参照)で、続きの標本を読めないときも、同じようにエラーを返します。
 impl Dx {
     /// ループして戻る位置をミリ秒で設定します。`SetLoopPosSoundMem`と`SetLoopTimePosSoundMem`に当たります。
     ///
@@ -242,14 +248,13 @@ impl Dx {
         sound: &Sound,
         change: impl FnOnce(&MixerSound, &mut LoopArea),
     ) -> Result<(), Error> {
-        let result: Result<(), SoundDataError> = sound.with_mixer(self.enter(), |mixer, id| {
-            let mut area = LoopArea::default();
-            if let Some(sound) = mixer.sound(id) {
-                area = sound.loop_area();
-                change(sound, &mut area);
-            }
-            mixer.set_loop_area(id, area)
+        let inner = self.enter();
+        let area = sound.with(inner, |sound| {
+            let mut area = sound.loop_area();
+            change(sound, &mut area);
+            area
         })?;
-        Ok(result?)
+        let _prepared = sound.prepare(inner, PlanChange::LoopArea(area))?;
+        Ok(sound.with_mixer(inner, |mixer, id| mixer.set_loop_area(id, area))??)
     }
 }

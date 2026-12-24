@@ -1,8 +1,11 @@
 //! WAV(RIFFとRF64)の読み取り。
 
-use std::ops::Range;
+use std::{
+    io::{self, Read, Seek, SeekFrom},
+    ops::Range,
+};
 
-use super::loop_area::LoopArea;
+use super::{loop_area::LoopArea, stream::SampleDecoder};
 use crate::{SampleFormat, SoundDataError, SoundFormat};
 
 const FORMAT_PCM: u16 = 1;
@@ -14,34 +17,45 @@ const SUBFORMAT_BASE: [u8; 14] = [
     0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
 
+/// 標本のデータでないチャンクを読む、最大のバイト数。`smpl`チャンクの最初のループまでが収まる。
+const MAX_BODY: usize = 64;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Wav {
     pub(super) format: SoundFormat,
     /// ファイルの中で、標本が並ぶ範囲。
-    pub(super) data: Range<usize>,
+    pub(super) data: Range<u64>,
     /// `smpl`チャンクの最初のループ。音の長さと合うかは確かめていない。
     pub(super) loop_area: Option<LoopArea>,
 }
 
 /// RF64なら`true`、RIFFなら`false`を返す。WAVファイルでなければ`None`を返す。
-pub(super) fn is_rf64(bytes: &[u8]) -> Option<bool> {
-    match bytes.first_chunk::<12>()? {
+pub(super) fn is_rf64(header: &[u8; 12]) -> Option<bool> {
+    match header {
         [b'R', b'I', b'F', b'F', .., b'W', b'A', b'V', b'E'] => Some(false),
         [b'R', b'F', b'6', b'4', .., b'W', b'A', b'V', b'E'] => Some(true),
         _ => None,
     }
 }
 
-/// WAVファイルを調べる。チャンクの順序は問わない。
-pub(super) fn parse(bytes: &[u8]) -> Result<Wav, SoundDataError> {
-    let rf64 = is_rf64(bytes).ok_or(SoundDataError::UnknownFileFormat)?;
+/// WAVファイルを調べる。チャンクの順序は問わない。標本のデータは読まない。
+pub(super) fn read(source: &mut (impl Read + Seek)) -> Result<Wav, SoundDataError> {
+    let file_size = source.seek(SeekFrom::End(0)).map_err(read_error)?;
+    let mut header = [0; 12];
+    if file_size < header.len() as u64 {
+        return Err(SoundDataError::UnknownFileFormat);
+    }
+    read_at(source, 0, &mut header)?;
+    let rf64 = is_rf64(&header).ok_or(SoundDataError::UnknownFileFormat)?;
 
     let mut format = None;
     let mut data = None;
     let mut data_size_64 = None;
     let mut loop_area = None;
-    let mut position = 12;
-    while let Some(header) = bytes.get(position..position + 8) {
+    let mut position = header.len() as u64;
+    while file_size.saturating_sub(position) >= 8 {
+        let mut header = [0; 8];
+        read_at(source, position, &mut header)?;
         let (id, size) = header.split_at(4);
         let start = position + 8;
         let mut size = u64::from(u32_at(size, 0).unwrap_or_default());
@@ -52,20 +66,21 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Wav, SoundDataError> {
             size = size_64;
         }
         // 大きさが実際より大きく書かれたファイルは多いため、ある分だけを使う。
-        let size = usize::try_from(size)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len() - start);
-        let range = start..start + size;
-        let body = &bytes[range.clone()];
+        let size = size.min(file_size - start);
+        let mut body = [0; MAX_BODY];
+        let body = &mut body[..size.min(MAX_BODY as u64) as usize];
+        if matches!(id, b"ds64" | b"fmt " | b"smpl") {
+            read_at(source, start, body)?;
+        }
         match id {
             b"ds64" if rf64 => data_size_64 = u64_at(body, 8),
             b"fmt " if format.is_none() => format = Some(parse_format(body)?),
-            b"data" if data.is_none() => data = Some(range),
+            b"data" if data.is_none() => data = Some(start..start + size),
             b"smpl" if loop_area.is_none() => loop_area = parse_loop(body),
             _ => {}
         }
         // チャンクは偶数の位置から始まる。
-        position = start + size + size % 2;
+        position = (start + size).saturating_add(size % 2);
     }
 
     let invalid = |reason| SoundDataError::InvalidWav { reason };
@@ -74,6 +89,82 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Wav, SoundDataError> {
         data: data.ok_or(invalid("dataチャンクがありません"))?,
         loop_area,
     })
+}
+
+fn read_at(
+    source: &mut (impl Read + Seek),
+    position: u64,
+    bytes: &mut [u8],
+) -> Result<(), SoundDataError> {
+    source
+        .seek(SeekFrom::Start(position))
+        .and_then(|_| source.read_exact(bytes))
+        .map_err(read_error)
+}
+
+fn read_error(error: io::Error) -> SoundDataError {
+    SoundDataError::Read {
+        source: error.into(),
+    }
+}
+
+/// WAVファイルの音を、少しずつ読みます。
+///
+/// 開くときに標本のデータを読みません。小さな単位でも読むので、[`FileRead`](crate::FileRead)のように、まとめて
+/// 読んでおく型を渡してください。
+pub struct WavReader<R> {
+    source: R,
+    format: SoundFormat,
+    /// 標本のデータの始まりの位置。
+    start: u64,
+    total_samples: u64,
+    loop_area: Option<LoopArea>,
+    bytes: Vec<u8>,
+}
+
+impl<R: Read + Seek> WavReader<R> {
+    /// WAVファイルを調べて、読めるようにします。
+    ///
+    /// # Errors
+    ///
+    /// ファイルを読めないときは[`SoundDataError::Read`]。ほかは[`PcmSound::from_wav`](crate::PcmSound::from_wav)と
+    /// 同じです。
+    pub fn new(mut source: R) -> Result<Self, SoundDataError> {
+        let wav = read(&mut source)?;
+        let total_samples = (wav.data.end - wav.data.start) / wav.format.block_align() as u64;
+        Ok(Self {
+            source,
+            format: wav.format,
+            start: wav.data.start,
+            total_samples,
+            loop_area: wav.loop_area.and_then(|area| area.fit(total_samples)),
+            bytes: Vec::new(),
+        })
+    }
+
+    /// ファイルに書かれたループ範囲を返します。[`PcmSound::loop_area`](crate::PcmSound::loop_area)と同じです。
+    pub fn loop_area(&self) -> Option<LoopArea> {
+        self.loop_area
+    }
+}
+
+impl<R: Read + Seek + Send> SampleDecoder for WavReader<R> {
+    fn format(&self) -> SoundFormat {
+        self.format
+    }
+
+    fn total_samples(&self) -> u64 {
+        self.total_samples
+    }
+
+    fn decode(&mut self, position: u64, samples: &mut [f32]) -> Result<(), SoundDataError> {
+        self.bytes
+            .resize(samples.len() * self.format.sample.bytes(), 0);
+        let position = self.start + position * self.format.block_align() as u64;
+        read_at(&mut self.source, position, &mut self.bytes)?;
+        self.format.sample.decode(&self.bytes, samples);
+        Ok(())
+    }
 }
 
 /// 標本のデータの前に置く、WAVファイルの先頭の部分を作る。`data_bytes`は、標本のデータの大きさ。
@@ -242,7 +333,18 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    fn parse(bytes: &[u8]) -> Result<Wav, SoundDataError> {
+        read(&mut Cursor::new(bytes))
+    }
+
+    /// `wav`の標本のデータ。
+    fn sample_data<'a>(bytes: &'a [u8], wav: &Wav) -> &'a [u8] {
+        &bytes[wav.data.start as usize..wav.data.end as usize]
+    }
 
     fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut bytes = id.to_vec();
@@ -542,8 +644,12 @@ mod tests {
             ],
         );
         let wav = parse(&bytes).unwrap();
-        assert_eq!(bytes[wav.data], [1, 2, 3, 4, 5, 6]);
+        assert_eq!(sample_data(&bytes, &wav), [1, 2, 3, 4, 5, 6]);
         assert_eq!(wav.loop_area, Some((1..3).into()));
+        let reader = WavReader::new(Cursor::new(&bytes)).unwrap();
+        let total = reader.total_samples();
+        assert_eq!(reader.loop_area(), LoopArea::from(1..3).fit(total));
+        assert!(reader.loop_area().is_some());
     }
 
     #[test]
@@ -584,11 +690,11 @@ mod tests {
         ];
         let bytes = riff(b"RF64", &chunks);
         let wav = parse(&bytes).unwrap();
-        assert_eq!(bytes[wav.data], [1, 2, 3, 4]);
+        assert_eq!(sample_data(&bytes, &wav), [1, 2, 3, 4]);
         assert_eq!(wav.loop_area, Some((0..2).into()));
         // RIFFでは、ds64を使わない。
         let wav = parse(&riff(b"RIFF", &chunks)).unwrap();
-        assert_eq!(wav.data.end, bytes.len());
+        assert_eq!(wav.data.end, bytes.len() as u64);
     }
 
     #[test]
@@ -647,6 +753,45 @@ mod tests {
         for length in 0..bytes.len() {
             let _ = parse(&bytes[..length]);
         }
-        assert_eq!(bytes[parse(&bytes).unwrap().data], [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            sample_data(&bytes, &parse(&bytes).unwrap()),
+            [1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    /// 大きさを`u64::MAX`と答えるファイル。
+    struct Endless(Cursor<Vec<u8>>);
+
+    impl Read for Endless {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl Seek for Endless {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            match position {
+                SeekFrom::End(0) => Ok(u64::MAX),
+                position => self.0.seek(position),
+            }
+        }
+    }
+
+    #[test]
+    fn 極端な大きさを答えるファイルでも位置があふれない() {
+        let mut sizes = [0; 28];
+        sizes[8..16].fill(0xFF);
+        let mut bytes = riff(
+            b"RF64",
+            &[
+                chunk(b"ds64", &sizes),
+                chunk(b"fmt ", &fmt(1, 1, 8000, 2, 16)),
+                chunk(b"data", &[]),
+            ],
+        );
+        let size = bytes.len() - 4;
+        bytes[size..].fill(0xFF);
+        let wav = read(&mut Endless(Cursor::new(bytes))).unwrap();
+        assert_eq!(wav.data.end, u64::MAX);
     }
 }

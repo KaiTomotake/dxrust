@@ -48,7 +48,13 @@ use windows::{
 };
 
 pub use self::{
-    sound::{ManualSoundOutput, player_count, sound_count, use_missing_sound_device},
+    sound::{
+        ManualSoundOutput,
+        player_count,
+        sound_count,
+        use_missing_sound_device,
+        wait_stream_sound,
+    },
     text_input::{
         ImeComposition,
         draw_ime_mode,

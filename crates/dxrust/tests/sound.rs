@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use common::sound::{area, data_error, manual, mono, wav};
 use dxrust::{
     CoreError,
     Dx,
@@ -55,53 +56,6 @@ use dxrust::{
 
 const BLOCK: usize = ManualSoundOutput::BLOCK_FRAMES;
 
-/// ウィンドウと描画を使わない`Dx`と、その出力先を作る。
-fn manual() -> (Dx, ManualSoundOutput) {
-    let output = ManualSoundOutput::default();
-    let builder = common::builder().not_win(true);
-    (output.apply(builder).init().unwrap(), output)
-}
-
-fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let mut bytes = id.to_vec();
-    bytes.extend((body.len() as u32).to_le_bytes());
-    bytes.extend(body);
-    bytes.extend(&[0][..body.len() % 2]);
-    bytes
-}
-
-/// 16ビットのWAVファイルの内容を作る。`smpl`は、`smpl`チャンクに書く最初と最後の位置。
-fn wav(rate: u32, channels: u16, samples: &[i16], smpl: Option<(u32, u32)>) -> Vec<u8> {
-    let block = channels * 2;
-    let mut format = Vec::new();
-    format.extend(1_u16.to_le_bytes());
-    format.extend(channels.to_le_bytes());
-    format.extend(rate.to_le_bytes());
-    format.extend((rate * u32::from(block)).to_le_bytes());
-    format.extend(block.to_le_bytes());
-    format.extend(16_u16.to_le_bytes());
-    let data: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let mut body = [chunk(b"fmt ", &format), chunk(b"data", &data)].concat();
-    if let Some((first, last)) = smpl {
-        let mut values = [0_u32; 15];
-        (values[7], values[11], values[12]) = (1, first, last);
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        body.extend(chunk(b"smpl", &bytes));
-    }
-    [
-        &b"RIFF"[..],
-        &(body.len() as u32 + 4).to_le_bytes(),
-        b"WAVE",
-        &body,
-    ]
-    .concat()
-}
-
-/// 44100Hzのモノラルの音。出力と同じ周波数なので、標本がそのまま出る。
-fn mono(samples: &[i16]) -> Vec<u8> {
-    wav(44100, 1, samples, None)
-}
-
 /// 次の1ブロックを受け取り、先頭の標本を16ビットの整数の単位で返す。
 fn next<const N: usize>(output: &ManualSoundOutput) -> [[f32; 2]; N] {
     let block = output.render(1);
@@ -120,23 +74,12 @@ fn assert_next<const N: usize>(output: &ManualSoundOutput, expected: [f32; N]) {
     }
 }
 
-fn data_error<T: std::fmt::Debug>(result: Result<T, Error>) -> SoundDataError {
-    match result {
-        Err(Error::Core(CoreError::Sound(error))) => error,
-        other => panic!("{other:?}"),
-    }
-}
-
 #[track_caller]
 fn assert_invalid_argument<T: std::fmt::Debug>(result: Result<T, Error>, argument: &str) {
     match result {
         Err(Error::Core(CoreError::InvalidArgument { name, .. })) => assert_eq!(name, argument),
         other => panic!("{other:?}"),
     }
-}
-
-fn area(start: u64, end: u64) -> LoopArea {
-    (start..end).into()
 }
 
 /// 破棄すると中身ごと消える、一時フォルダー。

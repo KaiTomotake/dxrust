@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use super::{
     level::gains,
     loop_area::LoopArea,
+    route::{PlayPlan, Route},
     source::{MAX_CHANNELS, SampleSource},
 };
 
@@ -46,35 +47,8 @@ pub(super) struct Params {
     pub(super) frequency: u32,
 }
 
-/// 再生を折り返す、または終える位置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Route {
-    end: u64,
-    /// 終わりに達したときに戻る位置。`None`なら再生を終える。
-    restart: Option<u64>,
-}
-
-impl Route {
-    /// `position`から`count`サンプル進んだ位置。再生を終えたら`Err`で終わりの位置を返す。
-    ///
-    /// 終わり以降の位置は、終わりに達したものとみなす。
-    fn advance(self, position: u64, count: u128) -> Result<u64, u64> {
-        let target = u128::from(position.min(self.end)) + count;
-        let Some(over) = target.checked_sub(self.end.into()) else {
-            return Ok(target as u64);
-        };
-        match self.restart {
-            Some(restart) if restart < self.end => {
-                let length = u128::from(self.end - restart);
-                Ok(restart + (over % length) as u64)
-            }
-            _ => Err(self.end),
-        }
-    }
-}
-
 /// 位置の記録。`frame`番目の出力の時点の状態を表す。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Snapshot {
     frame: u64,
     position: u64,
@@ -191,6 +165,8 @@ impl Voice {
     pub(super) fn move_to(&mut self, position: u64, frame: u64) {
         self.position = position;
         self.phase = 0;
+        // 読んだ後に、供給元の標本がそろうことがある。
+        self.reader.chunk.clear();
         if let State::Finished(_) = self.state {
             self.state = State::Stopped;
         }
@@ -205,16 +181,29 @@ impl Voice {
     }
 
     fn route(&self, area: LoopArea) -> Route {
-        let total = self.reader.total;
-        let restart = if self.stop_at_loop_end {
-            None
-        } else {
-            area.start.or(self.looping.then_some(0))
-        };
-        Route {
-            end: area.end.map_or(total, |end| end.min(total)),
-            restart,
+        self.reader.route(area, self.looping, self.stop_at_loop_end)
+    }
+
+    /// `position`から再生するときの予定。`looping`は、全体を繰り返すか。
+    pub(super) fn plan_from(&self, position: u64, area: LoopArea, looping: bool) -> PlayPlan {
+        PlayPlan {
+            position,
+            route: self.reader.route(area, looping, false),
+            frequency: self.params.frequency,
         }
+    }
+
+    /// 今の状態からの予定。止まっていれば、続きから再生するときのもの。
+    pub(super) fn plan(&self, area: LoopArea) -> PlayPlan {
+        let mut plan = self.plan_from(self.resume_position(), area, self.looping);
+        plan.route.leaving = self.stop_at_loop_end && self.is_playing();
+        plan
+    }
+
+    /// 今の状態からの予定を、供給元に伝える。
+    pub(super) fn announce(&mut self, area: LoopArea) {
+        let plan = self.plan(area);
+        self.reader.announce(plan);
     }
 
     fn record(&mut self, frame: u64, frequency: u32, route: Route) {
@@ -249,20 +238,24 @@ impl Voice {
             self.record(frame, 0, route);
             return;
         }
+        // 短い繰り返しでは、読み直さないと、標本がそろった後も無音のままになる。
+        if self.reader.source.is_incomplete() {
+            self.reader.chunk.clear();
+        }
         let mut finished = None;
-        if self.position >= route.end {
+        match route.advance(self.position, 0) {
+            Ok(position) if position == self.position => {}
             // 範囲の終わり以降から始めたか、再生中に範囲が手前に変わったか、長さが0の音。
-            match route.advance(self.position, 0) {
-                Ok(position) => self.position = position,
-                Err(end) => {
-                    self.position = end;
+            moved => {
+                self.phase = 0;
+                self.position = moved.unwrap_or_else(|end| {
                     finished = Some(0);
-                }
+                    end
+                });
             }
-            self.phase = 0;
         }
         let frequency = self.params.frequency;
-        self.record(frame, frequency, route);
+        self.record(frame, frequency, route.clone());
 
         let gains = gains(
             &self.params.volumes,
@@ -309,6 +302,7 @@ impl Voice {
             self.state = State::Finished(frame);
             self.record(frame, 0, route);
         }
+        self.announce(area);
     }
 }
 
@@ -321,6 +315,8 @@ struct Reader {
     chunk: Vec<f32>,
     /// `chunk`の先頭の標本の位置。
     start: u64,
+    /// 供給元に最後に伝えた予定。
+    announced: Option<PlayPlan>,
 }
 
 impl Reader {
@@ -333,7 +329,27 @@ impl Reader {
             source,
             chunk: Vec::new(),
             start: 0,
+            announced: None,
         }
+    }
+
+    fn route(&self, area: LoopArea, looping: bool, leaving: bool) -> Route {
+        Route {
+            total: self.total,
+            area,
+            looping,
+            leaving,
+            sections: self.source.sections(),
+        }
+    }
+
+    fn announce(&mut self, plan: PlayPlan) {
+        // 供給元は、予定にない位置の標本を用意していないことがある。
+        if (self.announced.as_ref()).is_some_and(|announced| announced.route != plan.route) {
+            self.chunk.clear();
+        }
+        self.source.plan(&plan);
+        self.announced = Some(plan);
     }
 
     /// `position`の標本を左右にまとめる。`position`は、音の長さより小さくなければならない。
@@ -353,55 +369,5 @@ impl Reader {
             stereo[1] += sample * gain[1];
         }
         stereo
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn 折り返しながら進む() {
-        let route = Route {
-            end: 10,
-            restart: Some(4),
-        };
-        for (position, count, expected) in [
-            (0, 0, 0),
-            (0, 9, 9),
-            (0, 10, 4),
-            (9, 1, 4),
-            (9, 7, 4),
-            (9, 6, 9),
-            (0, 1_000_001, 5),
-            // 終わり以降の位置からは、すぐに戻る。
-            (10, 0, 4),
-            (12, 0, 4),
-            (12, 1, 5),
-        ] {
-            assert_eq!(
-                route.advance(position, count),
-                Ok(expected),
-                "{position}+{count}"
-            );
-        }
-    }
-
-    #[test]
-    fn 戻る位置がなければ終わる() {
-        let route = Route {
-            end: 10,
-            restart: None,
-        };
-        assert_eq!(route.advance(0, 9), Ok(9));
-        assert_eq!(route.advance(0, 10), Err(10));
-        assert_eq!(route.advance(0, u128::from(u64::MAX) * 2), Err(10));
-        assert_eq!(route.advance(11, 0), Err(10));
-        // 長さが0の音は、繰り返せない。
-        let empty = Route {
-            end: 0,
-            restart: Some(0),
-        };
-        assert_eq!(empty.advance(0, 0), Err(0));
     }
 }
