@@ -39,6 +39,8 @@
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
 | `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
 | `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`とテクスチャ`GraphTexture`、画像の読み込みと塗りつぶし、変形しない描画 |
+| `crates/dxrust/src/graphics/sprite.rs` | 画像の拡大、回転、自由変形、チップマップ、タイル、円グラフ。四角形と多角形の計算は`sprite/quad.rs` |
+| `crates/dxrust/src/graphics/blend_graph.rs` | 画像に合成するブレンド画像の設定 |
 | `crates/dxrust/src/graphics/graph_source.rs` | 画像の作成元のトレイト`GraphSource`と、その実装 |
 | `crates/dxrust/src/graphics/graph_create.rs` | 作成元からの画像の作成、作り直し、転送 |
 | `crates/dxrust/src/graphics/graph_div.rs` | 画像の一部を使う画像の作成と、画像の分割 |
@@ -191,7 +193,14 @@ MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel:
 `needs_premul_edge`が`true`なら、縁の不透明度を色にも掛けた画像を使います。
 同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
 2D描画のZ値は、`DrawState::z`です。`None`にすると、`Vertex::new_2d_with_z`で渡した頂点ごとの値を使います。
-新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。
+
+画像を貼る2D描画は、`Dx::sprite`(`sprite.rs`)が返す`Sprite`を使います。`Sprite`は、透過、描画の設定、ブレンド画像を集めて、
+描けない画像を`Error`にします。四角形は`Quad`で表し、`Sprite::draw_quad`に渡します。`Quad::image`を画像の一部にすると、
+画像からはみ出した部分を切り取ります。GPUは頂点の位置を丸めるので、画像の座標は`Sprite::sampling_bounds`の範囲に収めます。
+ブレンド画像があるときは、`Graphics::draw_blended_vertices`が、`base.hlsl`を`BLEND_GRAPH`を定義してコンパイルした
+シェーダーを使います。このシェーダーは、最初に使うときに作ります。
+
+2D描画に新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。
 
 Zバッファ、カリング、テクスチャ座標、フォグの設定は、`DrawSetting::depth_fog`(`depth_fog.rs`)にあります。
 `graph_state`は、このうち2D描画用のZバッファの設定だけを反映します。ほかの設定は、図形の種類に応じて次の関数で加えます。

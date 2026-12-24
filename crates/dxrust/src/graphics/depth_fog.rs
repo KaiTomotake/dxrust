@@ -63,6 +63,17 @@ pub enum FogMode {
     Linear,
 }
 
+/// [`Dx::draw_to_z_buffer`]で書き込む値です。DxLibの`DX_ZWRITE_…`に当たります。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZWriteMode {
+    /// 描いた形の部分に、後から描けなくします。最も手前の値(0.0)を書き込みます。
+    #[doc(alias = "DX_ZWRITE_MASK")]
+    Mask,
+    /// 描いた形の部分に、後から描けるようにします。奥の値(0.9)を書き込みます。
+    #[doc(alias = "DX_ZWRITE_CLEAR")]
+    Clear,
+}
+
 /// Zバッファの設定。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ZSetting {
@@ -100,6 +111,14 @@ pub(super) struct RasterizerKey {
 }
 
 impl ZSetting {
+    /// どの値とも比べずに、必ず書き込む設定。
+    const WRITE_ALWAYS: Self = Self {
+        use_buffer: true,
+        write: true,
+        cmp_type: CmpType::Always,
+        bias: 0,
+    };
+
     pub(super) fn depth(&self) -> Option<DepthKey> {
         self.use_buffer.then_some(DepthKey {
             cmp_type: self.cmp_type,
@@ -359,6 +378,89 @@ impl DxBuilder {
 /// # }
 /// ```
 impl Dx {
+    /// `draw`の中の2D描画で、色の代わりにZバッファに書き込みます。
+    /// `DrawGraphToZBuffer`などの、名前が`ToZBuffer`で終わる関数に当たります。
+    ///
+    /// 描く範囲を、好きな形に制限するために使います。描画先の色とアルファは変わりません。
+    /// アルファが0の画素には書き込みません。画像の形に書き込むなら、`trans`を`true`にします。
+    ///
+    /// `draw`の間は、[`Dx::set_use_z_buffer_flag`]などの2D描画用のZバッファの設定、[`Dx::set_draw_z`]、
+    /// [`Dx::set_draw_blend_mode`]、[`Dx::set_draw_alpha_test`]の設定を変えます。これらと、3D描画用のZバッファの設定は、
+    /// `draw`の中で変えても、終わると元に戻します。3D描画には使えません。
+    ///
+    /// 書き込んだ形を使うには、[`Dx::set_use_z_buffer_flag`]を`true`にして描きます。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx, hole: &dxrust::Graph, scene: &dxrust::Graph) -> Result<(), dxrust::Error> {
+    /// use dxrust::{Rect, ShapeStyle, ZWriteMode, get_color};
+    ///
+    /// // 画面の全体に描けないようにしてから、`hole`の形の部分だけに描けるようにする。
+    /// let white = get_color(255, 255, 255);
+    /// dx.draw_to_z_buffer(ZWriteMode::Mask, || {
+    ///     dx.draw_box(Rect::new(0, 0, 640, 480), white, ShapeStyle::Fill)
+    /// })?;
+    /// dx.draw_to_z_buffer(ZWriteMode::Clear, || dx.draw_graph(100, 100, hole, true))?;
+    ///
+    /// dx.set_use_z_buffer_flag(true);
+    /// dx.draw_graph(0, 0, scene, true)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `draw`が返した`Error`を、そのまま返します。このときも設定は元に戻します。
+    /// 現在の描画先で使えるZバッファがなければ、何も書き込みません。
+    #[doc(alias = "DrawGraphToZBuffer")]
+    #[doc(alias = "DrawTurnGraphToZBuffer")]
+    #[doc(alias = "DrawReverseGraphToZBuffer")]
+    #[doc(alias = "DrawExtendGraphToZBuffer")]
+    #[doc(alias = "DrawRotaGraphToZBuffer")]
+    #[doc(alias = "DrawRotaGraph2ToZBuffer")]
+    #[doc(alias = "DrawRotaGraph3ToZBuffer")]
+    #[doc(alias = "DrawRotaGraphFastToZBuffer")]
+    #[doc(alias = "DrawRotaGraphFast2ToZBuffer")]
+    #[doc(alias = "DrawRotaGraphFast3ToZBuffer")]
+    #[doc(alias = "DrawModiGraphToZBuffer")]
+    #[doc(alias = "DrawBoxToZBuffer")]
+    #[doc(alias = "DrawCircleToZBuffer")]
+    #[doc(alias = "DrawTriangleToZBuffer")]
+    #[doc(alias = "DrawQuadrangleToZBuffer")]
+    #[doc(alias = "DrawRoundRectToZBuffer")]
+    pub fn draw_to_z_buffer<R>(
+        &self,
+        mode: ZWriteMode,
+        draw: impl FnOnce() -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        /// `draw`がパニックしても、設定を戻す。
+        struct Restore<'a>(&'a Dx, DrawSetting);
+
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let Self(dx, old) = self;
+                dx.update_draw_setting(|setting| {
+                    setting.restore_blend(old);
+                    setting.depth_fog.draw_z = old.depth_fog.draw_z;
+                    setting.depth_fog.z_2d = old.depth_fog.z_2d;
+                    // `set_use_z_buffer_flag`などは、3D描画の設定も変える。
+                    setting.depth_fog.z_3d = old.depth_fog.z_3d;
+                });
+            }
+        }
+
+        let _restore = Restore(self, self.draw_setting());
+        self.update_draw_setting(|setting| {
+            setting.draw_only_z();
+            // 奥の値は原典と同じ。`clear_draw_screen`の値(1.0)より手前にする。
+            setting.depth_fog.draw_z = match mode {
+                ZWriteMode::Mask => 0.0,
+                ZWriteMode::Clear => 0.9,
+            };
+            setting.depth_fog.z_2d = ZSetting::WRITE_ALWAYS;
+        });
+        draw()
+    }
+
     /// 2D描画と3D描画で、Zバッファを使うかを設定します。`SetUseZBufferFlag`に当たります。
     ///
     /// 使うと、描くもののZ値をZバッファの値と比べ、[`Dx::set_z_buffer_cmp_type`]の条件に合う画素だけを描きます。

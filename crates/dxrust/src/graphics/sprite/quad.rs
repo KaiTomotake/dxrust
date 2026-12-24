@@ -1,0 +1,606 @@
+//! 画像を貼る四角形と多角形の計算。OSの機能は使わない。
+
+/// 画面の座標と、画像の座標(左上が(0, 0)、単位は画素)の組。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Point {
+    pub(super) position: [f64; 2],
+    pub(super) image: [f64; 2],
+}
+
+/// 左、上、右、下の座標。
+pub(super) type Bounds = [f64; 4];
+
+/// 画像の`image`の範囲を貼る四角形。
+///
+/// 中の点は、向かい合う辺の同じ割合の点を結んで決める。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Quad {
+    /// 画像の左上、右上、右下、左下を置く、画面の座標。
+    pub(super) corners: [[f64; 2]; 4],
+    pub(super) image: Bounds,
+}
+
+/// 縦か横の辺とみなす傾きと、画素の中心とみなす距離。GPUが頂点を丸める間隔(1/256画素)より小さくする。
+const EPSILON: f64 = 0.001;
+
+/// 1辺を分ける数の上限。
+const MAX_DIVISIONS: usize = 64;
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    // `t`が0と1のときに、`a`と`b`に正確に一致する式にする。
+    a * (1.0 - t) + b * t
+}
+
+fn lerp2(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    [lerp(a[0], b[0], t), lerp(a[1], b[1], t)]
+}
+
+impl Quad {
+    /// 画像の左上を`left_top`に、右下を`right_bottom`に置く、傾かない四角形。
+    pub(super) fn upright(
+        [left, top]: [f64; 2],
+        [right, bottom]: [f64; 2],
+        (width, height): (f64, f64),
+    ) -> Self {
+        Self {
+            corners: [[left, top], [right, top], [right, bottom], [left, bottom]],
+            image: [0.0, 0.0, width, height],
+        }
+    }
+
+    /// 画像の`center`を`position`に置き、そこを中心に拡大してから、右回りに`angle`だけ回転した四角形。
+    pub(super) fn rotated(
+        [x, y]: [f64; 2],
+        (width, height): (f64, f64),
+        center: (f64, f64),
+        rate: (f64, f64),
+        angle: f64,
+    ) -> Self {
+        let (sin, cos) = angle.sin_cos();
+        let left = -center.0 * rate.0;
+        let top = -center.1 * rate.1;
+        let right = (width - center.0) * rate.0;
+        let bottom = (height - center.1) * rate.1;
+        Self {
+            corners: [[left, top], [right, top], [right, bottom], [left, bottom]]
+                .map(|[dx, dy]| [x + dx * cos - dy * sin, y + dx * sin + dy * cos]),
+            image: [0.0, 0.0, width, height],
+        }
+    }
+
+    /// 四角形の形を変えずに、画像の左右と上下を反転する。
+    pub(super) fn reversed(mut self, (reverse_x, reverse_y): (bool, bool)) -> Self {
+        let [left_top, right_top, right_bottom, left_bottom] = self.corners;
+        if reverse_x {
+            self.corners = [right_top, left_top, left_bottom, right_bottom];
+        }
+        if reverse_y {
+            let [left_top, right_top, right_bottom, left_bottom] = self.corners;
+            self.corners = [left_bottom, right_bottom, right_top, left_top];
+        }
+        self
+    }
+
+    /// 画像の範囲の中の位置を、画面の座標にする。`s`と`t`は、左上が0、右下が1の割合。
+    fn position(&self, s: f64, t: f64) -> [f64; 2] {
+        let [left_top, right_top, right_bottom, left_bottom] = self.corners;
+        lerp2(
+            lerp2(left_top, right_top, s),
+            lerp2(left_bottom, right_bottom, s),
+            t,
+        )
+    }
+
+    /// `Quad::position`の位置の点。
+    fn point(&self, s: f64, t: f64) -> Point {
+        let [left, top, right, bottom] = self.image;
+        Point {
+            position: self.position(s, t),
+            image: [lerp(left, right, s), lerp(top, bottom, t)],
+        }
+    }
+
+    /// 画像の座標が`image`の点。
+    pub(super) fn point_at(&self, image: [f64; 2]) -> Point {
+        let [left, top, right, bottom] = self.image;
+        let position = self.position(
+            (image[0] - left) / (right - left),
+            (image[1] - top) / (bottom - top),
+        );
+        Point { position, image }
+    }
+
+    /// 画像の範囲を、`bounds`の内側だけにする。残る部分の位置は変えない。残らなければ`None`。
+    pub(super) fn clip_image(&self, bounds: Bounds) -> Option<Self> {
+        let [left, top, right, bottom] = self.image;
+        let image = [
+            left.max(bounds[0]),
+            top.max(bounds[1]),
+            right.min(bounds[2]),
+            bottom.min(bounds[3]),
+        ];
+        let [new_left, new_top, new_right, new_bottom] = image;
+        if !(new_left < new_right && new_top < new_bottom) {
+            return None;
+        }
+        Some(Self {
+            corners: [
+                [new_left, new_top],
+                [new_right, new_top],
+                [new_right, new_bottom],
+                [new_left, new_bottom],
+            ]
+            .map(|image| self.point_at(image).position),
+            image,
+        })
+    }
+
+    /// 4辺がどれも縦か横か。
+    pub(super) fn is_upright(&self) -> bool {
+        let near = |a: usize, b: usize, axis: usize| {
+            (self.corners[a][axis] - self.corners[b][axis]).abs() < EPSILON
+        };
+        // 0から1、2から3の辺が横で、1から2、3から0の辺が縦になるか、その逆。
+        near(0, 1, 1) && near(2, 3, 1) && near(1, 2, 0) && near(3, 0, 0)
+            || near(0, 1, 0) && near(2, 3, 0) && near(1, 2, 1) && near(3, 0, 1)
+    }
+
+    /// 縦か横の辺が画素の中心を通るとき、画素の境に合うように、右と下に半画素ずらす。
+    ///
+    /// 画像の画素の境を画面の画素の中心に置くと、どちら側の画素になるかがはっきりしない。
+    pub(super) fn aligned(mut self) -> Self {
+        if self.is_upright() {
+            for axis in 0..2 {
+                let values = self.corners.map(|corner| corner[axis]);
+                let is_center = |value: f64| (value - value.floor() - 0.5).abs() < EPSILON;
+                if values.into_iter().all(is_center) {
+                    for corner in &mut self.corners {
+                        corner[axis] += 0.5;
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    /// 平行四辺形からのずれ。平行四辺形なら0になる。
+    fn twist(&self) -> f64 {
+        let [a, b, c, d] = self.corners;
+        (a[0] - b[0] + c[0] - d[0]).hypot(a[1] - b[1] + c[1] - d[1])
+    }
+
+    /// 三角形の中では画像を一次式で貼るため、平行四辺形でない四角形では1辺を分ける数。
+    ///
+    /// 1辺を`n`個に分けると、本来の位置とのずれは、最大で`twist / (4 * n^2)`になる。これを0.25画素以下にする。
+    pub(super) fn divisions(&self) -> usize {
+        (self.twist().sqrt().ceil() as usize).clamp(1, MAX_DIVISIONS)
+    }
+
+    /// 1辺を`divisions`個に分けた、左から`x`番目、上から`y`番目の部分。
+    pub(super) fn cell(&self, x: usize, y: usize, divisions: usize) -> Self {
+        let at = |x: usize, y: usize| {
+            let rate = |i: usize| i as f64 / divisions as f64;
+            self.point(rate(x), rate(y))
+        };
+        let (left_top, right_bottom) = (at(x, y), at(x + 1, y + 1));
+        Self {
+            corners: [
+                left_top.position,
+                at(x + 1, y).position,
+                right_bottom.position,
+                at(x, y + 1).position,
+            ],
+            image: [
+                left_top.image[0],
+                left_top.image[1],
+                right_bottom.image[0],
+                right_bottom.image[1],
+            ],
+        }
+    }
+
+    /// 2つの三角形。
+    pub(super) fn triangles(&self) -> [Point; 6] {
+        let [left_top, right_top, right_bottom, left_bottom] =
+            [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(s, t)| self.point(s, t));
+        [
+            left_top,
+            right_top,
+            left_bottom,
+            right_bottom,
+            left_bottom,
+            right_top,
+        ]
+    }
+
+    /// 画像の左右と上下の縁から、離して読む距離。`corners`は、行列で変換した後の画面の座標にする。
+    ///
+    /// GPUは頂点を1/256画素の単位に丸めるので、縁の画素で、画像の範囲の少し外を読むことがある。
+    pub(super) fn margin(&self) -> [f64; 2] {
+        /// 縁がずれる距離の上限。画面の画素を1とする。
+        const SHIFT: f64 = 1.0 / 256.0;
+        /// テクスチャの座標の、計算の誤差。画像の画素を1とする。
+        const MIN: f64 = 1.0 / 256.0;
+
+        let near_integer = |value: &f64| (value - value.round()).abs() < EPSILON;
+        if self.is_upright() && self.corners.as_flattened().iter().all(near_integer) {
+            // 画素の中心が縁から離れているので、画像を少しもずらさない。
+            return [0.0; 2];
+        }
+        let [a, b, c, d] = self.corners;
+        let length = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+        let area = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+            ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0
+        };
+        let area = area(a, b, d) + area(c, d, b);
+        let [left, top, right, bottom] = self.image;
+        // 縁に垂直に1画素進むと、画像の座標は`大きさ * 縁の長さ / 面積`だけ変わる。
+        [
+            ((right - left) * length(a, d).max(length(b, c))),
+            ((bottom - top) * length(a, b).max(length(d, c))),
+        ]
+        .map(|value| value / area * SHIFT)
+        .map(|value| {
+            if value.is_finite() {
+                value.max(MIN)
+            } else {
+                MIN
+            }
+        })
+    }
+}
+
+/// `bounds`の縁を、`margin`だけ内側に動かす。中央は越えない。
+pub(super) fn inset([left, top, right, bottom]: Bounds, [x, y]: [f64; 2]) -> Bounds {
+    let (x, y) = (x.min((right - left) / 2.0), y.min((bottom - top) / 2.0));
+    [left + x, top + y, right - x, bottom - y]
+}
+
+/// 凸多角形の頂点を、三角形ごとに並べ直す。
+pub(super) fn fan(points: &[Point]) -> impl Iterator<Item = Point> + '_ {
+    points
+        .windows(2)
+        .skip(1)
+        .flat_map(|pair| [points[0], pair[0], pair[1]])
+}
+
+/// 凸多角形のうち、画面の座標が`bounds`の内側にある部分。
+pub(super) fn clip(mut points: Vec<Point>, [left, top, right, bottom]: Bounds) -> Vec<Point> {
+    for (axis, limit, sign) in [
+        (0, left, 1.0),
+        (0, right, -1.0),
+        (1, top, 1.0),
+        (1, bottom, -1.0),
+    ] {
+        let inside = |point: &Point| (point.position[axis] - limit) * sign >= 0.0;
+        if points.iter().all(inside) {
+            continue;
+        }
+        let mut clipped = Vec::with_capacity(points.len() + 1);
+        for (i, point) in points.iter().enumerate() {
+            let next = &points[(i + 1) % points.len()];
+            if inside(point) {
+                clipped.push(*point);
+            }
+            if inside(point) != inside(next) {
+                clipped.push(cross(point, next, axis, limit));
+            }
+        }
+        points = clipped;
+    }
+    points
+}
+
+/// 線分`a`、`b`の上の、`axis`の座標が`limit`の点。
+///
+/// 隣り合う多角形が共有する辺で、向きが逆でも同じ結果になるように、端の順序をそろえる。
+fn cross(a: &Point, b: &Point, axis: usize, limit: f64) -> Point {
+    let (a, b) = if a.position[axis] <= b.position[axis] {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let rate = (limit - a.position[axis]) / (b.position[axis] - a.position[axis]);
+    let mut position = lerp2(a.position, b.position, rate);
+    position[axis] = limit;
+    Point {
+        position,
+        image: lerp2(a.image, b.image, rate),
+    }
+}
+
+/// 大きさが`(width, height)`の画像のうち、中心から上を0として、右回りに`start`から`end`までの扇形の部分の頂点。
+///
+/// 単位は1周を1とする。最初の頂点は中心で、続く頂点は画像の縁を右回りに並ぶ。
+/// `end - start`は、0より大きく1より小さくなければならない。
+pub(super) fn sector((width, height): (f64, f64), start: f64, end: f64) -> Vec<[f64; 2]> {
+    use std::f64::consts::TAU;
+
+    let (half_width, half_height) = (width / 2.0, height / 2.0);
+    let edge = |turn: f64| {
+        let (sin, cos) = (turn * TAU).sin_cos();
+        // 中心から、縁の縦と横の辺までの距離のうち、近い方。
+        let distance = (half_width / sin.abs()).min(half_height / cos.abs());
+        [
+            (half_width + sin * distance).clamp(0.0, width),
+            (half_height - cos * distance).clamp(0.0, height),
+        ]
+    };
+    let corner = half_width.atan2(half_height) / TAU;
+    let corners = [
+        (corner, [width, 0.0]),
+        (0.5 - corner, [width, height]),
+        (0.5 + corner, [0.0, height]),
+        (1.0 - corner, [0.0, 0.0]),
+    ];
+    let first = start.rem_euclid(1.0);
+    let last = first + (end - start);
+    let mut points = vec![[half_width, half_height], edge(first)];
+    for turn in [0.0, 1.0] {
+        points.extend(corners.iter().filter_map(|&(corner, point)| {
+            let corner = corner + turn;
+            (first < corner && corner < last).then_some(point)
+        }));
+    }
+    points.push(edge(last));
+    points
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::*;
+
+    const SIZE: (f64, f64) = (20.0, 10.0);
+
+    #[track_caller]
+    fn assert_near(actual: impl IntoIterator<Item = f64>, expected: impl IntoIterator<Item = f64>) {
+        let actual: Vec<_> = actual.into_iter().collect();
+        let expected: Vec<_> = expected.into_iter().collect();
+        assert_eq!(actual.len(), expected.len());
+        let near = |(a, b): (&f64, &f64)| (a - b).abs() < 1e-9;
+        assert!(
+            actual.iter().zip(&expected).all(near),
+            "{actual:?}, {expected:?}"
+        );
+    }
+
+    fn corners(quad: &Quad) -> Vec<f64> {
+        quad.corners.concat()
+    }
+
+    fn area(points: &[[f64; 2]]) -> f64 {
+        let next = points.iter().cycle().skip(1);
+        let cross = points
+            .iter()
+            .zip(next)
+            .map(|(a, b)| a[0] * b[1] - a[1] * b[0]);
+        cross.sum::<f64>() / 2.0
+    }
+
+    #[test]
+    fn 回転の向きと中心() {
+        // 右回りに90度回すと、右向きが下向きになる。
+        let quad = Quad::rotated([100.0, 50.0], SIZE, (5.0, 2.0), (2.0, 3.0), PI / 2.0);
+        let expected = [106.0, 40.0, 106.0, 80.0, 76.0, 80.0, 76.0, 40.0];
+        assert_near(corners(&quad), expected);
+        assert_near(quad.point_at([5.0, 2.0]).position, [100.0, 50.0]);
+    }
+
+    #[test]
+    fn 反転しても形は変わらない() {
+        let quad = Quad::upright([1.0, 2.0], [21.0, 12.0], SIZE);
+        for reverse in [(true, false), (false, true), (true, true)] {
+            let reversed = quad.reversed(reverse);
+            let x = if reverse.0 { 20.0 - 3.0 } else { 3.0 };
+            let y = if reverse.1 { 10.0 - 4.0 } else { 4.0 };
+            let expected = quad.point_at([x, y]).position;
+            assert_near(reversed.point_at([3.0, 4.0]).position, expected);
+            assert_eq!(reversed.reversed(reverse), quad);
+        }
+    }
+
+    #[test]
+    fn 画像の外を切っても残りの位置は変わらない() {
+        let quad = Quad {
+            corners: [[0.0, 0.0], [40.0, 5.0], [35.0, 30.0], [-3.0, 22.0]],
+            image: [-4.0, 2.0, 16.0, 14.0],
+        };
+        let clipped = quad.clip_image([0.0, 0.0, 12.0, 10.0]).unwrap();
+        assert_eq!(clipped.image, [0.0, 2.0, 12.0, 10.0]);
+        for image in [[0.0, 2.0], [12.0, 10.0], [3.0, 9.0], [7.5, 5.5]] {
+            let expected = quad.point_at(image).position;
+            assert_near(clipped.point_at(image).position, expected);
+        }
+        // 切るものがなければ、まったく変わらない。
+        assert_eq!(quad.clip_image([-4.0, 2.0, 16.0, 14.0]), Some(quad));
+        for bounds in [
+            [16.0, 0.0, 30.0, 30.0],
+            [-10.0, 0.0, -4.0, 30.0],
+            [0.0, 14.0, 9.0, 20.0],
+            [0.0, -5.0, 9.0, 2.0],
+        ] {
+            assert_eq!(quad.clip_image(bounds), None);
+        }
+    }
+
+    #[test]
+    fn 辺が画素の中心を通るときだけ半画素ずらす() {
+        let upright = |left: f64, top: f64, right: f64, bottom: f64| {
+            Quad::upright([left, top], [right, bottom], SIZE)
+        };
+        for (quad, expected) in [
+            // 軸ごとに決める。
+            (upright(0.5, 1.0, 5.5, 4.0), upright(1.0, 1.0, 6.0, 4.0)),
+            (upright(0.0, -1.5, 5.0, 4.5), upright(0.0, -1.0, 5.0, 5.0)),
+            (upright(0.0, 1.0, 5.0, 4.0), upright(0.0, 1.0, 5.0, 4.0)),
+            (upright(0.25, 1.0, 5.25, 4.0), upright(0.25, 1.0, 5.25, 4.0)),
+            // 片方の辺だけなら、ずらしても合わない。
+            (upright(0.5, 1.0, 5.0, 4.0), upright(0.5, 1.0, 5.0, 4.0)),
+        ] {
+            assert_eq!(quad.aligned(), expected);
+        }
+        // 直角に回しても同じ。計算の誤差は無視する。
+        for quarter in 0..4 {
+            let angle = f64::from(quarter) * PI / 2.0;
+            let quad = Quad::rotated([9.0, 9.0], (5.0, 3.0), (2.5, 1.5), (1.0, 1.0), angle);
+            for value in corners(&quad.aligned()) {
+                assert_near([value], [value.round()]);
+            }
+        }
+        let tilted = Quad::rotated([9.0, 9.0], (5.0, 3.0), (2.5, 1.5), (1.0, 1.0), 0.01);
+        assert_eq!(tilted.aligned(), tilted);
+    }
+
+    #[test]
+    fn 分けた三角形の中の位置のずれは四分の一画素以下になる() {
+        let parallelogram = Quad::rotated([3.0, 4.0], SIZE, (1.0, 2.0), (30.0, 40.0), 0.7);
+        assert_eq!(parallelogram.divisions(), 1);
+        for corners in [
+            [[10.0, 0.0], [20.0, 0.0], [30.0, 40.0], [0.0, 40.0]],
+            [[300.0, 0.0], [310.0, 5.0], [700.0, 600.0], [0.0, 500.0]],
+            [[0.0, 0.0], [100.0, 0.0], [0.0, 100.0], [100.0, 100.0]],
+        ] {
+            let quad = Quad {
+                corners,
+                image: [0.0, 0.0, SIZE.0, SIZE.1],
+            };
+            let divisions = quad.divisions();
+            assert!((2..=MAX_DIVISIONS).contains(&divisions));
+            for (x, y) in (0..divisions).flat_map(|x| (0..divisions).map(move |y| (x, y))) {
+                for triangle in quad.cell(x, y, divisions).triangles().as_chunks::<3>().0 {
+                    // 三角形の辺の中点と重心。
+                    for weights in [
+                        [0.5, 0.5, 0.0],
+                        [0.0, 0.5, 0.5],
+                        [0.5, 0.0, 0.5],
+                        [1.0 / 3.0; 3],
+                    ] {
+                        let mean = |value: fn(&Point) -> [f64; 2]| {
+                            [0, 1].map(|axis| {
+                                let values = triangle.iter().map(|point| value(point)[axis]);
+                                values.zip(weights).map(|(a, b)| a * b).sum::<f64>()
+                            })
+                        };
+                        let position = mean(|point| point.position);
+                        let expected = quad.point_at(mean(|point| point.image)).position;
+                        let error = (position[0] - expected[0]).hypot(position[1] - expected[1]);
+                        assert!(error <= 0.25 + 1e-9, "{error}");
+                    }
+                }
+            }
+        }
+        // 極端な形でも、数を抑える。
+        let huge = Quad {
+            corners: [[0.0, 0.0], [1e30, 0.0], [0.0, 1e30], [1e30, 1e30]],
+            image: [0.0, 0.0, 1.0, 1.0],
+        };
+        assert_eq!(huge.divisions(), MAX_DIVISIONS);
+    }
+
+    #[test]
+    fn 画素の境に合う四角形だけ縁から離さない() {
+        assert_eq!(
+            Quad::upright([1.0, 2.0], [41.0, 7.0], SIZE).margin(),
+            [0.0; 2]
+        );
+        // 拡大すると、計算の誤差の分だけになる。
+        let quad = Quad::upright([1.25, 2.0], [41.25, 32.0], SIZE);
+        assert_eq!(quad.margin(), [1.0 / 256.0; 2]);
+        // 横を1/4、縦を1/2に縮めると、画面の1/256画素の分は、画像の4/256と2/256画素になる。
+        let quad = Quad::upright([1.25, 2.0], [6.25, 7.0], SIZE);
+        assert_near(quad.margin(), [4.0 / 256.0, 2.0 / 256.0]);
+        let quad = Quad::rotated([1.0, 2.0], SIZE, (0.0, 0.0), (0.25, 0.5), 0.6);
+        assert_near(quad.margin(), [4.0 / 256.0, 2.0 / 256.0]);
+        // 面積がなくても、無限大や非数にならない。
+        for end in [[1.25, 9.0], [1.25, 2.0]] {
+            let quad = Quad::upright([1.25, 2.0], end, SIZE);
+            assert_eq!(quad.margin(), [1.0 / 256.0; 2]);
+        }
+        assert_eq!(
+            inset([0.0, 0.0, 8.0, 2.0], [1.0, 5.0]),
+            [1.0, 1.0, 7.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn 多角形を矩形で切る() {
+        let quad = Quad::rotated([0.0, 0.0], SIZE, (10.0, 5.0), (1.0, 1.0), 0.6);
+        let points = |quad: &Quad| -> Vec<Point> {
+            let [left, top, right, bottom] = quad.image;
+            [[left, top], [right, top], [right, bottom], [left, bottom]]
+                .map(|image| quad.point_at(image))
+                .to_vec()
+        };
+        // 完全に内側と、完全に外側。
+        let all = [-50.0, -50.0, 50.0, 50.0];
+        assert_eq!(clip(points(&quad), all), points(&quad));
+        assert!(clip(points(&quad), [20.0, -50.0, 50.0, 50.0]).is_empty());
+        // 4つに分けて切った部分の、面積の合計は変わらない。
+        let bounds = [
+            [-50.0, -50.0, 1.0, 2.0],
+            [1.0, -50.0, 50.0, 2.0],
+            [-50.0, 2.0, 1.0, 50.0],
+            [1.0, 2.0, 50.0, 50.0],
+        ];
+        let mut sum = 0.0;
+        for bounds in bounds {
+            let clipped = clip(points(&quad), bounds);
+            for point in &clipped {
+                let [x, y] = point.position;
+                assert!(
+                    (bounds[0]..=bounds[2]).contains(&x) && (bounds[1]..=bounds[3]).contains(&y)
+                );
+                assert_near(quad.point_at(point.image).position, point.position);
+            }
+            let triangles: Vec<_> = fan(&clipped).map(|point| point.position).collect();
+            sum += triangles
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|triangle| area(triangle))
+                .sum::<f64>();
+        }
+        assert_near([sum], [200.0]);
+        assert_eq!(fan(&[]).count(), 0);
+    }
+
+    #[test]
+    fn 隣り合う多角形の切った点は正確に一致する() {
+        let point = |x: f64, y: f64| Point {
+            position: [x, y],
+            image: [0.0; 2],
+        };
+        let (a, b) = (point(0.1, 0.7), point(9.3, 5.9));
+        for limit in [0.3, 1.7, 9.2] {
+            assert_eq!(cross(&a, &b, 0, limit), cross(&b, &a, 0, limit));
+            assert_eq!(cross(&a, &b, 0, limit).position[0], limit);
+        }
+    }
+
+    #[test]
+    fn 扇形の頂点() {
+        // 45度は、横長の画像の上の辺に当たる。
+        let points = sector(SIZE, 0.0, 0.125);
+        assert_near(points.concat(), [10.0, 5.0, 10.0, 0.0, 15.0, 0.0]);
+        // 真右から真下まで。右下の角を通る。
+        let points = sector(SIZE, 0.25, 0.5);
+        let expected = [10.0, 5.0, 20.0, 5.0, 20.0, 10.0, 10.0, 10.0];
+        assert_near(points.concat(), expected);
+        // 真上をまたぐ。左上と右上の角を通る。1周ずらしても同じ。
+        for turn in [-3.0, -1.0, 0.0, 5.0] {
+            let points = sector(SIZE, 0.75 + turn, 1.25 + turn);
+            let expected = [10.0, 5.0, 0.0, 5.0, 0.0, 0.0, 20.0, 0.0, 20.0, 5.0];
+            assert_near(points.concat(), expected);
+        }
+        // 2つに分けた面積の合計は、画像の面積になる。
+        for start in [0.0, 0.1, 0.3, 0.62, 0.97] {
+            for size in [0.01, 0.2, 0.5, 0.77, 0.99] {
+                let end = start + size;
+                let sum = area(&sector(SIZE, start, end)) + area(&sector(SIZE, end, start + 1.0));
+                assert_near([sum], [200.0]);
+            }
+        }
+    }
+}

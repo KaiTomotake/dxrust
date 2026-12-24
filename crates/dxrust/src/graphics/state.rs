@@ -108,6 +108,8 @@ pub(crate) struct DrawSetting {
     ignore_graph_color: bool,
     /// `NoBlend`でも、`blend_param`を使うか。
     use_no_blend_mode_param: bool,
+    /// 平行四辺形でない四角形に画像を貼るときに、細かく分けずに描くか。
+    pub(super) use_old_draw_modi_graph_code: bool,
     /// 設定された描く範囲。描画先からはみ出すことがある。描画先の全体なら`None`。
     area: Option<Rect>,
     /// 描画先を替えたときに、描く範囲を戻すか。
@@ -129,6 +131,7 @@ impl Default for DrawSetting {
             write_alpha_channel: true,
             ignore_graph_color: false,
             use_no_blend_mode_param: false,
+            use_old_draw_modi_graph_code: false,
             area: None,
             reset_on_set_draw_screen: true,
             transform_2d: IDENTITY_2D,
@@ -228,6 +231,29 @@ impl DrawSetting {
     /// 描く範囲を、描画先の全体に戻す。
     pub(super) fn reset_area(&mut self) {
         self.area = None;
+    }
+
+    /// 混ぜない設定なら、アルファブレンドにする。不透明度は変えない。
+    pub(super) fn with_alpha_blend(mut self) -> Self {
+        if self.blend_mode == BlendMode::NoBlend {
+            self.blend_param = self.diffuse_color().a;
+            self.blend_mode = BlendMode::Alpha;
+        }
+        self
+    }
+
+    /// Zバッファだけに描く設定にする。描画先の色とアルファは変えず、アルファが0でない画素を描く。
+    pub(super) fn draw_only_z(&mut self) {
+        self.blend_mode = BlendMode::DestColor;
+        self.blend_param = 255;
+        self.alpha_test = Some((CmpType::Greater, 0));
+    }
+
+    /// `draw_only_z`が変える設定を、`other`のものにする。
+    pub(super) fn restore_blend(&mut self, other: &Self) {
+        self.blend_mode = other.blend_mode;
+        self.blend_param = other.blend_param;
+        self.alpha_test = other.alpha_test;
     }
 
     /// 頂点の色。原典の`GetDiffuseColor`に当たる。
