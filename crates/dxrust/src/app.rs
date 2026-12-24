@@ -48,6 +48,7 @@ impl DxBuilder {
         self.log.validate()?;
         self.font.validate()?;
         let file = FileState::new(&self.file)?;
+        let graphics = GraphicsState::new(&self.graphics, self.window.draw_screen_size())?;
 
         let slot = InstanceSlot::acquire()?;
         // DPIに関わるWin32の関数を呼ぶ前に設定する。
@@ -63,7 +64,7 @@ impl DxBuilder {
             inner: Rc::new(Inner {
                 panics: PanicStore::default(),
                 window: WindowState::new(&self.window),
-                graphics: GraphicsState::new(&self.graphics),
+                graphics,
                 log,
                 file,
                 font: FontState::new(&self.font),

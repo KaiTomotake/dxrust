@@ -211,14 +211,19 @@ impl WindowConfig {
         Ok(())
     }
 
+    /// 描画画面の大きさを返す。`emulation_320x240`では、`graph_mode`の設定と異なる。
+    pub(crate) fn draw_screen_size(&self) -> (u32, u32) {
+        if self.emulation_320x240 {
+            EMULATION_SIZE
+        } else {
+            self.screen_size
+        }
+    }
+
     fn layout(&self) -> Layout {
         let mut layout = Layout {
             window_mode: self.window_mode,
-            screen_size: if self.emulation_320x240 {
-                EMULATION_SIZE
-            } else {
-                self.screen_size
-            },
+            screen_size: self.draw_screen_size(),
             emulation_320x240: self.emulation_320x240,
             display_area: self.display_area,
             style: self.style,
@@ -902,7 +907,7 @@ impl Inner {
         // 途中で呼ばれたコールバックが大きさを変えていれば、後から設定された方を残す。
         // 失敗したときは、設定が元に戻っていなければ、画面も合わせる。
         if self.window.screen_size() == (width, height) {
-            self.graphics.replace_screen(screen);
+            self.graphics.replace_screen(screen, (width, height))?;
         }
         Ok(applied?)
     }
@@ -1154,6 +1159,7 @@ impl Dx {
     ///
     /// 今と同じ大きさなら何もしません。異なる大きさにすると、画面の内容は消え、透明な黒になります。
     /// ウィンドウは画面の中央に移ります。DxLibと異なり、作成済みの画像などのハンドルはそのまま使えます。
+    /// カメラとワールド行列は、[`Dx::set_def_transform_matrix`]と同じ状態に戻ります。
     ///
     /// # Errors
     ///

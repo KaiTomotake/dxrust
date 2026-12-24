@@ -39,6 +39,8 @@
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
+| `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示に使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
@@ -170,6 +172,17 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 文字列を並べる位置は、`FontResource::layout`で計算します。描画や計測でも、同じ結果になるように、この関数を使います。計測に要る最終位置など、足りない値は、この関数が返すようにします。
 
 `Font`はテクスチャを持ちません。描画の処理は、`Glyph`の画像からテクスチャを作ります。字形は、`font_max_width_to_handle`の値より大きいことがあります。
+### 座標変換
+
+3D描画に使う行列は、`GraphicsState::transform`で読める`Transform`にすべて集めています。行列を変えるときは
+`GraphicsState::update_transform`を使います。失敗したときに何も変えないように、値を確かめてから書き換えます。
+
+行列は`f64`で持ちます。3Dの頂点は、CPUで`f64`のままビュー座標まで変換するか、ワールド行列とビュー行列を`f64`で
+掛けてから`f32`にしてシェーダーに渡します。原点から遠い座標を`f32`のワールド座標にすると、位置がずれるためです。
+DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
+
+2D描画の変換行列は、`DrawSetting`から`DrawState`に渡り、`base.hlsl`の頂点シェーダーで掛けます。
+変換が違う三角形は、別の命令に分かれます。
 
 ### 音
 

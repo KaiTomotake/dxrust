@@ -2,7 +2,10 @@
 
 use dxrust_core::ColorU8;
 
-use super::blend::{BlendMode, CustomBlend, ShaderBlend};
+use super::{
+    blend::{BlendMode, CustomBlend, ShaderBlend},
+    transform::{IDENTITY_2D, Matrix2d},
+};
 use crate::{Dx, Error, Rect};
 
 /// 画像を拡大、縮小するときの、画素の選び方です。DxLibの`DX_DRAWMODE_…`に当たります。
@@ -93,6 +96,7 @@ pub(crate) struct DrawSetting {
     use_no_blend_mode_param: bool,
     /// 画面の全体なら`None`。空の矩形なら、何も描かない。
     area: Option<Rect>,
+    pub(super) transform_2d: Matrix2d,
 }
 
 impl Default for DrawSetting {
@@ -109,6 +113,7 @@ impl Default for DrawSetting {
             ignore_graph_color: false,
             use_no_blend_mode_param: false,
             area: None,
+            transform_2d: IDENTITY_2D,
         }
     }
 }
@@ -126,6 +131,7 @@ pub(crate) struct DrawState {
     pub(super) add_color: [i32; 3],
     /// 画面の全体なら`None`。
     pub(super) area: Option<Rect>,
+    pub(super) transform_2d: Matrix2d,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -208,6 +214,7 @@ impl DrawSetting {
             alpha_test: (cmp_type.passes(), alpha_ref),
             add_color: self.add_color,
             area: self.area,
+            transform_2d: self.transform_2d,
         }
     }
 }
@@ -216,7 +223,7 @@ impl DrawSetting {
 ///
 /// 設定は、後から描くものに適用されます。描画を使わない設定でも、値を変えて取得できます。
 impl Dx {
-    fn update_draw_setting(&self, update: impl FnOnce(&mut DrawSetting)) {
+    pub(super) fn update_draw_setting(&self, update: impl FnOnce(&mut DrawSetting)) {
         let graphics = &self.enter().graphics;
         let mut setting = graphics.draw_setting.get();
         update(&mut setting);
