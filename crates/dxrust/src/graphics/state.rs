@@ -68,7 +68,7 @@ pub enum CmpType {
 
 impl CmpType {
     /// アルファが、基準より小さい、等しい、大きいときに描くか。
-    fn passes(self) -> [bool; 3] {
+    pub(super) fn passes(self) -> [bool; 3] {
         match self {
             Self::Never => [false, false, false],
             Self::Less => [true, false, false],

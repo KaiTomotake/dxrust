@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D11::{
 
 use super::{
     super::{
-        depth_fog::{STAGE_NUM, TextureAddressMode},
+        depth_fog::STAGE_NUM,
         state::{DrawState, SamplerKey},
         user_shader::CONSTANT_BUFFER_SLOT_NUM,
     },
@@ -45,7 +45,7 @@ pub(in crate::graphics) struct ShaderSet<'a> {
     pub(in crate::graphics) constant_buffers: [ConstantBuffers; 3],
     /// どのシェーダーからも読める画像。
     pub(in crate::graphics) textures: [Option<ID3D11ShaderResourceView>; STAGE_NUM],
-    pub(in crate::graphics) texture_address: [[TextureAddressMode; 2]; STAGE_NUM],
+    pub(in crate::graphics) samplers: [SamplerKey; STAGE_NUM],
 }
 
 /// 利用者のシェーダーで描く先。
@@ -60,7 +60,7 @@ pub(in crate::graphics) struct ShaderOutput {
 impl Batch {
     /// 利用者のシェーダーで、`geometry`の頂点を描く。
     ///
-    /// `state`のうち、図形の種類と、`base.hlsl`の定数に当たる値は使わない。
+    /// `state`のうち、図形の種類、画像の読み方と、`base.hlsl`の定数に当たる値は使わない。
     /// 追加された図形より先に描くため、先に`render`を呼ぶ。
     pub(in crate::graphics) fn draw_with_shaders(
         &self,
@@ -91,11 +91,7 @@ impl Batch {
             _ => (None, None),
         };
         let mut samplers = [const { None }; STAGE_NUM];
-        for (sampler, address) in samplers.iter_mut().zip(shaders.texture_address) {
-            let key = SamplerKey {
-                address,
-                ..state.sampler
-            };
+        for (sampler, key) in samplers.iter_mut().zip(shaders.samplers) {
             *sampler = Some(cached(device, &self.samplers, key, |key| {
                 create_sampler(device, key)
             })?);

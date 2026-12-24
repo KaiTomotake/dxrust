@@ -376,6 +376,19 @@ impl Dx {
         self.polygon_painter(None)?
             .draw_solid_3d(name, topology, vertices, indices)
     }
+
+    /// `positions`を2つずつ結ぶ線を描く。`positions`はワールド座標で、[`Dx::set_transform_to_world`]の行列を使わない。
+    pub(crate) fn draw_world_lines_3d(
+        &self,
+        name: &'static str,
+        positions: &[VectorD],
+        color: ColorU8,
+    ) -> Result<(), Error> {
+        let painter = self.polygon_painter(None)?.in_world();
+        let vertices = positions.iter().map(|&position| (position, color));
+        let indices: Vec<_> = (0..positions.len()).collect();
+        painter.draw_solid_3d(name, Topology::Lines, vertices, &indices)
+    }
 }
 
 /// `Mesh`の頂点の番号から作る図形。

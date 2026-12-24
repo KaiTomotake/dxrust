@@ -299,6 +299,8 @@ pub(super) struct ShaderBlend {
     pub(super) mul: bool,
     /// アルファが掛かった色として扱う。
     pub(super) premul_alpha: bool,
+    /// 最後に、色にアルファを掛ける。
+    pub(super) mul_alpha: bool,
 }
 
 /// [`BlendMode`]ごとの設定。
@@ -319,6 +321,7 @@ impl BlendMode {
             x4: false,
             mul: false,
             premul_alpha: false,
+            mul_alpha: false,
         };
         const PREMUL: ShaderBlend = ShaderBlend {
             premul_alpha: true,

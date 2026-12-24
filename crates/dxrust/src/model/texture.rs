@@ -5,7 +5,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dxrust_core::{BaseImage, ColorData, ColorF, ColorU8, ImageError};
+use dxrust_core::{
+    BaseImage,
+    ColorData,
+    ColorF,
+    ColorU8,
+    CompressedFormat,
+    ImageError,
+    PixelAlpha,
+    TextureFormat,
+};
 use dxrust_model::Texture;
 
 use crate::{Dx, Error, Graph, GraphData, GraphImage, GraphOptions, LoadImageOptions, TransColor};
@@ -17,8 +26,8 @@ const MIN_NEXT_PIXEL_LENGTH: f32 = 0.000_001;
 pub(super) enum ModelTexture {
     /// 画像がない。読み込まない設定のときと、テクスチャにファイルの名前がないとき。
     None,
-    /// ファイルから作った画像。
-    Loaded(Graph),
+    /// ファイルから作った画像と、半透明の画素があるか。
+    Loaded { graph: Graph, semi_trans: bool },
     /// 利用者が渡した画像。
     User(Graph),
 }
@@ -28,16 +37,27 @@ impl ModelTexture {
     pub(super) fn duplicate(&self, dx: &Dx) -> Result<Self, Error> {
         Ok(match self {
             Self::None => Self::None,
-            Self::Loaded(graph) => Self::Loaded(dx.clone_graph(graph)?),
+            Self::Loaded { graph, semi_trans } => Self::Loaded {
+                graph: dx.clone_graph(graph)?,
+                semi_trans: *semi_trans,
+            },
             Self::User(graph) => Self::User(graph.clone()),
         })
     }
 
-    #[cfg(feature = "testing")]
     pub(super) fn graph(&self) -> Option<&Graph> {
         match self {
             Self::None => None,
-            Self::Loaded(graph) | Self::User(graph) => Some(graph),
+            Self::Loaded { graph, .. } | Self::User(graph) => Some(graph),
+        }
+    }
+
+    /// 半透明の画像か。利用者が渡した画像は、画素を調べずに、アルファチャンネルを持つかで決める。
+    pub(super) fn is_semi_trans(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Loaded { semi_trans, .. } => *semi_trans,
+            Self::User(graph) => graph.has_alpha_channel(),
         }
     }
 }
@@ -103,6 +123,7 @@ impl<'a, 'b> TextureLoader<'a, 'b> {
                 image = scale(&image.into_base_image()?, mask.width(), mask.height())?.into();
             }
         }
+        let semi_trans = alpha.is_some() || is_semi_trans(&image)?;
         let data = GraphData {
             image,
             alpha_mask: alpha,
@@ -113,7 +134,7 @@ impl<'a, 'b> TextureLoader<'a, 'b> {
             ..Default::default()
         };
         let graph = self.dx.create_graph_with_mip_maps(data, &options)?;
-        Ok(ModelTexture::Loaded(graph))
+        Ok(ModelTexture::Loaded { graph, semi_trans })
     }
 
     fn load_color(&mut self, path: &Path, all_zero_to_xrgb8: bool) -> Result<GraphImage, Error> {
@@ -177,6 +198,18 @@ impl<'a, 'b> TextureLoader<'a, 'b> {
     fn log(&self, text: std::fmt::Arguments<'_>) {
         let _ = self.dx.log_file_fmt_add(text);
     }
+}
+
+/// 画像を、半透明とみなすか。圧縮した画像は、展開せずに形式で決める。
+fn is_semi_trans(image: &GraphImage) -> Result<bool, ImageError> {
+    let alpha = match image {
+        GraphImage::BaseImage(image) => image.check_pixel_alpha(),
+        GraphImage::TextureImage(image) => match image.format() {
+            TextureFormat::Compressed(format) => return Ok(format != CompressedFormat::Dxt1),
+            TextureFormat::Normal(_) => image.convert_normal_format(0, 0)?.check_pixel_alpha(),
+        },
+    };
+    Ok(alpha == PixelAlpha::Translucent)
 }
 
 /// 名前が`.bmp`で終わるとき、`.bin`に変えた名前。
