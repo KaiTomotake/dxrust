@@ -500,7 +500,10 @@ impl Dx {
 
     /// 描画先を設定します。`SetDrawScreen`に当たります。既定値は[`DrawScreen::Back`]です。
     ///
-    /// 描く範囲([`Dx::set_draw_area`])を、新しい描画先の全体に戻します。
+    /// 描く範囲([`Dx::set_draw_area`])を、新しい描画先の全体に戻します。カメラとワールド行列も、新しい描画先に
+    /// 合わせた既定の状態に戻します([`Dx::set_def_transform_matrix`])。
+    /// 戻さないようにするには、[`Dx::set_use_set_draw_screen_setting_reset`]を使います。
+    ///
     /// 描画先の内容は変わりません。
     ///
     /// 描画先にしている画像は、[`Dx::draw_graph`]などで描けません。先に描画先を替えてください。
@@ -532,6 +535,15 @@ impl Dx {
         graphics.resolve_target()?;
         // 表示する間に、画面の大きさが変わっていることがある。
         let screen = screen.unwrap_or_else(|| graphics.main.borrow().clone());
+        let reset = self.use_set_draw_screen_setting_reset();
+        self.enter().graphics.update_transform(|transform| {
+            if reset {
+                transform.reset(screen.size())
+            } else {
+                transform.set_screen_size(screen.size());
+                Ok(())
+            }
+        })?;
         graphics.front_copied_at.set(Instant::now());
         let old = graphics.target.replace(Target {
             draw_screen,
@@ -539,7 +551,7 @@ impl Dx {
         });
         drop(old);
         self.update_draw_setting(|setting| {
-            if setting.reset_on_set_draw_screen {
+            if reset {
                 setting.reset_area();
             }
         });
@@ -564,16 +576,17 @@ impl Dx {
         }
     }
 
-    /// [`Dx::set_draw_screen`]が、描く範囲を描画先の全体に戻すかを設定します。
+    /// [`Dx::set_draw_screen`]が、描く範囲とカメラ、ワールド行列を既定の状態に戻すかを設定します。
     /// `SetUseSetDrawScreenSettingReset`に当たります。
     ///
     /// 既定値は`true`です。`false`にすると、[`Dx::set_draw_area`]で設定した範囲のうち、新しい描画先の
     /// 内側にある部分に描きます。元の描画先からはみ出していた部分も、新しい描画先の内側なら含みます。
+    /// カメラの行列は変わりません。その後に設定した射影と画面の中心は、新しい描画先の大きさに合わせます。
     pub fn set_use_set_draw_screen_setting_reset(&self, reset: bool) {
         self.update_draw_setting(|setting| setting.reset_on_set_draw_screen = reset);
     }
 
-    /// [`Dx::set_draw_screen`]が、描く範囲を描画先の全体に戻すかを返します。
+    /// [`Dx::set_draw_screen`]が、描く範囲とカメラ、ワールド行列を既定の状態に戻すかを返します。
     /// `GetUseSetDrawScreenSettingReset`に当たります。
     pub fn use_set_draw_screen_setting_reset(&self) -> bool {
         self.draw_setting().reset_on_set_draw_screen

@@ -2,7 +2,10 @@
 
 use dxrust_core::ColorU8;
 
-use super::blend::{BlendMode, CustomBlend, ShaderBlend};
+use super::{
+    blend::{BlendMode, CustomBlend, ShaderBlend},
+    transform::{IDENTITY_2D, Matrix2d},
+};
 use crate::{Dx, Error, Rect};
 
 /// 画像を拡大、縮小するときの、画素の選び方です。DxLibの`DX_DRAWMODE_…`に当たります。
@@ -95,6 +98,7 @@ pub(crate) struct DrawSetting {
     area: Option<Rect>,
     /// 描画先を替えたときに、描く範囲を戻すか。
     pub(super) reset_on_set_draw_screen: bool,
+    pub(super) transform_2d: Matrix2d,
 }
 
 impl Default for DrawSetting {
@@ -112,6 +116,7 @@ impl Default for DrawSetting {
             use_no_blend_mode_param: false,
             area: None,
             reset_on_set_draw_screen: true,
+            transform_2d: IDENTITY_2D,
         }
     }
 }
@@ -129,6 +134,7 @@ pub(crate) struct DrawState {
     pub(super) add_color: [i32; 3],
     /// 設定された描く範囲。[`DrawState::area_in`]で、描画先の内側だけにする。
     area: Option<Rect>,
+    pub(super) transform_2d: Matrix2d,
 }
 
 impl DrawState {
@@ -150,6 +156,7 @@ impl DrawState {
             alpha_test: (CmpType::Always.passes(), 0),
             add_color: [0; 3],
             area: None,
+            transform_2d: IDENTITY_2D,
         }
     }
 
@@ -252,6 +259,7 @@ impl DrawSetting {
             alpha_test: (cmp_type.passes(), alpha_ref),
             add_color: self.add_color,
             area: self.area,
+            transform_2d: self.transform_2d,
         }
     }
 }

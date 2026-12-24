@@ -31,12 +31,14 @@ use dxrust::{
     GraphOptions,
     GraphicsError,
     ImageError,
+    Matrix,
     MultiSample,
     Rect,
     ScreenOptions,
     SwapEffect,
     TextureFormat,
     TextureImage,
+    Vector,
     ZBufferBitDepth,
     testing::{
         compose,
@@ -1312,6 +1314,8 @@ fn 画像の一部を別の画像に写す() {
     // 写した結果に、描画の設定は影響しない。
     dx.set_draw_blend_mode(BlendMode::Add, 100);
     dx.set_draw_bright(1, 2, 3);
+    dx.set_transform_to_2d(Matrix::scaling(Vector::new(0.5, 0.5, 1.0)))
+        .unwrap();
     for multi_sample in [MultiSample::default(), MSAA] {
         for channel_format in [channels(4, ChannelType::U8), wide] {
             let screen_options = ScreenOptions {
@@ -1338,7 +1342,9 @@ fn 画像の一部を別の画像に写す() {
                     dx.set_draw_screen(&dest).unwrap();
                     dx.set_draw_blend_mode(BlendMode::NoBlend, 0);
                     dx.set_draw_bright(255, 255, 255);
-                    dx.draw_graph(0, 0, &solid(&dx, 7, 6, BLUE), false).unwrap();
+                    // 描画先を替えても、2D描画の行列は残る。半分の大きさになる。
+                    dx.draw_graph(0, 0, &solid(&dx, 14, 12, BLUE), false)
+                        .unwrap();
                 }
                 dx.blt_draw_valid_graph(&source, rect, left, top, &dest)
                     .unwrap();

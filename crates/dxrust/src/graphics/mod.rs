@@ -6,6 +6,7 @@
 
 mod batch;
 mod blend;
+mod camera;
 mod device;
 mod display;
 mod frame;
@@ -19,6 +20,7 @@ mod shader;
 mod state;
 mod surfaces;
 mod swap_chain;
+mod transform;
 
 use std::{
     cell::{Cell, RefCell},
@@ -40,9 +42,11 @@ use self::{
     screen::{CLEAR_DEPTH, ScreenDesc},
     state::{DrawSetting, DrawState},
     swap_chain::SwapChain,
+    transform::Transform,
 };
 pub use self::{
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
+    camera::CameraClip,
     device::{AdapterLuid, FeatureLevel},
     display::{
         DisplayInfo,
@@ -75,6 +79,7 @@ pub(crate) use self::{
     screen::Screen,
 };
 use crate::{
+    CoreError,
     Dx,
     DxBuilder,
     Error,
@@ -147,19 +152,21 @@ pub(crate) struct GraphicsState {
     wait_vsync: Cell<bool>,
     scaling: Cell<FullScreenScalingMode>,
     draw_setting: Cell<DrawSetting>,
+    transform: RefCell<Transform>,
     frame: Cell<FrameInfo>,
 }
 
 impl GraphicsState {
-    pub(crate) fn new(config: &GraphicsConfig) -> Self {
-        Self {
+    pub(crate) fn new(config: &GraphicsConfig, screen_size: (u32, u32)) -> Result<Self, CoreError> {
+        Ok(Self {
             graphics: RefCell::new(None),
             background: Cell::new([0; 4]),
             wait_vsync: Cell::new(config.wait_vsync),
             scaling: Cell::new(config.scaling()),
             draw_setting: Cell::default(),
+            transform: RefCell::new(Transform::new(screen_size)?),
             frame: Cell::default(),
-        }
+        })
     }
 
     /// 描画の資源を返す。借用を残さないように、共有の値を返す。
@@ -187,10 +194,15 @@ impl GraphicsState {
 
     /// 描画画面を、`prepare_screen`が作ったものに替える。
     ///
-    /// 描画画面が描画先なら、描く範囲を全体に戻す。画像が描画先なら、描画先は変えない。
-    pub(crate) fn replace_screen(&self, screen: Option<Screen>) {
+    /// 描画画面が描画先なら、描く範囲とカメラを既定の状態に戻す。画像が描画先なら、描画先もカメラも変えない。
+    pub(crate) fn replace_screen(
+        &self,
+        screen: Option<Screen>,
+        screen_size: (u32, u32),
+    ) -> Result<(), CoreError> {
         let graphics = self.get().ok();
         if !(graphics.as_ref()).is_some_and(|graphics| graphics.draw_screen().is_graph()) {
+            self.transform.borrow_mut().reset(screen_size)?;
             let mut setting = self.draw_setting.get();
             setting.reset_area();
             self.draw_setting.set(setting);
@@ -198,6 +210,7 @@ impl GraphicsState {
         if let (Some(graphics), Some(screen)) = (graphics, screen) {
             graphics.replace_main(screen);
         }
+        Ok(())
     }
 
     /// 描画の資源を手放す。
