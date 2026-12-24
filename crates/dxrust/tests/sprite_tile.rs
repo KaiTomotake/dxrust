@@ -678,3 +678,31 @@ fn 円グラフの誤った引数がエラーになる() {
     dx.draw_circle_gauge(5, 5, f64::MAX, &style, &graph)
         .unwrap();
 }
+
+#[test]
+fn 縮小した傾かないタイルでも隣の画素が混ざらない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    // 中央の20×20が緑で、その周りが赤。
+    let green = [0, 255, 0, 255];
+    let part = Rect::new(10, 10, 30, 30);
+    let pixels: Vec<Rgba> = (0..1600)
+        .map(|i| {
+            if part.contains_point((i % 40, i / 40)) {
+                green
+            } else {
+                [255, 0, 0, 255]
+            }
+        })
+        .collect();
+    let graph = opaque_graph(&dx, 40, &pixels);
+    let part = dx.derivation_graph(&graph, part).unwrap();
+    let whole = Rect::new(0, 0, WIDTH as i32, HEIGHT as i32);
+    // タイルの縁は、最初のタイルでは画素の中心から離れ、隣のタイルでは中心に重なる。
+    for angle in [0.0, TAU / 4.0] {
+        let image = draw(&dx, || {
+            dx.draw_tile(whole, (0, 0), 1.0 / 12.0, angle, &part, false)
+        });
+        common::assert_pixels(&image, |_, _| green);
+    }
+}

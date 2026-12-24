@@ -767,7 +767,6 @@ mod tests {
             ] {
                 assert_eq!(quad.margin(false).map(|margin| margin > 0.0), expected);
                 // 画像を1/4回転しても、画像の縦と横の向きで決まる。
-
                 let turned = Quad {
                     corners: quad.corners.map(|[x, y]| [-y, x]),
                     ..quad
@@ -775,6 +774,27 @@ mod tests {
                 assert_eq!(turned.margin(false).map(|margin| margin > 0.0), expected);
             }
         }
+        // 反転しても同じ。
+        for reverse in [(true, false), (false, true), (true, true)] {
+            let quad = upright([1.5, 2.25], [6.5, 7.25]).reversed(reverse);
+            assert_near(quad.margin(false), [4.0 * MIN, 0.0]);
+            let turned = Quad {
+                corners: quad.corners.map(|[x, y]| [-y, x]),
+                ..quad
+            };
+            assert_near(turned.margin(false), [4.0 * MIN, 0.0]);
+        }
+        // 縁の片方だけが画素の境に合っても、もう片方が画素の中心に近ければ離す。並べても、向きごとに決める。
+        for (left_top, right_bottom) in [([1.0, 2.0], [6.5, 7.0]), ([1.5, 2.0], [6.0, 7.0])] {
+            for repeated in [false, true] {
+                let [x, y] = upright(left_top, right_bottom).margin(repeated);
+                assert!(x > 0.0);
+                assert_eq!(y, 0.0);
+            }
+        }
+        // 並べるときは、画素の境から少しずれただけでも離す。
+        let margin = upright([1.0, 2.0], [6.05, 7.05]).margin(true);
+        assert!(margin.iter().all(|value| *value > 0.0));
         // 大きく拡大すると、画素の中心が離れていても、画像の座標では縁に近い。
         let quad = upright([1.25, 2.25], [2001.25, 1002.25]);
         assert_eq!(quad.margin(false), [MIN; 2]);
