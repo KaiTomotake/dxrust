@@ -391,7 +391,7 @@ float4 ps_main(Pixel input) : SV_Target
     clip(rate - 0.5f / 255.0f);
 #endif
 #ifdef MATERIAL_MAPS
-    graph = blend_sub_graph(graph, input.sub_uv);
+    graph = blend_sub_graph(graph, input.sub_uv, PremulAlpha);
 #ifdef PIXEL_SURFACE
     input.normal = map_normal(input.uv, input.normal, input.tangent, input.binormal);
 #endif
@@ -405,7 +405,10 @@ float4 ps_main(Pixel input) : SV_Target
 #endif
 #if defined(MATERIAL_MAPS) && defined(PIXEL_LIGHTING)
     float4 color = shade_material(graph, total_light(input.view_position, input.normal), input.uv,
-        input.normal, input.diffuse.rgb, input.specular, coverage);
+        input.normal, input.diffuse.rgb, input.specular, PremulAlpha);
+    // 乗算する画像のアルファも、色に掛かっている。
+    graph.a = color.a;
+    coverage = coverage_of(color, PremulAlpha);
     color.a *= input.diffuse.a * rate;
 #else
 #ifdef PIXEL_LIGHTING

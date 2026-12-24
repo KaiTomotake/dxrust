@@ -1450,6 +1450,117 @@ fn アルファを掛けた色に各種の画像を合成する() {
 }
 
 #[test]
+fn アルファが掛かった画像に各種の画像を合成する() {
+    let _lock = common::lock();
+    let dx = init();
+    scaled(Lights::DEFAULT, 0.6).set(&dx);
+    // フォグと足す色にも、同じアルファを掛ける。
+    dx.set_fog_enable(true);
+    dx.set_fog_color(90, 40, 10);
+    dx.set_fog_mode(FogMode::Linear);
+    dx.set_fog_start_end(40.0, 80.0).unwrap();
+    // アルファを掛けても、整数になる色。
+    let straight: [Rgba; 8] =
+        [0, 51, 102, 153, 204, 255, 51, 204].map(|alpha| [200, 100, 50, alpha]);
+    let premultiplied = straight.map(|[r, g, b, a]| {
+        let multiply = |value: u8| (u32::from(value) * u32::from(a) / 255) as u8;
+        [multiply(r), multiply(g), multiply(b), a]
+    });
+    for material_type in [
+        MaterialType::Normal,
+        MaterialType::Toon,
+        MaterialType::Toon2,
+    ] {
+        for blend_type in BLEND_TYPES {
+            let mut material = with_type(overwrite(), material_type);
+            // 1を超えない色にする。
+            material.diffuse = color_f([120, 90, 60, 255]);
+            material.specular = color_f([40, 50, 60, 0]);
+            material.diffuse_layers = vec![layer(0)];
+            material.toon.diffuse_grad_texture = GradTexture::Texture(1);
+            material.toon.diffuse_grad_blend_type = blend_type;
+            material.toon.specular_grad_blend_type = blend_type;
+            material.toon.sphere_map_texture = Some(1);
+            material.toon.sphere_map_blend_type = blend_type;
+            material.specular_layers = vec![layer(1)];
+            material.diffuse_layers.push(MaterialLayer {
+                texture: Some(1),
+                blend_type: match blend_type {
+                    MaterialBlendType::Translucent => LayerBlendType::Translucent,
+                    MaterialBlendType::Additive => LayerBlendType::Additive,
+                    MaterialBlendType::Modulate => LayerBlendType::Modulate,
+                    MaterialBlendType::None => LayerBlendType::Modulate2,
+                },
+            });
+            let draw = |graph: [Rgba; 8], mode| {
+                let mut material = material.clone();
+                material.draw_blend_mode = mode;
+                let images: [(&str, ColorData, &[Rgba]); 2] = [
+                    ("a", ColorData::ARGB8, &graph),
+                    ("b", ColorData::ARGB8, &[[60, 90, 120, 128]; 8]),
+                ];
+                let model = model(&dx, material, &images);
+                dx.set_model_material_draw_add_color(&model, 0, 20, 10, 5)
+                    .unwrap();
+                render(&dx, &model)
+            };
+            let expected = draw(straight, DrawBlendMode::Alpha);
+            let actual = draw(premultiplied, DrawBlendMode::PmaAlpha);
+            // アルファが0の画素は、アルファを掛けると元の色が分からない。2枚目を半透明で重ねると、その色が見える。
+            let needs_color = material_type == MaterialType::Normal
+                && blend_type == MaterialBlendType::Translucent;
+            for band in u32::from(needs_color)..8 {
+                let (a, b) = (
+                    actual.pixel(band * 8 + 3, 9),
+                    expected.pixel(band * 8 + 3, 9),
+                );
+                assert!(
+                    a[..3].iter().zip(&b[..3]).all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{material_type:?} {blend_type:?} {band} {a:?} {b:?}"
+                );
+            }
+        }
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn アルファを持たない画面のアルファを使わない() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_lighting(false);
+    // アルファを持たない画面に残る、不透明でないアルファ。
+    let target = dx.make_screen(8, 1, false).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    clear(&dx, [200, 100, 50, 0]);
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    set_ortho_camera(&dx);
+    dx.set_use_lighting(false);
+    let mut material = overwrite();
+    material.diffuse = color_f(WHITE);
+    material.diffuse_layers = vec![layer(0), layer(1)];
+    let images: [(&str, ColorData, &[Rgba]); 2] = [
+        ("a", ColorData::ARGB8, &GRAPH),
+        ("b", ColorData::ARGB8, &GRAPH),
+    ];
+    let model = model(&dx, material, &images);
+    dx.set_model_texture_graph(&model, 1, &target, false)
+        .unwrap();
+    let color = floats([200, 100, 50, 255]);
+    assert_bands(&render(&dx, &model), |_| color, "2枚目");
+    dx.reset_model_texture_graph(&model, 1).unwrap();
+    dx.set_model_texture_graph(&model, 0, &target, false)
+        .unwrap();
+    // 2枚目は、左右が逆の座標で読む。
+    let expected = |band: usize| {
+        let sub = floats(GRAPH[7 - band]);
+        std::array::from_fn(|i| lerp(color[i], sub[i], sub[3]))
+    };
+    assert_bands(&render(&dx, &model), expected, "1枚目");
+    dx.end().unwrap();
+}
+
+#[test]
 fn シャドウマップには2枚目のアルファも使う() {
     let _lock = common::lock();
     let dx = init();

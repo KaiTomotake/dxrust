@@ -52,24 +52,45 @@ float4 opaque_if(float4 color, float is_opaque)
     return float4(color.rgb, is_opaque > 0.0f ? 1.0f : color.a);
 }
 
-// `base`に`top`を重ねる。`coverage`は、重ねる色に掛ける、下の色に掛かっているアルファ。
-float3 blend_color(float3 base, float4 top, float blend, float coverage)
+// `premul`が0より大きければ、`color`は、アルファが掛かった色を表す。
+
+// 重ねる色に掛ける、`color`に掛かっているアルファ。
+float coverage_of(float4 color, float premul)
 {
-    float3 color = top.rgb * coverage;
-    return is_blend(blend, 1.0f) ? lerp(base, color, top.a)
-        : is_blend(blend, 2.0f) ? base + color
-        : is_blend(blend, 3.0f) ? base * top.rgb
-        : is_blend(blend, 4.0f) ? base * top.rgb * 2.0f
-        : base;
+    return premul > 0.0f ? color.a : 1.0f;
+}
+
+// `base`の色に`top`を重ねる。アルファは変えない。
+float4 blend_color(float4 base, float4 top, float blend, float premul)
+{
+    float3 color = top.rgb * coverage_of(base, premul);
+    base.rgb = is_blend(blend, 1.0f) ? lerp(base.rgb, color, top.a)
+        : is_blend(blend, 2.0f) ? base.rgb + color
+        : is_blend(blend, 3.0f) ? base.rgb * top.rgb
+        : is_blend(blend, 4.0f) ? base.rgb * top.rgb * 2.0f
+        : base.rgb;
+    return base;
+}
+
+// アルファに`rate`を掛ける。
+float4 scale_alpha(float4 color, float rate, float premul)
+{
+    return color * float4(premul > 0.0f ? rate.xxx : 1.0f, rate);
 }
 
 // 1枚目のディフューズマップの色に、2枚目を重ねる。
-float4 blend_sub_graph(float4 graph, float2 uv)
+float4 blend_sub_graph(float4 graph, float2 uv, float premul)
 {
     graph = opaque_if(graph, GraphOpaque);
     float4 sub = opaque_if(SubGraph.Sample(SubSampler, uv), SubOpaque);
-    graph.rgb = blend_color(graph.rgb, sub, SubBlend, 1.0f);
-    graph.a = is_blend(SubBlend, 1.0f) ? lerp(graph.a, sub.a, sub.a) : graph.a;
+    graph = blend_color(graph, sub, SubBlend, premul);
+    if (is_blend(SubBlend, 1.0f))
+    {
+        float alpha = lerp(graph.a, sub.a, sub.a);
+        // 掛かっているアルファを、新しいアルファに直す。
+        graph.rgb *= premul > 0.0f && graph.a > 0.0f ? alpha / graph.a : 1.0f;
+        graph.a = alpha;
+    }
     return graph;
 }
 
@@ -105,7 +126,7 @@ float4 grad_color(Texture2D grad, SamplerState grad_sampler, float value, float 
 // ライトの光から、面の色を求める。`graph`はディフューズマップの色、`diffuse`と`specular`は材質か頂点の色。
 // アルファには、ディフューズマップのアルファと、乗算する画像のアルファが入る。
 float4 shade_material(
-    float4 graph, Lit lit, float2 uv, float3 normal, float3 diffuse, float3 specular, float coverage)
+    float4 graph, Lit lit, float2 uv, float3 normal, float3 diffuse, float3 specular, float premul)
 {
     float4 specular_map = opaque_if(SpecularMap.Sample(SpecularSampler, uv), SpecularOpaque);
     specular *= specular_map.rgb;
@@ -115,14 +136,14 @@ float4 shade_material(
         float4 grad = grad_color(
             DiffuseGrad, DiffuseGradSampler, largest(lit.diffuse + lit.ambient), DiffuseGradOpaque);
         color.rgb *= vivid(lit.diffuse) * diffuse;
-        color.rgb = blend_color(color.rgb, grad, DiffuseGradBlend, coverage);
-        color.a *= is_blend(DiffuseGradBlend, 3.0f) ? grad.a : 1.0f;
+        color = blend_color(color, grad, DiffuseGradBlend, premul);
+        color = scale_alpha(color, is_blend(DiffuseGradBlend, 3.0f) ? grad.a : 1.0f, premul);
 
         float4 shine = grad_color(
             SpecularGrad, SpecularGradSampler, largest(lit.specular), SpecularGradOpaque);
         shine.rgb *= vivid(lit.specular) * specular;
         shine.a = HasSpecularMap > 0.0f ? specular_map.a : shine.a;
-        color.rgb = blend_color(color.rgb, shine, SpecularGradBlend, coverage);
+        color = blend_color(color, shine, SpecularGradBlend, premul);
     }
     else if (is_blend(Shading, 2.0f))
     {
@@ -132,13 +153,13 @@ float4 shade_material(
 
         float4 sphere = opaque_if(
             SphereMap.Sample(SphereSampler, normal.xy * float2(0.5f, -0.5f) + 0.5f), SphereOpaque);
-        color.rgb = blend_color(color.rgb, sphere, SphereBlend, coverage);
-        color.a *= is_blend(SphereBlend, 3.0f) ? sphere.a : 1.0f;
+        color = blend_color(color, sphere, SphereBlend, premul);
+        color = scale_alpha(color, is_blend(SphereBlend, 3.0f) ? sphere.a : 1.0f, premul);
     }
     else
     {
         color.rgb *= lit.diffuse * diffuse + lit.ambient;
-        color.rgb += lit.specular * specular * coverage;
+        color.rgb += lit.specular * specular * coverage_of(color, premul);
     }
     return color;
 }
