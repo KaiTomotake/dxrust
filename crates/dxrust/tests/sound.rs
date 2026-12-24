@@ -6,7 +6,6 @@
 mod common;
 
 use std::{
-    ffi::c_void,
     io::{self, Cursor, ErrorKind},
     ops::Range,
     path::{Path, PathBuf},
@@ -41,16 +40,9 @@ use dxrust::{
     windows::{
         Win32::{
             Foundation::FreeLibrary,
-            System::LibraryLoader::{
-                BeginUpdateResourceW,
-                EndUpdateResourceW,
-                LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE,
-                LoadLibraryExW,
-                UpdateResourceW,
-            },
             UI::WindowsAndMessaging::{WM_ACTIVATE, WM_APP, WM_CLOSE},
         },
-        core::{HSTRING, w},
+        core::w,
     },
 };
 
@@ -238,21 +230,9 @@ fn 前奏とループ部を続けて再生する() {
 fn 埋め込んだリソースから読み込む() {
     let _lock = common::lock();
     let dir = TempDir::new("resource");
-    let file = dir.0.join("module.exe");
-    std::fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
-    let path = HSTRING::from(file.as_path());
-    let image = mono(&[5, 6]);
-    // SAFETY: 名前と種類は終端付きの文字列で、データは呼び出しの間有効である。
-    unsafe {
-        let update = BeginUpdateResourceW(&path, true).unwrap();
-        let address = image.as_ptr().cast::<c_void>();
-        let size = image.len() as u32;
-        UpdateResourceW(update, w!("WAVE"), w!("SHOT"), 0, Some(address), size).unwrap();
-        EndUpdateResourceW(update, false).unwrap();
-    }
+    let module = common::resource_module(&dir.0, w!("WAVE"), w!("SHOT"), &mono(&[5, 6]));
     // SAFETY: データとして読むだけで、コードは実行しない。`dx`を破棄した後に解放する。
     unsafe {
-        let module = LoadLibraryExW(&path, None, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE).unwrap();
         let (dx, output) = manual();
         dx.set_resource_module(Some(module));
         let sound = dx.load_sound_mem_by_resource("SHOT", "WAVE", 1).unwrap();

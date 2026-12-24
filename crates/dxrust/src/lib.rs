@@ -57,6 +57,7 @@ mod log;
 mod log_draw;
 mod model;
 mod movie;
+mod music;
 mod network;
 mod soft_image;
 mod sound;
@@ -119,6 +120,7 @@ pub use dxrust_core::{
     ImageDataMut,
     ImageError,
     LoopArea,
+    MidiError,
     PackedFormat,
     Palette,
     PixelAlpha,
@@ -173,6 +175,7 @@ pub use error::{
     GraphicsError,
     InputError,
     LogError,
+    MusicError,
     NetworkError,
     OsError,
     SoundError,
@@ -302,6 +305,7 @@ pub use input::{
 };
 pub use model::{MeshCategory, Model, ModelMaterialType, ModelTextureOptions, ModelVertex};
 pub use movie::{Movie, MovieDecodeError, MovieError, MoviePlayType, OpenMovieOptions};
+pub use music::{MidiMode, Music};
 pub use network::{
     IpData,
     Ipv6Data,

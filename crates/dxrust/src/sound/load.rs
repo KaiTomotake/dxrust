@@ -143,7 +143,7 @@ impl Dx {
         self.load_sound_file(path.as_ref(), buffer_num, self.create_sound_data_type())
     }
 
-    pub(super) fn load_sound_file(
+    pub(crate) fn load_sound_file(
         &self,
         path: &Path,
         buffer_num: usize,
@@ -206,7 +206,17 @@ impl Dx {
     ) -> Result<Sound, Error> {
         self.enter();
         check_buffer_num(buffer_num)?;
-        let data = self.open_sound_image(file_image)?;
+        self.load_sound_image(file_image, buffer_num, self.create_sound_data_type())
+    }
+
+    pub(crate) fn load_sound_image(
+        &self,
+        file_image: &[u8],
+        buffer_num: usize,
+        data_type: SoundDataType,
+    ) -> Result<Sound, Error> {
+        let file = FileRead::open_mem(file_image.to_vec());
+        let data = self.open_sound(file, data_type)?;
         let area = data.loop_area();
         self.create_sound(data.into_input()?, buffer_num, area)
     }
