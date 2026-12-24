@@ -1726,7 +1726,7 @@ fn 光を加える画素を画像の有無によらず加える() {
     ] {
         assert_bands(&draw(material), expected, label);
     }
-    // 半透明で重ねると、割合の分だけ残る。アルファが少しだけある画素も、ほぼ同じ色になる。
+    // 半透明で重ねると、割合の分だけ残る。アルファが少しだけある画素も、白く飛ばない。
     dx.set_use_lighting(false);
     for alpha in [0, 1, 4, 80, 128, 255] {
         let light = [200, 100, 50, alpha];
