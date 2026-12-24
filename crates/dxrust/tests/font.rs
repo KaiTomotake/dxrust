@@ -592,10 +592,10 @@ fn 最大幅() {
 }
 
 #[test]
-fn 大きい文字の幅があふれない() {
+fn 最も大きい文字を使える() {
     let _lock = common::lock();
     let dx = init();
-    // どちらの文字の幅も、文字の大きさと同じか、大きさの補正のために、それより大きい。
+    // どちらの文字も、幅が文字の大きさとほぼ同じで、広い文字に当たる。
     for (name, char_set, ch) in [
         (GOTHIC, CharSet::ShiftJis, '\u{3000}'),
         (ARIAL, CharSet::WesternEuropean, '—'),
@@ -603,8 +603,8 @@ fn 大きい文字の幅があふれない() {
         for (font_type, scale, size) in [
             (FontType::Normal, 1, 4096),
             (FontType::AntiAliasing4x4, 4, 4096),
-            (FontType::AntiAliasing8x8, 8, 4096),
-            (FontType::AntiAliasing16x16, 16, 2048),
+            (FontType::AntiAliasing8x8, 8, 2048),
+            (FontType::AntiAliasing16x16, 16, 1024),
         ] {
             let options = FontOptions {
                 font_type,
@@ -618,14 +618,31 @@ fn 大きい文字の幅があふれない() {
             // SAFETY: デバイスコンテキストは有効で、1文字分の幅を書き込む。
             let ok = unsafe { GetCharWidth32W(gdi.dc, ch.into(), ch.into(), &mut width) };
             assert!(ok.as_bool());
-            assert!(width >= size as i32 * scale);
-            // 8倍と16倍では、16ビットの整数に収まらない。
-            assert_eq!(width > i16::MAX.into(), scale >= 8, "{options:?}");
+            assert!(width > size as i32 * scale / 2);
             let font = dx.create_font_to_handle(&options).unwrap();
             let info = dx.font_char_info(&font, &ch.to_string()).unwrap();
             assert_eq!(info.next_char_x, (width + scale / 4) / scale, "{options:?}");
         }
     }
+
+    // 座標があふれて、字形が崩れない。同じ大きさの、拡大しない字形と比べる。
+    // 左右と上下の端が、それぞれ拡大した画素の丸めで1画素ずれることがある。
+    let size = |font_type| {
+        let options = FontOptions {
+            font_type,
+            char_set: Some(CharSet::WesternEuropean),
+            ..options(ARIAL, 1024)
+        };
+        let font = dx.create_font_to_handle(&options).unwrap();
+        let info = dx.font_char_info(&font, "W").unwrap();
+        (info.size_x, info.size_y)
+    };
+    let (plain_x, plain_y) = size(FontType::Normal);
+    let (x, y) = size(FontType::AntiAliasing16x16);
+    assert!(
+        x.abs_diff(plain_x) <= 2 && y.abs_diff(plain_y) <= 2,
+        "{x} {y} {plain_x} {plain_y}"
+    );
 }
 
 #[test]
@@ -1514,7 +1531,7 @@ fn 既定のフォントの設定を変える() {
 
     // 誤った値では変わらない。
     assert!(is_invalid_argument(dx.set_font_size(0), "size"));
-    dx.set_font_size(2049).unwrap();
+    dx.set_font_size(1025).unwrap();
     let result = dx.change_font_type(FontType::AntiAliasing16x16, 0);
     assert!(is_invalid_argument(result, "size"));
     dx.set_font_size(30).unwrap();
@@ -1722,61 +1739,4 @@ fn gdiの資源を解放する() {
         dx.font_char_info(&font, "A").unwrap();
         dx.clear_font_cache_to_handle(&font).unwrap();
     }
-}
-
-#[test]
-fn 一時的な診断() {
-    let _lock = common::lock();
-    for (name, set) in [
-        (ARIAL, CharSet::WesternEuropean),
-        (GOTHIC, CharSet::ShiftJis),
-        (COURIER, CharSet::WesternEuropean),
-        ("Yu Gothic", CharSet::ShiftJis),
-    ] {
-        for height in [
-            8192, 16384, 20000, 24000, 28000, 30000, 32000, 32767, 32768, 33000, 36000, 40000,
-            50000, 65535, 65536, 70000,
-        ] {
-            let mut font = LOGFONTW {
-                lfHeight: height,
-                lfWeight: 600,
-                lfCharSet: if set == CharSet::ShiftJis {
-                    SHIFTJIS_CHARSET
-                } else {
-                    ANSI_CHARSET
-                },
-                lfQuality: NONANTIALIASED_QUALITY,
-                lfPitchAndFamily: FIXED_PITCH.0,
-                ..Default::default()
-            };
-            for (dest, unit) in font.lfFaceName.iter_mut().zip(name.encode_utf16()) {
-                *dest = unit;
-            }
-            unsafe {
-                let dc = CreateCompatibleDC(None);
-                let handle = CreateFontIndirectW(&font);
-                let old = SelectObject(dc, handle.into());
-                let mut metrics = TEXTMETRICW::default();
-                let ok = GetTextMetricsW(dc, &mut metrics).as_bool();
-                let mat = MAT2 {
-                    eM11: FIXED { fract: 0, value: 1 },
-                    eM22: FIXED { fract: 0, value: 1 },
-                    ..Default::default()
-                };
-                let mut gm = GLYPHMETRICS::default();
-                let size = GetGlyphOutlineW(dc, 0x2014, GGO_BITMAP, &mut gm, 0, None, &mat);
-                let w = GetGlyphOutlineW(dc, 0x57, GGO_BITMAP, &mut gm, 0, None, &mat);
-                let mut width = 0;
-                let wide = GetCharWidth32W(dc, 0x57, 0x57, &mut width).as_bool();
-                println!(
-                    "診断 {name} {height}: select={} metrics={ok} tmHeight={} lead={} dash={size:x} W={w:x} box={}x{} inc={} width={wide}:{width}",
-                    !old.is_invalid(), metrics.tmHeight, metrics.tmInternalLeading,
-                    gm.gmBlackBoxX, gm.gmBlackBoxY, gm.gmCellIncX
-                );
-                let _ = DeleteDC(dc);
-                let _ = DeleteObject(handle.into());
-            }
-        }
-    }
-    println!("診断 {:?}", enum_font_name(false).unwrap());
 }

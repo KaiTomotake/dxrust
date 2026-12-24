@@ -4,7 +4,7 @@ use std::{collections::HashMap, ffi::c_void};
 
 use windows::{
     Win32::{
-        Foundation::{COLORREF, E_FAIL, E_POINTER, SIZE},
+        Foundation::{COLORREF, E_FAIL, E_POINTER, ERROR_ARITHMETIC_OVERFLOW, SIZE},
         Globalization::{
             SCRIPT_ANALYSIS,
             SCRIPT_ITEM,
@@ -37,7 +37,6 @@ use windows::{
             GetGlyphOutlineW,
             GetKerningPairsW,
             GetTextExtentPoint32W,
-            GetTextExtentPointI,
             GetTextFaceW,
             GetTextMetricsW,
             HBITMAP,
@@ -422,7 +421,7 @@ impl GdiFont {
         };
         let mut metrics = GLYPHMETRICS::default();
         let size = glyph_outline(dc, code, flags, &mut metrics, None).map_err(FontError::from)?;
-        let advance = self.advance(code, flags, &metrics)?;
+        let advance = check_advance(metrics.gmCellIncX).map_err(FontError::from)?;
         // GDIは、空白でも大きさのある画像を返すことがある。
         if size == 0 || matches!(ch, ' ' | '\u{3000}') {
             return Ok(Outline {
@@ -451,44 +450,6 @@ impl GdiFont {
             y: self.font.metrics.tmAscent - metrics.gmptGlyphOrigin.y,
             advance,
         })
-    }
-
-    /// 次の文字までの幅を得る。
-    ///
-    /// `GLYPHMETRICS`の幅は16ビットで、大きいフォントでは、上の桁が失われる。その分を、32ビットの幅で補う。
-    fn advance(
-        &self,
-        code: u32,
-        flags: GET_GLYPH_OUTLINE_FORMAT,
-        metrics: &GLYPHMETRICS,
-    ) -> Result<i32, Error> {
-        let low = i32::from(metrics.gmCellIncX);
-        // 高さの16倍より広い文字はないとみなす。
-        if self.font.metrics.tmHeight < 0x8000 / 16 {
-            return Ok(low);
-        }
-        let dc = self.font.dc.handle();
-        let mut size = SIZE::default();
-        // `code`は、基本多言語面の文字か、字形の番号なので、16ビットに収まる。
-        let code = [code as u16];
-        // SAFETY: デバイスコンテキストは有効で、`code`は1要素の配列、`size`は書き込み可能である。
-        let (ok, operation) = unsafe {
-            if flags.0 & GGO_GLYPH_INDEX.0 != 0 {
-                (
-                    GetTextExtentPointI(dc, &code, &mut size),
-                    "GetTextExtentPointI",
-                )
-            } else {
-                (
-                    GetTextExtentPoint32W(dc, &code, &mut size),
-                    "GetTextExtentPoint32W",
-                )
-            }
-        };
-        if !ok.as_bool() {
-            return Err(FontError::from(last_error(operation)).into());
-        }
-        Ok(restore_width(metrics.gmCellIncX, size.cx))
     }
 
     /// 文字列として描いて、字形を得る。画像でできたフォントに使う。画素は、1バイトが0か1になる。
@@ -569,14 +530,18 @@ impl GdiFont {
     }
 }
 
-/// 16ビットに切り詰められた幅`low`の、元の値を求める。`approximate`は、同じ文字の幅を別の方法で得た値。
+/// 次の文字までの幅を調べる。
 ///
-/// 2つの幅は丸め方が異なることがあるので、`low`に65536の倍数を足した値のうち、`approximate`に最も近いものにする。
-fn restore_width(low: i16, approximate: i32) -> i32 {
-    let low = i64::from(low);
-    let high = (i64::from(approximate) - low + 0x8000) >> 16;
-    // `i32`の範囲の端にある幅の文字はない。
-    i32::try_from(low + (high << 16)).unwrap_or(approximate)
+/// 幅も字形の座標も16ビットなので、とても広い文字ではあふれる。フォントの中の幅は負にならないため、
+/// 負の値は、あふれたことを表す。大きさには上限があり、文字の大きさの4倍までの幅なら、必ず負になる。
+fn check_advance(advance: i16) -> Result<i32, OsError> {
+    if advance < 0 {
+        return Err(OsError::new(
+            "GetGlyphOutlineW",
+            ERROR_ARITHMETIC_OVERFLOW.to_hresult(),
+        ));
+    }
+    Ok(advance.into())
 }
 
 /// 大きさの補正をして、フォントを作る。2つ目の値は、補正で増えた高さ。
@@ -667,21 +632,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 切り詰められた幅を戻す() {
-        // 2つの方法で得た幅が、丸め方の違いで少しずれていても、下の16ビットは変えない。
-        for width in [
-            0, 1, 32767, 32768, 40000, 65535, 65536, 98304, 1_000_000, -5, -40000,
-        ] {
-            for error in [-3, 0, 3] {
-                assert_eq!(restore_width(width as i16, width + error), width);
-            }
+    fn あふれた幅をエラーにする() {
+        for advance in [0, 1, i16::MAX] {
+            assert_eq!(check_advance(advance), Ok(advance.into()));
         }
-        // `i32`の端でもあふれない。
-        for approximate in [i32::MIN, i32::MAX] {
-            for low in [i16::MIN, 0, i16::MAX] {
-                let width = restore_width(low, approximate);
-                assert!(width.abs_diff(approximate) <= 0x8000);
-            }
+        // 32768と65535を16ビットにした値。
+        for advance in [i16::MIN, -1] {
+            // 上位は`FACILITY_WIN32`のエラー、下位は`ERROR_ARITHMETIC_OVERFLOW`の534。
+            assert_eq!(
+                check_advance(advance).unwrap_err().code() as u32,
+                0x8007_0216
+            );
         }
     }
 

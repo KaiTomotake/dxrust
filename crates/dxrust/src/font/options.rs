@@ -20,8 +20,9 @@ const MAX_FONT_SIZE: u32 = 4096;
 
 /// アンチエイリアスの倍率を掛けた大きさの、補正をする前の値の上限。
 ///
-/// これより大きいフォントは、GDIが正しく作れないことがある。
-const MAX_SCALED_SIZE: u32 = 32768;
+/// GDIは、字形の座標と幅を16ビットの整数で扱うので、32768画素以上では、正しい字形が得られない。
+/// 幅が大きさの2倍までの文字を扱えるように、半分にする。
+const MAX_SCALED_SIZE: u32 = 16384;
 
 /// 太さの上限。
 const MAX_THICKNESS: u32 = 10;
@@ -152,7 +153,7 @@ pub struct FontOptions {
     pub name: Option<String>,
     /// 文字の大きさ(画素)。1から4096までです。既定値は16です。
     ///
-    /// [`FontType::AntiAliasing16x16`]では、2048までです。
+    /// [`FontType::AntiAliasing8x8`]では2048まで、[`FontType::AntiAliasing16x16`]では1024までです。
     pub size: u32,
     /// 文字の太さ。0から10までで、大きいほど太くなります。既定値は6です。
     ///
@@ -232,7 +233,7 @@ impl FontOptions {
         if self.size * self.font_type.scale().size() as u32 > MAX_SCALED_SIZE {
             return Err(CoreError::invalid_argument(
                 "size",
-                "16×16倍のアンチエイリアスを使う文字の大きさは、2048以下にしてください",
+                "文字の大きさは、8×8倍のアンチエイリアスでは2048以下、16×16倍では1024以下にしてください",
             ));
         }
         if self.thickness > MAX_THICKNESS {
@@ -276,8 +277,8 @@ mod tests {
             (FontType::Normal, 4096),
             (FontType::AntiAliasing, 4096),
             (FontType::AntiAliasing4x4, 4096),
-            (FontType::AntiAliasing8x8, 4096),
-            (FontType::AntiAliasing16x16, 2048),
+            (FontType::AntiAliasing8x8, 2048),
+            (FontType::AntiAliasing16x16, 1024),
         ] {
             let validate = |size| {
                 FontOptions {
