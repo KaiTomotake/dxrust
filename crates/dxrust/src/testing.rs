@@ -3,6 +3,7 @@
 //! 公開APIから見えない状態を、`tests/`の試験で確かめるために使います。
 
 mod sound;
+mod text_input;
 
 use std::{cell::Cell, rc::Rc};
 
@@ -46,7 +47,18 @@ use windows::{
     core::Interface as _,
 };
 
-pub use self::sound::{ManualSoundOutput, player_count, sound_count, use_missing_sound_device};
+pub use self::{
+    sound::{ManualSoundOutput, player_count, sound_count, use_missing_sound_device},
+    text_input::{
+        ImeComposition,
+        draw_ime_mode,
+        receive_ime_composition,
+        set_cursor_brink_elapsed,
+        set_ime_composition,
+        set_tsf_candidates,
+        uses_tsf,
+    },
+};
 use crate::{
     BaseImage,
     ChannelFormat,

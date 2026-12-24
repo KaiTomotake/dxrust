@@ -239,6 +239,14 @@ pub(super) struct BlendKey {
 }
 
 impl DrawSetting {
+    /// 描く範囲のほかを、既定値に戻す。
+    pub(crate) fn only_area(self) -> Self {
+        Self {
+            area: self.area,
+            ..Self::default()
+        }
+    }
+
     /// 描く範囲を、描画先の全体に戻す。
     pub(super) fn reset_area(&mut self) {
         self.area = None;
