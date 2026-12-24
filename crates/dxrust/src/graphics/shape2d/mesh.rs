@@ -222,8 +222,21 @@ impl Outline {
         }
     }
 
+    /// 長方形とみなせるか。向かい合う辺の長さの差は、単精度の座標の丸めと、画素に影響しない分だけを認める。
     fn is_rect(&self) -> bool {
-        (0..self.len()).all(|i| self.right_angle(i).is_some())
+        let Self::Polygon(corners) = self else {
+            return false;
+        };
+        let &[a, b, c, d] = corners.as_slice() else {
+            return false;
+        };
+        let [ab, bc, cd, da] = [(a, b), (b, c), (c, d), (d, a)].map(|(from, to)| {
+            let [x, y] = sub(to.point, from.point);
+            x.hypot(y)
+        });
+        corners.iter().all(|corner| corner.right_angle.is_some())
+            && (ab - cd).abs() < 0.01
+            && (bc - da).abs() < 0.01
     }
 
     fn right_angle(&self, index: usize) -> Option<(Point, Point)> {
@@ -308,70 +321,149 @@ impl Mesh {
         }
     }
 
-    /// ずれが`offset`の縁の内側を塗る。
-    fn push_inside(&mut self, outline: &Outline, offset: f64) {
+    /// ずれが`offset`の縁の内側を塗る。`hole`は、枠の穴としての割合。
+    fn push_inside(&mut self, outline: &Outline, offset: f64, hole: f64) {
         let count = outline.len();
         let center = outline.fan_center();
-        let vertex = |i: usize| opaque(outline.at((center + i) % count, offset));
+        let vertex = |i: usize| pierced(outline.at((center + i) % count, offset), hole);
         for i in 1..count - 1 {
             self.0.extend([vertex(0), vertex(i), vertex(i + 1)]);
         }
     }
 
-    /// 縁の線を`offset`だけずらした図形を塗りつぶす。小さすぎて縁を滑らかにできなければ`None`。
-    fn fill(outline: &Outline, offset: f64) -> Option<Self> {
-        if ![offset - EDGE, offset + EDGE]
-            .iter()
-            .all(|&offset| outline.is_valid(offset))
-        {
+    /// 縁を滑らかにして、塗りつぶすか、枠を描く。小さすぎて縁を滑らかにできなければ`None`。
+    fn new(outline: &Outline, style: Style) -> Option<Self> {
+        // `inner`は、枠の内側の縁のずれ。
+        let (outer, inner) = match style {
+            Style::Fill => (0.0, None),
+            Style::Line(half) => (LINE_CENTER + half, Some(LINE_CENTER - half)),
+        };
+        if outline.is_valid(inner.unwrap_or(outer) - EDGE) && outline.is_valid(outer + EDGE) {
+            let mut mesh = Self::default();
+            mesh.push_edge(outline, outer, false);
+            match inner {
+                Some(inner) => {
+                    mesh.push_edge(outline, inner, true);
+                    mesh.push_ring(outline, (outer - EDGE, 0.0), (inner + EDGE, 0.0));
+                }
+                None => mesh.push_inside(outline, outer - EDGE, 0.0),
+            }
+            return Some(mesh);
+        }
+        match outline {
+            Outline::Polygon(corners) if outline.is_rect() => outline
+                .is_valid(-EDGE)
+                .then(|| Self::rect_frame(corners, outer, inner))?,
+            Outline::Polygon(corners) => Self::polygon_faces(corners, outer, inner),
+            Outline::Curve { half_size, .. } => {
+                Self::curve_frame(outline, half_size[0].min(half_size[1]), outer, inner?)
+            }
+        }
+    }
+
+    /// ずれが`from`から`to`までの帯を塗る。ずれと組にするのは、枠の穴としての割合。
+    fn push_ring(&mut self, outline: &Outline, from: (f64, f64), to: (f64, f64)) {
+        if from.0 <= to.0 {
+            return;
+        }
+        for i in 0..outline.len() {
+            let next = (i + 1) % outline.len();
+            self.quad(
+                [(i, from), (next, from), (i, to), (next, to)]
+                    .map(|(index, (offset, hole))| pierced(outline.at(index, offset), hole)),
+            );
+        }
+    }
+
+    /// 穴の幅が1画素より小さい、曲線の枠。`size`は、曲線を囲む矩形の、短い方の幅の半分。
+    fn curve_frame(outline: &Outline, size: f64, outer: f64, inner: f64) -> Option<Self> {
+        if !outline.is_valid(outer - EDGE) {
             return None;
         }
+        let hole = hole_opacity(2.0 * (size + inner));
         let mut mesh = Self::default();
-        mesh.push_edge(outline, offset, false);
-        mesh.push_inside(outline, offset - EDGE);
+        mesh.push_edge(outline, outer, false);
+        if hole == 0.0 {
+            mesh.push_inside(outline, outer - EDGE, 0.0);
+        } else {
+            let (edge, bottom) = (inner + EDGE, inner + EDGE - hole);
+            mesh.push_ring(outline, (outer - EDGE, 0.0), (edge, 0.0));
+            mesh.push_ring(outline, (edge, 0.0), (bottom, hole));
+            mesh.push_inside(outline, bottom, hole);
+        }
         Some(mesh)
     }
 
-    /// 塗りつぶすか、枠を描く。小さすぎて縁を滑らかにできなければ`None`。
-    fn new(outline: &Outline, style: Style) -> Option<Self> {
-        let Style::Line(half) = style else {
-            return Self::fill(outline, 0.0);
-        };
-        let (outer, inner) = (LINE_CENTER + half, LINE_CENTER - half);
-        if !(outline.is_valid(inner - EDGE) && outline.is_valid(outer + EDGE)) {
-            return match outline {
-                // 一部の辺だけが消えて、穴が残ることがある。
-                Outline::Polygon(corners) if !outline.is_rect() => {
-                    Some(Self::polygon_frame(corners, outer, inner))
-                }
-                // 辺が消えるときは、穴もなくなる。外側の縁の内側を塗りつぶす。
-                _ => Self::fill(outline, outer),
-            };
-        }
+    /// 穴の幅か高さが1画素より小さい、長方形の枠。`inner`がなければ`None`。
+    fn rect_frame(corners: &[Corner], outer: f64, inner: Option<f64>) -> Option<Self> {
+        let inner = inner?;
+        let start = corners[0].point;
+        let axes = [corners[1].point, corners[3].point].map(|end| {
+            let vector = sub(end, start);
+            let length = vector[0].hypot(vector[1]);
+            (scale(vector, 1.0 / length), length)
+        });
+        let holes = axes.map(|(_, length)| hole_opacity(length + 2.0 * inner));
+        let has_hole = holes.iter().all(|&hole| hole > 0.0);
+        // 角からの距離と、外側の縁の割合と、穴としての割合。
+        let stops: [Vec<[f64; 3]>; 2] = std::array::from_fn(|axis| {
+            let mut stops = vec![[-outer - EDGE, 0.0, 0.0], [-outer + EDGE, 1.0, 0.0]];
+            if has_hole {
+                let edge = -inner - EDGE;
+                stops.extend([[edge, 1.0, 0.0], [edge + holes[axis], 1.0, holes[axis]]]);
+            }
+            let length = axes[axis].1;
+            let rest: Vec<_> = stops
+                .iter()
+                .rev()
+                .map(|&[position, outer, hole]| [length - position, outer, hole])
+                .collect();
+            [stops, rest].concat()
+        });
         let mut mesh = Self::default();
-        mesh.push_edge(outline, outer, false);
-        mesh.push_edge(outline, inner, true);
-        let (from, to) = (outer - EDGE, inner + EDGE);
-        if from > to {
-            for i in 0..outline.len() {
-                let next = (i + 1) % outline.len();
-                mesh.quad(
-                    [(i, from), (next, from), (i, to), (next, to)]
-                        .map(|(index, offset)| opaque(outline.at(index, offset))),
-                );
+        for x in stops[0].windows(2) {
+            for y in stops[1].windows(2) {
+                if x[0][0] >= x[1][0] || y[0][0] >= y[1][0] {
+                    continue;
+                }
+                let inverse = [x, y]
+                    .iter()
+                    .all(|stops| stops.iter().all(|stop| stop[1] == 1.0));
+                let index = if inverse { 2 } else { 1 };
+                mesh.quad([(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| MeshVertex {
+                    position: add(
+                        start,
+                        add(scale(axes[0].0, x[i][0]), scale(axes[1].0, y[j][0])),
+                    ),
+                    coverage: [x[i][index], y[j][index]],
+                    inverse,
+                }));
             }
         }
         Some(mesh)
     }
 
-    /// 三角形か四角形の枠のうち、縁を動かすと辺が消えるもの。ずれが`outer`の縁から`inner`の縁までを描く。
+    /// 三角形と四角形のうち、縁を動かすと辺が消えるもの。`inner`があれば、枠を描く。
     ///
-    /// 角ごとではなく、最も近い辺ごとに分ける。
-    fn polygon_frame(corners: &[Corner], outer: f64, inner: f64) -> Self {
-        let count = corners.len();
-        let edges: Vec<_> = (0..count)
-            .map(|i| Edge::new(corners[i].point, corners[(i + 1) % count].point))
+    /// 角ごとではなく、最も近い辺ごとに分ける。内側に収まる円の半径が[`EDGE`]より小さければ`None`。
+    fn polygon_faces(corners: &[Corner], outer: f64, inner: Option<f64>) -> Option<Self> {
+        let edges = |points: &[Point]| -> Vec<_> {
+            (0..points.len())
+                .map(|i| Edge::new(points[i], points[(i + 1) % points.len()]))
+                .collect()
+        };
+        let points: Vec<_> = corners.iter().map(|corner| corner.point).collect();
+        // 同じ直線の上にある2つの辺は、1つにまとめる。
+        let all = edges(&points);
+        let points: Vec<_> = (0..points.len())
+            .filter(|&i| {
+                let previous = all[(i + all.len() - 1) % all.len()];
+                cross(previous.normal, all[i].normal).abs() > 1e-9
+            })
+            .map(|i| points[i])
             .collect();
+        let edges = edges(&points);
+        let count = edges.len();
         // へこんだ角をはさむ2つの辺。ずれの小さい方が、図形の縁になる。
         let reflex = (0..count)
             .map(|i| ((i + count - 1) % count, i))
@@ -379,10 +471,10 @@ impl Mesh {
         // 辺が縁になる範囲。`(a, b)`は、辺aのずれが辺bのずれ以上であることを表す。
         let mut faces = Vec::new();
         for i in 0..count {
-            let others = |i: usize| {
-                (0..count).filter(move |&j| j != i && reflex.is_none_or(|(a, b)| j != a && j != b))
-            };
-            let base: Vec<_> = others(i).map(|j| (i, j)).collect();
+            let base: Vec<_> = (0..count)
+                .filter(|&j| j != i && reflex.is_none_or(|(a, b)| j != a && j != b))
+                .map(|j| (i, j))
+                .collect();
             match reflex {
                 Some((a, b)) if i == a || i == b => {
                     faces.push((i, [base, vec![(a + b - i, i)]].concat()));
@@ -394,42 +486,66 @@ impl Mesh {
                 None => faces.push((i, base)),
             }
         }
-        // どの辺も、範囲の全体を覆う長さに延ばしておく。
-        let size = corners
+        // 図形を囲む大きさ。どの辺も、範囲の全体を覆う長さに延ばしておく。
+        let size = points
             .iter()
-            .flat_map(|corner| sub(corner.point, corners[0].point))
-            .fold(outer - inner + 1.0, |max, value| max.max(value.abs()));
-        let bands = [
-            [(outer + EDGE, 0.0), (outer - EDGE, 1.0)],
-            [(outer - EDGE, 1.0), (inner + EDGE, 1.0)],
-            [(inner + EDGE, 1.0), (inner - EDGE, 0.0)],
-        ];
+            .flat_map(|&point| sub(point, points[0]))
+            .fold(1.0, |max: f64, value| max.max(value.abs()));
+        let length = (size + outer - inner.unwrap_or(0.0)) * 1e4;
+        let face = |(i, conditions): &(usize, Vec<(usize, usize)>), from: f64, to: f64| {
+            let strip = edges[*i].strip(from, to, length);
+            conditions.iter().fold(strip, |face, &(a, b)| {
+                clip(&face, |point| {
+                    edges[a].distance(point) - edges[b].distance(point)
+                })
+            })
+        };
+        // 縁から最も遠い内側の点までの距離。内側に収まる円の半径に当たる。
+        let depth = faces
+            .iter()
+            .flat_map(|conditions| {
+                face(conditions, 0.0, -2.0 * size)
+                    .into_iter()
+                    .map(|point| -edges[conditions.0].distance(point))
+            })
+            .fold(0.0, f64::max);
+        if depth < EDGE - TOLERANCE {
+            return None;
+        }
+        // ずれと、不透明度の組。
+        let deepest = -depth - 1.0;
+        let mut stops = vec![(outer + EDGE, 0.0), (outer - EDGE, 1.0)];
+        if let Some(inner) = inner {
+            let hole = hole_opacity(2.0 * (depth + inner));
+            if hole > 0.0 {
+                stops.extend([(inner + EDGE, 1.0), (inner + EDGE - hole, 1.0 - hole)]);
+            }
+        }
+        let last = stops[stops.len() - 1].1;
+        stops.push((deepest, last));
         let mut mesh = Self::default();
-        for (i, conditions) in faces {
-            for [(from, from_coverage), (to, to_coverage)] in bands {
-                if from <= to {
+        for conditions in &faces {
+            for band in stops.windows(2) {
+                let [(from, from_opacity), (to, to_opacity)] = [band[0], band[1]];
+                if from <= to || (from_opacity, to_opacity) == (0.0, 0.0) {
                     continue;
                 }
-                let mut face = edges[i].strip(from, to, size * 1e4);
-                for &(a, b) in &conditions {
-                    face = clip(&face, |point| {
-                        edges[a].distance(point) - edges[b].distance(point)
-                    });
-                }
                 let vertex = |point: Point| {
-                    let ratio = ((edges[i].distance(point) - to) / (from - to)).clamp(0.0, 1.0);
+                    let distance = edges[conditions.0].distance(point);
+                    let ratio = ((distance - to) / (from - to)).clamp(0.0, 1.0);
                     MeshVertex {
                         position: point,
-                        coverage: [1.0, to_coverage + (from_coverage - to_coverage) * ratio],
+                        coverage: [1.0, to_opacity + (from_opacity - to_opacity) * ratio],
                         inverse: false,
                     }
                 };
+                let face = face(conditions, from, to);
                 for k in 2..face.len() {
                     mesh.0.extend([face[0], face[k - 1], face[k]].map(vertex));
                 }
             }
         }
-        mesh
+        Some(mesh)
     }
 
     /// 角を順に結んだ多角形。小さすぎるときと、辺が交差するときは`None`。
@@ -538,12 +654,20 @@ impl Mesh {
     }
 }
 
-fn opaque(position: Point) -> MeshVertex {
+/// 枠の穴としての割合が`hole`の頂点。割合が0なら不透明になる。
+fn pierced(position: Point, hole: f64) -> MeshVertex {
     MeshVertex {
         position,
-        coverage: [1.0; 2],
-        inverse: false,
+        coverage: [1.0, hole],
+        inverse: true,
     }
+}
+
+/// 枠の穴の幅が`size`のときの、穴の中央の割合。
+///
+/// 1画素より小さい穴は、その幅の分だけ、線を薄くする。
+fn hole_opacity(size: f64) -> f64 {
+    size.clamp(0.0, 1.0)
 }
 
 /// 左上と右下の角と、不透明度に掛ける値を返す。幅か高さが0なら`None`。
@@ -686,9 +810,22 @@ mod tests {
                 assert_eq!(opacity, 1.0);
                 assert_opacity(&mesh, area, |p| frame(half, |offset| fill(p, offset)));
             }
+            // 穴の幅が1画素より小さければ、穴は、画素が重なる長さの分だけ線を薄くする。
+            for half in [1.875, 2.0, 2.25] {
+                let (mesh, _) = Mesh::rect(a, b, Style::Line(half)).unwrap();
+                let overlap = |value: f64, axis: usize| {
+                    let (from, to) = (min[axis] + half + 0.5, max[axis] - half - 0.5);
+                    (to.min(value + 0.5) - from.max(value - 0.5)).max(0.0)
+                };
+                assert_opacity(&mesh, area, |p| {
+                    fill(p, half - 0.5) * (1.0 - overlap(p[0], 0) * overlap(p[1], 1))
+                });
+            }
             // 穴がなくなるほど太い線では、外側の縁の内側を塗りつぶす。
-            let (mesh, _) = Mesh::rect(a, b, Style::Line(2.0)).unwrap();
-            assert_opacity(&mesh, area, |p| fill(p, 1.5));
+            for half in [2.375, 9.0] {
+                let (mesh, _) = Mesh::rect(a, b, Style::Line(half)).unwrap();
+                assert_opacity(&mesh, [-15.0, -15.0, 30.0, 28.0], |p| fill(p, half - 0.5));
+            }
         }
         assert_eq!(Mesh::rect([1.0, 1.0], [1.0, 5.0], Style::Fill), None);
         assert_eq!(Mesh::rect([1.0, 1.0], [5.0, 1.0], Style::Line(0.5)), None);
@@ -776,6 +913,20 @@ mod tests {
             }
         };
         for (points, reflex) in [(convex, None), (concave, Some(1)), (notch, Some(1))] {
+            // 内側に収まる円の半径。範囲を狭めながら、縁から最も遠い点を探す。
+            let mut best = ([16.0, 16.0], f64::NEG_INFINITY);
+            for zoom in 0..30 {
+                let center = best.0;
+                let step = 0.5_f64.powi(zoom);
+                for i in 0..61 * 61 {
+                    let shift = [i % 61, i / 61].map(|i| f64::from(i - 30) * step);
+                    let point = add(center, shift);
+                    let depth = -distance(points, reflex, point);
+                    if depth > best.1 {
+                        best = (point, depth);
+                    }
+                }
+            }
             for shift in 0..4 {
                 let rotated: [Point; 4] = std::array::from_fn(|i| points[(i + shift) % 4]);
                 let mut reversed = rotated;
@@ -785,7 +936,10 @@ mod tests {
                         let mesh = Mesh::polygon(&corners, Style::Line(half)).unwrap();
                         assert_opacity(&mesh, [-9.0, -9.0, 39.0, 37.0], |p| {
                             let distance = distance(points, reflex, p);
-                            frame(half, |offset| ramp(distance, offset))
+                            // 穴の幅が1画素より小さければ、その幅の分だけ薄くなる。
+                            let hole = (2.0 * (best.1 - half - 0.5)).clamp(0.0, 1.0);
+                            ramp(distance, half - 0.5)
+                                * (1.0 - ramp(distance, -half - 0.5).min(hole))
                         });
                     }
                 }
@@ -806,10 +960,148 @@ mod tests {
     fn 直角にへこんだ角の縁も辺からの距離で決まる() {
         let points = [[10.0, 10.0], [30.0, 30.0], [50.0, 10.0], [30.0, 70.0]];
         let mesh = Mesh::polygon(&points, Style::Fill).unwrap();
-        assert_opacity(&mesh, [0.0, 0.0, 60.0, 80.0], |p| {
-            let [a, b, c, d] = distances(points, p).map(|distance| ramp(distance, 0.0));
-            a.max(b).min(c).min(d)
+        // 全体と、へこんだ角のまわり。
+        for area in [[0.0, 0.0, 60.0, 80.0], [27.0, 27.0, 33.0, 33.0]] {
+            assert_opacity(&mesh, area, |p| {
+                let [a, b, c, d] = distances(points, p).map(|distance| ramp(distance, 0.0));
+                a.max(b).min(c).min(d)
+            });
+        }
+    }
+
+    /// へこみのない図形の、辺からの距離で決まる不透明度。`radius`は、内側に収まる円の半径。
+    fn convex_opacity<const N: usize>(
+        points: [Point; N],
+        radius: f64,
+        style: Style,
+        point: Point,
+    ) -> f64 {
+        let distance = distances(points, point)
+            .into_iter()
+            .fold(f64::NEG_INFINITY, f64::max);
+        match style {
+            Style::Fill => ramp(distance, 0.0),
+            // 穴の幅が1画素より小さければ、その幅の分だけ薄くなる。
+            Style::Line(half) => {
+                let hole = (2.0 * (radius - half - 0.5)).clamp(0.0, 1.0);
+                ramp(distance, half - 0.5) * (1.0 - ramp(distance, -half - 0.5).min(hole))
+            }
+        }
+    }
+
+    #[test]
+    fn 小さい三角形の枠の穴は幅の分だけ薄くなる() {
+        // 辺の長さが13、14、15なので、内側に収まる円の半径は4になる。
+        let points = [[1.0, 1.0], [15.0, 1.0], [6.0, 13.0]];
+        let radius = 4.0;
+        for half in [3.0, 3.125, 3.375, 3.5, 5.0] {
+            let style = Style::Line(half);
+            let mesh = Mesh::polygon(&points, style).unwrap();
+            assert_opacity(&mesh, [-6.0, -6.0, 24.0, 20.0], |p| {
+                convex_opacity(points, radius, style, p)
+            });
+        }
+    }
+
+    #[test]
+    fn 長方形に近い四角形の枠の穴も残る() {
+        // 高さが10から11.8まで変わる。太さ9の線の内側には、右の端の近くにだけ、最大で約1.8画素の穴がある。
+        let points = [
+            [-1270.0, 50.0],
+            [640.0, 50.0],
+            [640.0, 61.8],
+            [-1270.0, 60.0],
+        ];
+        let mesh = Mesh::polygon(&points, Style::Line(4.5)).unwrap();
+        assert_opacity(&mesh, [500.0, 40.0, 600.0, 72.0], |p| {
+            convex_opacity(points, 6.0, Style::Line(4.5), p)
         });
+        assert!(opacity(&mesh, [600.0, 55.9]) < 0.2);
+    }
+
+    #[test]
+    fn 一直線に並ぶ角があっても重ねて描かない() {
+        // 2番目の角は、辺の途中にある。
+        let points = [[1.0, 1.0], [6.0, 1.0], [21.0, 1.0], [6.0, 17.0]];
+        for half in [1.0, 4.0, 5.0, 9.0] {
+            let mesh = Mesh::polygon(&points, Style::Line(half)).unwrap();
+            let triangle = [points[0], points[2], points[3]];
+            let same = Mesh::polygon(&triangle, Style::Line(half)).unwrap();
+            assert_opacity(&mesh, [-12.0, -12.0, 34.0, 30.0], |p| opacity(&same, p));
+        }
+    }
+
+    #[test]
+    fn 短い辺が消える四角形も塗りつぶせる() {
+        // 0.5画素だけ縮めると、上の辺が消えて、三角形になる。
+        let points = [[14.9, 1.0], [15.1, 1.0], [27.0, 20.0], [3.0, 20.0]];
+        let mesh = Mesh::polygon(&points, Style::Fill).unwrap();
+        assert_opacity(&mesh, [-3.0, -3.0, 33.0, 24.0], |p| {
+            convex_opacity(points, 6.0, Style::Fill, p)
+        });
+    }
+
+    #[test]
+    fn 細い三角形は枠も作らない() {
+        // 角の外側に、線が長く伸びるのを防ぐ。
+        for height in [1e-3, 0.1, 0.9] {
+            let points = [[130.0, 20.5], [190.0, 20.5], [160.0, 20.5 + height]];
+            for style in [Style::Fill, Style::Line(0.5), Style::Line(2.0)] {
+                assert_eq!(Mesh::polygon(&points, style), None, "{height}, {style:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn 半径が線の太さに近い円の穴は幅の分だけ薄くなる() {
+        let center = [10.0, 12.0];
+        // 太さ2の線。半径から1を引いた長さが、穴の半径になる。
+        for (radius, hole) in [(0.75, 0.0), (1.0, 0.0), (1.2, 0.4), (1.45, 0.9), (1.5, 1.0)] {
+            let mesh = Mesh::ellipse(center, [radius; 2], 64, 0.0, Style::Line(1.0)).unwrap();
+            for step in 0..60 {
+                let from_center = f64::from(step) * 0.05 + 0.001;
+                let distance = from_center - radius;
+                // 点の間の直線と円との差は、0.002画素より小さい。
+                let expected = ramp(distance, 1.0) * (1.0 - ramp(distance, -1.0).min(hole));
+                let actual = opacity(&mesh, add(center, [from_center, 1e-9]));
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "{radius}, {from_center}: {actual} != {expected}"
+                );
+            }
+        }
+        // 角の丸い矩形の、短い方の幅の途中でも同じ。高さは4.75。太さ3の線では穴の幅が0.75、太さ4の線では穴がない。
+        // 線の中心は、縁から半画素内側にある。
+        for (half, from, to) in [(1.5, 5.0, 5.75), (2.0, 5.5, 5.25)] {
+            let style = Style::Line(half);
+            let (mesh, _) = Mesh::round_rect([2.0, 3.0], [22.0, 7.75], [1.0; 2], 5, style).unwrap();
+            for step in 0..40 {
+                let y = 4.0 + f64::from(step) * 0.07;
+                let hole = (f64::min(to, y + 0.5) - f64::max(from, y - 0.5)).max(0.0);
+                let actual = opacity(&mesh, [12.1, y]);
+                assert!(
+                    (actual - (1.0 - hole)).abs() < 1e-9,
+                    "{half}, {y}: {actual}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn 半平面で切り取る() {
+        let square = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+        assert_eq!(clip(&square, |_| 1.0), square);
+        assert!(clip(&square, |_| -1.0).is_empty());
+        assert_eq!(clip(&square, |[x, _]| x), square);
+        assert_eq!(
+            clip(&square, |[x, _]| x - 1.0),
+            [[1.0, 0.0], [4.0, 0.0], [4.0, 4.0], [1.0, 4.0]]
+        );
+        // 角をちょうど通る直線では、角を2回数えない。
+        assert_eq!(
+            clip(&square, |[x, y]| x - y),
+            [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]]
+        );
     }
 
     #[test]

@@ -924,6 +924,35 @@ fn 縁の滑らかな矩形() {
             dx.draw_box_aa((5.0, 4.0), (20.0, 4.0), ink(), smooth)
         });
     }
+    // 線の間の1画素より狭い隙間は、画素が重なる長さの分だけ薄くなる。左の線は5から6まで。
+    for (right, columns, gap) in [
+        (7.5, [1.0, 1.0, 0.5], 0.5),
+        (7.875, [1.0, 1.0, 0.875], 0.875),
+    ] {
+        assert_smooth(
+            &dx,
+            || dx.draw_box_aa((5.0, 4.0), (right, 15.0), ink(), Line(1.0)),
+            |x, y| {
+                let column = x as i32 - 5;
+                if !(0..3).contains(&column) || !(4.0..15.0).contains(&y) {
+                    return 0.0;
+                }
+                let is_gap = column == 1 && (5.0..14.0).contains(&y);
+                columns[column as usize] * (1.0 - if is_gap { gap } else { 0.0 })
+            },
+        );
+    }
+    // 隙間がなければ、全体を塗る。
+    let image = drawn(&dx, || {
+        dx.draw_box_aa((5.0, 4.0), (7.0, 15.0), ink(), Line(1.0))
+    });
+    assert_pixels(&image, |x, y| {
+        if (5..7).contains(&x) && (4..15).contains(&y) {
+            INK
+        } else {
+            BACK
+        }
+    });
     // 1画素より細い矩形は、幅の分だけ薄くなる。中心が画素の中心にあれば、1列だけに描く。
     assert_smooth(
         &dx,
@@ -1191,6 +1220,23 @@ fn 縁の滑らかな三角形と四角形() {
                 },
             );
         }
+        // へこんだ角が直角の四角形。へこんだ角をはさむ2つの辺では、近い方の縁になる。
+        let concave = [(8.0_f64, 4.0_f64), (23.0, 19.0), (38.0, 4.0), (23.0, 37.0)];
+        let points = concave.map(|(x, y)| (x as f32, y as f32));
+        assert_smooth(
+            &dx,
+            || dx.draw_quadrangle_aa(points, ink(), style),
+            |x, y| {
+                let [a, b, c, d] = concave;
+                // 辺を延ばした直線から外側への距離。
+                let side = |from: (f64, f64), to: (f64, f64)| {
+                    let (vx, vy) = (to.0 - from.0, to.1 - from.1);
+                    ((x - from.0) * vy - (y - from.1) * vx) / vx.hypot(vy)
+                };
+                let distance = side(a, b).min(side(b, c)).max(side(c, d)).max(side(d, a));
+                styled(style, |offset| ramp(distance, offset))
+            },
+        );
         // 直角の四角形は、矩形と同じになる。
         let expected = drawn(&dx, || {
             dx.draw_box_aa((5.25, 4.5), (20.5, 15.75), ink(), style)
@@ -1220,10 +1266,7 @@ fn 縁を滑らかにできない三角形と四角形は滑らかにせずに�
         for (style, fill) in [(Fill, true), (Line(1.0), false), (Line(4.0), false)] {
             let expected = drawn(&dx, || dx.draw_triangle(points.map(truncated), ink(), fill));
             let actual = drawn(&dx, || dx.draw_triangle_aa(points, ink(), style));
-            // 枠は、点が一直線に並ばなければ、滑らかにできる。
-            if fill || points[0].1 == points[1].1 {
-                assert_pixels(&actual, |x, y| expected.pixel(x, y));
-            }
+            assert_pixels(&actual, |x, y| expected.pixel(x, y));
         }
     }
     // 辺が交差する四角形。
@@ -1781,12 +1824,38 @@ fn 変換行列で拡大する() {
             assert_pixels(&moved, |x, y| round.pixel(x, y));
         }
     }
+    // 45度回しても、画面を覆う円は欠けない。
+    let eighth = std::f64::consts::FRAC_PI_4;
+    for angle in [eighth, -eighth, 3.0 * eighth, -3.0 * eighth] {
+        dx.set_transform_to_2d(MatrixD::rotation_z(angle)).unwrap();
+        let image = drawn(&dx, || dx.draw_circle((0, 0), 500, ink(), Fill));
+        assert_pixels(&image, |_, _| INK);
+    }
     // 縮小すると画面に入る図形も描く。
     dx.set_transform_to_2d(scaling(0.25)).unwrap();
     let image = drawn(&dx, || dx.draw_circle((96, 80), 60, ink(), Fill));
     assert_eq!(image.pixel(24, 34), INK);
     assert_eq!(image.pixel(24, 6), INK);
     assert_eq!(image.pixel(24, 36), BACK);
+}
+
+#[test]
+fn 半径が線の太さに近い円の中心は隙間の分だけ薄くなる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(16, 16).init().unwrap();
+    // 太さ2の線の内側の半径は、円の半径より1小さい。
+    for (radius, hole) in [(1.0, 0.0), (1.25, 0.5), (1.45, 0.9), (1.5, 1.0)] {
+        let image = drawn(&dx, || {
+            dx.draw_circle_aa((7.0, 7.0), radius, 64, 0.0, ink(), Line(2.0))
+        });
+        let actual = f64::from(image.pixel(7, 7)[0]);
+        let expected = f64::from(BACK[0]) + f64::from(INK[0] - BACK[0]) * (1.0 - hole);
+        // 許容誤差の根拠は`assert_smooth`と同じ。
+        assert!(
+            (actual - expected).abs() < 200.0 * 0.01 + 0.6,
+            "半径{radius}: {actual}は{expected}と違う"
+        );
+    }
 }
 
 #[test]
