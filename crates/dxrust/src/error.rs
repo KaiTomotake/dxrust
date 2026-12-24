@@ -218,6 +218,9 @@ pub enum InputError {
     /// [`DxBuilder::not_input`](crate::DxBuilder::not_input)により、入力を使わない設定です。
     #[error("入力を使わない設定です")]
     Disabled,
+    /// 入力された文字を保管する場所がいっぱいです。
+    #[error("入力された文字を保管する場所がいっぱいです")]
+    CharBufferFull,
     /// OSの機能が失敗しました。
     #[error(transparent)]
     Os(#[from] OsError),

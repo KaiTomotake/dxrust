@@ -247,6 +247,10 @@ impl GraphicsState {
         self.draw_setting.get()
     }
 
+    pub(crate) fn set_draw_setting(&self, setting: DrawSetting) {
+        self.draw_setting.set(setting);
+    }
+
     /// 扱えるテクスチャの大きさの上限を返す。描画を使わない設定では、`u32::MAX`を返す。
     pub(crate) fn max_texture_size(&self) -> u32 {
         self.get()

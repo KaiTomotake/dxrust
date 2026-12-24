@@ -63,6 +63,7 @@ mod system;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing;
+mod text_input;
 mod window;
 
 /// dxrustの版です。DxLibの`DXLIB_VERSION_STR`に当たります。
@@ -328,6 +329,23 @@ pub use system::{
     use_sse_flag,
     use_sse2_flag,
     window_os_version,
+};
+pub use text_input::{
+    CtrlCode,
+    ImeInputData,
+    ImeInputMode,
+    InputChar,
+    KeyInputCharType,
+    KeyInputEndCharaMode,
+    KeyInputHandle,
+    KeyInputOptions,
+    KeyInputResult,
+    KeyInputState,
+    KeyInputStringColor,
+    ObtainsStringClip,
+    ObtainsStringOptions,
+    ObtainsStringPosition,
+    StringSelect,
 };
 pub use window::{DefaultState, WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder};
 /// [`Dx::main_window_handle`]などが返す型の定義元です。

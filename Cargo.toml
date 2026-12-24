@@ -21,6 +21,7 @@ png = "0.18"
 thiserror = "2"
 weezl = "0.2"
 windows = "0.101"
+windows-core = "0.101"
 zune-jpeg = "0.5"
 
 [workspace.lints.rust]

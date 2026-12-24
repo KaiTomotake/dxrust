@@ -65,6 +65,7 @@ const HANDLERS: &[Handler] = &[
     super::sizing::handle_frame,
     super::basic::handle_command,
     crate::input::handle_message,
+    crate::text_input::handle_message,
 ];
 
 impl Inner {
@@ -215,6 +216,9 @@ fn handle_activation(inner: &Inner, message: &Message) -> Option<LRESULT> {
     };
     if inner.window.active.replace(active) != active {
         inner.active_state_changed(active);
+        if active {
+            inner.request_ime_reopen();
+        }
     }
     None
 }

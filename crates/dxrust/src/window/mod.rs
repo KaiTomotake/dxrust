@@ -1115,6 +1115,9 @@ impl Dx {
             return Ok(false);
         }
         inner.update_input()?;
+        let result = inner.process_key_input();
+        self.enter();
+        result?;
         self.copy_front_screen()?;
         Ok(true)
     }

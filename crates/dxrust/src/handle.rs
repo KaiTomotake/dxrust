@@ -59,6 +59,9 @@ pub enum HandleType {
     /// 接続の受け付けは数えません。
     #[doc(alias = "DX_HANDLETYPE_NETWORK")]
     Network,
+    /// 文字列の入力欄([`KeyInputHandle`](crate::KeyInputHandle))。
+    #[doc(alias = "DX_HANDLETYPE_KEYINPUT")]
+    KeyInput,
     /// シャドウマップ([`ShadowMap`](crate::ShadowMap))。
     #[doc(alias = "DX_HANDLETYPE_SHADOWMAP")]
     ShadowMap,
