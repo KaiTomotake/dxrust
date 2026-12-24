@@ -1154,6 +1154,10 @@ fn フレームと拡大率の設定を写す() {
                     key_set(AnimTarget::ScaleX),
                     key_set(AnimTarget::ScaleY),
                     key_set(AnimTarget::ScaleZ),
+                    AnimKeySet {
+                        keys: AnimKeys::Flat(vec![1.0]),
+                        ..key_set(AnimTarget::ScaleX)
+                    },
                 ],
             }],
             ..Default::default()
@@ -1186,7 +1190,7 @@ fn フレームと拡大率の設定を写す() {
     assert_eq!(model.frames()[0].scale, v(1.0, 1.0, 1.0));
     let key_sets = &model.anim_sets()[0].anims[0].key_sets;
     let nums: Vec<_> = key_sets.iter().map(|key_set| key_set.keys.len()).collect();
-    assert_eq!(nums, [1, 0, 0, 0, 0]);
+    assert_eq!(nums, [1, 0, 0, 0, 0, 0]);
 }
 
 fn light(frame: usize) -> ModelLight {

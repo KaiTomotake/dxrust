@@ -706,10 +706,11 @@ impl Dx {
             .ok_or_else(|| missing_index(KEY_INDEX).into())
     }
 
-    /// `time`のときの値を、前後のキーを補間して返します。
+    /// `time`のときの値を返します。
     /// `MV1GetAnimKeyDataToLinearFromTime`、`MV1GetAnimKeyDataToVectorFromTime`などに当たります。
     ///
-    /// クォータニオンは球面線形補間を、ほかは成分ごとの線形補間をします。
+    /// 前後のキーを、クォータニオンなら球面線形補間、[`AnimKey::Flat`]なら補間なし(`time`以前の最後のキーの値)、
+    /// ほかは成分ごとの線形補間で結びます。
     /// 最初のキーより前の時刻では最初のキーの値、最後のキーより後の時刻では最後のキーの値です。
     /// キーセットにキーがなければ、`None`を返します。
     #[doc(alias = "MV1GetAnimKeyDataToQuaternionFromTime")]

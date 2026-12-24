@@ -8,6 +8,7 @@ use super::{
     FramePose,
     blend_poses,
     key::{KeySpan, lerp},
+    pose::AnimValues,
 };
 use crate::{Anim, AnimKeySet, AnimKeys, AnimSet, AnimTarget, Frame, ModelData, Shape};
 
@@ -208,10 +209,14 @@ impl AnimPlayback {
     ///
     /// `index`番目のフレームがないとき。
     pub fn pose(&self, source: &ModelData, index: usize, frame: &Frame) -> Option<FramePose> {
+        let anim = self.frames[index].anim?;
+        Some((self.values(source, anim, self.frame_time(index))).pose(frame))
+    }
+
+    /// `time`のときの、`anim`番目に動かすフレームのキーの値。
+    fn values(&self, source: &ModelData, anim: usize, time: f32) -> AnimValues {
         let set = self.anim_set(source);
-        let anim = &set.anims[self.frames[index].anim?];
-        let time = self.frame_time(index);
-        Some(FramePose::from_anim(set, anim, frame, time))
+        AnimValues::new(set, &set.anims[anim], time)
     }
 
     /// `index`番目のフレームのシェイプの番号(フレームの中での番号)と、合成率を掛けた強さを返します。
@@ -248,16 +253,25 @@ impl ModelData {
     /// 別のモデルに取り付けたものか、[`AnimPlayback::new`]に渡したものと違うモデルを渡して、番号の表すものがないとき。
     pub fn anim_local_matrices(&self, anims: &[(&AnimPlayback, &ModelData)]) -> Vec<MatrixD> {
         let mut poses = Vec::with_capacity(anims.len());
+        // 同じ動きに対応するフレームが多くても、同じ時刻のキーの値は、1回だけ計算する。
+        let mut values: Vec<HashMap<(usize, u32), AnimValues>> =
+            anims.iter().map(|_| HashMap::new()).collect();
         let frames = self.frames.iter().enumerate();
         frames
             .map(|(index, frame)| {
                 poses.clear();
-                poses.extend(anims.iter().filter_map(|(playback, source)| {
+                poses.extend(anims.iter().zip(&mut values).filter_map(|(anim, values)| {
+                    let (playback, source) = anim;
                     let rate = playback.frame_blend_rate(index);
                     if rate == 0.0 {
                         return None;
                     }
-                    Some((rate, playback.pose(source, index, frame)?))
+                    let anim = playback.frames[index].anim?;
+                    let time = playback.frame_time(index);
+                    let values = values
+                        .entry((anim, time.to_bits()))
+                        .or_insert_with(|| playback.values(source, anim, time));
+                    Some((rate, values.pose(frame)))
                 }));
                 blend_poses(&FramePose::new(frame), &poses)
             })

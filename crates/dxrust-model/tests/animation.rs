@@ -1298,40 +1298,61 @@ fn フレームごとの初期状態と回転の設定を使う() {
 
 #[test]
 fn 反対の向きを同じ割合で混ぜたら片方の向きにする() {
-    let angles = |values: &[f32]| AnimKeys::Linear(values.to_vec());
     let half = std::f32::consts::PI;
     let quarter = std::f32::consts::FRAC_PI_2;
-    for (now, next) in [(-quarter, quarter), (0.0, half), (half, 0.0)] {
-        // キーの間では、時刻が近い方のキー。ちょうど中間では、次のキー。
-        let set = anim_set(vec![anim(
-            0,
-            vec![key_set(AnimTarget::RotateX, angles(&[now, next]))],
-        )]);
-        let next_matrix = MatrixD::rotation_x(next.into());
-        assert_matrix(&local_matrix(frame("", None), set, 0.5), &next_matrix);
-        let vector = AnimKeys::Vector(vec![f(now, 0.0, 0.0), f(next, 0.0, 0.0)]);
-        let set = anim_set(vec![anim(0, vec![key_set(AnimTarget::Rotate, vector)])]);
-        assert_matrix(&local_matrix(frame("", None), set, 0.5), &next_matrix);
-
-        // 合成では、最も強いもの。強さが同じなら、どちらか。
-        let sets = [now, next].map(|angle| (0.5, vec![(AnimTarget::RotateX, angles(&[angle]))]));
-        let actual = blend(frame("", None), &sets);
-        let near = |angle: f32| {
-            let expected = MatrixD::rotation_x(angle.into());
-            let pairs = (actual.m.as_flattened().iter()).zip(expected.m.as_flattened());
-            pairs.into_iter().all(|(a, e)| (a - e).abs() < 1e-6)
+    let vector = |axis: usize, angle: f32| {
+        let mut angles = [0.0; 3];
+        angles[axis] = angle;
+        let [x, y, z] = angles;
+        f(x, y, z)
+    };
+    let targets = [
+        AnimTarget::RotateX,
+        AnimTarget::RotateY,
+        AnimTarget::RotateZ,
+    ];
+    let at = |target, sets, time| local_matrix(target, anim_set(vec![anim(0, sets)]), time);
+    // 軸によって、消える列が違う。
+    for (axis, target) in targets.into_iter().enumerate() {
+        let turned = |angle: f32| {
+            let mut angles = [0.0; 3];
+            angles[axis] = angle.into();
+            rotate([0, 1, 2], angles)
         };
-        assert!(near(now) || near(next), "{now} {next} {actual:?}");
+        for (now, next) in [(-quarter, quarter), (0.0, half), (half, 0.0)] {
+            // キーの間では、時刻が近い方のキー。ちょうど中間では、次のキー。
+            let keys = key_set(target, AnimKeys::Linear(vec![now, next]));
+            let vectors = AnimKeys::Vector(vec![vector(axis, now), vector(axis, next)]);
+            for keys in [keys, key_set(AnimTarget::Rotate, vectors)] {
+                let actual = at(frame("", None), vec![keys.clone()], 0.5);
+                assert_matrix(&actual, &turned(next));
+                // 固定の回転は、選んだキーの回転に掛ける。
+                let fixed = SourceFrame {
+                    pre_rotate: Some(f(0.2, 0.6, 1.0)),
+                    ..Default::default()
+                };
+                let pre = rotate([0, 1, 2], [0.2, 0.6, 1.0].map(|a: f32| f64::from(a)));
+                assert_matrix(&at(fixed, vec![keys], 0.5), &(turned(next) * pre));
+            }
+
+            // 合成では、最も強いもの。強さが同じなら、どちらか。
+            let sets = [now, next].map(|angle| {
+                let keys = AnimKeys::Linear(vec![angle]);
+                (0.5, vec![(target, keys)])
+            });
+            let actual = blend(frame("", None), &sets);
+            let near = |angle: f32| {
+                let expected = turned(angle);
+                let mut pairs = (actual.m.as_flattened().iter()).zip(expected.m.as_flattened());
+                pairs.all(|(a, e)| (a - e).abs() < 1e-6)
+            };
+            assert!(near(now) || near(next), "{now} {next} {actual:?}");
+        }
+        // ちょうど反対でなければ、中間の向きが決まる。
+        let almost = half - 0.001;
+        let keys = key_set(target, AnimKeys::Linear(vec![0.0, almost]));
+        assert_matrix(&at(frame("", None), vec![keys], 0.5), &turned(almost / 2.0));
     }
-    // ちょうど反対でなければ、中間の向きが決まる。
-    let almost = half - 0.001;
-    let set = anim_set(vec![anim(
-        0,
-        vec![key_set(AnimTarget::RotateX, angles(&[0.0, almost]))],
-    )]);
-    let actual = local_matrix(frame("", None), set, 0.5);
-    let expected = MatrixD::rotation_x(f64::from(almost) / 2.0);
-    assert_matrix(&actual, &expected);
 }
 
 #[test]
@@ -1510,4 +1531,80 @@ fn 負の時刻から始まるキーの番号を求める() {
         assert_eq!(keys.key_index(f32::MAX), Some(999));
         assert_eq!(keys.key_index(f32::MIN), Some(0));
     }
+}
+
+#[test]
+fn 同じ動きに多くのフレームが対応しても姿勢を計算できる() {
+    // フレームごとにすべてのキーを調べると、フレームとキーの数を掛けた時間がかかる。
+    const FRAMES: usize = 10_000;
+    const KEYS: usize = 200_000;
+    let frames = (0..FRAMES).map(|index| SourceFrame {
+        translate: f(index as f32, 0.0, 0.0),
+        ..frame("a", None)
+    });
+    let sets = (0..KEYS).map(|_| {
+        let keys = AnimKeys::Linear(vec![0.0, 0.5]);
+        key_set(AnimTarget::TranslateX, keys)
+    });
+    let set = AnimSet {
+        is_add: true,
+        ..anim_set(vec![anim(0, sets.collect())])
+    };
+    let model = build(frames.collect(), vec![set]);
+    let mut playback = AnimPlayback::new(&model, &model, 0, true);
+    playback.set_time(1.0);
+    // 初期状態、時間、合成率は、フレームごとに違う。
+    playback.set_frame_time(&model, 1, Some(0.5), false);
+    playback.set_frame_blend_rate(&model, 2, 0.5, false);
+    let locals = model.anim_local_matrices(&[(&playback, &model)]);
+    let sum = KEYS as f64 / 2.0;
+    let added = |index| match index {
+        1 | 2 => sum / 2.0,
+        _ => sum,
+    };
+    for (index, local) in locals.iter().enumerate() {
+        assert_near(local.m[3][0], index as f64 + added(index));
+    }
+}
+
+#[test]
+fn まとめたキーが軸ごとのキーに代わる() {
+    let (now, next) = ([0.0, 0.5, 0.0], [2.0, 1.0, 0.0]);
+    let to_key = |[x, y, z]: [f64; 3]| f(x as f32, y as f32, z as f32);
+    let sets = vec![
+        key_set(AnimTarget::RotateX, AnimKeys::Linear(vec![9.0])),
+        key_set(
+            AnimTarget::Rotate,
+            AnimKeys::Vector(vec![to_key(now), to_key(next)]),
+        ),
+    ];
+    let actual = local_matrix(frame("", None), anim_set(vec![anim(0, sets)]), 0.25);
+    // 軸ごとではなく、掛けた後の行列を補間する。
+    let order = [0, 1, 2];
+    let expected = orthonormalize(mix(rotate(order, now), rotate(order, next), 0.25));
+    assert_matrix(&actual, &expected);
+}
+
+#[test]
+fn 次のキーの不正な値と行列の最後の列を使わない() {
+    let infinity = f32::INFINITY;
+    let sets = vec![key_set(
+        AnimTarget::TranslateX,
+        AnimKeys::Linear(vec![2.0, infinity]),
+    )];
+    let actual = local_matrix(frame("", None), anim_set(vec![anim(0, sets)]), 0.0);
+    assert_matrix(&actual, &MatrixD::translation(v(2.0, 0.0, 0.0)));
+
+    let mut matrix = Matrix::IDENTITY;
+    matrix.m[3] = [3.0, 4.0, 5.0, 0.5];
+    matrix.m[0][3] = 7.0;
+    let next = Matrix {
+        m: [[infinity; 4]; 4],
+    };
+    let sets = vec![key_set(
+        AnimTarget::Matrix,
+        AnimKeys::Matrix4x4(vec![matrix, next]),
+    )];
+    let actual = local_matrix(frame("", None), anim_set(vec![anim(0, sets)]), 0.0);
+    assert_matrix(&actual, &MatrixD::translation(v(3.0, 4.0, 5.0)));
 }

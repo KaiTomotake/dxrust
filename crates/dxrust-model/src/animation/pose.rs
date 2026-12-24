@@ -3,7 +3,7 @@
 use dxrust_core::math::{MatrixD, Quaternion, QuaternionD, RotationOrder, Vector, VectorD};
 
 use super::key::{KeySpan, lerp, lerp_matrix, slerp};
-use crate::{Anim, AnimKeys, AnimSet, AnimTarget, Frame};
+use crate::{Anim, AnimKeySet, AnimKeys, AnimSet, AnimTarget, Frame};
 
 /// 行列で補間する角度の差の境界。ちょうどの差を角度で補間するように、原典と同じ精度の値にする。
 const STEEP_ANGLE: f64 = std::f32::consts::FRAC_PI_2 as f64;
@@ -88,6 +88,7 @@ const fn part(target: AnimTarget) -> Option<(Part, Option<usize>)> {
 }
 
 /// クォータニオンのキー。
+#[derive(Clone, Copy)]
 struct QuaternionSpan {
     now: Quaternion,
     next: Quaternion,
@@ -103,6 +104,146 @@ struct EulerSpan {
     is_vector: bool,
 }
 
+/// ある時刻の、1つのフレームの動きのキーの値。
+///
+/// 動かすフレームの初期状態によらないので、同じ動きに対応する複数のフレームで使える。
+pub(super) struct AnimValues {
+    rotate_order: RotationOrder,
+    /// 初期状態に足すか。
+    is_add: bool,
+    is_matrix_blend: bool,
+    /// 軸ごとの値。キーがなければ`None`。
+    translation: [Option<f64>; 3],
+    scale: [Option<f64>; 3],
+    rotation: [Option<Span>; 3],
+    /// 角度のキーが、3つの軸をまとめたものか。
+    is_vector: bool,
+    quaternion: Option<QuaternionSpan>,
+    matrix: Option<MatrixD>,
+}
+
+impl AnimValues {
+    /// `anim`は、`set`が持つ、1つのフレームの動き。
+    pub(super) fn new(set: &AnimSet, anim: &Anim, time: f32) -> Self {
+        let mut values = Self {
+            rotate_order: anim.rotate_order,
+            is_add: set.is_add,
+            is_matrix_blend: set.is_matrix_linear_blend,
+            translation: [None; 3],
+            scale: [None; 3],
+            rotation: [None; 3],
+            is_vector: true,
+            quaternion: None,
+            matrix: None,
+        };
+        for key_set in &anim.key_sets {
+            if let Some(span) = key_set.span(time) {
+                values.apply(key_set, span);
+            }
+        }
+        values
+    }
+
+    /// `key_set`の値を加える。同じ値を動かすキーが前にあれば、足す設定なら足し、そうでなければ置き換える。
+    fn apply(&mut self, key_set: &AnimKeySet, KeySpan { now, next, rate }: KeySpan) {
+        let mut set_axis = |part, axis: usize, [now, next]: [f64; 2]| {
+            let span = Span { now, next, rate };
+            let target = match part {
+                Part::Translate => &mut self.translation[axis],
+                Part::Scale => &mut self.scale[axis],
+                Part::Rotate => {
+                    let base = self.rotation[axis].filter(|_| self.is_add);
+                    self.rotation[axis] = Some(span.offset(base.map_or(0.0, Span::value)));
+                    return;
+                }
+            };
+            let base = target.filter(|_| self.is_add).unwrap_or(0.0);
+            *target = Some(base + span.value());
+        };
+        match &key_set.keys {
+            AnimKeys::QuaternionX(keys) | AnimKeys::QuaternionVmd(keys) => {
+                self.quaternion = Some(QuaternionSpan {
+                    now: keys[now],
+                    next: keys[next],
+                    rate,
+                    is_x: matches!(key_set.keys, AnimKeys::QuaternionX(_)),
+                });
+            }
+            AnimKeys::Matrix4x4(keys) => {
+                self.matrix = Some(lerp_matrix(&keys[now].into(), &keys[next].into(), rate));
+            }
+            AnimKeys::Linear(keys) | AnimKeys::Flat(keys) => {
+                if let Some((part, Some(axis))) = part(key_set.target) {
+                    set_axis(part, axis, [now, next].map(|index| keys[index].into()));
+                    if matches!(part, Part::Rotate) {
+                        self.is_vector = false;
+                    }
+                }
+            }
+            AnimKeys::Vector(keys) => {
+                if let Some((part, None)) = part(key_set.target) {
+                    let [now, next] = [now, next].map(|index| to_array(keys[index]));
+                    for axis in 0..3 {
+                        set_axis(part, axis, [now[axis], next[axis]]);
+                    }
+                    if matches!(part, Part::Rotate) {
+                        self.is_vector = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `frame`の姿勢を返す。動かさない値は、`frame`の初期状態の値になる。
+    pub(super) fn pose(&self, frame: &Frame) -> FramePose {
+        if let Some(matrix) = self.matrix {
+            return FramePose::from_matrix(matrix, frame);
+        }
+        let with_default = |values: [Option<f64>; 3], default: Vector| {
+            let default = to_array(default);
+            to_vector(std::array::from_fn(|axis| match values[axis] {
+                Some(value) if self.is_add => default[axis] + value,
+                Some(value) => value,
+                None => default[axis],
+            }))
+        };
+        FramePose {
+            translation: with_default(self.translation, frame.translate),
+            rotation: self.rotation(frame),
+            scale: with_default(self.scale, frame.scale),
+            matrix: None,
+        }
+    }
+
+    fn rotation(&self, frame: &Frame) -> MatrixD {
+        if let Some(quaternion) = self.quaternion {
+            return quaternion.rotation(self.is_matrix_blend);
+        }
+        let default = to_array(frame.rotate);
+        let euler = EulerSpan {
+            axes: std::array::from_fn(|axis| match self.rotation[axis] {
+                Some(span) if self.is_add => span.offset(default[axis]),
+                Some(span) => span,
+                None => Span::fixed(default[axis]),
+            }),
+            is_vector: self.is_vector,
+        };
+        // `Frame::rotation`とは掛ける順序が違うが、原典と同じである。
+        let fixed = |angle: Vector| {
+            let [x, y, z] = to_array(angle);
+            MatrixD::rotation_euler(self.rotate_order, x, y, z)
+        };
+        let post = frame.post_rotate.map_or(MatrixD::IDENTITY, |angle| {
+            // 回転の行列の逆行列は、転置行列と同じ。
+            fixed(angle).transpose()
+        });
+        let pre = frame.pre_rotate.map_or(MatrixD::IDENTITY, fixed);
+        euler.rotation(self.rotate_order, self.is_matrix_blend, |rotation| {
+            post * rotation * pre
+        })
+    }
+}
+
 impl FramePose {
     /// 初期状態の姿勢を返します。
     pub fn new(frame: &Frame) -> Self {
@@ -110,100 +251,6 @@ impl FramePose {
             translation: frame.translate.into(),
             rotation: frame.rotation(),
             scale: frame.scale.into(),
-            matrix: None,
-        }
-    }
-
-    /// アニメーションの、`time`のときの姿勢を返します。
-    ///
-    /// `anim`は、`set`が持つ、1つのフレームの動きです。`anim`が動かさない値は、`frame`の初期状態の値になります。
-    pub fn from_anim(set: &AnimSet, anim: &Anim, frame: &Frame, time: f32) -> Self {
-        let mut translation = to_array(frame.translate);
-        let mut scale = to_array(frame.scale);
-        let mut euler = EulerSpan {
-            axes: to_array(frame.rotate).map(Span::fixed),
-            is_vector: true,
-        };
-        let mut quaternion = None;
-        let mut matrix = None;
-        for key_set in &anim.key_sets {
-            let Some(KeySpan { now, next, rate }) = key_set.span(time) else {
-                continue;
-            };
-            match &key_set.keys {
-                AnimKeys::QuaternionX(keys) | AnimKeys::QuaternionVmd(keys) => {
-                    quaternion = Some(QuaternionSpan {
-                        now: keys[now],
-                        next: keys[next],
-                        rate,
-                        is_x: matches!(key_set.keys, AnimKeys::QuaternionX(_)),
-                    });
-                }
-                AnimKeys::Matrix4x4(keys) => {
-                    matrix = Some(lerp_matrix(&keys[now].into(), &keys[next].into(), rate));
-                }
-                AnimKeys::Linear(_) | AnimKeys::Flat(_) | AnimKeys::Vector(_) => {
-                    let Some((part, key_axis)) = part(key_set.target) else {
-                        continue;
-                    };
-                    for axis in 0..3 {
-                        let values = match (&key_set.keys, key_axis) {
-                            (AnimKeys::Linear(keys) | AnimKeys::Flat(keys), Some(key_axis))
-                                if key_axis == axis =>
-                            {
-                                [now, next].map(|index| f64::from(keys[index]))
-                            }
-                            (AnimKeys::Vector(keys), None) => {
-                                [now, next].map(|index| to_array(keys[index])[axis])
-                            }
-                            _ => continue,
-                        };
-                        let [now, next] = values;
-                        let span = Span { now, next, rate };
-                        let target = match part {
-                            Part::Translate => &mut translation[axis],
-                            Part::Scale => &mut scale[axis],
-                            Part::Rotate => {
-                                let current = &mut euler.axes[axis];
-                                *current = if set.is_add {
-                                    span.offset(current.value())
-                                } else {
-                                    span
-                                };
-                                euler.is_vector = key_axis.is_none();
-                                continue;
-                            }
-                        };
-                        *target = span.value() + if set.is_add { *target } else { 0.0 };
-                    }
-                }
-            }
-        }
-        if let Some(matrix) = matrix {
-            return Self::from_matrix(matrix, frame);
-        }
-        let is_matrix_blend = set.is_matrix_linear_blend;
-        Self {
-            translation: to_vector(translation),
-            rotation: match quaternion {
-                Some(quaternion) => quaternion.rotation(is_matrix_blend),
-                // `Frame::rotation`とは掛ける順序が違うが、原典と同じである。
-                None => {
-                    let fixed = |angle: Vector| {
-                        let [x, y, z] = to_array(angle);
-                        MatrixD::rotation_euler(anim.rotate_order, x, y, z)
-                    };
-                    let post = frame.post_rotate.map_or(MatrixD::IDENTITY, |angle| {
-                        // 回転の行列の逆行列は、転置行列と同じ。
-                        fixed(angle).transpose()
-                    });
-                    let pre = frame.pre_rotate.map_or(MatrixD::IDENTITY, fixed);
-                    euler.rotation(anim.rotate_order, is_matrix_blend, |rotation| {
-                        post * rotation * pre
-                    })
-                }
-            },
-            scale: to_vector(scale),
             matrix: None,
         }
     }
