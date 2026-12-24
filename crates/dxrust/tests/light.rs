@@ -520,10 +520,13 @@ fn 鏡面反射光は視点と光の中間の向きで決まる() {
     dx.set_use_specular(false);
     let without_specular = matte([point]);
     let _lights = model.apply(&dx);
-    let image = render(&dx, || FLAT.draw(&dx, None, false));
-    assert_near(&image, |x, y| {
-        without_specular.shade(FLAT.pixel(x, y), FACING)
-    });
+    for use_vertex_color in [true, false] {
+        dx.set_material_use_vert_spc_color(use_vertex_color);
+        let image = render(&dx, || FLAT.draw(&dx, None, false));
+        assert_near(&image, |x, y| {
+            without_specular.shade(FLAT.pixel(x, y), FACING)
+        });
+    }
     dx.end().unwrap();
 }
 
@@ -625,7 +628,7 @@ fn 平行光とスポットライトと点光の順に6つまで計算する() {
     assert_near(&image, |x, y| used.shade(FLAT.pixel(x, y), FACING));
 
     let expected: Vec<_> = order.iter().map(|&i| handles[i].clone()).collect();
-    assert_eq!(dx.enable_light_handles(), expected);
+    assert_eq!(dx.enabled_light_handles(), expected);
     // 使うライトを止めると、次のライトを使う。
     dx.set_light_enable_handle(&handles[6], false).unwrap();
     let used = matte([3, 1, 4, 0, 2, 5].map(|i| lights[i]));
@@ -633,13 +636,13 @@ fn 平行光とスポットライトと点光の順に6つまで計算する() {
     assert_near(&image, |x, y| used.shade(FLAT.pixel(x, y), FACING));
     // 既定のライトも、作った順では最初の平行光になる。
     dx.set_light_enable(true);
-    let enabled = dx.enable_light_handles();
+    let enabled = dx.enabled_light_handles();
     assert_eq!(enabled.len(), 8);
     assert!(!handles.contains(&enabled[0]));
     assert_eq!(enabled[1], handles[3]);
     // 破棄したライトは、照らさない。
     drop((handles, expected, enabled));
-    assert_eq!(dx.enable_light_handles().len(), 1);
+    assert_eq!(dx.enabled_light_handles().len(), 1);
     dx.set_light_enable(false);
     let image = render(&dx, || FLAT.draw(&dx, None, false));
     assert_pixels(&image, |_, _| BLACK);
@@ -764,14 +767,8 @@ fn アルファブレンドとフォグはライトの計算の後に掛かる()
     let alpha = 128.0 / 255.0;
     let opacity = 200.0 / 255.0;
 
-    // 普通の画像では、光沢にもアルファが掛かる。
     let graph = alpha_graph(&dx, 1, &[texel]);
-    dx.set_draw_blend_mode(BlendMode::Alpha, 200);
-    let image = render(&dx, || FLAT.draw(&dx, Some(&graph), true));
-    let expected = [0, 1, 2].map(|i| {
-        let color = light[i] * unorm(texel)[i] + shine[i];
-        (color * alpha * opacity + back[i] * (1.0 - alpha * opacity)) * 255.0
-    });
+    let clear_graph = alpha_graph(&dx, 1, &[[0, 0, 0, 0]]);
     // 出力のアルファを混ぜる前に丸めるGPUの誤差を含む。
     let assert_blended = |actual: Rgba, expected: [f64; 3]| {
         assert!(
@@ -779,30 +776,48 @@ fn アルファブレンドとフォグはライトの計算の後に掛かる()
             "{actual:?} {expected:?}"
         );
     };
-    assert_blended(image.pixel(10, 10), expected);
-    // アルファが掛かった画像では、光沢だけにアルファを掛けて、同じ色にする。
-    dx.set_draw_blend_mode(BlendMode::PmaAlpha, 200);
-    let image = render(&dx, || FLAT.draw(&dx, Some(&graph), true));
-    let expected = [0, 1, 2].map(|i| {
-        let color = light[i] * unorm(texel)[i] + shine[i] * alpha;
-        (color * opacity + back[i] * (1.0 - alpha * opacity)) * 255.0
-    });
-    assert_blended(image.pixel(10, 10), expected);
-    // 透明な部分には、光沢も出ない。
-    let clear_graph = alpha_graph(&dx, 1, &[[0, 0, 0, 0]]);
-    let image = render(&dx, || FLAT.draw(&dx, Some(&clear_graph), true));
-    assert_pixels(&image, |_, _| BACK);
+    // 平行光で平らな面を照らすので、頂点ごとに計算しても同じ色になる。
+    for use_pixel_lighting in [true, false] {
+        dx.set_use_pixel_lighting(use_pixel_lighting);
+        dx.set_fog_enable(false);
+        // 普通の画像では、光沢にもアルファが掛かる。
+        dx.set_draw_blend_mode(BlendMode::Alpha, 200);
+        let image = render(&dx, || FLAT.draw(&dx, Some(&graph), true));
+        let expected = [0, 1, 2].map(|i| {
+            let color = light[i] * unorm(texel)[i] + shine[i];
+            (color * alpha * opacity + back[i] * (1.0 - alpha * opacity)) * 255.0
+        });
+        assert_blended(image.pixel(10, 10), expected);
+        // アルファが掛かった画像では、光沢だけにアルファを掛けて、同じ色にする。
+        dx.set_draw_blend_mode(BlendMode::PmaAlpha, 200);
+        let image = render(&dx, || FLAT.draw(&dx, Some(&graph), true));
+        let expected = [0, 1, 2].map(|i| {
+            let color = light[i] * unorm(texel)[i] + shine[i] * alpha;
+            (color * opacity + back[i] * (1.0 - alpha * opacity)) * 255.0
+        });
+        assert_blended(image.pixel(10, 10), expected);
+        // 透過を使わなければ、光沢にもアルファを掛けない。
+        let image = render(&dx, || FLAT.draw(&dx, Some(&graph), false));
+        let expected = [0, 1, 2].map(|i| {
+            let color = light[i] * unorm(texel)[i] + shine[i];
+            (color * opacity + back[i] * (1.0 - opacity)) * 255.0
+        });
+        assert_blended(image.pixel(10, 10), expected);
+        // 透明な部分には、光沢も出ない。
+        let image = render(&dx, || FLAT.draw(&dx, Some(&clear_graph), true));
+        assert_pixels(&image, |_, _| BACK);
 
-    // 奥行きが50の面で、フォグの色と半分ずつ混ざる。
-    dx.set_draw_blend_mode(BlendMode::NoBlend, 0);
-    dx.set_fog_enable(true);
-    dx.set_fog_color(10, 20, 200);
-    dx.set_fog_start_end(25.0, 75.0).unwrap();
-    let fog = unorm([10, 20, 200, 0]);
-    let image = render(&dx, || FLAT.draw(&dx, None, false));
-    assert_near(&image, |_, _| {
-        [0, 1, 2].map(|i| (light[i] + shine[i] + fog[i]) / 2.0)
-    });
+        // 奥行きが50の面で、フォグの色と半分ずつ混ざる。
+        dx.set_draw_blend_mode(BlendMode::NoBlend, 0);
+        dx.set_fog_enable(true);
+        dx.set_fog_color(10, 20, 200);
+        dx.set_fog_start_end(25.0, 75.0).unwrap();
+        let fog = unorm([10, 20, 200, 0]);
+        let image = render(&dx, || FLAT.draw(&dx, None, false));
+        assert_near(&image, |_, _| {
+            [0, 1, 2].map(|i| (light[i] + shine[i] + fog[i]) / 2.0)
+        });
+    }
     dx.end().unwrap();
 }
 
@@ -813,6 +828,9 @@ fn マテリアルの色を頂点の色の代わりに使う() {
     let mut model = parallel([dir_light(v(0.3, 0.2, 1.0))]);
     model.material.diffuse = ColorF::new(0.3, 0.6, 1.5, 0.5);
     model.material.specular = ColorF::new(0.5, 0.1, 0.2, 0.0);
+    model.material.ambient = ColorF::new(0.2, 0.3, 0.1, 0.0);
+    model.material.emissive = ColorF::new(0.1, 0.05, 0.15, 0.0);
+    model.global_ambient = ColorF::new(0.3, 0.1, 0.4, 0.0);
     let _lights = model.apply(&dx);
     let (from_vertex, from_material) = (
         (model.diffuse, model.specular),
@@ -827,13 +845,22 @@ fn マテリアルの色を頂点の色の代わりに使う() {
                     dx.set_material_use_vert_dif_color(use_diffuse);
                     dx.set_material_use_vert_spc_color(use_specular);
                     dx.set_draw_bright(bright.0, bright.1, bright.2);
-                    // 輝度は、どちらの色にも掛かる。
+                    // 輝度は、どちらの色にも、環境光と自己発光の色にも掛かる。
                     let bright = unorm([bright.0, bright.1, bright.2, 0]);
                     let select = |use_vertex, vertex: [f64; 3], material: [f64; 3]| {
                         let color = if use_vertex { vertex } else { material };
                         [0, 1, 2].map(|i| color[i] * bright[i])
                     };
+                    let dim = |color: ColorF| {
+                        let [r, g, b] = [0, 1, 2].map(|i| (rgb(color)[i] * bright[i]) as f32);
+                        ColorF::new(r, g, b, 0.0)
+                    };
                     let expected = Model {
+                        material: MaterialParam {
+                            ambient: dim(model.material.ambient),
+                            emissive: dim(model.material.emissive),
+                            ..model.material
+                        },
                         diffuse: select(use_diffuse, from_vertex.0, from_material.0),
                         specular: select(use_specular, from_vertex.1, from_material.1),
                         ..model.clone()
@@ -889,6 +916,13 @@ fn マテリアルの色を頂点の色の代わりに使う() {
     let image = render(&dx, cube);
     let expected = [0.75, 0.6, 0.0];
     for (i, expected) in expected.into_iter().enumerate() {
+        let actual = f64::from(image.pixel(5, 5)[i]);
+        assert!((actual - expected * 255.0).abs() < 1.5, "{actual}");
+    }
+    // 画像を使うときは、画像の色だけを反転する。
+    let image = render(&dx, || FLAT.draw(&dx, Some(&graph), true));
+    for (i, material) in [0.25, 0.4, 1.5].into_iter().enumerate() {
+        let expected = (material * (1.0 - unorm(texel)[i])).min(1.0);
         let actual = f64::from(image.pixel(5, 5)[i]);
         assert!((actual - expected * 255.0).abs() < 1.5, "{actual}");
     }
@@ -1433,7 +1467,7 @@ fn 既定のライトとハンドルは同じように設定できる() {
     // 描画を使わない設定でも、値を変えて取得できる。
     let dx = builder().not_draw(true).init().unwrap();
     let created = dx.create_dir_light_handle(v(1.0, -1.0, 1.0)).unwrap();
-    let default = dx.enable_light_handles()[0].clone();
+    let default = dx.enabled_light_handles()[0].clone();
     assert_ne!(default, created);
     let near = |a: VectorD, b: VectorD| assert!((a - b).size() < 1e-12, "{a:?} {b:?}");
     let one = ColorF::new(1.0, 1.0, 1.0, 1.0);
@@ -1491,7 +1525,7 @@ fn 既定のライトとハンドルは同じように設定できる() {
         assert_eq!(dx.light_angle(), (1.5, 0.5));
     };
     check_default(LightType::Directional);
-    assert_eq!(dx.enable_light_handles(), std::slice::from_ref(&created));
+    assert_eq!(dx.enabled_light_handles(), std::slice::from_ref(&created));
     assert_eq!(dx.light_dif_color_handle(&created), Ok(one));
     assert_eq!(dx.light_angle_handle(&created), Ok((2.0, 2.0)));
 
@@ -1609,7 +1643,7 @@ fn ハンドルの数と所有者() {
     assert_eq!(dx.handle_num(HandleType::Light), 0);
     // `Dx`より後に破棄してもよい。
     let old = dx.create_dir_light_handle(FACING).unwrap();
-    let old_default = dx.enable_light_handles()[0].clone();
+    let old_default = dx.enabled_light_handles()[0].clone();
     dx.end().unwrap();
 
     let dx = builder().init().unwrap();
@@ -1670,7 +1704,7 @@ fn ライトの不正な値はエラーになり設定を変えない() {
                 dx.light_angle_handle(light).unwrap(),
             )
         };
-        dx.enable_light_handles()
+        dx.enabled_light_handles()
             .iter()
             .map(state)
             .collect::<Vec<_>>()
@@ -1903,10 +1937,22 @@ fn 描画先を替えてもライトとマテリアルの設定が残る() {
     assert_near(&image, |x, y| model.shade(FLAT.pixel(x, y), FACING));
     dx.set_draw_screen(DrawScreen::Back).unwrap();
     assert!(dx.use_lighting());
-    assert_eq!(dx.enable_light_handles().len(), 1);
+    assert_eq!(dx.enabled_light_handles().len(), 1);
     // 画面の大きさを変えても、ライトは消えない。
     dx.set_graph_mode(WIDTH, HEIGHT / 2).unwrap();
-    assert_eq!(dx.enable_light_handles().len(), 1);
+    assert_eq!(dx.enabled_light_handles().len(), 1);
+    clear(&dx, BACK);
+    let (pos1, pos2) = (v(-1e3, -1e3, 0.0), v(1e3, 1e3, 1.0));
+    use_z_buffer(&dx);
+    dx.draw_cube_3d(pos1, pos2, color(DIFFUSE), true).unwrap();
+    let without_specular = Model {
+        specular: [0.0; 3],
+        ..model
+    };
+    let expected = without_specular
+        .shade(ZERO, FACING)
+        .map(|c| c.min(1.0) * 255.0);
+    assert_color(screen(&dx).pixel(5, 5), expected, (5, 5));
     dx.end().unwrap();
 }
 

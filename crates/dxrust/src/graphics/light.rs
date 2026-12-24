@@ -341,6 +341,7 @@ impl Dx {
 /// 影響を受ける描画と、ライトを使うかの設定は、[`Dx::set_use_lighting`]を参照してください。
 ///
 /// 位置と向きは、[`Dx::set_transform_to_world`]の行列では変わらない、ワールド座標で指定します。
+/// 距離と角度は、ビュー座標で測ります。[`Dx::set_transform_to_view`]で拡大を含む行列を使うと、拡大した大きさになります。
 /// 設定は、後から描くものに適用されます。失敗した関数は、何も変えません。描画を使わない設定でも、値を変えて取得できます。
 ///
 /// # Errors
@@ -372,7 +373,7 @@ impl Dx {
     ///
     /// `direction`は、光の中心の進む向きです。長さは結果に影響しません。
     /// `out_angle`と`in_angle`は、光が届く円錐と、その中の光が弱まらない円錐の、頂点の角度(ラジアン)です。
-    /// 2つの間では、外側に向かって、だんだん弱まります。
+    /// 2つの間では、外側に向かって、だんだん弱まります。`out_angle`が0.01より小さいと、中心でも弱まることがあります。
     pub fn change_light_type_spot<T: Real>(
         &self,
         position: Vector3<T>,
@@ -515,7 +516,7 @@ impl Dx {
 /// 追加したライトは、既定のライトと同時に照らします。追加したものだけを使うには、[`Dx::set_light_enable`]で
 /// 既定のライトを止めます。設定の意味と既定値は、名前から`_handle`を除いた関数と同じです。
 ///
-/// 数の制限はありませんが、同時に照らすのは、[`Dx::enable_light_handles`]の順で先にある6つまでです。
+/// 数の制限はありませんが、同時に照らすのは、[`Dx::enabled_light_handles`]の順で先にある6つまでです。
 ///
 /// ```no_run
 /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
@@ -580,7 +581,7 @@ impl Dx {
     /// 既定のライトも含みます。平行光源、スポットライト、点光源の順で、同じ種類では作った順です。
     #[doc(alias = "GetEnableLightHandleNum")]
     #[doc(alias = "GetEnableLightHandle")]
-    pub fn enable_light_handles(&self) -> Vec<Light> {
+    pub fn enabled_light_handles(&self) -> Vec<Light> {
         let lights = self.enter().graphics.lights.enabled();
         lights.into_iter().map(|(light, _)| light).collect()
     }

@@ -110,6 +110,9 @@ impl Dx {
 /// - 画像の色 × (面の色 × 拡散反射光 + 環境光 × [`MaterialParam::ambient`] + [`MaterialParam::emissive`])
 /// - 鏡面反射光の色 × 光沢の強さ
 ///
+/// 面の色、鏡面反射光の色、[`MaterialParam::ambient`]、[`MaterialParam::emissive`]には、[`Dx::set_draw_bright`]の
+/// 輝度も掛けます。
+///
 /// 設定は、後から描くものに適用されます。描画を使わない設定でも、値を変えて取得できます。描画先を替えても残ります。
 impl Dx {
     /// 3D描画で、ライトの計算をするかを設定します。`SetUseLighting`に当たります。
