@@ -101,6 +101,12 @@ pub enum WindowError {
     /// ウィンドウはすでに破棄されています。
     #[error("ウィンドウはすでに破棄されています")]
     Destroyed,
+    /// ディスプレイの画面モードを変えられません。
+    #[error("ディスプレイの画面モードを変えられません(ChangeDisplaySettingsExWの戻り値: {code})")]
+    ChangeDisplayMode {
+        /// `ChangeDisplaySettingsExW`が返した、`DISP_CHANGE_…`の値。
+        code: i32,
+    },
     /// OSの機能が失敗しました。
     #[error(transparent)]
     Os(#[from] OsError),

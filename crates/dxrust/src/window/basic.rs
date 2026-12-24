@@ -211,8 +211,12 @@ impl WindowState {
         if self.is_minimized() || client.is_empty() {
             return Ok(None);
         }
+        let Some(area) = self.layout.get().visible_area() else {
+            return Ok(None);
+        };
         let size = (client.width(), client.height());
         Ok(Some(ImageView::new(
+            area,
             self.screen_size(),
             client,
             self.fixed_image_size(size),
@@ -228,8 +232,8 @@ impl WindowState {
         if self.is_minimized() || self.fixed_image_size(client).is_some() {
             return Ok(layout.extend_rate);
         }
-        let rate = (f64::from(client.0) / f64::from(layout.screen_size.0))
-            .min(f64::from(client.1) / f64::from(layout.screen_size.1));
+        let rate = (f64::from(client.0) / f64::from(layout.base_size().0))
+            .min(f64::from(client.1) / f64::from(layout.base_size().1));
         Ok((rate, rate))
     }
 

@@ -197,7 +197,6 @@ impl Screen {
     }
 
     /// Zバッファとマルチサンプルを使わない画面を作る。
-    #[cfg(feature = "testing")]
     pub(crate) fn plain(device: &Device, width: u32, height: u32) -> Result<Self, GraphicsError> {
         Self::new(device, width, height, &ScreenDesc::default())
     }

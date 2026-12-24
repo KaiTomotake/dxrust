@@ -16,10 +16,20 @@ pub(super) fn image_rect(
     }
 }
 
+/// 大きさが`screen`の描画画面のうち、表示する範囲を返す。`display_area`が画面と重ならなければ`None`を返す。
+pub(crate) fn visible_area(screen: (u32, u32), display_area: Option<Rect>) -> Option<Rect> {
+    let screen = Rect::new(0, 0, screen.0 as i32, screen.1 as i32);
+    match display_area {
+        Some(area) => area.intersect(screen),
+        None => Some(screen),
+    }
+}
+
 /// 描画画面を表示している場所。描画画面の座標と、ディスプレイの座標を変換する。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImageView {
-    screen: (u32, u32),
+    /// 描画画面のうち、表示している範囲。空にはならない。
+    area: Rect,
     /// クライアント領域の左上の、画面座標。
     origin: (i32, i32),
     /// クライアント領域の中で、描画画面を表示している矩形。大きさは0にならない。
@@ -27,10 +37,16 @@ pub(crate) struct ImageView {
 }
 
 impl ImageView {
-    /// `client`は、空でないクライアント領域の画面座標。`image`は`image_rect`と同じ。
-    pub(crate) fn new(screen: (u32, u32), client: Rect, image: Option<(u32, u32)>) -> Self {
+    /// `area`は、大きさが`screen`の描画画面のうち、表示する範囲。`client`は、空でないクライアント領域の
+    /// 画面座標。`image`は`image_rect`と同じ。
+    pub(crate) fn new(
+        area: Rect,
+        screen: (u32, u32),
+        client: Rect,
+        image: Option<(u32, u32)>,
+    ) -> Self {
         Self {
-            screen,
+            area,
             origin: (client.left, client.top),
             image: image_rect(screen, (client.width(), client.height()), image),
         }
@@ -48,42 +64,44 @@ impl ImageView {
     ///
     /// 端数は負の方向に切り捨てる。0の方向に切り捨てると、すぐ外側の位置が、内側の0になるためである。
     pub(crate) fn client_to_screen(&self, (x, y): (i32, i32)) -> (i32, i32) {
-        let convert = |value: i32, start: i32, size: u32, screen: u32| {
+        let convert = |value: i32, start: i32, size: u32, first: i32, length: u32| {
             let offset = i64::from(value) - i64::from(start);
-            let result = (offset * i64::from(screen)).div_euclid(i64::from(size));
-            result.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+            let result = (offset * i64::from(length)).div_euclid(i64::from(size));
+            (i64::from(first) + result).clamp(i32::MIN.into(), i32::MAX.into()) as i32
         };
-        let image = self.image;
+        let (area, image) = (self.area, self.image);
         (
-            convert(x, image.left, image.width(), self.screen.0),
-            convert(y, image.top, image.height(), self.screen.1),
+            convert(x, image.left, image.width(), area.left, area.width()),
+            convert(y, image.top, image.height(), area.top, area.height()),
         )
     }
 
-    /// 描画画面の座標を、画面座標に変換する。描画画面の外の座標は、最も近い端に移す。
+    /// 描画画面の座標を、画面座標に変換する。表示していない座標は、表示している範囲の最も近い端に移す。
     ///
     /// その座標に対応する範囲の、左上の位置を返す。拡大しているときは、逆に変換すると元の座標に戻る。
     pub(crate) fn screen_to_desktop(&self, (x, y): (i32, i32)) -> (i32, i32) {
-        let convert = |value: i32, start: i32, size: u32, screen: u32| {
-            let (size, screen) = (i64::from(size), i64::from(screen));
-            let value = i64::from(value).clamp(0, screen - 1);
+        let convert = |value: i32, first: i32, length: u32, start: i32, size: u32| {
+            let (size, length) = (i64::from(size), i64::from(length));
+            let value = (i64::from(value) - i64::from(first)).clamp(0, length - 1);
             // 端数を切り上げる。縮小しているときに、右下の端が外側にならないようにする。
-            let offset = ((value * size + screen - 1) / screen).min(size - 1);
+            let offset = ((value * size + length - 1) / length).min(size - 1);
             start.saturating_add(offset as i32)
         };
-        let image = self.image;
+        let (area, image) = (self.area, self.image);
         (
             convert(
                 x,
+                area.left,
+                area.width(),
                 self.origin.0.saturating_add(image.left),
                 image.width(),
-                self.screen.0,
             ),
             convert(
                 y,
+                area.top,
+                area.height(),
                 self.origin.1.saturating_add(image.top),
                 image.height(),
-                self.screen.1,
             ),
         )
     }
@@ -122,6 +140,11 @@ fn fit(screen: (u32, u32), target: (u32, u32)) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 画面の全体を表示する場合。
+    fn full_view(screen: (u32, u32), client: Rect, image: Option<(u32, u32)>) -> ImageView {
+        ImageView::new(top_left(screen), screen, client, image)
+    }
 
     #[test]
     fn 決まった大きさで左上に合わせる() {
@@ -164,7 +187,7 @@ mod tests {
     fn 拡大した画面の座標を変換する() {
         // 320×240を2.5倍にし、クライアント領域を(100, 50)に置く。
         let client = Rect::new(100, 50, 900, 650);
-        let view = ImageView::new((320, 240), client, Some((800, 600)));
+        let view = full_view((320, 240), client, Some((800, 600)));
         for (desktop, screen) in [
             ((100, 50), (0, 0)),
             ((102, 52), (0, 0)),
@@ -180,7 +203,7 @@ mod tests {
     #[test]
     fn 余白のある画面の座標を変換する() {
         // 640×480は、(240, 0)から1440×1080の大きさで表示する。原点は左のディスプレイにある。
-        let view = ImageView::new((640, 480), Rect::new(-1920, 0, 0, 1080), None);
+        let view = full_view((640, 480), Rect::new(-1920, 0, 0, 1080), None);
         for (desktop, screen) in [
             ((-1680, 0), (0, 0)),
             ((-1678, 2), (0, 0)),
@@ -199,7 +222,7 @@ mod tests {
     #[test]
     fn 画面のすぐ外側は負の座標になる() {
         let client = Rect::new(10, 20, 650, 500);
-        let view = ImageView::new((320, 240), client, Some((640, 480)));
+        let view = full_view((320, 240), client, Some((640, 480)));
         assert_eq!(view.desktop_to_screen((9, 19)), (-1, -1));
         assert_eq!(view.desktop_to_screen((8, 18)), (-1, -1));
         assert_eq!(view.desktop_to_screen((7, 17)), (-2, -2));
@@ -209,7 +232,7 @@ mod tests {
     fn 拡大していれば変換して元の座標に戻る() {
         for (width, height) in [(7, 5), (8, 6), (10, 13), (23, 100)] {
             let client = Rect::new(-3, 4, width - 3, height + 4);
-            let view = ImageView::new((7, 5), client, Some((width as u32, height as u32)));
+            let view = full_view((7, 5), client, Some((width as u32, height as u32)));
             for x in 0..7 {
                 for y in 0..5 {
                     let desktop = view.screen_to_desktop((x, y));
@@ -225,22 +248,47 @@ mod tests {
     #[test]
     fn 画面の外の座標は端に移す() {
         let client = Rect::new(100, 200, 740, 680);
-        let view = ImageView::new((320, 240), client, Some((640, 480)));
+        let view = full_view((320, 240), client, Some((640, 480)));
         assert_eq!(view.screen_to_desktop((-1, i32::MIN)), (100, 200));
         assert_eq!(view.screen_to_desktop((320, i32::MAX)), (738, 678));
         // 縮小しているときも、表示している範囲の中に収める。
-        let view = ImageView::new((640, 480), Rect::new(0, 0, 100, 75), Some((100, 75)));
+        let view = full_view((640, 480), Rect::new(0, 0, 100, 75), Some((100, 75)));
         assert_eq!(view.screen_to_desktop((639, 479)), (99, 74));
     }
 
     #[test]
     fn 極端な座標でもあふれない() {
         let client = Rect::new(i32::MIN, i32::MAX - 1, i32::MIN + 1, i32::MAX);
-        let view = ImageView::new((16384, 16384), client, None);
+        let view = full_view((16384, 16384), client, None);
         assert_eq!(
             view.desktop_to_screen((i32::MAX, i32::MIN)),
             (i32::MAX, i32::MIN)
         );
         assert_eq!(view.screen_to_desktop((5, 5)), (i32::MIN, i32::MAX - 1));
+    }
+
+    #[test]
+    fn 画面の一部だけを表示しているときの座標を変換する() {
+        // 320×240の画面のうち(40, 60)から160×120の範囲を、640×480に4倍で表示する。
+        let view = ImageView::new(
+            Rect::new(40, 60, 200, 180),
+            (320, 240),
+            Rect::new(100, 50, 740, 530),
+            Some((640, 480)),
+        );
+        for (desktop, screen) in [
+            ((100, 50), (40, 60)),
+            ((103, 53), (40, 60)),
+            ((104, 54), (41, 61)),
+            ((739, 529), (199, 179)),
+            ((740, 530), (200, 180)),
+            ((99, 49), (39, 59)),
+        ] {
+            assert_eq!(view.desktop_to_screen(desktop), screen, "{desktop:?}");
+        }
+        assert_eq!(view.screen_to_desktop((41, 62)), (104, 58));
+        // 表示していない座標は、表示している範囲の端に移す。
+        assert_eq!(view.screen_to_desktop((0, 0)), (100, 50));
+        assert_eq!(view.screen_to_desktop((319, 239)), (736, 526));
     }
 }

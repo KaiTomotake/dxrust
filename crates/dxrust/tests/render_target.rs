@@ -15,6 +15,7 @@ use common::{
     graph::{Rgba, alpha_graph, base_image, clear, color, opaque_graph, screen},
 };
 use dxrust::{
+    BaseImage,
     BlendMode,
     ChannelFormat,
     ChannelType,
@@ -531,6 +532,31 @@ fn 画像が描画先でも裏画面を表示する() {
     assert_pixels(&shown, |_, _| BLUE);
     assert_eq!(dx.draw_screen_size(), (30, 20));
     assert_graph(&dx, &graph, |_, _| RED);
+}
+
+#[test]
+fn 画像が描画先でも利用者の画像を画面の大きさで表示する() {
+    let _lock = common::lock();
+    let dx = common::builder()
+        .graph_mode(200, 100)
+        .use_direct3d11_swap_effect(SwapEffect::Sequential)
+        .init()
+        .unwrap();
+    let graph = dx.make_screen(30, 20, false).unwrap();
+    dx.set_draw_screen(&graph).unwrap();
+    for (width, height) in [(200, 100), (220, 110)] {
+        dx.set_graph_mode(width, height).unwrap();
+        let mut image = BaseImage::new(width, height, ColorData::XRGB8).unwrap();
+        image.fill(color(BLUE));
+        for _ in 0..2 {
+            dx.screen_flip_user_screen_image(&image).unwrap();
+        }
+        let shown = presentation(&dx).unwrap().image;
+        assert_eq!(shown.pixels[0], BLUE, "{width}");
+        assert_eq!(dx.draw_screen_size(), (30, 20));
+        let image = BaseImage::new(30, 20, ColorData::XRGB8).unwrap();
+        assert_invalid(dx.screen_flip_user_screen_image(&image), "image");
+    }
 }
 
 #[test]

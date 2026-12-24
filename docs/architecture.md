@@ -29,8 +29,10 @@
 | `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
+| `crates/dxrust/src/window/full_screen.rs` | フルスクリーンのための、画面モードの変更と復元 |
 | `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
+| `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
 | `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`、画像の読み込みと塗りつぶし、変形しない描画 |
 | `crates/dxrust/src/graphics/graph_options.rs` | 画像の作成の設定`GraphOptions` |
 | `crates/dxrust/src/graphics/surfaces.rs` | 画像を、設定に従ってテクスチャの画素に変換する処理 |
@@ -88,6 +90,12 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 表示する画像の大きさは、`WindowState::fixed_image_size`が決めます。`None`のときは、縦横比を保って中央に表示します。
 マウスやタッチの座標を描画画面の座標に直すときは、`WindowState::image_view`が返す`ImageView`を使います。表示と
 同じ計算(`graphics/layout.rs`)で変換します。最小化などで表示していない間は`None`です。
+描画画面のうち表示する範囲は`Layout::visible_area`、比率が1のときの大きさは`Layout::base_size`が返します。
+
+ディスプレイの画面モードは、`Inner::settle_display_mode`が、設定、アクティブ状態、表示の状態に合わせて変えます。
+これらに関わる設定を変えたら、`settle_display_mode`、`apply_placement`の順に呼びます。メッセージで変わった
+状態には、メインループのたびに`Inner::update_display_mode`が合わせます。変えた画面モードは`ModeChange`が持ち、
+破棄すると元に戻ります。
 
 ### 入力
 

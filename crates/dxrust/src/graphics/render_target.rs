@@ -264,6 +264,7 @@ impl Graphics {
             target.screen = screen.clone();
         }
         self.main.replace(screen);
+        self.user_image.replace(None);
     }
 
     /// まだ描いていないものを描き、現在の描画先の内容を、読み取るテクスチャに反映する。
