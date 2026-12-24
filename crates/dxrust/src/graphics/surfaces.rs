@@ -164,7 +164,7 @@ impl Surfaces {
             (None, Some(color)) if uses_trans_color(source) => AlphaSource::TransColor(color),
             (None, _) => AlphaSource::Source,
         };
-        let (source, alpha, transparency) = if is_premul(source, transparency, options) {
+        let (source, alpha, transparency) = if is_premul(source, mask.is_some(), options) {
             for image in &mut images {
                 *image = convert(image, ColorData::ARGB8, alpha)?;
                 image.convert_premul_alpha()?;
@@ -172,7 +172,7 @@ impl Surfaces {
             (
                 ColorData::ARGB8,
                 AlphaSource::Source,
-                Some(Transparency::AlphaChannel),
+                self::transparency(ColorData::ARGB8, false, options),
             )
         } else {
             (source, alpha, transparency)
@@ -403,7 +403,18 @@ fn transparency(
     if let Some(screen) = &options.draw_valid {
         // 描画先にできる画像では、透過色だけの透過を使わない。
         screen.alpha_channel.then_some(Transparency::AlphaChannel)
-    } else if source.has_alpha() || alpha_mask || options.blend_graph {
+    } else {
+        source_transparency(source, alpha_mask, options)
+    }
+}
+
+/// `source`の画素が持つ、透過の種類。描画先にできる画像の設定には影響されない。
+fn source_transparency(
+    source: ColorData,
+    alpha_mask: bool,
+    options: &GraphOptions,
+) -> Option<Transparency> {
+    if source.has_alpha() || alpha_mask || options.blend_graph {
         Some(Transparency::AlphaChannel)
     } else if options.trans_color == TransColor::None {
         None
@@ -412,14 +423,10 @@ fn transparency(
     }
 }
 
-/// アルファを掛けた画像に変換するか。
-fn is_premul(
-    source: ColorData,
-    transparency: Option<Transparency>,
-    options: &GraphOptions,
-) -> bool {
+/// アルファを掛けた画像に変換するか。送り先がアルファを持つかには影響されない。
+fn is_premul(source: ColorData, alpha_mask: bool, options: &GraphOptions) -> bool {
     options.premul_alpha
-        && match transparency {
+        && match source_transparency(source, alpha_mask, options) {
             Some(Transparency::AlphaChannel) => true,
             Some(Transparency::AlphaTest) => uses_trans_color(source),
             None => false,
@@ -432,9 +439,7 @@ pub(super) fn tex_color_data(
     options: &GraphOptions,
     supports: impl Fn(ColorData, bool) -> bool,
 ) -> Result<ColorData, ImageError> {
-    if options.spreads_trans_color()
-        || is_premul(source, transparency(source, false, options), options)
-    {
+    if options.spreads_trans_color() || is_premul(source, false, options) {
         source = ColorData::ARGB8;
     }
     let transparency = transparency(source, false, options);

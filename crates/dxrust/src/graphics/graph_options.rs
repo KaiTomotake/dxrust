@@ -108,6 +108,7 @@ pub struct GraphOptions {
     ///
     /// アルファマスクや透過色から作ったアルファも掛けるため、透過色の画素は、赤、緑、青も0になります。
     /// 画像は、アルファを持つ画像になります。1成分は8ビットになります。アルファも透過色もない画像は変えません。
+    /// [`draw_valid`](Self::draw_valid)でアルファを持たない画像にするときも、色にアルファを掛けます。
     #[doc(alias = "SetUsePremulAlphaConvertLoad")]
     pub premul_alpha: bool,
     /// テクスチャの1画素のビット数。`SetCreateGraphColorBitDepth`に当たります。

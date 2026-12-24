@@ -502,6 +502,7 @@ impl GraphTexture {
         let region = rect.map(d3d11_box);
         // SAFETY: 面とミップマップはテクスチャにあり、書き込む領域はその内側にある。
         // `data`は、`pitch`バイトごとに、領域のすべての行を持つ。
+        // `self.texture`は、必ずマルチサンプルでない`USAGE_DEFAULT`のテクスチャである。
         unsafe {
             graphics.context().UpdateSubresource(
                 &self.texture,
@@ -801,8 +802,8 @@ impl Dx {
     /// アルファを不透明度として使う画像にするには、[`GraphOptions::alpha_channel`]を`true`にします。
     /// `false`なら、[`Dx::make_graph`]と同じように使います。このとき、[`GraphOptions::trans_color`]が
     /// [`TransColor::None`](crate::TransColor::None)なら、アルファを使わない不透明な画像になります。
-    /// ほかに使う設定は、`blend_graph`、`color_bit_depth`、`cube_map`です。
-    /// `trans_color`の色と、`trans_color_graph`、`premul_alpha`、`alpha_image_load`は使いません。
+    /// ほかに使う設定は、`blend_graph`、`color_bit_depth`、`cube_map`、`draw_valid`です。
+    /// `trans_color`の色と、`trans_color_graph`、`premul_alpha`、`alpha_image_load`、`reverse`は使いません。
     ///
     /// # Errors
     ///
@@ -1069,6 +1070,7 @@ impl Dx {
     /// # Errors
     ///
     /// 描画を使わない設定のとき、別の[`Dx`]の画像のとき、描画の資源を作れないときに、`Error`を返します。
+    /// `graph`が、同じテクスチャを使う画像も含めて、現在の描画先のときは、[`GraphicsError::DrawScreenInUse`]を返します。
     /// `graph`がキューブマップのときは、[`CoreError::InvalidArgument`]を返します。
     /// 描画はまとめて行うため、先に呼んだ描画の失敗を返すことがあります。このときは、`graph`も描きません。
     pub fn draw_graph(&self, x: i32, y: i32, graph: &Graph, trans: bool) -> Result<(), Error> {
