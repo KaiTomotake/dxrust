@@ -189,6 +189,7 @@ pub enum GraphFilter {
         /// 赤の成分をU、緑をVとみなす画像。`None`なら、元の画像の緑と青を使います。
         ///
         /// 幅と高さは、それぞれ元の画像の1倍、2分の1、4分の1のどれかにします。割り切れなければ、切り捨てても切り上げてもかまいません。
+        /// 小さい画像で、2つの倍率に当てはまるときは、大きい倍率とみなします。
         uv: Option<Graph>,
         /// `true`なら、元の画像の左半分だけを変換し、右半分の同じ位置の画素を変換した赤の値を、アルファにします。
         /// `false`なら、アルファは255になります。
@@ -310,7 +311,7 @@ fn check_not_cube_map(name: &'static str, graph: &GraphResource) -> Result<(), E
     Ok(())
 }
 
-/// `format`の画像に書き込む前の値を、精度を落とさずに持てる成分の型。
+/// `format`の画像に書き込む前の値を入れる、作業用のテクスチャの成分の型。
 fn work_channel_type(format: TextureFormat) -> Result<ChannelType, ImageError> {
     match format {
         TextureFormat::Normal(ColorData::Channels(format)) => Ok(format.channel_type()),

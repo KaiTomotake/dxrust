@@ -257,7 +257,8 @@ fn 書き込み先と混ぜる() {
         let alpha = f64::from(source[3]) / 255.0;
         std::array::from_fn(|i| f64::from(source[i]) * alpha + f64::from(dest[i]) * (1.0 - alpha))
     };
-    // 仕様では、ブレンドの計算は描画先の形式以上の精度で行い、8ビットへの変換の誤差は0.6まで。
+    // 仕様では、ブレンドの計算の精度は描画先の形式以上なので、2つの積も8ビットに丸めてよい。変換の誤差は1回に0.6までで、
+    // 2つの積と最後の変換の合計は1.8になるが、それより厳しい1.0で比べる。
     let near = |actual: Rgba, expected: [f64; 4]| {
         actual
             .iter()
@@ -543,6 +544,24 @@ fn マルチサンプルの裏画面に書き込む() {
 }
 
 #[test]
+fn 描画先でないマルチサンプルの画像に書き込む() {
+    let _lock = common::lock();
+    let dx = init(4, 4);
+    let source = graph_of(&dx, 4, 4, pattern);
+    let options = draw_valid(ScreenOptions {
+        alpha_channel: true,
+        multi_sample: MSAA,
+        ..Default::default()
+    });
+    let dest = dx.make_graph_with_options(4, 4, &options).unwrap();
+    dx.graph_filter_blt(&source, &dest, &INVERT).unwrap();
+    // 読み戻しと、描く側のテクスチャの両方に反映されている。
+    assert_texture(&dx, &dest, |x, y| inverted(pattern(x, y)));
+    dx.set_draw_screen(&dest).unwrap();
+    assert_texture(&dx, &dest, |x, y| inverted(pattern(x, y)));
+}
+
+#[test]
 fn いろいろな形式の画像に書き込む() {
     let _lock = common::lock();
     let dx = init(8, 8);
@@ -789,6 +808,11 @@ fn 圧縮形式の画像からは読めるが書き込めない() {
         assert_texture(&dx, &dest, |_, _| [0, 255, 255, 255]);
         assert_eq!(
             dx.graph_filter_blt(&dest, &source, &INVERT),
+            image_error(ImageError::UnsupportedFormat),
+        );
+        // 書き込む部分がなくても確かめる。
+        assert_eq!(
+            dx.graph_filter_rect_blt(&dest, Rect::new(0, 0, 4, 4), &source, 100, 0, &INVERT),
             image_error(ImageError::UnsupportedFormat),
         );
     }

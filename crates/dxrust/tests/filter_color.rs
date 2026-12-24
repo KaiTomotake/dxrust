@@ -9,6 +9,7 @@ mod common;
 
 use common::graph::{Rgba, base_image, color};
 use dxrust::{
+    BaseImage,
     BrightClipType,
     ChannelFormat,
     ChannelType,
@@ -19,6 +20,7 @@ use dxrust::{
     GraphFilter,
     GraphOptions,
     HueType,
+    Rect,
     ScreenOptions,
     testing::{read_back_graph, read_back_graph_surface},
 };
@@ -746,7 +748,7 @@ fn 大きさの違うuvの画像を使う() {
                         pixels[(y * width + x) as usize];
                 }
             }
-            let rect = dxrust::Rect::new(
+            let rect = Rect::new(
                 left as i32,
                 top as i32,
                 (left + width) as i32,
@@ -904,4 +906,129 @@ fn 小数の画像に引いて掛けた値を残す() {
     };
     dx.graph_filter(&screen, &inverse).unwrap();
     check(&|pixel| pixel);
+}
+
+/// 各成分が`f32`の画像に`filter`を掛けた、1画素の結果。
+fn apply_float(dx: &Dx, filter: &GraphFilter, width: u32, pixels: &[ColorF]) -> [f32; 4] {
+    let format = ChannelFormat::new(4, ChannelType::F32).unwrap();
+    let mut image = BaseImage::new(width, 1, format.into()).unwrap();
+    for (x, &pixel) in (0..).zip(pixels) {
+        image.set_pixel_f(x, 0, pixel).unwrap();
+    }
+    let graph = dx.create_graph(&image, &GraphOptions::default()).unwrap();
+    dx.graph_filter(&graph, filter).unwrap();
+    let image = read_back_graph_surface(dx, &graph, 0, 0).unwrap();
+    let ColorF { r, g, b, a } = image.get_pixel_f(0, 0).unwrap();
+    [r, g, b, a]
+}
+
+#[test]
+fn アルファより大きい色は最大の明るさとみなす() {
+    let _lock = common::lock();
+    let dx = init();
+    // アルファで割ると、2.0、1.0、0.5になる。2.0は1.0とみなし、色を変えない設定なら、アルファを掛けた値に戻る。
+    let hsb = |hue| GraphFilter::Hsb {
+        hue,
+        saturation: 0,
+        bright: 0,
+        premul_alpha: true,
+    };
+    for filter in [
+        GraphFilter::BrightScale {
+            min: 0,
+            max: 255,
+            premul_alpha: true,
+        },
+        hsb(HueType::Relative(0)),
+        // (1.0, 1.0, 0.5)の色相は60度。
+        hsb(HueType::Absolute(60)),
+    ] {
+        assert_eq!(
+            apply(&dx, &filter, [200, 100, 50, 100]),
+            [100, 100, 50, 100],
+            "{filter:?}",
+        );
+    }
+    // グラデーションマップでは、反転しても、範囲の端の画素を使う。
+    let pixels: Vec<_> = (0..9).map(|x| [x * 20, 0, 0, 255]).collect();
+    let map = dx
+        .derivation_graph(&graph(&dx, 9, &pixels), Rect::new(3, 0, 7, 1))
+        .unwrap();
+    for (reverse, red) in [(false, 120.0), (true, 60.0)] {
+        let filter = GraphFilter::GradientMap {
+            map: map.clone(),
+            reverse,
+            premul_alpha: true,
+        };
+        let [r, g, b, a] = apply(&dx, &filter, [200, 200, 200, 100]);
+        assert!(
+            (f64::from(r) - red * 100.0 / 255.0).abs() <= TOLERANCE,
+            "{r}"
+        );
+        assert_eq!([g, b, a], [0, 0, 100]);
+    }
+}
+
+#[test]
+fn アルファで割った細かい差を区別する() {
+    let _lock = common::lock();
+    let dx = init();
+    // アルファが200なら、78は99.45、79は100.73になる。
+    let next = [255, 0, 51, 255];
+    for (target, value, replaced) in [
+        (99, 78, true),
+        (100, 78, false),
+        (100, 79, false),
+        (101, 79, true),
+    ] {
+        let filter = GraphFilter::Replacement {
+            target: color([target, 0, 0, 200]),
+            next: color(next),
+            premul_alpha: true,
+        };
+        let source = [value, 0, 0, 200];
+        let expected = if replaced { next } else { source };
+        assert_eq!(apply(&dx, &filter, source), expected, "{target} {value}");
+    }
+    let filter = GraphFilter::Level {
+        min: 100,
+        max: 100,
+        gamma: 100,
+        after_min: 0,
+        after_max: 255,
+        premul_alpha: true,
+    };
+    assert_eq!(apply(&dx, &filter, [79, 78, 0, 200]), [200, 0, 0, 200]);
+}
+
+#[test]
+fn 小数の画像で結果の範囲と小さいアルファを扱う() {
+    let _lock = common::lock();
+    let dx = init();
+    // YUVから変換した色は、0から1の範囲に収める。
+    let white = ColorF::new(1.0, 1.0, 1.0, 1.0);
+    let black = ColorF::new(0.0, 0.0, 0.0, 0.0);
+    let yuv = |right_alpha| GraphFilter::YuvToRgb {
+        uv: None,
+        right_alpha,
+    };
+    let [r, g, b, a] = apply_float(&dx, &yuv(true), 2, &[white, white]);
+    // 緑は、1.164×0.9375-0.391×0.5-0.813×0.5=0.48925。
+    assert_eq!([r, b, a], [1.0, 1.0, 1.0]);
+    assert!((g - 0.48925).abs() < 1e-5, "{g}");
+    let [r, g, b, a] = apply_float(&dx, &yuv(true), 2, &[black, black]);
+    // 緑は、1.164×-0.0625+0.391×0.5+0.813×0.5=0.52925。
+    assert_eq!([r, b, a], [0.0, 0.0, 0.0]);
+    assert!((g - 0.52925).abs() < 1e-5, "{g}");
+
+    // 0.001より小さいアルファでは、黒にする。
+    for (alpha, expected) in [(0.0011, 0.5), (0.0009, 0.0)] {
+        let half = alpha / 2.0;
+        let pixel = ColorF::new(half, half, half, alpha);
+        let [r, g, b, a] = apply_float(&dx, &GraphFilter::InterpAlpha, 1, &[pixel]);
+        assert_eq!(a, alpha);
+        for value in [r, g, b] {
+            assert!((value - expected).abs() < 1e-5, "{alpha} {value}");
+        }
+    }
 }
