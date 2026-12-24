@@ -33,6 +33,11 @@ impl PcmSound {
         Self::from_range(format, bytes, range, None)
     }
 
+    /// WAVファイル(RIFFとRF64)の内容かどうかを、先頭の識別子で調べます。
+    pub fn is_wav(bytes: &[u8]) -> bool {
+        wav::is_rf64(bytes).is_some()
+    }
+
     /// WAVファイルの内容から作ります。
     ///
     /// # Errors
@@ -82,6 +87,14 @@ impl PcmSound {
             }),
             parts: [intro.parts, repeat.parts].concat(),
         })
+    }
+
+    /// データに書かれていたループ範囲を設定します。[`Self::loop_area`]で得られます。
+    pub fn with_loop_area(self, area: LoopArea) -> Self {
+        Self {
+            loop_area: Some(area),
+            ..self
+        }
     }
 
     /// 音の形式を返します。
@@ -171,6 +184,34 @@ mod tests {
         let mut samples = vec![9.0; count];
         sound.read(position, &mut samples);
         samples.iter().map(|v| (v * 32768.0) as i16).collect()
+    }
+
+    #[test]
+    fn 識別子でwavファイルを見分ける() {
+        for id in [b"RIFF", b"RF64"] {
+            // 中身が壊れていても、WAVファイルとみなす。
+            let bytes = [&id[..], &[0; 4], b"WAVE"].concat();
+            assert!(PcmSound::is_wav(&bytes));
+            assert!(!PcmSound::is_wav(&bytes[..11]));
+        }
+        for bytes in [
+            &b""[..],
+            b"RIFF\0\0\0\0WAVF",
+            b"RIFX\0\0\0\0WAVE",
+            b"OggS\0\0\0\0WAVE",
+        ] {
+            assert!(!PcmSound::is_wav(bytes));
+        }
+    }
+
+    #[test]
+    fn データに書かれた範囲を設定する() {
+        let sound = mono(&[1, 2, 3, 4]).with_loop_area((1..3).into());
+        assert_eq!(sound.loop_area(), Some((1..3).into()));
+        // 終わりは音の長さに収め、空になる範囲は使わない。
+        let sound = sound.with_loop_area((1..9).into());
+        assert_eq!(sound.loop_area(), Some((1..4).into()));
+        assert_eq!(sound.with_loop_area((4..9).into()).loop_area(), None);
     }
 
     #[test]

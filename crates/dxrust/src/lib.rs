@@ -74,12 +74,15 @@ pub use dib::{
     conv_bitmap_to_graph_image,
     conv_graph_image_to_bitmap,
 };
-pub use dxrust_codec::image::{
-    GraphImage,
-    ImageFileError,
-    LoadImageOptions,
-    UserGraphLoadFunction,
-    jpeg::JpegSampling,
+pub use dxrust_codec::{
+    image::{
+        GraphImage,
+        ImageFileError,
+        LoadImageOptions,
+        UserGraphLoadFunction,
+        jpeg::JpegSampling,
+    },
+    vorbis::OggComment,
 };
 /// [`Error::Core`]が包む、OSに依存しない処理のエラーです。
 pub use dxrust_core::Error as CoreError;
@@ -171,10 +174,12 @@ pub use font::{
 };
 pub use graphics::{
     AdapterLuid,
+    AlphaMasked,
     Blend,
     BlendDesc,
     BlendMode,
     BlendOp,
+    BmpImage,
     CameraClip,
     CmpType,
     Culling,
@@ -189,8 +194,13 @@ pub use graphics::{
     FullScreenScalingMode,
     Graph,
     GraphColorBitDepth,
+    GraphData,
+    GraphDivision,
+    GraphLock,
     GraphOptions,
+    GraphSource,
     MultiSample,
+    ResourceGraph,
     ScreenOptions,
     ScreenState,
     SwapEffect,

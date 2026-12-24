@@ -51,8 +51,9 @@ pub enum GraphColorBitDepth {
 
 /// 画像の作成の設定です。DxLibの`SetUse…GraphCreateFlag`などの、大域的な設定に当たります。
 ///
-/// [`Dx::load_graph_with_options`](crate::Dx::load_graph_with_options)と
-/// [`Dx::make_graph_with_options`](crate::Dx::make_graph_with_options)に渡します。
+/// [`Dx::load_graph_with_options`](crate::Dx::load_graph_with_options)、
+/// [`Dx::create_graph`](crate::Dx::create_graph)、
+/// [`Dx::make_graph_with_options`](crate::Dx::make_graph_with_options)などに渡します。
 ///
 /// ```no_run
 /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
@@ -87,7 +88,7 @@ pub struct GraphOptions {
     /// `true`なら、[`Dx::make_graph_with_options`](crate::Dx::make_graph_with_options)で、アルファを不透明度として
     /// 使う画像を作ります。`SetUseAlphaChannelGraphCreateFlag`に当たります。
     ///
-    /// 画像ファイルを読み込むときは使いません。ファイルにアルファがあるかで決まります。
+    /// ほかの関数では使いません。画像にアルファがあるかで決まります。
     #[doc(alias = "SetUseAlphaChannelGraphCreateFlag")]
     #[doc(alias = "GetUseAlphaChannelGraphCreateFlag")]
     #[doc(alias = "SetUseGraphAlphaChannel")]
@@ -99,11 +100,15 @@ pub struct GraphOptions {
     /// [`color_bit_depth`](Self::color_bit_depth)は、[`GraphColorBitDepth::Bit32`]とみなします。
     #[doc(alias = "SetUseBlendGraphCreateFlag")]
     #[doc(alias = "GetUseBlendGraphCreateFlag")]
+    #[doc(alias = "LoadBlendGraph")]
+    #[doc(alias = "LoadBlendGraphWithStrLen")]
+    #[doc(alias = "CreateBlendGraphFromSoftImage")]
     pub blend_graph: bool,
     /// `true`なら、赤、緑、青にアルファを掛けた画像にします。`BlendMode::Pma…`で描くための画像です。
     ///
     /// アルファマスクや透過色から作ったアルファも掛けるため、透過色の画素は、赤、緑、青も0になります。
     /// 画像は、アルファを持つ画像になります。1成分は8ビットになります。アルファも透過色もない画像は変えません。
+    /// [`draw_valid`](Self::draw_valid)でアルファを持たない画像にするときも、色にアルファを掛けます。
     #[doc(alias = "SetUsePremulAlphaConvertLoad")]
     pub premul_alpha: bool,
     /// テクスチャの1画素のビット数。`SetCreateGraphColorBitDepth`に当たります。
@@ -118,7 +123,8 @@ pub struct GraphOptions {
     pub color_bit_depth: GraphColorBitDepth,
     /// `true`なら、6つの面を持つキューブマップを作ります。`SetCubeMapTextureCreateFlag`に当たります。
     ///
-    /// 画像ファイルは、キューブマップのDDSでなければなりません。`false`なら、キューブマップの最初の面だけを読み込みます。
+    /// 画像は、6つの面を持つ[`TextureImage`](crate::TextureImage)か、キューブマップのDDSでなければなりません。
+    /// `false`なら、キューブマップの最初の面だけを使います。
     /// アルファマスクがあれば、6つの面に同じものを使います。
     /// キューブマップは、[`Dx::draw_graph`](crate::Dx::draw_graph)などの2次元の描画では使えません。
     #[doc(alias = "SetCubeMapTextureCreateFlag")]
@@ -126,8 +132,27 @@ pub struct GraphOptions {
     pub cube_map: bool,
     /// `true`(既定値)なら、名前の拡張子の前に`_a`を付けたファイルを探し、アルファマスクとして読み込みます。
     /// `SetUseAlphaImageLoadFlag`に当たります。
+    ///
+    /// 画像ファイルの名前を渡したときだけ使います。
     #[doc(alias = "SetUseAlphaImageLoadFlag")]
     pub alpha_image_load: bool,
+    /// `true`なら、画像とアルファマスクの左右を反転します。`LoadReverseGraph`に当たります。
+    ///
+    /// ほかの設定は、反転した画像に適用します。[`TransColor::LeftUp`]は、反転した後の左上の色です。
+    /// 圧縮形式の画像は、展開して使います。[`Dx::make_graph_with_options`](crate::Dx::make_graph_with_options)では使いません。
+    #[doc(alias = "LoadReverseGraph")]
+    #[doc(alias = "LoadReverseGraphWithStrLen")]
+    #[doc(alias = "LoadReverseDivGraph")]
+    #[doc(alias = "LoadReverseDivGraphWithStrLen")]
+    #[doc(alias = "LoadReverseDivGraphF")]
+    #[doc(alias = "LoadReverseDivGraphFWithStrLen")]
+    #[doc(alias = "ReloadReverseGraph")]
+    #[doc(alias = "ReloadReverseGraphWithStrLen")]
+    #[doc(alias = "ReloadReverseDivGraph")]
+    #[doc(alias = "ReloadReverseDivGraphWithStrLen")]
+    #[doc(alias = "ReloadReverseDivGraphF")]
+    #[doc(alias = "ReloadReverseDivGraphFWithStrLen")]
+    pub reverse: bool,
     /// `Some`なら、[`Dx::set_draw_screen`](crate::Dx::set_draw_screen)で描画先にできる画像を作ります。
     /// `SetDrawValidGraphCreateFlag`に当たります。
     ///
@@ -151,6 +176,7 @@ impl Default for GraphOptions {
             color_bit_depth: GraphColorBitDepth::default(),
             cube_map: false,
             alpha_image_load: true,
+            reverse: false,
             draw_valid: None,
         }
     }

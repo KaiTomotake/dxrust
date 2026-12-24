@@ -15,7 +15,7 @@ use common::{
 };
 use dxrust_codec::image::{
     ImageFileError,
-    bmp::{BitmapInfo, BmpHeader, encode},
+    bmp::{BitmapInfo, BmpHeader, encode, load_dib},
     image_size,
 };
 use dxrust_core::{BaseImage, ColorData, ColorU8, PackedFormat, Palette, Rect};
@@ -573,6 +573,112 @@ fn bitmapinfoから読む() {
     let image = BmpHeader::new(&info).unwrap().decode(&[1, 0, 0, 0, 0]);
     let image = image.unwrap();
     assert_eq!(argb_pixels(&image), [0xff01_0203, 0xff00_0000]);
+}
+
+/// ファイルのヘッダーを除いた、ヘッダーとパレットの直後に画素が続くデータを読む。
+/// 画素のデータの`last_padding`バイトの余白を除き、どこで切っても失敗することも確かめる。
+#[track_caller]
+fn dib(bmp: &Bmp<'_>, last_padding: usize) -> BaseImage {
+    let file = bmp.build();
+    let data = &file[14..];
+    let required = data.len() - last_padding;
+    for len in 0..required {
+        let error = load_dib(&data[..len]).unwrap_err();
+        assert_eq!(error, ImageFileError::Truncated { format: "BMP" }, "{len}");
+    }
+    // 後ろに余分なデータがあってもよい。
+    let long = [data, &[0xee; 5]].concat();
+    let image = load_dib(&data[..required]).unwrap();
+    assert_eq!(argb_pixels(&load_dib(&long).unwrap()), argb_pixels(&image));
+    image
+}
+
+#[test]
+fn ファイルのヘッダーがないデータを読む() {
+    let [a, b, c, d] = COLORS;
+    // 24ビット。
+    let color24 = Bmp {
+        size: (1, 2),
+        pixels: &[0x66, 0x55, 0x44, 0, 0x33, 0x22, 0x11, 0],
+        ..Default::default()
+    };
+    let image = dib(&color24, 1);
+    assert_eq!(image.color_data(), ColorData::RGB8);
+    assert_eq!(argb_pixels(&image), [a, b]);
+    // 表示用のパレットは読み飛ばす。
+    let extra = dwords(&PALETTE[..3]);
+    let bmp = Bmp {
+        color_count: 3,
+        extra: &extra,
+        ..color24
+    };
+    assert_eq!(argb_pixels(&dib(&bmp, 1)), [a, b]);
+
+    // 32ビット。上位の8ビットはアルファではない。
+    let bmp = Bmp {
+        bits: 32,
+        pixels: &dwords(&[0x1122_3344]),
+        ..Default::default()
+    };
+    let image = dib(&bmp, 0);
+    assert_eq!(image.color_data(), ColorData::XRGB8);
+    assert_eq!(argb_pixels(&image), [0xff22_3344]);
+
+    // パレットの色数。0なら、ビット数で表せる最大になる。
+    let mut colors = [0; 16];
+    colors[..4].copy_from_slice(&PALETTE);
+    let pixels = [0x01, 0x20, 0, 0, 0x32, 0x10, 0, 0];
+    for (color_count, len) in [(4, 4), (0, 16), (16, 16), (17, 16), (u32::MAX, 16)] {
+        let bmp = Bmp {
+            size: (3, -2),
+            bits: 4,
+            color_count,
+            extra: &dwords(&colors[..len]),
+            pixels: &pixels,
+            ..Default::default()
+        };
+        assert_eq!(argb_pixels(&dib(&bmp, 2)), [a, b, c, d, c, b]);
+    }
+
+    // `BITMAPINFOHEADER`では、マスクがヘッダーの後に続く。
+    let r5g6b5 = [0xf800, 0x7e0, 0x1f];
+    // さらに新しいヘッダーでは、マスクがヘッダーに含まれる。
+    for header_size in [40, 52, 56, 108, 124] {
+        let mut extra = r5g6b5.to_vec();
+        extra.resize((header_size as usize - 40).max(12) / 4, 0);
+        let extra = dwords(&extra);
+        let bmp = Bmp {
+            bits: 16,
+            compression: BITFIELDS,
+            header_size,
+            extra: &extra,
+            pixels: &[0x21, 0xf8, 0, 0],
+            ..Default::default()
+        };
+        let image = dib(&bmp, 2);
+        assert_eq!(image.color_data(), ColorData::R5G6B5, "{header_size}");
+        assert_eq!(argb_pixels(&image), [0xffff_0408], "{header_size}");
+    }
+
+    // `BITMAPCOREHEADER`では、パレットが1色3バイトになる。
+    let mut data = dwords(&[12, 3 | 1 << 16, 1 | 1 << 16]);
+    data.extend([0x33, 0x22, 0x11, 0x66, 0x55, 0x44]);
+    data.extend([0b0100_0000, 0, 0, 0]);
+    assert_eq!(argb_pixels(&load_dib(&data).unwrap()), [a, b, a]);
+
+    assert!(matches!(
+        load_dib(&dwords(&[13; 20])),
+        Err(ImageFileError::Unsupported { .. })
+    ));
+    // 色数が大きすぎても、あふれずに失敗する。
+    let bmp = Bmp {
+        color_count: u32::MAX,
+        ..color24
+    };
+    assert_eq!(
+        load_dib(&bmp.build()[14..]).unwrap_err(),
+        ImageFileError::Truncated { format: "BMP" }
+    );
 }
 
 #[test]

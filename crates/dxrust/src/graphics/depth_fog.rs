@@ -291,7 +291,8 @@ impl DrawState {
 pub(crate) struct Vertex3d {
     /// ワールド座標。
     pub(crate) position: VectorD,
-    /// 画像の左上を(0, 0)、右下を(1, 1)とする座標。
+    /// テクスチャの左上を(0, 0)、右下を(1, 1)とする座標。テクスチャの一部を使う画像でも、原典の3D描画と同じく、
+    /// テクスチャの全体を基準にする。
     pub(crate) uv: [f32; 2],
     pub(crate) diffuse: ColorU8,
 }
@@ -314,11 +315,11 @@ impl Dx {
         trans: bool,
     ) -> Result<(), Error> {
         let inner = self.enter();
-        let resource = graph.get(inner)?;
+        let texture = &graph.get(inner)?.texture;
         let graphics = inner.graphics.get()?;
-        resource.check_drawable(&graphics)?;
+        texture.check_drawable(&graphics)?;
         let setting = self.draw_setting();
-        let transparency = resource.transparency.filter(|_| trans);
+        let transparency = texture.transparency.filter(|_| trans);
         let (state, vertices) = inner.graphics.transform(|transform| {
             let state = setting
                 .graph_state(transparency, false)
@@ -334,7 +335,7 @@ impl Dx {
                 .collect();
             (state, vertices)
         });
-        Ok(graphics.draw_triangles(&state, &resource.view, &vertices)?)
+        Ok(graphics.draw_triangles(&state, &texture.view, &vertices)?)
     }
 
     fn depth_fog(&self) -> DepthFogSetting {

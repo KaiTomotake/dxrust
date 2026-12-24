@@ -20,11 +20,16 @@ use windows::Win32::{
         BI_BITFIELDS,
         BI_COMPRESSION,
         BI_RGB,
+        BITMAP,
         BITMAPINFO,
         BITMAPINFOHEADER,
+        CreateCompatibleDC,
         CreateDIBSection,
         DIB_RGB_COLORS,
+        DeleteDC,
         DeleteObject,
+        GetDIBits,
+        GetObjectW,
         HBITMAP,
         RGBQUAD,
     },
@@ -191,6 +196,14 @@ fn fits_dib(width: u32, height: u32, bit_count: u16) -> bool {
     fits(row_bits) && bytes.is_some_and(fits)
 }
 
+/// GDIの関数のエラー。失敗しても、原因が設定されないことがある。
+fn dib_error(error: OsError) -> Error {
+    Error::Dib(match error.code() {
+        0 => OsError::new(error.operation(), E_FAIL),
+        _ => error,
+    })
+}
+
 /// [`DibGraph`]を作るときの設定です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DibGraphOptions {
@@ -271,11 +284,7 @@ impl DibGraph {
         let bitmap =
             unsafe { CreateDIBSection(None, info.as_ptr(), DIB_RGB_COLORS, &mut bits, None, 0) }
                 .os("CreateDIBSection")
-                .map_err(|error| match error.code() {
-                    // 失敗しても、原因が設定されないことがある。
-                    0 => Error::Dib(OsError::new("CreateDIBSection", E_FAIL)),
-                    _ => Error::Dib(error),
-                })?;
+                .map_err(dib_error)?;
         let graph = Self(bitmap);
         if bits.is_null() {
             return Err(Error::Dib(OsError::new("CreateDIBSection", E_POINTER)));
@@ -287,6 +296,62 @@ impl DibGraph {
         // 作ったばかりの領域なので、`data`と重ならず、GDIの描画も残っていない。
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), bits.cast(), data.len()) };
         Ok(graph)
+    }
+
+    /// ビットマップの画素を読み込み、[`ColorData::XRGB8`]のイメージを作ります。GDIで描いた内容も読めます。
+    ///
+    /// ビットマップのアルファは読みません。ビットマップをデバイスコンテキストに選択しているときは、先に選択を外します。
+    ///
+    /// # Errors
+    ///
+    /// - ビットマップを読めないとき: [`Error::Dib`]
+    /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
+    pub fn base_image(&self) -> Result<BaseImage, Error> {
+        let mut bitmap = BITMAP::default();
+        let size = size_of::<BITMAP>() as i32;
+        // SAFETY: `bitmap`は、`size`バイトの書き込み可能な領域である。
+        let written = unsafe {
+            GetObjectW(
+                self.0.into(),
+                size,
+                Some(std::ptr::from_mut(&mut bitmap).cast()),
+            )
+        };
+        if written != size {
+            return Err(dib_error(OsError::last("GetObjectW")));
+        }
+        // 幅と高さは、`new`で確かめたとおり、1以上である。
+        let (width, height) = (bitmap.bmWidth as u32, bitmap.bmHeight as u32);
+        let mut image = BaseImage::new(width, height, ColorData::XRGB8)?;
+        let mut info = BmpInfo::new(&image, 32, BI_RGB);
+        // SAFETY: デバイスコンテキストは、作れたことを確かめてから使い、1回だけ解放する。
+        // `image`の画素は、`info`の大きさと形式の、余白のない行の並びと同じ大きさである。
+        // `info`は、書き込み可能な、256色のパレットを置ける`BITMAPINFO`である。
+        let result = unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return Err(dib_error(OsError::last("CreateCompatibleDC")));
+            }
+            let lines = GetDIBits(
+                dc,
+                self.0,
+                0,
+                height,
+                Some(image.data_mut().as_mut_ptr().cast()),
+                std::ptr::from_mut(&mut info).cast(),
+                DIB_RGB_COLORS,
+            );
+            // 後の関数がエラーの値を変えるため、先に調べる。
+            let result = if lines == bitmap.bmHeight {
+                Ok(())
+            } else {
+                Err(OsError::last("GetDIBits"))
+            };
+            let _ = DeleteDC(dc);
+            result
+        };
+        result.map_err(dib_error)?;
+        Ok(image)
     }
 
     /// ビットマップのハンドルを返します。この値を破棄するまで有効です。`DeleteObject`に渡さないでください。

@@ -2,6 +2,9 @@
 
 #![allow(dead_code, reason = "試験の実行ファイルごとに、使う関数が異なるため")]
 
+pub mod ogg;
+pub mod random_vorbis;
+
 use dxrust_codec::image::{
     GraphImage,
     ImageFileError,
