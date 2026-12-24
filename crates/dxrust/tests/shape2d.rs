@@ -1250,6 +1250,72 @@ fn 縁の滑らかな三角形と四角形() {
 }
 
 #[test]
+fn 細い長方形は四角形でも幅の分だけ薄くなる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(32, 24).init().unwrap();
+    for height in [0.1, 0.6, 0.9] {
+        let (top, bottom) = (7.2, 7.2 + height);
+        for style in [Fill, Line(1.0), Line(4.0)] {
+            let expected = drawn(&dx, || {
+                dx.draw_box_aa((4.0, top), (25.0, bottom), ink(), style)
+            });
+            let actual = drawn(&dx, || {
+                let points = [(4.0, top), (25.0, top), (25.0, bottom), (4.0, bottom)];
+                dx.draw_quadrangle_aa(points, ink(), style)
+            });
+            assert_pixels(&actual, |x, y| expected.pixel(x, y));
+            assert_ne!(actual.pixel(12, 7), BACK);
+        }
+    }
+}
+
+#[test]
+fn 辺の途中に角がある四角形の枠は三角形の枠と同じになる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1280, 720).init().unwrap();
+    dx.set_draw_blend_mode(BlendMode::Alpha, 128);
+    // 2番目の角は、傾いた辺を3:7に分ける。座標の丸めで、わずかに直線から外れる。
+    for (points, thickness) in [
+        (
+            [
+                (346.0, 566.0),
+                (402.1, 459.8),
+                (533.0, 212.0),
+                (1170.3097, 24.705_803),
+            ],
+            628.6101,
+        ),
+        (
+            [
+                (70.0, 241.0),
+                (400.300_02, 366.1),
+                (1171.0, 658.0),
+                (547.26056, 640.674),
+            ],
+            665.69,
+        ),
+        (
+            [
+                (1131.0, 291.0),
+                (957.3, 363.6),
+                (552.0, 533.0),
+                (286.547_03, 28.227_83),
+            ],
+            593.951_54,
+        ),
+    ] {
+        let [a, _, c, d] = points;
+        let expected = drawn(&dx, || {
+            dx.draw_triangle_aa([a, c, d], ink(), Line(thickness))
+        });
+        let actual = drawn(&dx, || {
+            dx.draw_quadrangle_aa(points, ink(), Line(thickness))
+        });
+        assert_pixels(&actual, |x, y| expected.pixel(x, y));
+    }
+}
+
+#[test]
 fn 縁を滑らかにできない三角形と四角形は滑らかにせずに描く() {
     let _lock = common::lock();
     let dx = common::builder().graph_mode(32, 24).init().unwrap();
