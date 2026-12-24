@@ -7,13 +7,16 @@ use dxrust_core::{ColorF, ColorU8, Error as CoreError};
 use super::{
     super::{
         batch::EffectConstants,
+        device::FeatureLevel,
         graph::GraphResource,
         shader::{EffectFile, EffectShader},
+        state::DrawMode,
     },
     BrightClipType,
     GraphFilter,
     HueType,
     Pass,
+    SubTexture,
     check_not_cube_map,
 };
 use crate::{Error, app::Inner};
@@ -64,6 +67,7 @@ impl Kind {
             file: EffectFile::FilterColor,
             define,
             premul_alpha,
+            min_feature_level: FeatureLevel::Level9_1,
         }
     }
 }
@@ -120,14 +124,14 @@ fn pure_color(hue: f64) -> [f32; 3] {
     })
 }
 
-/// `filter`を`source`の画像に適用する計算を作る。
+/// `filter`を`source`の画像に適用する計算を作る。周りの画素を使うフィルターなら`None`を返す。
 pub(super) fn pass(
     filter: &GraphFilter,
     inner: &Inner,
     source: &GraphResource,
-) -> Result<Pass, Error> {
+) -> Result<Option<Pass>, Error> {
     let mut constants = EffectConstants::default();
-    let mut sub_graph = None;
+    let mut sub_texture = None;
     let mut discards = false;
     // 定数の並びは、`filter_color.hlsl`の、それぞれの`Constants`と同じにする。
     let shader = match *filter {
@@ -245,7 +249,7 @@ pub(super) fn pass(
                 area.width() as f32,
             ];
             constants[1][0] = flag(reverse);
-            sub_graph = Some(Rc::clone(&map.texture));
+            sub_texture = Some(SubTexture::Graph(Rc::clone(&map.texture)));
             Kind::GradientMap.shader(premul_alpha)
         }
         GraphFilter::Replacement {
@@ -276,7 +280,7 @@ pub(super) fn pass(
                     })?;
                 constants[0] = [scale_x, scale_y, offset_x, offset_y];
                 constants[1] = [max_x, max_y, 0.0, 0.0];
-                sub_graph = Some(Rc::clone(&uv.texture));
+                sub_texture = Some(SubTexture::Graph(Rc::clone(&uv.texture)));
                 kind = Kind::YuvSubGraph;
             }
             constants[1][2] = offset;
@@ -294,13 +298,20 @@ pub(super) fn pass(
             constants[1] = scale;
             Kind::FloatColorScale.shader(false)
         }
+        GraphFilter::Gauss { .. }
+        | GraphFilter::DownScale { .. }
+        | GraphFilter::BilateralBlur { .. }
+        | GraphFilter::BicubicScale { .. }
+        | GraphFilter::Lanczos3Scale { .. }
+        | GraphFilter::Ssao { .. } => return Ok(None),
     };
-    Ok(Pass {
+    Ok(Some(Pass {
         shader,
         constants,
-        sub_graph,
+        sub_texture,
+        draw_mode: DrawMode::Nearest,
         discards,
-    })
+    }))
 }
 
 /// `source`のテクスチャの座標を、同じ位置の`uv`のテクスチャの座標に直すための値を、X、Yの順に返す。

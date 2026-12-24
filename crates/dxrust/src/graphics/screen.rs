@@ -3,13 +3,16 @@
 use std::{cell::RefCell, rc::Rc};
 
 use windows::Win32::Graphics::{
-    Direct3D::D3D_SRV_DIMENSION_TEXTURECUBE,
+    Direct3D::{D3D_SRV_DIMENSION_TEXTURE2D, D3D_SRV_DIMENSION_TEXTURECUBE},
     Direct3D11::{
         D3D11_BIND_DEPTH_STENCIL,
         D3D11_BIND_RENDER_TARGET,
         D3D11_BIND_SHADER_RESOURCE,
         D3D11_CLEAR_DEPTH,
         D3D11_CLEAR_STENCIL,
+        D3D11_DEPTH_STENCIL_VIEW_DESC,
+        D3D11_DSV_DIMENSION_TEXTURE2D,
+        D3D11_DSV_DIMENSION_TEXTURE2DMS,
         D3D11_FORMAT_SUPPORT_DEPTH_STENCIL,
         D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET,
         D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE,
@@ -23,6 +26,7 @@ use windows::Win32::Graphics::{
         D3D11_SHADER_RESOURCE_VIEW_DESC_0,
         D3D11_TEX2D_ARRAY_RTV,
         D3D11_TEX2D_RTV,
+        D3D11_TEX2D_SRV,
         D3D11_TEXCUBE_SRV,
         D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT,
@@ -37,6 +41,12 @@ use windows::Win32::Graphics::{
         DXGI_FORMAT_D24_UNORM_S8_UINT,
         DXGI_FORMAT_D32_FLOAT,
         DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16_TYPELESS,
+        DXGI_FORMAT_R16_UNORM,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS,
         DXGI_SAMPLE_DESC,
     },
 };
@@ -287,6 +297,8 @@ impl Screen {
 pub(crate) struct ZBuffer {
     pub(crate) texture: ID3D11Texture2D,
     pub(super) view: ID3D11DepthStencilView,
+    /// Z値をシェーダーで読むためのビュー。マルチサンプルか、機能レベルが10.0より低ければ`None`。
+    pub(super) shader_view: Option<ID3D11ShaderResourceView>,
     /// 指定されたビット数。デバイスが扱えなければ、実際のビット数はこれより少ない。
     bit_depth: ZBufferBitDepth,
     format: DXGI_FORMAT,
@@ -296,6 +308,9 @@ pub(crate) struct ZBuffer {
 }
 
 impl ZBuffer {
+    /// Z値をシェーダーで読める、最低の機能レベル。
+    pub(super) const READABLE_LEVEL: FeatureLevel = FeatureLevel::Level10_0;
+
     fn new(
         device: &Device,
         width: u32,
@@ -304,30 +319,51 @@ impl ZBuffer {
         bit_depth: ZBufferBitDepth,
     ) -> Result<Self, GraphicsError> {
         let format = z_buffer_format(device, bit_depth);
+        // 描画先にもシェーダーの入力にもするテクスチャは、型を決めない形式で作り、ビューごとに型を決める。
+        let readable = (sample.Count == 1 && device.feature_level >= Self::READABLE_LEVEL)
+            .then(|| readable_formats(format));
+        let mut bind_flags = D3D11_BIND_DEPTH_STENCIL;
+        if readable.is_some() {
+            bind_flags |= D3D11_BIND_SHADER_RESOURCE;
+        }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: format,
+            Format: readable.map_or(format, |(texture_format, _)| texture_format),
             SampleDesc: sample,
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
+            BindFlags: bind_flags.0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
         let texture = create_texture(device, &desc)?;
+        let view_desc = D3D11_DEPTH_STENCIL_VIEW_DESC {
+            Format: format,
+            ViewDimension: if sample.Count == 1 {
+                D3D11_DSV_DIMENSION_TEXTURE2D
+            } else {
+                D3D11_DSV_DIMENSION_TEXTURE2DMS
+            },
+            ..Default::default()
+        };
         let mut view = None;
         // SAFETY: テクスチャは同じデバイスで作り、Zバッファにできる設定である。
+        // `view_desc`は、テクスチャと互換性のある形式と、最初のミップマップを指す。
         unsafe {
             device
                 .device
-                .CreateDepthStencilView(&texture, None, Some(&mut view))
+                .CreateDepthStencilView(&texture, Some(&view_desc), Some(&mut view))
         }
         .os("CreateDepthStencilView")?;
+        let shader_view = readable
+            .map(|(_, format)| create_depth_shader_view(device, &texture, format))
+            .transpose()?;
         let z_buffer = Self {
             texture,
             view: required(view, "CreateDepthStencilView")?,
+            shader_view,
             bit_depth,
             format,
             sample,
@@ -378,6 +414,18 @@ fn z_buffer_format(device: &Device, bit_depth: ZBufferBitDepth) -> DXGI_FORMAT {
         DXGI_FORMAT_D24_UNORM_S8_UINT
     } else {
         DXGI_FORMAT_D16_UNORM
+    }
+}
+
+/// Zバッファの形式`format`のZ値をシェーダーで読むときの、テクスチャの形式と、読むためのビューの形式。
+fn readable_formats(format: DXGI_FORMAT) -> (DXGI_FORMAT, DXGI_FORMAT) {
+    match format {
+        DXGI_FORMAT_D32_FLOAT => (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_D24_UNORM_S8_UINT => (
+            DXGI_FORMAT_R24G8_TYPELESS,
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        ),
+        _ => (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM),
     }
 }
 
@@ -525,6 +573,34 @@ fn create_shader_view(
             cube_map.as_ref().map(std::ptr::from_ref),
             Some(&mut view),
         )
+    }
+    .os("CreateShaderResourceView")?;
+    Ok(required(view, "CreateShaderResourceView")?)
+}
+
+/// Zバッファの`texture`のZ値を、`format`で読むためのビューを作る。
+fn create_depth_shader_view(
+    device: &Device,
+    texture: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11ShaderResourceView, GraphicsError> {
+    let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+    let mut view = None;
+    // SAFETY: テクスチャは同じデバイスで作り、シェーダーから参照できる設定で、`format`と互換性がある。
+    // `desc`は、1つだけあるミップマップを指す。
+    unsafe {
+        device
+            .device
+            .CreateShaderResourceView(texture, Some(&desc), Some(&mut view))
     }
     .os("CreateShaderResourceView")?;
     Ok(required(view, "CreateShaderResourceView")?)
