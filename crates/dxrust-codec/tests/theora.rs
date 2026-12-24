@@ -14,9 +14,10 @@ use std::{
 use common::{
     ogg::{FIRST, LAST, Page, Random},
     random_theora::random_stream,
-    theora::{Config, Frame, Ranges, Token, Tree},
+    theora::{Config, Frame, Ranges, Token, Tree, delta, key, small_config, uniform},
 };
 use dxrust_codec::theora::{TheoraError, TheoraFrame, TheoraPixelFormat, TheoraReader, YuvPlane};
+use dxrust_core::{BaseImage, ColorData};
 
 macro_rules! files {
     ($($name:literal),* $(,)?) => {
@@ -59,6 +60,35 @@ fn plane_bytes(plane: YuvPlane) -> Vec<u8> {
 /// 3つの面を、上の行から順につなぐ。
 fn frame_bytes(frame: &TheoraFrame) -> Vec<u8> {
     [frame.y(), frame.u(), frame.v()].map(plane_bytes).concat()
+}
+
+/// 画像の画素を、上の行から、青、緑、赤、残りの1バイトの順に返す。
+fn pixels(image: &BaseImage) -> Vec<[u8; 4]> {
+    let row = image.width() as usize * 4;
+    image
+        .data()
+        .chunks(image.pitch())
+        .flat_map(|line| line[..row].as_chunks().0)
+        .copied()
+        .collect()
+}
+
+/// `actual`が、仕様の4.2節と4.3節の式の値に最も近い整数かを確かめる。
+#[track_caller]
+fn assert_rgb(actual: [u8; 4], yuv: [u8; 3]) {
+    let [y, u, v] = yuv.map(f64::from);
+    let (y, pb, pr) = ((y - 16.0) / 219.0, (u - 128.0) / 224.0, (v - 128.0) / 224.0);
+    let expected = [
+        y + 1.772 * pb,
+        y - (1.772 * 0.114 * pb + 1.402 * 0.299 * pr) / 0.587,
+        y + 1.402 * pr,
+    ];
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        // 0.5に加えた値は、固定小数点数で計算することによる誤差の上限。
+        let error = (f64::from(actual) - (expected * 255.0).clamp(0.0, 255.0)).abs();
+        assert!(error <= 0.500_001, "{yuv:?}: {actual} {expected}");
+    }
+    assert_eq!(actual[3], 255);
 }
 
 /// 残りのフレームをすべて読む。
@@ -105,51 +135,6 @@ fn unsupported<T>(result: Result<T, TheoraError>) -> &'static str {
     }
 }
 
-/// 逆量子化の行列の値が、量子化の番号0ですべて32、ほかでは交流成分だけ64になる設定。
-///
-/// 直流成分だけのブロックでは、直流成分の1が画素の1に当たる(仕様の7.9.4節)。
-fn small_config(columns: u32, rows: u32) -> Config {
-    let mut ac_scale = [200; 64];
-    ac_scale[0] = 100;
-    let ranges = || Ranges::New(0, vec![(63, 0)]);
-    Config {
-        version: [3, 2, 1],
-        macro_blocks: [columns, rows],
-        picture: [columns * 16, rows * 16, 0, 0],
-        frame_rate: [30, 1],
-        granule_shift: 6,
-        pixel_format: 0,
-        reserved: 0,
-        filter_limits: [0; 64],
-        ac_scale,
-        dc_scale: [100; 64],
-        matrices: vec![[8; 64]],
-        ranges: std::array::from_fn(|_| ranges()),
-        trees: vec![Tree::balanced(&(0..32).collect::<Vec<_>>()); 80],
-    }
-}
-
-/// 面ごとの最初のブロックだけに直流成分を置く。ほかのブロックは、予測によって同じ値になる。
-fn uniform(value: i32) -> impl Fn([u32; 3]) -> [i32; 64] {
-    move |[_, column, row]| {
-        let mut coefficients = [0; 64];
-        if [column, row] == [0, 0] {
-            coefficients[0] = value;
-        }
-        coefficients
-    }
-}
-
-/// すべての画素が`level`のキーフレーム。
-fn key(config: &Config, level: i32) -> Vec<u8> {
-    Frame::intra(config, 0).write(config, uniform(level - 128))
-}
-
-/// 前のフレームのすべての画素に`change`を加えるフレーム。
-fn delta(config: &Config, change: i32) -> Vec<u8> {
-    Frame::inter(config, 0, 0, &[]).write(config, uniform(change))
-}
-
 /// 1つのパケットを1つのページに入れ、最後のパケットの位置を付ける。
 fn page(flags: u8, granule: i64, sequence: u32, packet: &[u8]) -> Page {
     Page::new(flags, granule, 1, sequence, &[packet])
@@ -168,6 +153,115 @@ fn file_with_granules(config: &Config, packets: &[(i64, Vec<u8>)]) -> Vec<u8> {
 fn 公式のデコーダーと全画素が一致する() {
     for (name, bytes, expected) in ENCODED.into_iter().chain(RANDOM).chain([TRUNCATED]) {
         assert!(decode(bytes).concat() == expected, "{name}");
+    }
+}
+
+#[test]
+fn 公式の復号結果をrgbに変換する() {
+    for (name, bytes, expected) in ENCODED.into_iter().chain(RANDOM) {
+        let mut reader = open(bytes).unwrap();
+        let info = reader.info();
+        let mut rest = expected;
+        while let Some(frame) = reader.read().unwrap() {
+            let [luma, u, v] = [frame.y(), frame.u(), frame.v()].map(|plane| {
+                let bytes;
+                (bytes, rest) = rest.split_at(plane.width() * plane.height());
+                (bytes, plane.width())
+            });
+            let image = frame.to_base_image().unwrap();
+            assert_eq!((image.width(), image.height()), (info.width, info.height));
+            assert_eq!(image.color_data(), ColorData::XRGB8);
+            for (index, pixel) in pixels(&image).into_iter().enumerate() {
+                let (x, y) = (index % luma.1, index / luma.1);
+                let (chroma_x, chroma_y) = frame.chroma_position(x, y);
+                let chroma = |plane: (&[u8], usize)| plane.0[chroma_y * plane.1 + chroma_x];
+                assert_rgb(pixel, [luma.0[index], chroma(u), chroma(v)]);
+            }
+        }
+        assert!(rest.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn 代表的な色をrgbに変換する() {
+    let mut config = small_config(1, 1);
+    // 直流成分の1が、画素の1に当たる値だけを使う。面の順は、輝度、青の色差、赤の色差。
+    let convert = |config: &Config, [y, u, v]: [i32; 3]| {
+        let packet = Frame::intra(config, 0).write(config, |block| {
+            uniform([y, u, v][block[0] as usize] - 128)(block)
+        });
+        let bytes = config.file(&[packet]);
+        let mut reader = open(&bytes).unwrap();
+        let image = reader.read().unwrap().unwrap().to_base_image().unwrap();
+        let pixels = pixels(&image);
+        assert!(pixels.iter().all(|pixel| *pixel == pixels[0]));
+        pixels[0]
+    };
+    for pixel_format in [0, 2, 3] {
+        config.pixel_format = pixel_format;
+        // BT.601の、黒、白、灰色。
+        assert_eq!(convert(&config, [16, 128, 128]), [0, 0, 0, 255]);
+        assert_eq!(convert(&config, [235, 128, 128]), [255, 255, 255, 255]);
+        // (126 - 16) / 219 × 255 = 128.08
+        assert_eq!(convert(&config, [126, 128, 128]), [128, 128, 128, 255]);
+        // 赤(81, 90, 240)、緑(145, 54, 34)、青(41, 240, 110)。整数に丸めた色差による誤差がある。
+        assert_eq!(convert(&config, [81, 90, 240]), [0, 0, 254, 255]);
+        assert_eq!(convert(&config, [145, 54, 34]), [1, 255, 0, 255]);
+        assert_eq!(convert(&config, [41, 240, 110]), [255, 0, 0, 255]);
+        // 色の範囲の外。
+        assert_eq!(convert(&config, [0, 128, 128]), [0, 0, 0, 255]);
+        assert_eq!(convert(&config, [255, 128, 128]), [255, 255, 255, 255]);
+        // 緑は -18.63 + 154.20 = 135.57 と 278.29 - 153.00 = 125.29。
+        assert_eq!(convert(&config, [0, 0, 0]), [0, 136, 0, 255]);
+        assert_eq!(convert(&config, [255, 255, 255]), [255, 125, 255, 255]);
+    }
+}
+
+#[test]
+fn 画像が最初に現れたフレームの番号を返す() {
+    let config = small_config(1, 1);
+    let mut unchanged = Frame::inter(&config, 0, 0, &[]);
+    unchanged.coded.fill(false);
+    unchanged.modes.clear();
+    let unchanged = unchanged.write(&config, uniform(0));
+    // 予約された値が0でない、復号できないキーフレーム。
+    let broken = vec![0, 0x70];
+    let packets = [
+        key(&config, 10),
+        Vec::new(),
+        unchanged,
+        delta(&config, 1),
+        broken.clone(),
+        key(&config, 20),
+        delta(&config, 0),
+        delta(&config, 1),
+    ];
+    // 7番目のフレームは欠ける。
+    let mut first = config.pages(1, 1, &packets);
+    first.remove(2 + 6);
+    let second = config.pages(2, 1, &[broken, key(&config, 30), Vec::new()]);
+    let bytes = Page::join(&[first, second].concat());
+    let expected = [
+        (0, 10),
+        (0, 10),
+        (0, 10),
+        (3, 11),
+        (3, 11),
+        (5, 20),
+        (5, 20),
+        (7, 21),
+        // つないだ部分の最初は、灰色の画像から始まる。
+        (8, 128),
+        (9, 30),
+        (9, 30),
+    ];
+    let mut reader = open(&bytes).unwrap();
+    assert_eq!(reader.total_frames(), expected.len() as u64);
+    for frame in (0..11).chain((0..11).rev()).chain([2, 7, 1, 9, 4, 6, 10]) {
+        reader.seek(frame).unwrap();
+        let image = reader.read().unwrap().unwrap();
+        let actual = (image.first_frame(), frame_bytes(&image)[0]);
+        assert_eq!(actual, expected[frame as usize], "{frame}");
     }
 }
 
@@ -936,6 +1030,8 @@ fn 表示する範囲を切り出す() {
             let bytes = config.file(std::slice::from_ref(&packet));
             let mut reader = open(&bytes).unwrap();
             let frame = reader.read().unwrap().unwrap();
+            let image = pixels(&frame.to_base_image().unwrap());
+            assert_eq!(image.len(), width * height);
             let [luma, u, v] = [frame.y(), frame.u(), frame.v()];
             assert_eq!([luma.width(), luma.height()], [width, height]);
             let [columns, rows] = [(left, width, halves[0]), (bottom, height, halves[1])]
@@ -954,6 +1050,7 @@ fn 表示する範囲を切り出す() {
                     assert_eq!(at_y, ((bottom + height - 1) >> halves[1]) - chroma_y);
                     assert_eq!(u[at_y][at_x], pixel(1, chroma_x, chroma_y));
                     assert_eq!(v[at_y][at_x], pixel(2, chroma_x, chroma_y));
+                    assert_rgb(image[y * width + x], [value, u[at_y][at_x], v[at_y][at_x]]);
                 }
             }
         }

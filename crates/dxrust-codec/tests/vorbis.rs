@@ -21,12 +21,13 @@ use common::{
         LAST,
         LineClass,
         Lookup,
-        Mapping,
         Page,
         Random,
-        Residue,
         crc32,
         packed_float,
+        shift,
+        small_config,
+        small_packets,
     },
     random_vorbis::random_stream,
 };
@@ -147,76 +148,6 @@ fn invalid(result: Result<impl Sized, SoundDataError>) -> &'static str {
         Some(SoundDataError::InvalidOgg { reason }) => reason,
         other => panic!("InvalidOggではありません: {other:?}"),
     }
-}
-
-/// 短いブロックが64、長いブロックが256の、小さなモノラルの設定。
-fn small_config() -> Config {
-    Config {
-        channels: 1,
-        rate: 8000,
-        block_bits: [6, 8],
-        comments: Vec::new(),
-        books: vec![
-            Book::scalar(&[1, 1]),
-            Book {
-                dimensions: 2,
-                lengths: vec![2; 4],
-                ordered: false,
-                lookup: Some(Lookup {
-                    kind: 1,
-                    minimum: packed_float(-1, 0),
-                    delta: packed_float(2, 0),
-                    value_bits: 1,
-                    sequence: false,
-                    values: vec![0, 1],
-                }),
-            },
-        ],
-        floors: vec![Floor::Line {
-            partitions: Vec::new(),
-            classes: Vec::new(),
-            multiplier: 1,
-            range_bits: 7,
-            positions: Vec::new(),
-        }],
-        residues: vec![Residue {
-            kind: 1,
-            begin: 0,
-            end: 128,
-            partition_size: 8,
-            class_book: 0,
-            books: vec![
-                [Some(1), None, None, None, None, None, None, None],
-                [None; 8],
-            ],
-        }],
-        mappings: vec![Mapping {
-            submaps: vec![[0, 0]],
-            couplings: Vec::new(),
-            channels: vec![0],
-        }],
-        modes: vec![(false, 0), (true, 0)],
-    }
-}
-
-/// `small_config`のパケット。`modes`は、ブロックの種類の番号。
-fn small_packets(modes: &[usize]) -> Vec<(usize, Vec<u8>)> {
-    let config = small_config();
-    let mut random = Random(1);
-    modes
-        .iter()
-        .map(|&mode| {
-            let packet = config.packet(mode, |bits| {
-                bits.flag(true);
-                bits.put(200, 8);
-                bits.put(180, 8);
-                for byte in random.bytes(40) {
-                    bits.put(byte.into(), 8);
-                }
-            });
-            (mode, packet)
-        })
-        .collect()
 }
 
 #[test]
@@ -485,13 +416,6 @@ fn 同時に流れる別のストリームを読み飛ばす() {
     // つないだ2つ目の部分でも、別のストリームを読み飛ばす。
     let bytes = [MONO, &Page::join(&pages)].concat();
     assert_eq!(decode(&bytes), decode(MONO).repeat(2));
-}
-
-/// 音声のページに書かれた位置に`offset`を加える。
-fn shift(pages: &mut [Page], offset: i64) {
-    for page in pages.iter_mut().skip(2).filter(|page| page.granule != -1) {
-        page.granule += offset;
-    }
 }
 
 #[test]

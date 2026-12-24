@@ -47,14 +47,15 @@ pub(super) struct Identification {
     pub offset: [u32; 2],
     /// 位置の情報のうち、キーフレームからのフレームの数を表すビットの数。
     pub granule_shift: u32,
+    /// 位置の情報が、最初のフレームを1とする。3.2.0版では、最初のフレームが0になる。
+    pub counts_from_one: bool,
 }
 
 impl Identification {
     pub fn read(packet: &[u8]) -> Result<Self, TheoraError> {
         let mut bits = BitReader::new(body(packet, IDENTIFICATION)?);
         let version = [bits.read(8), bits.read(8)];
-        // 3つ目の番号は、復号の方法に影響しない。
-        bits.read(8);
+        let revision = bits.read(8);
         let [macro_columns, macro_rows] = [bits.read(16), bits.read(16)];
         let [width, height] = [bits.read(24), bits.read(24)];
         let offset = [bits.read(8), bits.read(8)];
@@ -109,6 +110,7 @@ impl Identification {
             macro_rows: macro_rows as usize,
             offset,
             granule_shift,
+            counts_from_one: revision > 0,
         })
     }
 }

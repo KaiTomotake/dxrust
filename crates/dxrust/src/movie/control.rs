@@ -180,6 +180,7 @@ impl Dx {
     /// 動画のフレームの数を返します。`GetMovieTotalFrameToGraph`に当たります。
     ///
     /// ファイルに記録された長さとフレームレートから求めます。音声のほうが長いファイルでは、音声の分も含むことがあります。
+    /// Ogg Theoraの動画では、映像だけから求めます。
     pub fn movie_total_frame_to_graph(&self, movie: &Movie) -> Result<u64, Error> {
         movie.read(self, |player| player.timeline.total())
     }

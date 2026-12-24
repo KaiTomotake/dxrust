@@ -14,6 +14,7 @@ use super::{
     invalid,
     read_error,
     setup::Setup,
+    sound::{TheoraTiming, TimingLink},
 };
 use crate::ogg::{ChainScanner, OggPage, PacketAssembler, PageReader};
 
@@ -57,6 +58,10 @@ struct Link {
     header: Identification,
     setup_packet: Vec<u8>,
     serial: u32,
+    /// つながれた部分の番号。
+    section: u64,
+    /// 最初のフレームの、書かれた時刻の番号。
+    first_time: u64,
     /// 映像のパケット。空なら`start`と`end`が等しく、読む対象に選ばれない。
     packets: Vec<PacketEntry>,
     /// つないだ動画の中での、始まりと終わりの位置。
@@ -80,6 +85,8 @@ struct Cursor {
     packets: VecDeque<Vec<u8>>,
     /// 次に復号する、映像のパケットの番号。
     next: usize,
+    /// 今の画像が最初に現れた、つないだ動画の中でのフレームの番号。
+    first_frame: u64,
 }
 
 const CHANGED_WHILE_READING: TheoraError = invalid("読んでいる間に内容が変わりました");
@@ -135,6 +142,24 @@ impl<R: Read + Seek> TheoraReader<R> {
         self.total_frames
     }
 
+    /// 同じファイルの音声を合わせるための、映像の時刻を返します。[`TheoraSound::new`]に渡します。
+    ///
+    /// [`TheoraSound::new`]: super::TheoraSound::new
+    pub fn timing(&self) -> TheoraTiming {
+        let info = self.info();
+        TheoraTiming {
+            frame_rate: [info.frame_rate_numerator, info.frame_rate_denominator],
+            links: (self.links.iter())
+                .filter(|link| link.start < link.end)
+                .map(|link| TimingLink {
+                    section: link.section,
+                    start: link.start,
+                    first_time: link.first_time,
+                })
+                .collect(),
+        }
+    }
+
     /// 次に読むフレームの番号を返します。
     pub fn position(&self) -> u64 {
         self.position
@@ -183,7 +208,10 @@ impl<R: Read + Seek> TheoraReader<R> {
         };
         while cursor.next <= target {
             let packet = self.next_packet(&mut cursor)?;
-            cursor.decoder.decode(&packet)?;
+            if cursor.decoder.decode(&packet) {
+                let link = &self.links[number];
+                cursor.first_frame = link.start + link.packets[cursor.next].frame;
+            }
             cursor.next += 1;
         }
         self.position += 1;
@@ -192,6 +220,7 @@ impl<R: Read + Seek> TheoraReader<R> {
             &self.links[number].header,
             &cursor.decoder.layout,
             cursor.decoder.image(),
+            cursor.first_frame,
         )))
     }
 
@@ -225,6 +254,7 @@ impl<R: Read + Seek> TheoraReader<R> {
             assembler: PacketAssembler::default(),
             packets: VecDeque::new(),
             next,
+            first_frame: link.start,
         };
         for _ in 0..skipped {
             self.next_packet(&mut cursor)?;
@@ -267,7 +297,7 @@ fn scan<R: Read + Seek>(pages: &mut PageReader<R>) -> Result<Vec<Link>, TheoraEr
             links.push(scan.finish()?);
         }
         current
-            .get_or_insert_with(|| LinkScan::new(next.page.serial))
+            .get_or_insert_with(|| LinkScan::new(next.page.serial, next.section))
             .push(&next.page)?;
     }
     let last = current.ok_or(TheoraError::UnknownFileFormat)?;
@@ -278,6 +308,7 @@ fn scan<R: Read + Seek>(pages: &mut PageReader<R>) -> Result<Vec<Link>, TheoraEr
 /// 1つのストリームを調べている途中の状態。
 struct LinkScan {
     serial: u32,
+    section: u64,
     assembler: PacketAssembler,
     header: Option<Identification>,
     has_comment: bool,
@@ -288,9 +319,10 @@ struct LinkScan {
 }
 
 impl LinkScan {
-    fn new(serial: u32) -> Self {
+    fn new(serial: u32, section: u64) -> Self {
         Self {
             serial,
+            section,
             assembler: PacketAssembler::default(),
             header: None,
             has_comment: false,
@@ -357,6 +389,9 @@ impl LinkScan {
             header,
             setup_packet,
             serial: self.serial,
+            section: self.section,
+            first_time: (self.base)
+                .map_or(0, |base| base.saturating_sub(header.counts_from_one.into())),
             packets: self.packets,
             // 全体を調べた後に決める。
             start: 0,
@@ -367,7 +402,7 @@ impl LinkScan {
 
 /// ページに書かれた位置から、フレームの番号を求める(仕様のA.2.3節)。
 ///
-/// 古い版では1つずれるが、差だけを使うので区別しない。
+/// 最初のフレームは、3.2.0版では0、後の版では1になる。
 fn frame_number(granule: i64, shift: u32) -> Option<u64> {
     let granule = u64::try_from(granule).ok()?;
     let key_frame = granule >> shift;
