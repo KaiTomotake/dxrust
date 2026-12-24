@@ -525,6 +525,14 @@ fn cube_map(dx: &Dx, size: u32, mip_levels: u32) -> Graph {
     dx.make_graph_with_options(size, size, &options).unwrap()
 }
 
+fn mip_maps(mip_levels: u32) -> ScreenOptions {
+    ScreenOptions {
+        alpha_channel: true,
+        mip_levels,
+        ..Default::default()
+    }
+}
+
 fn screen_with(dx: &Dx, width: u32, height: u32, screen: ScreenOptions) -> Graph {
     let options = GraphOptions {
         draw_valid: Some(screen),
@@ -901,11 +909,7 @@ fn 小さいミップマップに描く() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
     let options = GraphOptions {
-        draw_valid: Some(ScreenOptions {
-            alpha_channel: true,
-            mip_levels: 4,
-            ..Default::default()
-        }),
+        draw_valid: Some(mip_maps(4)),
         ..Default::default()
     };
     let graph = dx.make_graph_with_options(8, 3, &options).unwrap();
@@ -1142,30 +1146,17 @@ fn キューブマップの面でも画像のzバッファを使う() {
 fn シェーダーの描画先のミップマップを設定したままでも作り直す() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
-    let mips = || {
-        screen_with(
-            &dx,
-            4,
-            4,
-            ScreenOptions {
-                alpha_channel: true,
-                mip_levels: 2,
-                ..Default::default()
-            },
-        )
-    };
-    let (main, sub) = (dx.make_screen(4, 4, true).unwrap(), mips());
+    let targets = [0; 8].map(|_| screen_with(&dx, 4, 4, mip_maps(2)));
+    dx.set_draw_screen(&targets[0]).unwrap();
+    for (index, target) in targets.iter().enumerate().skip(1) {
+        dx.set_render_target_to_shader(index, Some(target.into()))
+            .unwrap();
+    }
     use_pixel_shader(&dx, EIGHT_TARGETS);
-    dx.set_draw_screen(&main).unwrap();
-    dx.set_render_target_to_shader(1, Some((&sub).into()))
-        .unwrap();
     draw(&dx);
-    // 設定したまま。
-    assert_surface(&dx, &sub, (0, 1), target_color(1));
-    clear(&dx, BACK);
-    draw(&dx);
-    dx.set_render_target_to_shader(1, None).unwrap();
-    assert_surface(&dx, &sub, (0, 1), target_color(1));
+    for (index, target) in targets.iter().enumerate() {
+        assert_surface(&dx, target, (0, 1), target_color(index));
+    }
 }
 
 #[test]
@@ -1173,16 +1164,7 @@ fn シェーダーの描画先を外すとミップマップを作り直す() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
     let main = dx.make_screen(4, 4, true).unwrap();
-    let sub = screen_with(
-        &dx,
-        4,
-        4,
-        ScreenOptions {
-            alpha_channel: true,
-            mip_levels: 2,
-            ..Default::default()
-        },
-    );
+    let sub = screen_with(&dx, 4, 4, mip_maps(2));
     use_pixel_shader(&dx, EIGHT_TARGETS);
     dx.set_draw_screen(&main).unwrap();
     dx.set_render_target_to_shader(1, Some((&sub).into()))
@@ -1197,16 +1179,7 @@ fn シェーダーの描画先にした小さいミップマップを残す() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
     let main = dx.make_screen(2, 2, true).unwrap();
-    let sub = screen_with(
-        &dx,
-        4,
-        4,
-        ScreenOptions {
-            alpha_channel: true,
-            mip_levels: 2,
-            ..Default::default()
-        },
-    );
+    let sub = screen_with(&dx, 4, 4, mip_maps(2));
     use_pixel_shader(&dx, EIGHT_TARGETS);
     dx.set_draw_screen(&main).unwrap();
     dx.set_render_target_to_shader(1, Some(surface(&sub, 0, 1)))
@@ -1392,16 +1365,7 @@ fn どのシェーダーからも画像を読める() {
 fn 小さいミップマップごとにzバッファを持つ() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
-    let graph = screen_with(
-        &dx,
-        8,
-        8,
-        ScreenOptions {
-            alpha_channel: true,
-            mip_levels: 3,
-            ..Default::default()
-        },
-    );
+    let graph = screen_with(&dx, 8, 8, mip_maps(3));
     use_fill(&dx, RED);
     dx.set_use_z_buffer_flag(true);
     dx.set_write_z_buffer_flag(false);
@@ -1446,21 +1410,19 @@ fn 小さいミップマップごとにzバッファを持つ() {
 fn 小さいミップマップを設定する前に描いた内容を反映する() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
-    let graph = screen_with(
-        &dx,
-        8,
-        8,
-        ScreenOptions {
-            alpha_channel: true,
-            mip_levels: 3,
-            ..Default::default()
-        },
-    );
-    fill_target(&dx, &graph, RED);
-    dx.set_render_target_to_shader(1, Some(surface(&graph, 0, 1)))
+    for shader_target in [false, true] {
+        let graph = screen_with(&dx, 8, 8, mip_maps(3));
+        fill_target(&dx, &graph, RED);
+        let small = surface(&graph, 0, 1);
+        if shader_target {
+            dx.set_render_target_to_shader(1, Some(small))
+        } else {
+            dx.set_draw_screen(small)
+        }
         .unwrap();
-    for mip in 0..3 {
-        assert_surface(&dx, &graph, (0, mip), RED);
+        for mip in 0..3 {
+            assert_surface(&dx, &graph, (0, mip), RED);
+        }
     }
 }
 
@@ -1564,6 +1526,27 @@ fn 選んだ画像のzバッファを使う() {
     dx.set_use_z_buffer_flag(true);
     draw(&dx);
     assert_pixels(&read_back_graph(&dx, &target, 0).unwrap(), |x, _| {
+        if x < 3 { BACK } else { RED }
+    });
+}
+
+/// 原典は、描画先と同じ番号のミップマップのZバッファを使う。
+#[test]
+fn 選んだ画像の最も大きいzバッファを小さいミップマップに使う() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let target = screen_with(&dx, 8, 8, mip_maps(2));
+    let other = screen_with(&dx, 4, 4, mip_maps(2));
+    dx.set_draw_screen(&other).unwrap();
+    fill_z_buffer(&dx, Rect::new(0, 0, 3, 4), 0.25).unwrap();
+    // 選んだZバッファまで消さないように、選ぶ前に塗る。
+    dx.set_draw_screen(surface(&target, 0, 1)).unwrap();
+    clear(&dx, BACK);
+    dx.set_draw_z_buffer(Some(&other)).unwrap();
+    use_fill(&dx, RED);
+    dx.set_use_z_buffer_flag(true);
+    draw(&dx);
+    assert_pixels(&read_back_graph(&dx, &target, 1).unwrap(), |x, _| {
         if x < 3 { BACK } else { RED }
     });
 }

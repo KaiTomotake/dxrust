@@ -426,10 +426,18 @@ fn ライブラリの描画に影響しない() {
             true,
         )
         .unwrap();
+        // ライトの計算も使う。
+        let center = Vector::new(265.0, 120.0, 0.0);
+        dx.draw_sphere_3d(center, 40.0, 16, dxrust::get_color(200, 100, 50), true)
+            .unwrap();
     };
     clear(&dx, [1, 2, 3, 4]);
     draw_scene(5);
     let expected = screen(&dx);
+    // 球は見えていて、明るさが一定でない。
+    let shades = [240, 290].map(|x| expected.pixel(x, 120));
+    assert_ne!(shades[0], [1, 2, 3, 4]);
+    assert_ne!(shades[0], shades[1]);
 
     use_slots(&dx);
     for shader_type in TYPES {

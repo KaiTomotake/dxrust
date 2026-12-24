@@ -131,7 +131,7 @@ impl Batch {
             context.OMSetBlendState(&blend_state, None, u32::MAX);
             context.OMSetDepthStencilState(z_state.as_ref(), 0);
             context.Draw(vertex_num, 0);
-            // 利用者の資源の結び付きを残さない。ほかの状態は、次の描画が設定し直す。
+            // 画像、描画先、定数バッファの結び付きを残さない。ほかの状態は、次の描画が設定し直す。
             let no_textures = [const { None }; STAGE_NUM];
             context.PSSetShaderResources(0, Some(&no_textures));
             if reads_in_vertex {

@@ -76,7 +76,7 @@ impl ShaderCode {
             }
         };
         let required_level = match (version >> 4 & 0xF, version & 0xF) {
-            // 9.2か9.3が必要なこともあるが、データからは分からない。足りなければ、シェーダーを作るときに失敗する。
+            // 9.2か9.3が必要かどうかは、ここでは調べない。足りなければ、シェーダーを作るときに失敗する。
             (4, 0) if has_level_9 => FeatureLevel::Level9_1,
             (4, 0) => FeatureLevel::Level10_0,
             (4, _) => FeatureLevel::Level10_1,
