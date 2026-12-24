@@ -19,6 +19,13 @@ use crate::ogg::{OggPage, PacketAssembler, PageReader};
 /// 最初のページを探す範囲。公式の`libvorbisfile`と同じ。
 const FIRST_PAGE_LIMIT: u64 = 64 * 1024;
 
+/// ファイル全体の設定ヘッダーの表が持てる値の数は、この2つの値と、設定ヘッダーのバイト数で決まる。
+///
+/// 小さなファイルで、大量のメモリと時間を使わせないためのもの。公式の符号化器が作る表は、1つのストリームで
+/// 10万に満たず、1バイト当たり20ほどになる。
+const BASE_BUDGET: usize = 1 << 20;
+const BUDGET_PER_BYTE: usize = 64;
+
 /// Ogg Vorbisのファイルを、先頭から少しずつ、または任意の位置から読みます。
 ///
 /// 開くときに全体を1度調べて、長さと、位置の移動に使う目次を作ります。標本の復号は、読むときに行います。
@@ -60,6 +67,8 @@ struct Link {
     skip: u64,
     /// 捨てた後の長さ。
     len: u64,
+    /// つないだ音の中での、終わりの位置。
+    end: u64,
 }
 
 /// ページで始まる最初の音声パケットから読むための情報。
@@ -92,11 +101,13 @@ impl<R: Read + Seek> VorbisReader<R> {
     /// - Vorbisの音がないときは[`SoundDataError::UnknownFileFormat`]。
     /// - 内容が壊れているときは[`SoundDataError::InvalidOgg`]。
     /// - チャンネルが8を超えるときは[`SoundDataError::UnsupportedFormat`]。
-    /// - 途中でチャンネルの数やサンプリング周波数が変わるときなどは[`SoundDataError::UnsupportedOgg`]。
+    /// - Vorbisの版が新しいとき、途中でチャンネルの数やサンプリング周波数が変わるとき、設定ヘッダーの表が
+    ///   極端に大きいときは[`SoundDataError::UnsupportedOgg`]。
     /// - ファイルを読めないときは[`SoundDataError::Read`]。
+    /// - 復号に使う表のメモリが足りないときは[`SoundDataError::OutOfMemory`]。
     pub fn new(source: R) -> Result<Self, SoundDataError> {
         let mut pages = PageReader::new(source).map_err(read_error)?;
-        let links = scan(&mut pages)?;
+        let mut links = scan(&mut pages)?;
         let format = sound_format(&links[0].header)?;
         if links
             .iter()
@@ -106,10 +117,15 @@ impl<R: Read + Seek> VorbisReader<R> {
                 reason: "途中で、チャンネルの数かサンプリング周波数が変わります",
             });
         }
+        let mut total_samples = 0;
+        for link in &mut links {
+            total_samples += link.len;
+            link.end = total_samples;
+        }
         Ok(Self {
             pages,
             format,
-            total_samples: links.iter().map(|link| link.len).sum(),
+            total_samples,
             links,
             position: 0,
             cursor: None,
@@ -173,7 +189,8 @@ impl<R: Read + Seek> VorbisReader<R> {
     /// # Errors
     ///
     /// ファイルを読めないときは[`SoundDataError::Read`]、開いた後に内容が変わったときは
-    /// [`SoundDataError::InvalidOgg`]。位置は、最後に書き込んだ標本の次になります。
+    /// [`SoundDataError::InvalidOgg`]、復号に使う表のメモリが足りないときは[`SoundDataError::OutOfMemory`]。
+    /// 位置は、最後に書き込んだ標本の次になります。続けて呼ぶと、その位置から読み直します。
     pub fn read(&mut self, samples: &mut [f32]) -> Result<usize, SoundDataError> {
         let channels = usize::from(self.format.channels);
         let rounded = samples.len() - samples.len() % channels;
@@ -185,7 +202,7 @@ impl<R: Read + Seek> VorbisReader<R> {
                 Some(cursor) => cursor,
                 None => self.start()?,
             };
-            let link_rest = self.link_end(cursor.link) - self.position;
+            let link_rest = self.links[cursor.link].end - self.position;
             let rest = &cursor.block[cursor.used..];
             let len = rest.len().min(samples.len() - written).min(
                 usize::try_from(link_rest)
@@ -200,28 +217,18 @@ impl<R: Read + Seek> VorbisReader<R> {
                 written += len;
                 self.position += (len / channels) as u64;
             }
-            if self.position < self.link_end(cursor.link) {
+            if self.position < self.links[cursor.link].end {
                 self.cursor = Some(cursor);
             }
         }
         Ok(written / channels)
     }
 
-    /// 番号`link`のストリームの、終わりの位置。
-    fn link_end(&self, link: usize) -> u64 {
-        self.links[..=link].iter().map(|link| link.len).sum()
-    }
-
     /// `position`から読み始める状態を作る。`position`は音の長さより小さくなければならない。
     fn start(&mut self) -> Result<Cursor, SoundDataError> {
-        let mut target = self.position;
-        let mut number = 0;
-        while target >= self.links[number].len {
-            target -= self.links[number].len;
-            number += 1;
-        }
+        let number = self.links.partition_point(|link| link.end <= self.position);
         let link = &self.links[number];
-        target += link.skip;
+        let target = self.position - (link.end - link.len) + link.skip;
         // 目的の標本を含むブロックには、その前のブロックも必要になる。1つ前の目次から始めれば、必ず含まれる。
         let after = link.index.partition_point(|entry| entry.position <= target);
         let entry = &link.index[after.saturating_sub(2)];
@@ -339,8 +346,11 @@ fn sound_format(header: &Identification) -> Result<SoundFormat, SoundDataError> 
 /// ファイル全体のページを調べる。返す配列は空ではない。
 fn scan<R: Read + Seek>(pages: &mut PageReader<R>) -> Result<Vec<Link>, SoundDataError> {
     let mut scanner = Scanner::default();
+    let mut budget = BASE_BUDGET;
     while let Some(page) = scanner.next_page(pages)? {
-        scanner.push(&page)?;
+        if let Some(scan) = scanner.select(&page)? {
+            scan.push(&page, &mut budget)?;
+        }
     }
     scanner.finish_link()?;
     if scanner.links.is_empty() {
@@ -354,9 +364,8 @@ pub(super) fn scan_comments<R: Read + Seek>(source: R) -> Result<Vec<OggComment>
     let mut pages = PageReader::new(source).map_err(read_error)?;
     let mut scanner = Scanner::default();
     while let Some(page) = scanner.next_page(&mut pages)? {
-        scanner.push(&page)?;
-        if let Some(scan) = &mut scanner.current
-            && let Some(comments) = scan.comments.take()
+        if let Some(scan) = scanner.select(&page)?
+            && let Some(comments) = scan.push_until_comments(&page)?
         {
             return Ok(comments);
         }
@@ -394,7 +403,8 @@ impl Scanner {
         pages.next_page_before(limit).map_err(read_error)
     }
 
-    fn push(&mut self, page: &OggPage) -> Result<(), SoundDataError> {
+    /// `page`が、今調べているVorbisのストリームのものなら、その状態を返す。
+    fn select(&mut self, page: &OggPage) -> Result<Option<&mut LinkScan>, SoundDataError> {
         if page.is_first {
             // 同時に流れるストリームの始まりは、すべて先頭に並ぶ。その後の始まりは、次につないだもの。
             if !self.is_starting {
@@ -407,10 +417,10 @@ impl Scanner {
         } else {
             self.is_starting = false;
         }
-        match &mut self.current {
-            Some(scan) if scan.serial == page.serial => scan.push(page),
-            _ => Ok(()),
-        }
+        Ok(self
+            .current
+            .as_mut()
+            .filter(|scan| scan.serial == page.serial))
     }
 
     fn finish_link(&mut self) -> Result<(), SoundDataError> {
@@ -463,7 +473,22 @@ impl LinkScan {
         }
     }
 
-    fn push(&mut self, page: &OggPage) -> Result<(), SoundDataError> {
+    /// コメントまでを読む。コメントより後は調べない。
+    fn push_until_comments(
+        &mut self,
+        page: &OggPage,
+    ) -> Result<Option<Vec<OggComment>>, SoundDataError> {
+        for packet in self.assembler.push(page) {
+            if self.header.is_some() {
+                return header::read_comments(&packet.data).map(Some);
+            }
+            self.header = Some(Identification::read(&packet.data)?);
+        }
+        Ok(None)
+    }
+
+    /// `budget`は、設定ヘッダーの表に使える値の数。
+    fn push(&mut self, page: &OggPage, budget: &mut usize) -> Result<(), SoundDataError> {
         for packet in self.assembler.push(page) {
             let Some(header) = self.header else {
                 self.header = Some(Identification::read(&packet.data)?);
@@ -473,7 +498,9 @@ impl LinkScan {
                 if self.comments.is_none() {
                     self.comments = Some(header::read_comments(&packet.data)?);
                 } else {
-                    let modes = Setup::read(&packet.data, &header)?.modes;
+                    *budget =
+                        budget.saturating_add(packet.data.len().saturating_mul(BUDGET_PER_BYTE));
+                    let modes = Setup::read(&packet.data, &header, budget)?.modes;
                     self.setup = Some((packet.data, modes));
                 }
                 continue;
@@ -525,6 +552,8 @@ impl LinkScan {
             index: self.index,
             skip,
             len: self.len.saturating_sub(skip).saturating_sub(cut),
+            // 全体を調べた後に決める。
+            end: 0,
         })
     }
 

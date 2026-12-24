@@ -32,6 +32,16 @@ const fn invalid(reason: &'static str) -> SoundDataError {
 
 const TRUNCATED_SETUP: SoundDataError = invalid("設定ヘッダーが途中で終わっています");
 
+/// 設定ヘッダーを展開した表に使える、値の数を減らす。
+fn spend(budget: &mut usize, count: usize) -> Result<(), SoundDataError> {
+    *budget = budget
+        .checked_sub(count)
+        .ok_or(SoundDataError::UnsupportedOgg {
+            reason: "設定ヘッダーの表が大きすぎます",
+        })?;
+    Ok(())
+}
+
 /// `capacity`個の要素の場所を確保した、空の配列を作る。
 fn try_vec<T>(capacity: usize) -> Result<Vec<T>, SoundDataError> {
     let mut values = Vec::new();
@@ -85,25 +95,26 @@ pub fn read_sound(file_image: &[u8]) -> Result<PcmSound, SoundDataError> {
 
 /// コメントだけを、書かれた順に読みます。
 ///
-/// ファイルの先頭の部分だけを読みます。複数のストリームをつないだファイルでは、最初のストリームのものを返します。
+/// ファイルの先頭の部分だけを読み、コメントより後の内容は確かめません。複数のストリームをつないだファイルでは、最初のストリームのものを返します。
 ///
 /// # Errors
 ///
 /// - Vorbisの音がないときは[`SoundDataError::UnknownFileFormat`]。
 /// - ヘッダーが壊れているときは[`SoundDataError::InvalidOgg`]。
+/// - Vorbisの版が新しいときは[`SoundDataError::UnsupportedOgg`]。
 /// - ファイルを読めないときは[`SoundDataError::Read`]。
 pub fn read_comments(source: impl Read + Seek) -> Result<Vec<OggComment>, SoundDataError> {
     reader::scan_comments(source)
 }
 
 fn loop_area(comments: &[OggComment]) -> Option<LoopArea> {
-    // 同じ名前が複数あれば、原典と同じく最後のものを使う。
+    // 同じ名前が複数あれば、原典と同じく最後のものを使う。整数でないものは、ないものとする。
     let find = |name: &str| {
         comments
             .iter()
             .rev()
-            .find(|comment| comment.name.eq_ignore_ascii_case(name))
-            .and_then(|comment| comment.comment.trim().parse::<u64>().ok())
+            .filter(|comment| comment.name.eq_ignore_ascii_case(name))
+            .find_map(|comment| comment.comment.trim().parse::<u64>().ok())
     };
     let start = find("LOOPSTART");
     let length = find("LOOPLENGTH").filter(|&length| length > 0);

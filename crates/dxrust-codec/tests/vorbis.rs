@@ -353,8 +353,77 @@ fn つないだファイルを続けて読む() {
         }
         let bytes = Page::join(&[first.clone(), second].concat());
         assert_eq!(decode(&bytes), expected);
-        // コメントは最初のもの。
-        assert_eq!(open(&bytes).unwrap().comments().len(), 3);
+    }
+    // 3つ以上でも、それぞれの範囲に正しく移れる。
+    let parts = [1, 2, 3].map(|count| {
+        let mut modes = vec![1; count + 1];
+        modes[count] = 0;
+        small_config().pages(count as u32, &small_packets(&modes))
+    });
+    let expected = parts
+        .each_ref()
+        .map(|part| decode(&Page::join(part)))
+        .concat();
+    let bytes = Page::join(&parts.concat());
+    let mut reader = open(&bytes).unwrap();
+    for position in 0..=expected.len() {
+        reader.seek(position as u64).unwrap();
+        assert_eq!(read_all(&mut reader), expected[position..]);
+    }
+}
+
+#[test]
+fn つないだファイルでは最初のコメントを使う() {
+    let part = |serial, comments: [&str; 2]| {
+        let mut config = small_config();
+        config.comments = comments.map(|text| text.as_bytes().to_vec()).to_vec();
+        config.pages(serial, &small_packets(&[1, 1]))
+    };
+    let first = part(1, ["TITLE=a", "LOOPSTART=1"]);
+    let second = part(2, ["TITLE=b", "LOOPSTART=2"]);
+    let bytes = Page::join(&[first, second].concat());
+    let reader = open(&bytes).unwrap();
+    assert_eq!(reader.comments()[0].comment, "a");
+    let area = LoopArea {
+        start: Some(1),
+        end: None,
+    };
+    assert_eq!(reader.loop_area(), Some(area));
+    assert_eq!(
+        read_comments(Cursor::new(&bytes)).unwrap(),
+        reader.comments()
+    );
+}
+
+#[test]
+fn つないだ部分ごとに両端を切る() {
+    let first = small_config().pages(1, &small_packets(&[1; 6]));
+    let mut second = small_config().pages(2, &small_packets(&[1; 6]));
+    let full = decode(&Page::join(&second));
+    shift(&mut second, -30);
+    second.last_mut().unwrap().granule -= 7;
+    let bytes = Page::join(&[first, second].concat());
+    let expected = [&full, &full[30..full.len() - 7]].concat();
+    assert_eq!(decode(&bytes), expected);
+    let mut reader = open(&bytes).unwrap();
+    for position in (0..=expected.len()).rev().step_by(13) {
+        reader.seek(position as u64).unwrap();
+        assert_eq!(read_all(&mut reader), expected[position..]);
+    }
+}
+
+#[test]
+fn つないだ部分が壊れていたらエラーになる() {
+    let first = small_config().pages(1, &small_packets(&[1; 4]));
+    let second = small_config().pages(2, &small_packets(&[1; 4]));
+    for count in [1, 2] {
+        // 2つ目のヘッダーが足りない。
+        let mut second = second[..count].to_vec();
+        if let Some(page) = second.get_mut(1) {
+            page.body.truncate(usize::from(page.segments[0]));
+            page.segments.truncate(1);
+        }
+        invalid(open(&Page::join(&[&first[..], &second].concat())));
     }
 }
 
@@ -426,7 +495,8 @@ fn 位置の情報に合わせて両端を切る() {
     let pages = Page::parse_all(MONO);
     assert!(pages[2].granule == 0);
     let expected = decode(MONO);
-    // 始まりが0より前なら捨て、後なら何もしない。
+    // 仕様の付録A: 最初のページの位置が、そこまでの標本の数より小さければ、始まりを捨てる。
+    // 大きければ、途中から始まる音なので、何も捨てない。最後のページの位置より後の標本は捨てる。
     for (offset, range) in [(-100, 100..10000), (5000, 0..10000)] {
         let mut pages = pages.clone();
         shift(&mut pages, offset);
@@ -470,6 +540,20 @@ fn 音声が1ページだけのときは最後のページだけ終わりを切�
             let expected = if granule > 0 { 128 } else { 0 };
             assert_eq!(decode(&Page::join(&pages)).len(), expected, "{granule}");
         }
+    }
+}
+
+#[test]
+fn 極端な位置が並んでいても読める() {
+    let pages = small_config().pages(1, &small_packets(&[1; 6]));
+    assert_eq!(pages.len(), 5);
+    let extremes = [i64::MIN, 0, i64::MAX];
+    for index in 0..27 {
+        let mut pages = pages.clone();
+        for (page, step) in pages[2..].iter_mut().zip([1, 3, 9]) {
+            page.granule = extremes[index / step % 3];
+        }
+        assert!(decode(&Page::join(&pages)).len() <= 128 * 5, "{index}");
     }
 }
 
@@ -570,6 +654,10 @@ fn 欠けたページの分だけ短くなる() {
         assert_eq!(decode(&bytes), actual, "{damaged}");
         bytes[damaged] ^= 0x10;
     }
+    // 区画の数が壊れて、ページがファイルの終わりを超えるように見えるとき。
+    let count = std::mem::replace(&mut bytes[at + 26], 255);
+    assert_eq!(decode(&bytes), actual);
+    bytes[at + 26] = count;
     // 途中で終わるファイル。
     assert_eq!(decode(&bytes[..last]).len(), 128);
 }
@@ -599,6 +687,19 @@ fn ページをまたぐパケットの一部が欠けたら捨てる() {
     add(&mut pages, CONTINUED, &[3, packets[3].1.len() as u8], &last);
     let full = decode(&Page::join(&pages));
     assert_eq!(full.len(), 128 * 3);
+    // 途中に中身のないページがあっても、パケットは続く。
+    let mut with_empty = pages.clone();
+    for flags in [CONTINUED, 0] {
+        with_empty.insert(4, Page::new(flags, -1, 1, 0, &[]));
+    }
+    for (page, sequence) in with_empty.iter_mut().zip(0..) {
+        page.sequence = sequence;
+    }
+    assert_eq!(decode(&Page::join(&with_empty)), full);
+    // 中身のないページの番号が飛んでいれば、続きではない。
+    for page in &mut with_empty[4..] {
+        page.sequence += 1;
+    }
     let without_long = {
         let pages = config.pages(1, &[&packets[..2], &packets[3..]].concat());
         decode(&Page::join(&pages))
@@ -608,6 +709,7 @@ fn ページをまたぐパケットの一部が欠けたら捨てる() {
         pages.remove(missing);
         assert_eq!(decode(&Page::join(&pages)), without_long, "{missing}");
     }
+    assert_eq!(decode(&Page::join(&with_empty)), without_long);
     // 続きのはずのページが、新しいパケットから始まるとき。
     let mut pages = pages.clone();
     pages[5].flags = 0;
@@ -850,6 +952,18 @@ fn 読み込みの区切りがページの始まりと重なっても読める()
 }
 
 #[test]
+fn 最大に近い大きさのページを読む() {
+    let packets = small_packets(&[1; 4]);
+    let mut pages = small_config().pages(1, &packets);
+    let expected = decode(&Page::join(&pages));
+    let mut long = packets[2].1.clone();
+    long.resize(255 * 253 + 254, 0);
+    pages[3] = Page::new(LAST, -1, 1, 3, &[&long, &packets[3].1]);
+    assert_eq!(pages[3].segments.len(), 255);
+    assert_eq!(decode(&Page::join(&pages)), expected);
+}
+
+#[test]
 fn コメントを読む() {
     let comment = |name: &str, comment: &str| OggComment {
         name: name.to_owned(),
@@ -870,6 +984,7 @@ fn コメントを読む() {
         b"=x",
         b"no separator",
         b"BROKEN=\xFFz",
+        b"Title= x ",
         b"",
     ]
     .map(<[u8]>::to_vec)
@@ -881,6 +996,7 @@ fn コメントを読む() {
         comment("", "x"),
         comment("", "no separator"),
         comment("BROKEN", "\u{FFFD}z"),
+        comment("Title", " x "),
         comment("", ""),
     ];
     assert_eq!(read_comments(Cursor::new(&bytes)).unwrap(), expected);
@@ -892,6 +1008,25 @@ fn コメントを読む() {
     ]);
     assert_eq!(read_comments(Cursor::new(&bytes)).unwrap(), expected);
     invalid(open(&bytes));
+    // 同じページにある設定ヘッダーが壊れていても、コメントは読める。
+    let bytes = Page::join(&[
+        Page::new(FIRST, 0, 1, 0, &[&identification]),
+        Page::new(0, 0, 1, 1, &[&comments, b"\x05vorbis"]),
+    ]);
+    assert_eq!(read_comments(Cursor::new(&bytes)).unwrap(), expected);
+    invalid(open(&bytes));
+    // コメントより前で終わるもの、コメントが壊れているもの、版が新しいもの。
+    let first = Page::new(FIRST, 0, 1, 0, &[&identification]);
+    invalid(read_comments(Cursor::new(&first.bytes())));
+    let broken = Page::new(0, 0, 1, 1, &[&comments[..comments.len() - 1]]);
+    let bytes = Page::join(&[first.clone(), broken]);
+    invalid(read_comments(Cursor::new(&bytes)));
+    let mut newer = first;
+    newer.body[7] = 1;
+    assert!(matches!(
+        read_comments(Cursor::new(&newer.bytes())),
+        Err(SoundDataError::UnsupportedOgg { .. })
+    ));
 }
 
 #[test]
@@ -911,6 +1046,8 @@ fn コメントのループ範囲を読む() {
         (&["LOOPSTART=0"], area(Some(0), None)),
         (&["LOOPLENGTH=50"], area(Some(0), Some(50))),
         (&["LOOPSTART=1", "LOOPSTART=2"], area(Some(2), None)),
+        (&["LOOPSTART=1", "LOOPSTART=x"], area(Some(1), None)),
+        (&["LOOPSTART=+5"], area(Some(5), None)),
         (&["LOOPSTART=5", "LOOPLENGTH=0"], area(Some(5), None)),
         (&["LOOPLENGTH=0"], None),
         (&["LOOPSTART=-1"], None),
@@ -993,8 +1130,7 @@ fn 無限大になる標本は0とする() {
     config.books[1].lookup.as_mut().unwrap().delta = packed_float(1, 200);
     let bytes = Page::join(&config.pages(1, &small_packets(&[1, 1, 1])));
     let samples = decode(&bytes);
-    assert_eq!(samples.len(), 256);
-    assert!(samples.iter().all(|sample| sample.is_finite()));
+    assert_eq!(samples, [0.0; 256]);
 }
 
 #[test]
@@ -1037,6 +1173,7 @@ fn ヘッダーの不正な値を拒否する() {
             as &dyn Fn(&mut [Vec<u8>; 3]),
         &|headers| headers[1][15] = 1,
         &|headers| headers[1][7..11].fill(0xFF),
+        &|headers| headers[1][15..19].fill(0xFF),
         &|headers| headers[1][0] = 5,
         &|headers| headers[1][1] = b'V',
         &|headers| headers.swap(1, 2),
@@ -1305,6 +1442,47 @@ fn 大きすぎる符号表を拒否する() {
 }
 
 #[test]
+fn つないだファイル全体で表の大きさを制限する() {
+    // 1つなら読めるが、設定ヘッダーの大きさに比べて、展開した表が極端に大きい。
+    let mut books = small_config();
+    books.books.push(Book {
+        dimensions: 2000,
+        lengths: vec![8; 256],
+        ordered: true,
+        lookup: None,
+    });
+    let mut floors = small_config();
+    floors.block_bits = [13, 13];
+    floors.floors = vec![
+        Floor::Lsp {
+            order: 2,
+            rate: 8000,
+            bark_map_size: 64,
+            amplitude_bits: 8,
+            amplitude_offset: 60,
+            books: vec![1],
+        };
+        64
+    ];
+    for config in [books, floors] {
+        let part = Page::join(&config.pages(1, &small_packets(&[1, 1])));
+        assert!(open(&part).is_ok());
+        assert!(matches!(
+            open(&part.repeat(20)),
+            Err(SoundDataError::UnsupportedOgg { .. })
+        ));
+    }
+    // 普通の大きさなら、いくつでもつなげられる。
+    let part = Page::join(&small_config().pages(1, &small_packets(&[1, 1])));
+    assert_eq!(
+        open(&part.repeat(2000)).unwrap().total_samples(),
+        128 * 2000
+    );
+    let total = open(&STEREO.repeat(50)).unwrap().total_samples();
+    assert_eq!(total, 9000 * 50);
+}
+
+#[test]
 fn 壊れたデータで異常終了しない() {
     let mut random = Random(11);
     let files = [ENCODED[0], ENCODED[1], RANDOM[1], RANDOM[4], RANDOM[8]];
@@ -1411,6 +1589,87 @@ fn 読み込み元のエラーを返す() {
     }
 }
 
+/// 決めた回数の後に、1度だけ失敗する読み込み元。
+struct Flaky<'a> {
+    source: Cursor<&'a [u8]>,
+    /// 失敗するまでの読み取りの回数。
+    read: Rc<Cell<Option<usize>>>,
+    fails_seek: Rc<Cell<bool>>,
+}
+
+impl Read for Flaky<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let rest = self.read.get();
+        self.read.set(rest.and_then(|rest| rest.checked_sub(1)));
+        if rest == Some(0) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let len = buffer.len().min(100);
+        self.source.read(&mut buffer[..len])
+    }
+}
+
+impl Seek for Flaky<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        if self.fails_seek.take() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.source.seek(position)
+    }
+}
+
+#[test]
+fn 失敗した後に続きから読み直せる() {
+    let expected = decode(MONO);
+    let read = Rc::new(Cell::new(None));
+    let fails_seek = Rc::new(Cell::new(false));
+    let source = || Flaky {
+        source: Cursor::new(MONO),
+        read: read.clone(),
+        fails_seek: fails_seek.clone(),
+    };
+    let is_read_error = |error| matches!(error, Some(SoundDataError::Read { .. }));
+
+    let mut failures = 0;
+    for start in [0, 5000] {
+        for count in 0..40 {
+            let mut reader = VorbisReader::new(source()).unwrap();
+            reader.seek(start as u64).unwrap();
+            read.set(Some(count));
+            let mut samples = vec![0.0; expected.len() - start];
+            if let Err(error) = reader.read(&mut samples) {
+                assert!(is_read_error(Some(error)));
+                failures += 1;
+                let position = reader.position() as usize;
+                assert_eq!(samples[..position - start], expected[start..position]);
+                assert_eq!(read_all(&mut reader), expected[position..]);
+            }
+            read.set(None);
+        }
+    }
+    assert!(failures > 40, "{failures}");
+
+    fails_seek.set(true);
+    assert!(is_read_error(VorbisReader::new(source()).err()));
+    fails_seek.set(true);
+    assert!(is_read_error(read_comments(source()).err()));
+    let mut reader = VorbisReader::new(source()).unwrap();
+    reader.seek(10).unwrap();
+    fails_seek.set(true);
+    assert!(is_read_error(reader.read(&mut [0.0; 4]).err()));
+    assert_eq!(reader.position(), 10);
+    // 範囲外への移動は、位置を変えない。
+    reader.seek(20_000).unwrap_err();
+    assert_eq!(reader.position(), 10);
+    assert_eq!(read_all(&mut reader), expected[10..]);
+}
+
+#[test]
+fn 別のスレッドに渡せる() {
+    fn assert_send<T: Send>() {}
+    assert_send::<VorbisReader<std::fs::File>>();
+}
+
 /// 読んだバイト数を数える読み込み元。
 struct Counting<'a> {
     source: Cursor<&'a [u8]>,
@@ -1500,6 +1759,11 @@ fn 読んでいる間に内容が変わったらエラーを返す() {
     let mut samples = vec![0.0; 10000];
     invalid(reader.read(&mut samples));
     len.set(usize::MAX);
+    // 続けて読むと、失敗した位置から読み直す。
+    let position = reader.position() as usize;
+    assert!(position > 0);
+    assert_eq!(samples[..position], decode(MONO)[..position]);
+    assert_eq!(read_all(&mut reader), decode(MONO)[position..]);
     reader.seek(0).unwrap();
     assert_eq!(reader.read(&mut samples), Ok(10000));
     assert_eq!(samples, decode(MONO));

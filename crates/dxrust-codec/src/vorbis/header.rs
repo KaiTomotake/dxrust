@@ -160,13 +160,17 @@ impl Modes {
 }
 
 impl Setup {
-    pub fn read(packet: &[u8], header: &Identification) -> Result<Self, SoundDataError> {
+    /// `budget`は、展開した表が持てる値の数。使った分を引く。
+    pub fn read(
+        packet: &[u8],
+        header: &Identification,
+        budget: &mut usize,
+    ) -> Result<Self, SoundDataError> {
         let bits = &mut BitReader::new(body(packet, SETUP)?);
         let read = |bits: &mut BitReader, count| bits.read(count).ok_or(TRUNCATED_SETUP);
 
-        let mut total = 0;
         let books = (0..=read(bits, 8)?)
-            .map(|_| Codebook::read(bits, &mut total))
+            .map(|_| Codebook::read(bits, budget))
             .collect::<Result<Vec<_>, _>>()?;
         // 将来のための項目で、必ず0。
         for _ in 0..=read(bits, 6)? {
@@ -175,7 +179,7 @@ impl Setup {
             }
         }
         let floors = (0..=read(bits, 6)?)
-            .map(|_| Floor::read(bits, &books, header.block_sizes))
+            .map(|_| Floor::read(bits, &books, header.block_sizes, budget))
             .collect::<Result<Vec<_>, _>>()?;
         let residues = (0..=read(bits, 6)?)
             .map(|_| Residue::read(bits, &books))

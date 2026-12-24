@@ -9,7 +9,11 @@ use super::{
     bits::{BitReader, ilog},
     codebook::Codebook,
     invalid,
+    spend,
 };
+
+/// デシベルの値を、自然対数で表した振幅に変える係数。仕様で決められた桁数で書く。
+const NEPER_PER_DECIBEL: f64 = 0.115_129_25;
 
 /// 包絡線の設定。
 pub(super) enum Floor {
@@ -22,9 +26,10 @@ impl Floor {
         bits: &mut BitReader,
         books: &[Codebook],
         block_sizes: [usize; 2],
+        budget: &mut usize,
     ) -> Result<Self, SoundDataError> {
         match bits.read(16).ok_or(TRUNCATED_SETUP)? {
-            0 => LspFloor::read(bits, books, block_sizes).map(Self::Lsp),
+            0 => LspFloor::read(bits, books, block_sizes, budget).map(Self::Lsp),
             1 => LineFloor::read(bits, books).map(Self::Line),
             _ => Err(invalid("floorの種類が不正です")),
         }
@@ -63,6 +68,7 @@ impl LspFloor {
         bits: &mut BitReader,
         books: &[Codebook],
         block_sizes: [usize; 2],
+        budget: &mut usize,
     ) -> Result<Self, SoundDataError> {
         let mut read = |count| bits.read(count).ok_or(TRUNCATED_SETUP);
         let order = read(8)? as usize;
@@ -83,6 +89,7 @@ impl LspFloor {
         {
             return Err(invalid("floor 0の符号表が不正です"));
         }
+        spend(budget, block_sizes.iter().map(|size| size / 2).sum())?;
         let nyquist = f64::from(rate) / 2.0;
         let map = |size: usize| {
             let len = size / 2;
@@ -140,7 +147,7 @@ impl LspFloor {
                 previous = Some(index);
                 let cos = (PI * f64::from(index) / f64::from(self.bark_map_size)).cos();
                 let decibel = level / lsp_power(&cosines, cos).sqrt() - self.amplitude_offset;
-                value = (0.115_129_25 * decibel).exp() as f32;
+                value = (NEPER_PER_DECIBEL * decibel).exp() as f32;
             }
             *output = value;
         }
@@ -411,6 +418,6 @@ fn draw_line((x0, y0): (i32, i32), (x1, y1): (i32, i32), curve: &mut [f32]) {
 static INVERSE_DECIBEL: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|index| {
         let decibel = (index as f64 - 255.0) * 140.0 / 256.0;
-        10_f64.powf(decibel / 20.0) as f32
+        (NEPER_PER_DECIBEL * decibel).exp() as f32
     })
 });

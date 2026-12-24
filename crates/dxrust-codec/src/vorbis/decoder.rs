@@ -38,8 +38,10 @@ struct Channel {
 }
 
 impl Decoder {
+    /// `setup_packet`の表の大きさは、`Setup::read`で確かめてあるものとする。
     pub fn new(header: Identification, setup_packet: &[u8]) -> Result<Self, SoundDataError> {
-        let setup = Setup::read(setup_packet, &header)?;
+        let mut budget = usize::MAX;
+        let setup = Setup::read(setup_packet, &header, &mut budget)?;
         let channel_count = usize::from(header.channels);
         let half = header.block_sizes[1] / 2;
         Ok(Self {

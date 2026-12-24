@@ -29,8 +29,9 @@ impl Dx {
     ///
     /// - ファイルを開けないときは[`FileError`](crate::FileError)。
     /// - 音のデータを扱えないときは[`SoundDataError`](crate::SoundDataError)。Ogg Vorbisファイルでないときは
-    ///   [`UnknownFileFormat`](crate::SoundDataError::UnknownFileFormat)、内容が壊れているときは
-    ///   [`InvalidOgg`](crate::SoundDataError::InvalidOgg)、読み取りに失敗したときは
+    ///   [`UnknownFileFormat`](crate::SoundDataError::UnknownFileFormat)、ヘッダーが壊れて
+    ///   いるときは[`InvalidOgg`](crate::SoundDataError::InvalidOgg)、Vorbisの版が新しいときは
+    ///   [`UnsupportedOgg`](crate::SoundDataError::UnsupportedOgg)、読み取りに失敗したときは
     ///   [`Read`](crate::SoundDataError::Read)になります。
     pub fn ogg_comments(&self, path: impl AsRef<Path>) -> Result<Vec<OggComment>, Error> {
         Ok(vorbis::read_comments(self.file_read_open(path)?)?)

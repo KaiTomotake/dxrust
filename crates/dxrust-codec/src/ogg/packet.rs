@@ -27,6 +27,11 @@ impl PacketAssembler {
             page_offset: page.offset,
         };
         let partial = self.partial.take().filter(|_| !has_gap);
+        if page.segments.is_empty() {
+            // 中身のないページは、パケットの途中にも現れる。
+            self.partial = partial;
+            return Vec::new();
+        }
         // 始まりのないパケットの続きは、`None`のまま読み飛ばす。
         let mut packet = if page.is_continued {
             partial

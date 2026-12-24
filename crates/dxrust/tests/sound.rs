@@ -632,7 +632,22 @@ fn oggを読み込んで再生する() {
         SoundFormat::new(44100, 2, SampleFormat::I16)
     );
     assert_eq!(sound.sample_num(), 9000);
-    // 壊れたファイルでは、理由の分かるエラーを返す。
+    // 壊れたファイルや対応しないファイルでは、形式に応じて、理由の分かるエラーを返す。
+    let mut broken = mono(&[1]);
+    broken[36..40].copy_from_slice(b"none");
+    assert!(matches!(
+        data_error(dx.load_sound_mem_by_mem_image(&broken)),
+        SoundDataError::InvalidWav { .. }
+    ));
+    let mut unsupported = mono(&[1]);
+    unsupported[20] = 2;
+    assert_eq!(
+        data_error(dx.load_sound_mem_by_mem_image(&unsupported)),
+        SoundDataError::UnsupportedSampleFormat {
+            format_tag: 2,
+            bits_per_sample: 16
+        }
+    );
     assert!(matches!(
         data_error(dx.load_sound_mem_by_mem_image(&OGG[..1000])),
         SoundDataError::InvalidOgg { .. }

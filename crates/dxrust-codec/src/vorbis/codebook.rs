@@ -6,17 +6,13 @@ use super::{
     TRUNCATED_SETUP,
     bits::{BitReader, ilog},
     invalid,
+    spend,
     try_vec,
 };
 
 const SYNC_PATTERN: u32 = 0x56_4342;
 /// 表で一度に引く符号の最大の長さ。
 const FAST_BITS: u32 = 9;
-/// 1つのストリームの符号表が持つ値の、合計の最大の数。
-///
-/// 小さなファイルで、大量のメモリを使わせないためのもの。公式の符号化器が作る表は、数万にとどまる。
-const MAX_TOTAL_VALUES: usize = 1 << 24;
-
 /// 符号から、番号とベクトルを求める表。
 pub(super) struct Codebook {
     dimensions: usize,
@@ -36,20 +32,15 @@ struct LongCode {
 }
 
 impl Codebook {
-    /// 設定ヘッダーから読む。`total`には、これまでに読んだ表が持つ値の数を渡す。
-    pub fn read(bits: &mut BitReader, total: &mut usize) -> Result<Self, SoundDataError> {
+    /// 設定ヘッダーから読む。`budget`から、表が持つ値の数を引く。
+    pub fn read(bits: &mut BitReader, budget: &mut usize) -> Result<Self, SoundDataError> {
         let mut read = |count| bits.read(count).ok_or(TRUNCATED_SETUP);
         if read(24)? != SYNC_PATTERN {
             return Err(invalid("符号表の始まりの印がありません"));
         }
         let dimensions = read(16)? as usize;
         let entries = read(24)? as usize;
-        *total = total.saturating_add(entries.saturating_mul(dimensions.max(1)));
-        if *total > MAX_TOTAL_VALUES {
-            return Err(SoundDataError::UnsupportedOgg {
-                reason: "符号表が大きすぎます",
-            });
-        }
+        spend(budget, entries.saturating_mul(dimensions.max(1)))?;
 
         let lengths = read_lengths(bits, entries)?;
         let codes = assign_codes(&lengths)?;
@@ -58,9 +49,10 @@ impl Codebook {
         let max_len = lengths.iter().copied().max().unwrap_or(0);
         let fast_bits = u32::from(max_len).min(FAST_BITS);
         let mut fast = vec![(0, 0); 1 << fast_bits];
-        let mut long = Vec::new();
+        let is_long = |len: u8| u32::from(len) > fast_bits;
+        let mut long = try_vec(codes.iter().filter(|code| is_long(code.1)).count())?;
         for (entry, len, code) in codes {
-            if u32::from(len) <= fast_bits {
+            if !is_long(len) {
                 // 表は、最初のビットを最下位とする値で引く。
                 let first = code.reverse_bits() as usize;
                 for slot in fast.iter_mut().skip(first).step_by(1 << len) {
@@ -322,18 +314,20 @@ mod tests {
             let header = [(SYNC_PATTERN, 24), (dimensions, 16), (512, 24)];
             pack(&[&header[..], &lengths, &[(0, 4), (0, 32)]].concat())
         };
-        let read = |dimensions, total: &mut usize| {
-            Codebook::read(&mut BitReader::new(&book(dimensions)), total).map(|_| ())
+        let read = |dimensions, budget: &mut usize| {
+            Codebook::read(&mut BitReader::new(&book(dimensions)), budget).map(|_| ())
         };
-        let mut total = 0;
-        assert_eq!(read(32767, &mut total), Ok(()));
-        // 512個で、ちょうど上限になる。
-        assert_eq!(read(1, &mut total), Ok(()));
+        let mut budget = 512 * 4;
+        assert_eq!(read(3, &mut budget), Ok(()));
         // 次元が0でも、番号の数は数える。
+        assert_eq!(read(0, &mut budget), Ok(()));
+        assert_eq!(budget, 0);
         assert!(matches!(
-            read(0, &mut total),
+            read(1, &mut budget),
             Err(SoundDataError::UnsupportedOgg { .. })
         ));
+        // 32ビットの環境でも、積はあふれない。
+        assert!(read(65535, &mut 1000).is_err());
     }
 
     #[test]
