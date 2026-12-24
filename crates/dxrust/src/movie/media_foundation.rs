@@ -307,8 +307,24 @@ impl Reader {
     }
 
     fn set_type(&mut self, major: &GUID, subtype: &GUID) -> Result<(), OsError> {
+        eprintln!("DIAG native {:?}", describe(&self.native_type()?));
+        for candidate in [
+            windows::Win32::Media::MediaFoundation::MFVideoFormat_RGB24,
+            MFVideoFormat_RGB32,
+        ] {
+            if *major == MFMediaType_Video {
+                self.output = Some(self.platform.media_type(major, &candidate)?);
+                let result = self.apply_output();
+                eprintln!(
+                    "DIAG try {candidate:?} {result:?} {:?}",
+                    self.current_type().map(|t| describe(&t))
+                );
+            }
+        }
         self.output = Some(self.platform.media_type(major, subtype)?);
-        self.apply_output()
+        let result = self.apply_output();
+        eprintln!("DIAG current {:?}", describe(&self.current_type()?));
+        result
     }
 
     fn apply_output(&self) -> Result<(), OsError> {
@@ -357,6 +373,12 @@ impl Reader {
                     Some(&mut sample),
                 )
             };
+            eprintln!(
+                "DIAG read s={} r={result:?} flags={flags:#x} t={timestamp} sample={} failure={:?}",
+                self.stream as i32,
+                sample.is_some(),
+                self.failure.error()
+            );
             self.failure.check(result.os("ReadSample"))?;
             let is_set = |flag: i32| flags & flag as u32 != 0;
             if is_set(MF_SOURCE_READERF_ERROR.0) {
@@ -382,6 +404,12 @@ impl Reader {
     ///
     /// 失敗した後なら開き直す。
     fn seek(&mut self, time: u64) -> Result<(), OsError> {
+        eprintln!(
+            "DIAG seek s={} t={time} broken={} failure={:?}",
+            self.stream as i32,
+            self.is_broken,
+            self.failure.error()
+        );
         self.failure.clear_error();
         if std::mem::replace(&mut self.is_broken, true) {
             self.reopen()?;
@@ -389,9 +417,24 @@ impl Reader {
         let position = PROPVARIANT::from(i64::try_from(time).unwrap_or(i64::MAX));
         // SAFETY: 渡す参照は有効である。時刻の形式のヌルのGUIDは、100ナノ秒の単位を表す。
         let result = unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &position) };
+        eprintln!("DIAG sought {result:?}");
         self.failure.check(result.os("SetCurrentPosition"))?;
         self.is_broken = false;
         Ok(())
+    }
+}
+
+fn describe(media_type: &IMFMediaType) -> Vec<String> {
+    // SAFETY: 渡す参照は有効である。
+    unsafe {
+        (0..media_type.GetCount().unwrap_or(0))
+            .map(|i| {
+                let mut key = GUID::zeroed();
+                let mut value = PROPVARIANT::default();
+                let _ = media_type.GetItemByIndex(i, &mut key, Some(&mut value));
+                format!("{key:?}={value:?}")
+            })
+            .collect()
     }
 }
 
@@ -529,6 +572,7 @@ impl Buffer {
     /// `layout`の画像を入れたバッファを、画素を読めるようにロックする。
     fn lock(&self, layout: &Layout) -> Result<Pixels<'_>, OsError> {
         let (row, height) = layout.rows();
+        eprintln!("DIAG layout {layout:?}");
         let mut start = std::ptr::null_mut();
         let mut len = 0;
         let (top, pitch, lock) = match self {
@@ -881,6 +925,13 @@ impl AudioDecoder {
         };
         // SAFETY: 上で成功したロックと対応する。`bytes`は、もう使わない。
         unsafe { buffer.Unlock() }.os("Unlock")?;
+        eprintln!(
+            "DIAG chunk t={} len={} first={:?} nonzero={:?}",
+            sample.timestamp,
+            samples.len(),
+            &samples[..samples.len().min(8)],
+            samples.iter().position(|value| *value != 0.0)
+        );
         Ok(Some(AudioChunk {
             timestamp: sample.timestamp,
             samples,

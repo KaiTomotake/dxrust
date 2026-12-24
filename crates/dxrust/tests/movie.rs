@@ -719,6 +719,15 @@ fn 画素が24ビットの動画を開く() {
                 .unwrap();
             dx.seek_movie_to_graph_to_frame(&movie, 4).unwrap();
             let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
+            for y in [0, 1, image.height - 2, image.height - 1] {
+                let row: Vec<_> = (0..image.width).map(|x| image.pixel(x, y)).collect();
+                eprintln!(
+                    "DIAG row {y} {row:?} expected {:?}",
+                    (0..size.0)
+                        .map(|x| pixel(4, x, y.min(size.1 - 1)))
+                        .collect::<Vec<_>>()
+                );
+            }
             assert_eq!((image.width, image.height), size);
             common::assert_pixels(&image, |x, y| opaque(pixel(4, x, y)));
             let (base, _) = dx.movie_base_image_to_graph(&movie).unwrap();
@@ -1076,6 +1085,7 @@ fn 失敗した後は動画を開き直す() {
         reading.starts.store(0, Ordering::SeqCst);
         dx.seek_movie_to_graph_to_frame(&movie, 30).unwrap();
         // OSの文書は、失敗したリーダーを使い続けないよう求めている。開き直すと、ファイルの先頭を読む。
+        eprintln!("DIAG starts {}", reading.starts.load(Ordering::SeqCst));
         assert!(reading.starts.load(Ordering::SeqCst) >= 1, "{failures}");
         let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
         assert_eq!(image.pixel(100, 7), opaque(pixel(30, 100, 7)));
@@ -1218,6 +1228,11 @@ type Operation = fn(&Dx, &Movie) -> Result<(), Error>;
 /// 続きの1ブロックを受け取り、16ビットの整数で表した標本を返す。
 fn next_block(output: &ManualSoundOutput) -> Vec<[f32; 2]> {
     let mut block = output.render(1);
+    eprintln!(
+        "DIAG block nonzero={:?} {:?}",
+        block.iter().position(|v| *v != [0.0; 2]),
+        &block[..4]
+    );
     for value in block.as_flattened_mut() {
         *value *= 32768.0;
     }
