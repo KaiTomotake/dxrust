@@ -48,7 +48,14 @@ use windows::{
 
 pub use self::{
     sound::{ManualSoundOutput, player_count, sound_count, use_missing_sound_device},
-    text_input::{ImeComposition, draw_ime_mode, set_ime_composition, uses_tsf},
+    text_input::{
+        ImeComposition,
+        draw_ime_mode,
+        receive_ime_composition,
+        set_cursor_brink_elapsed,
+        set_ime_composition,
+        uses_tsf,
+    },
 };
 use crate::{
     BaseImage,

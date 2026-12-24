@@ -6,11 +6,12 @@
 mod common;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -53,12 +54,14 @@ use dxrust::{
     testing::{self, Image, ImeComposition},
     windows::Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
+        System::DataExchange::{CloseClipboard, OpenClipboard},
         UI::{
             Input::{
                 Ime::{
                     ATTR_CONVERTED,
                     ATTR_INPUT,
                     ATTR_TARGET_CONVERTED,
+                    IMN_CLOSECANDIDATE,
                     IMR_RECONVERTSTRING,
                     ImmGetContext,
                     ImmReleaseContext,
@@ -86,6 +89,7 @@ use dxrust::{
                 CreateMenu,
                 MF_STRING,
                 PostMessageW,
+                SC_KEYMENU,
                 SendMessageW,
                 SetMenu,
                 WM_ACTIVATE,
@@ -94,11 +98,13 @@ use dxrust::{
                 WM_CLOSE,
                 WM_IME_COMPOSITION,
                 WM_IME_ENDCOMPOSITION,
+                WM_IME_NOTIFY,
                 WM_IME_REQUEST,
                 WM_IME_SETCONTEXT,
                 WM_IME_STARTCOMPOSITION,
                 WM_KEYDOWN,
                 WM_SYSCHAR,
+                WM_SYSCOMMAND,
             },
         },
     },
@@ -466,6 +472,40 @@ fn クリップボードを使う() {
     send_text(&dx, "\u{3}\u{18}");
     assert_text(&dx, &input, "a貼1", 4);
     assert_eq!(dx.clipboard_text().unwrap().as_deref(), Some("り付け"));
+
+    // ほかのスレッドが使っていて格納できなければ、文字列を消さず、入力を続ける。
+    dx.set_key_input_select_area(Some((0, 4)), &input).unwrap();
+    let (opened, wait_opened) = mpsc::channel();
+    let (release, wait_release) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // SAFETY: 所有者のウィンドウは指定しない。開いたスレッドで閉じる。
+            unsafe {
+                let limit = Instant::now() + Duration::from_secs(10);
+                while OpenClipboard(None).is_err() {
+                    assert!(Instant::now() < limit, "クリップボードを開けない");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                opened.send(()).unwrap();
+                // 失敗しても、送る側が破棄されると先に進む。
+                let _ = wait_release.recv();
+                CloseClipboard().unwrap();
+            }
+        });
+        let release = release;
+        wait_opened.recv().unwrap();
+        send_text(&dx, "\u{18}\u{16}");
+        process(&dx);
+        assert_eq!(
+            dx.key_input_select_area(&input).unwrap(),
+            Some((0, 4)),
+            "選択範囲が残る"
+        );
+        assert_eq!(dx.key_input_string(&input).unwrap(), "a貼1");
+        drop(release);
+    });
+    send_text(&dx, "\u{18}");
+    assert_text(&dx, &input, "1", 0);
 }
 
 #[test]
@@ -743,6 +783,12 @@ fn 数値を入力する() {
     for number in [f32::NAN, f32::INFINITY] {
         assert_invalid(dx.set_key_input_number_to_float(number, &input), "number");
     }
+    // `f32`に収まらない。
+    dx.set_key_input_string(&"9".repeat(10), &input).unwrap();
+    assert_eq!(numbers(&dx), (None, Some(1e10)));
+    let long = dx.make_key_input(&KeyInputOptions::new(50)).unwrap();
+    dx.set_key_input_string(&"9".repeat(40), &long).unwrap();
+    assert_eq!(dx.key_input_number_to_float(&long).unwrap(), None);
     // 数値でない文字列を設定することもできる。
     dx.set_key_input_string("1a", &input).unwrap();
     assert_eq!(numbers(&dx), (None, None));
@@ -935,6 +981,30 @@ fn カーソルが見えるようにずらして描く() {
     });
     assert_same(&actual, &expected);
 
+    // 選択範囲も、文字列の中の位置に合わせて描く。前にはみ出した部分は描かない。
+    for (select, cells) in [((3, 5), (40, 20)), ((0, 3), (30, 10))] {
+        dx.set_key_input_select_area(Some(select), &input).unwrap();
+        dx.set_key_input_cursor_position(6, &input).unwrap();
+        let actual = drawn(&dx, draw);
+        let colors = KeyInputStringColor::default();
+        let expected = drawn(&dx, || {
+            cell(&dx, (70, 20), 2, WHITE);
+            letters(&dx, &font, (30, 20), "cdef", WHITE);
+            let rect = Rect::new(cells.0, 20, cells.0 + cells.1, 40);
+            dx.draw_box(rect, colors.select_str_back, ShapeStyle::Fill)
+                .unwrap();
+            for (index, ch) in "cdef".chars().enumerate() {
+                let x = 30 + 10 * index as i32;
+                if (cells.0..cells.0 + cells.1).contains(&x) {
+                    dx.draw_string_to_handle(x, 20, ch, colors.select_str, &font)
+                        .unwrap();
+                }
+            }
+        });
+        assert_same(&actual, &expected);
+    }
+    dx.set_key_input_select_area(None, &input).unwrap();
+
     dx.set_key_input_cursor_position(1, &input).unwrap();
     drawn(&dx, draw);
     assert_eq!(dx.key_input_draw_start_pos(&input).unwrap(), 1);
@@ -994,6 +1064,10 @@ fn 入力欄を拡大する() {
         (1.0, 0.04),
         (f64::NAN, 1.0),
         (1.0, f64::INFINITY),
+        // 有限でも、大きすぎると位置を計算できない。
+        (1e300, 1.0),
+        (1.0, 1e300),
+        (f64::from(i32::MAX) / 20.0 + 1.0, 1.0),
     ] {
         assert_invalid(
             dx.draw_key_input_extend_string(0, 0, ex_rate, &input, true),
@@ -1037,13 +1111,72 @@ fn カーソルが点滅する() {
     dx.set_key_input_cursor_brink_time(Duration::from_secs(3600));
     assert!(has_cursor(&dx));
 
-    // 文字を入力すると、表示した状態からやり直す。
-    let now = Instant::now();
-    std::thread::sleep(Duration::from_millis(50));
-    let time = now.elapsed();
-    dx.set_key_input_cursor_brink_time(time);
+    // 点滅しない設定なら、常に表示する。
+    dx.set_key_input_cursor_brink_time(Duration::from_secs(30));
+    testing::set_cursor_brink_elapsed(&dx, Duration::from_secs(45));
+    assert!(!has_cursor(&dx));
     dx.set_key_input_cursor_brink_flag(false);
     assert!(has_cursor(&dx));
+}
+
+#[test]
+fn 操作するとカーソルを表示した状態からやり直す() {
+    let _lock = common::lock();
+    let (dx, _) = init_draw();
+    let input = active(&dx, &KeyInputOptions::new(20));
+    dx.set_key_input_cursor_brink_flag(true);
+    dx.set_key_input_cursor_brink_time(Duration::from_secs(30));
+    let operations: [(&str, &dyn Fn()); 5] = [
+        ("文字の入力", &|| {
+            send_text(&dx, " ");
+            process(&dx);
+        }),
+        ("キー", &|| {
+            send_key(&dx, VK_LEFT);
+            process(&dx);
+        }),
+        ("文字列の設定", &|| {
+            dx.set_key_input_string("", &input).unwrap();
+        }),
+        ("アクティブ化", &|| {
+            dx.set_active_key_input(Some(&input)).unwrap();
+        }),
+        ("IME", &|| {
+            send(&dx, WM_IME_ENDCOMPOSITION, 0);
+        }),
+    ];
+    // 文字は空白だけなので、描かれるのはカーソルだけである。
+    let shows_cursor = || {
+        let image = drawn(&dx, || {
+            dx.draw_key_input_string(30, 40, &input, true).unwrap();
+        });
+        image.pixels.contains(&WHITE)
+    };
+    for (name, operate) in operations {
+        testing::set_cursor_brink_elapsed(&dx, Duration::from_secs(45));
+        assert!(!shows_cursor(), "{name}");
+        process(&dx);
+        assert!(!shows_cursor(), "{name}");
+        operate();
+        assert!(shows_cursor(), "{name}");
+    }
+
+    // 入力中の文字列のカーソルも点滅する。
+    testing::set_ime_composition(
+        &dx,
+        &ImeComposition {
+            text: "\u{3000}",
+            cursor: 0,
+            ..Default::default()
+        },
+    );
+    for (elapsed, expected) in [(45, false), (0, true)] {
+        testing::set_cursor_brink_elapsed(&dx, Duration::from_secs(elapsed));
+        let image = drawn(&dx, || {
+            dx.draw_ime_input_string(30, 40, 5, true).unwrap();
+        });
+        assert_eq!(image.pixels.contains(&CYAN), expected);
+    }
 }
 
 #[test]
@@ -1084,6 +1217,11 @@ fn 入力中の文字列を描く() {
     let actual = drawn(&dx, || {
         dx.draw_ime_input_string(30, 40, 5, true).unwrap();
     });
+    assert_same(&actual, &expected);
+
+    // 描く範囲の左上より外なら、範囲の端から描く。
+    let [actual, expected] = [(-5, -5), (0, 0)]
+        .map(|(x, y)| drawn(&dx, || dx.draw_ime_input_string(x, y, 5, true).unwrap()));
     assert_same(&actual, &expected);
 
     // 入力欄では、カーソルの位置に重ねて描く。カーソルは、入力欄の範囲で折り返した位置にある。
@@ -1188,6 +1326,32 @@ fn 変換候補を描く() {
     });
     let expected = window(Some(back));
     assert_same(&drawn(&dx, draw), &expected);
+
+    // 下に入らなければ、折り返した文字列の1行目の上に描く。
+    dx.set_key_input_string_color(&KeyInputStringColor::default());
+    testing::set_ime_composition(
+        &dx,
+        &ImeComposition {
+            text: "あい",
+            cursor: 1,
+            candidates: Some((&["亜"], 0)),
+            ..Default::default()
+        },
+    );
+    let expected = drawn(&dx, || {
+        dx.draw_ime_input_string(290, 180, 5, false).unwrap();
+        // 2つ目の文字は2行目の左端にある。高さは2行と余白で52、1行目との隙間は10。
+        let rect = Rect::new(0, 118, 52, 170);
+        dx.draw_box(rect, color(BLACK), ShapeStyle::Fill).unwrap();
+        dx.draw_box(rect, color(YELLOW), ShapeStyle::Line(1))
+            .unwrap();
+        letters(&dx, &font, (6, 124), "1:亜", RED);
+        letters(&dx, &font, (16, 144), "1/1", WHITE);
+    });
+    let actual = drawn(&dx, || {
+        dx.draw_ime_input_string(290, 180, 5, true).unwrap();
+    });
+    assert_same(&actual, &expected);
 
     // 入力欄では、5つずつ描く。
     dx.set_key_input_string_color(&KeyInputStringColor::default());
@@ -1366,10 +1530,12 @@ fn imeのメッセージを受け取る() {
     let input = active(&dx, &KeyInputOptions::new(10));
 
     // 入力中のキーは、IMEが使う。
+    dx.set_key_input_string("xy", &input).unwrap();
     assert_eq!(send(&dx, WM_IME_STARTCOMPOSITION, 0), 0);
     send_text(&dx, "a");
     send_key(&dx, VK_LEFT);
-    assert_text(&dx, &input, "", 0);
+    assert_text(&dx, &input, "xy", 2);
+    dx.set_key_input_string("", &input).unwrap();
     assert_eq!(dx.input_char(true), None);
     // 入力中の文字列がなければ、何も変わらない。
     assert_eq!(send(&dx, WM_IME_COMPOSITION, 0), 0);
@@ -1390,6 +1556,23 @@ fn imeのメッセージを受け取る() {
     // 新しく始まると、前の文字列を捨てる。
     send(&dx, WM_IME_STARTCOMPOSITION, 0);
     assert_eq!(dx.ime_input_data(), None);
+    // 終わると、入力中の文字列を捨てる。
+    let composition = ImeComposition {
+        text: "か",
+        candidates: Some((&["蚊", "科"], 1)),
+        ..Default::default()
+    };
+    testing::set_ime_composition(&dx, &composition);
+    send(&dx, WM_IME_ENDCOMPOSITION, 0);
+    assert_eq!(dx.ime_input_data(), None);
+    // 候補を閉じると、文字列は残る。
+    testing::set_ime_composition(&dx, &composition);
+    assert_eq!(dx.ime_input_data().unwrap().select_candidate, Some(1));
+    send(&dx, WM_IME_NOTIFY, IMN_CLOSECANDIDATE as usize);
+    let data = dx.ime_input_data().unwrap();
+    assert_eq!(data.input_string, "か");
+    assert_eq!(data.candidates, Vec::<String>::new());
+    assert_eq!(data.select_candidate, None);
     send(&dx, WM_IME_ENDCOMPOSITION, 0);
     send(&dx, WM_IME_SETCONTEXT, 1);
 
@@ -1410,6 +1593,70 @@ fn imeのメッセージを受け取る() {
     assert!(dx.ime_input_data().is_some());
     dx.set_active_key_input(None).unwrap();
     assert_eq!(dx.ime_input_data(), None);
+}
+
+#[test]
+fn imeで確定した文字列を入力する() {
+    let _lock = common::lock();
+    let dx = init();
+    let input = active(&dx, &KeyInputOptions::new(10));
+    let first = ImeComposition {
+        text: "きょう",
+        cursor: 3,
+        candidates: Some((&["今日", "京"], 0)),
+        ..Default::default()
+    };
+    testing::set_ime_composition(&dx, &first);
+    // 途中までを確定すると、残りの変換が続く。
+    let rest = ImeComposition {
+        text: "は",
+        cursor: 1,
+        ..Default::default()
+    };
+    testing::receive_ime_composition(&dx, Some("今日😀"), &rest);
+    let data = dx.ime_input_data().unwrap();
+    assert_eq!(data.input_string, "は");
+    assert_eq!(data.cursor_position, 3);
+    assert_eq!(data.candidates, Vec::<String>::new());
+    assert_text(&dx, &input, "今日😀", 10);
+
+    // 確定した文字列がなければ、入力中の文字列だけが変わり、候補は残る。
+    testing::set_ime_composition(&dx, &first);
+    testing::receive_ime_composition(&dx, None, &rest);
+    let data = dx.ime_input_data().unwrap();
+    assert_eq!(data.input_string, "は");
+    assert_eq!(data.candidates, ["今日", "京"]);
+    assert_text(&dx, &input, "今日😀", 10);
+
+    // 選択範囲は、確定した文字列に置き換わる。
+    dx.set_key_input_select_area(Some((0, 6)), &input).unwrap();
+    testing::receive_ime_composition(&dx, Some("京"), &ImeComposition::default());
+    assert_eq!(dx.ime_input_data(), None);
+    assert_text(&dx, &input, "京😀", 3);
+}
+
+#[test]
+fn 入力中の文字数の上限を設定する() {
+    let _lock = common::lock();
+    let dx = init();
+    let input = active(&dx, &KeyInputOptions::new(2));
+    dx.set_input_string_max_length_ime_sync(true);
+    dx.set_ime_input_string_max_length(Some(1));
+    // 実際のIMEの入力がないので、文字列は変わらない。切り詰める文字数の計算は、単体試験で確かめる。
+    testing::set_ime_composition(
+        &dx,
+        &ImeComposition {
+            text: "あいう",
+            ..Default::default()
+        },
+    );
+    process(&dx);
+    // 確定した文字列は、入力欄の上限に収まる。
+    testing::receive_ime_composition(&dx, Some("あいう"), &ImeComposition::default());
+    assert_text(&dx, &input, "あう", 6);
+    dx.set_input_string_max_length_ime_sync(false);
+    dx.set_ime_input_string_max_length(None);
+    process(&dx);
 }
 
 #[test]
@@ -1490,15 +1737,40 @@ fn 変換候補の取得元を選ぶ() {
 fn メニューがあればシステム文字をosにも渡す() {
     let _lock = common::lock();
     let dx = init();
+    // OSは、受け取った文字を`WM_SYSCOMMAND`で知らせる。メニューの操作は始めさせない。
+    dx.set_sys_command_off_flag(true).unwrap();
+    let commands = Rc::new(Cell::new(0));
+    let counter = Rc::clone(&commands);
+    testing::set_message_hook(&dx, move |message, wparam| {
+        if message == WM_SYSCOMMAND && wparam == SC_KEYMENU as usize {
+            counter.set(counter.get() + 1);
+        }
+    });
+    let passes = |ch: char| {
+        // Altキーを押している状態を表す。
+        let lparam = LPARAM(1 << 29);
+        // SAFETY: ポインターを含まないメッセージである。
+        unsafe {
+            SendMessageW(
+                hwnd(&dx),
+                WM_SYSCHAR,
+                Some(WPARAM(ch as usize)),
+                Some(lparam),
+            )
+        };
+        assert_eq!(dx.input_system_char(true), Some(ch));
+        commands.take() != 0
+    };
+    // メニューがなければ、ウィンドウのメニューを開く空白だけを渡す。
+    assert!(!passes('q'));
+    assert!(passes(' '));
     // SAFETY: メニューは、ウィンドウに付けると、ウィンドウとともに破棄される。
     unsafe {
         let menu = CreateMenu().unwrap();
         AppendMenuW(menu, MF_STRING, 1, dxrust::windows::core::w!("(&F)")).unwrap();
         SetMenu(hwnd(&dx), Some(menu)).unwrap();
     }
-    // `F`は項目を選ぶため、OSは、メニューを操作する状態になる。項目がない文字は、警告音を鳴らすだけである。
-    send(&dx, WM_SYSCHAR, 'q' as usize);
-    assert_eq!(dx.input_system_char(true), Some('q'));
+    assert!(passes('q'));
 }
 
 fn position(x: i32, y: i32, line_count: usize) -> ObtainsStringPosition {
@@ -1706,31 +1978,36 @@ fn 描く範囲で矩形を折り返す() {
     });
 }
 
+/// 画面が条件に合うかを調べる関数と、合ったら送るメッセージ。
+type Step = (fn(&Image) -> bool, &'static [(u32, usize)]);
+
 /// 待つ関数を呼ぶ間に、最後に描いた画面を調べる。破棄すると、調べるのをやめる。
 struct Watch {
-    found: Rc<RefCell<Option<Image>>>,
+    found: Rc<RefCell<Vec<Image>>>,
     finished: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Watch {
-    /// `until`が`true`を返す画面が描かれたら、その画面を残し、`messages`を送る。
-    fn new(
-        dx: &Rc<Dx>,
-        until: impl Fn(&Image) -> bool + 'static,
-        messages: &'static [(u32, usize)],
-    ) -> Self {
-        let found = Rc::new(RefCell::new(None));
+    /// `steps`の順に、条件に合う画面が描かれるのを待ち、その画面を残す。30秒たっても描かれなければ、待つ関数を終わらせる。
+    fn new(dx: &Rc<Dx>, steps: &'static [Step]) -> Self {
+        let found = Rc::new(RefCell::new(Vec::new()));
+        let limit = Instant::now() + Duration::from_secs(30);
         let (weak, stored) = (Rc::downgrade(dx), Rc::clone(&found));
         testing::set_message_hook(dx, move |message, _| {
-            if message != WM_APP || stored.borrow().is_some() {
+            let step = steps.get(stored.borrow().len());
+            let Some((until, messages)) = step.filter(|_| message == WM_APP) else {
+                return;
+            };
+            let dx = weak.upgrade().unwrap();
+            if Instant::now() > limit {
+                post(&dx, WM_CLOSE, 0);
                 return;
             }
-            let dx = weak.upgrade().unwrap();
             let image = screen(&dx);
             if until(&image) {
-                stored.replace(Some(image));
-                for (message, wparam) in messages {
+                stored.borrow_mut().push(image);
+                for (message, wparam) in *messages {
                     post(&dx, *message, *wparam);
                 }
             }
@@ -1758,9 +2035,13 @@ impl Watch {
         }
     }
 
-    fn finish(mut self) -> Image {
+    /// 各段階の画面を返す。
+    fn finish<const NUM: usize>(mut self) -> [Image; NUM] {
         self.stop();
-        self.found.take().expect("画面が描かれなかった")
+        self.found
+            .take()
+            .try_into()
+            .unwrap_or_else(|images: Vec<_>| panic!("{}段階で止まった", images.len()))
     }
 
     fn stop(&mut self) {
@@ -1796,12 +2077,17 @@ fn 文字列が入力されるまで待つ() {
     post_text(&dx, "abcde");
     let watch = Watch::new(
         &dx,
-        |image| image.pixel(20, 36) == WHITE,
-        &[(WM_CHAR, 0x0D)],
+        &[
+            (
+                |image| image.pixel(20, 36) == WHITE,
+                &[(WM_CHAR, 8), (WM_CHAR, 8)],
+            ),
+            (|image| image.pixel(40, 10) == WHITE, &[(WM_CHAR, 0x0D)]),
+        ],
     );
     let result = dx.key_input_string_wait(10, 10, 10, true).unwrap();
-    let actual = watch.finish();
-    assert_eq!(result, KeyInputResult::Ended("abcde".to_owned()));
+    let [wrapped, deleted] = watch.finish();
+    assert_eq!(result, KeyInputResult::Ended("abc".to_owned()));
 
     // 混ぜた画素も含めて、元に戻っている。
     let restored = screen(&dx);
@@ -1821,7 +2107,12 @@ fn 文字列が入力されるまで待つ() {
     cell(&dx, (20, 36), 2, WHITE);
     letters(&dx, &font, (10, 10), "abcd", WHITE);
     letters(&dx, &font, (10, 36), "e", WHITE);
-    assert_same(&actual, &screen(&dx));
+    assert_same(&wrapped, &screen(&dx));
+    // 消した文字と前のカーソルは残らない。
+    draw_background(&dx);
+    cell(&dx, (40, 10), 2, WHITE);
+    letters(&dx, &font, (10, 10), "abc", WHITE);
+    assert_same(&deleted, &screen(&dx));
 }
 
 #[test]
@@ -1881,7 +2172,7 @@ fn 待つ関数の結果を区別する() {
 #[test]
 fn 数値が入力されるまで待つ() {
     let _lock = common::lock();
-    let (dx, _) = init_draw();
+    let (dx, font) = init_draw();
     let dx = Rc::new(dx);
     // 3桁まで入力できる。
     post_text(&dx, "1a2\r");
@@ -1910,34 +2201,135 @@ fn 数値が入力されるまで待つ() {
     let empty = 5..=4;
     assert_invalid(dx.key_input_number_wait(0, 0, empty, true), "range");
 
-    // 範囲の外なら、空の入力欄からやり直す。
+    // 小数点より後は切り捨てる。数値でなければ、入力を続ける。
+    post_text(&dx, "1.9\r");
+    assert_eq!(
+        dx.key_input_number_wait(0, 0, 0..=100, false).unwrap(),
+        KeyInputResult::Ended(1)
+    );
     clear(&dx, BACKGROUND);
-    post_text(&dx, "101\r");
+    post_text(&dx, "\r");
     let watch = Watch::new(
         &dx,
-        |image| image.pixel(0, 0) == WHITE,
-        &[(WM_CHAR, '7' as usize), (WM_CHAR, 0x0D)],
+        &[
+            (
+                |image| image.pixel(0, 0) == WHITE,
+                &[(WM_CHAR, '-' as usize)],
+            ),
+            (|image| image.pixel(10, 0) == WHITE, &[(WM_CHAR, 0x0D)]),
+            (
+                |image| image.pixel(0, 0) == WHITE,
+                &[(WM_CHAR, '4' as usize), (WM_CHAR, 0x0D)],
+            ),
+        ],
+    );
+    assert_eq!(
+        dx.key_input_number_wait(0, 0, -9..=9, false).unwrap(),
+        KeyInputResult::Ended(4)
+    );
+    let _: [Image; 3] = watch.finish();
+
+    // 範囲の外なら、空の入力欄からやり直す。
+    clear(&dx, BACKGROUND);
+    post_text(&dx, "101");
+    let watch = Watch::new(
+        &dx,
+        &[
+            (|image| image.pixel(30, 0) == WHITE, &[(WM_CHAR, 0x0D)]),
+            (
+                |image| image.pixel(0, 0) == WHITE,
+                &[(WM_CHAR, '7' as usize), (WM_CHAR, 0x0D)],
+            ),
+        ],
     );
     assert_eq!(
         dx.key_input_number_wait(0, 0, -5..=100, false).unwrap(),
         KeyInputResult::Ended(7)
     );
-    watch.finish();
+    let [entered, cleared] = watch.finish();
+    let expected = drawn(&dx, || {
+        cell(&dx, (30, 0), 2, WHITE);
+        letters(&dx, &font, (0, 0), "101", WHITE);
+    });
+    assert_same(&entered, &expected);
+    let expected = drawn(&dx, || cell(&dx, (0, 0), 2, WHITE));
+    assert_same(&cleared, &expected);
 }
 
 #[test]
 fn 画像を描画先にして待つ() {
     let _lock = common::lock();
-    let (dx, _) = init_draw();
+    let (dx, font) = init_draw();
+    let dx = Rc::new(dx);
     let graph = dx.make_screen(16, 16, true).unwrap();
     dx.set_draw_screen(&graph).unwrap();
-    post_text(&dx, "a\r");
+    clear(&dx, RED);
+    post_text(&dx, "a");
+    let watch = Watch::new(
+        &dx,
+        &[(|image| image.pixel(10, 0) == WHITE, &[(WM_CHAR, 0x0D)])],
+    );
     assert_eq!(
         dx.key_input_string_wait(0, 0, 10, true).unwrap(),
         KeyInputResult::Ended("a".to_owned())
     );
+    let [actual] = watch.finish();
+    // 画像には描かず、裏画面は元に戻る。
     assert!(matches!(dx.draw_screen(), DrawScreen::Graph(_)));
+    let image = testing::read_back_graph(&dx, &graph, 0).unwrap();
+    common::assert_pixels(&image, |_, _| RED);
     assert_background(&screen(&dx));
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    let expected = drawn(&dx, || {
+        cell(&dx, (10, 0), 2, WHITE);
+        letters(&dx, &font, (0, 0), "a", WHITE);
+    });
+    assert_same(&actual, &expected);
+}
+
+#[test]
+fn 待つ間に変えた描画の設定を残す() {
+    let _lock = common::lock();
+    let (dx, _) = init_draw();
+    let dx = Rc::new(dx);
+    let (weak, count) = (Rc::downgrade(&dx), Cell::new(0));
+    testing::set_message_hook(&dx, move |message, _| {
+        if message != WM_APP {
+            return;
+        }
+        let dx = weak.upgrade().unwrap();
+        count.set(count.get() + 1);
+        if count.get() == 1 {
+            dx.set_draw_blend_mode(BlendMode::Add, 77);
+            post(&dx, WM_APP, 0);
+        } else {
+            // 描いている間だけ、既定の設定になる。
+            assert_eq!(dx.draw_blend_mode(), (BlendMode::Add, 77));
+            post_text(&dx, "\r");
+        }
+    });
+    post(&dx, WM_APP, 0);
+    assert_eq!(
+        dx.key_input_string_wait(0, 0, 10, true).unwrap(),
+        KeyInputResult::Ended(String::new())
+    );
+    assert_eq!(dx.draw_blend_mode(), (BlendMode::Add, 77));
+}
+
+#[test]
+fn シャドウマップに描いている間は待てない() {
+    let _lock = common::lock();
+    let (dx, _) = init_draw();
+    let map = dx.make_shadow_map(16, 16).unwrap();
+    let result = dx.shadow_map_draw(&map, || dx.key_input_string_wait(0, 0, 10, true).map(drop));
+    assert!(
+        matches!(
+            result,
+            Err(Error::Graphics(GraphicsError::ShadowMapDrawing))
+        ),
+        "{result:?}"
+    );
+    assert!(dx.active_key_input().is_none());
 }
 
 #[test]

@@ -35,13 +35,22 @@ fn scroll<E>(
     if start >= cursor {
         return Ok(cursor);
     }
-    for (index, _) in letter_indices(&text[start..cursor]) {
-        let index = start + index;
+    // 後から描き始めるほど、カーソルは上がる。入る位置のうち、最も前のものを二分探索で求める。
+    let starts = letter_indices(&text[start..cursor])
+        .map(|(index, _)| start + index)
+        .collect::<Vec<_>>();
+    let mut starts = starts.as_slice();
+    let mut found = cursor;
+    while let Some(middle) = starts.len().checked_sub(1).map(|last| last / 2) {
+        let index = starts[middle];
         if end_y(&text[index..cursor])? <= max_y {
-            return Ok(index);
+            found = index;
+            starts = &starts[..middle];
+        } else {
+            starts = &starts[middle + 1..];
         }
     }
-    Ok(cursor)
+    Ok(found)
 }
 
 /// カーソルを描く位置。右端をはみ出すなら次の行の左端に置き、次の行が入らなければ、右端に寄せる。
@@ -308,7 +317,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - 倍率を掛けた文字の幅か高さが1未満のときと、倍率が有限でないとき: [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
+    /// - 倍率を掛けた文字の幅か高さが、1未満か`i32`の上限を超えるときと、倍率が有限でないとき: [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
     /// - ほかは、[`Dx::draw_key_input_string`]と同じです。
     pub fn draw_key_input_extend_string(
         &self,
@@ -349,7 +358,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - 倍率を掛けた文字の幅か高さが1未満のときと、倍率が有限でないとき: [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
+    /// - 倍率を掛けた文字の幅か高さが、1未満か`i32`の上限を超えるときと、倍率が有限でないとき: [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
     /// - ほかは、[`Dx::draw_ime_input_string`]と同じです。
     #[doc(alias = "DrawIMEInputExtendString")]
     pub fn draw_ime_input_extend_string(

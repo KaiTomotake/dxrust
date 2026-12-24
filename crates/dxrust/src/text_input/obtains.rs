@@ -86,8 +86,10 @@ impl<'a> Letters<'a> {
         let (x, y) = ex_rate.unwrap_or((1.0, 1.0));
         // 原典と同じく、小数部を切り捨てる。
         let (size_x, size_y) = ((size * x) as i64, (size * y) as i64);
-        if !(x.is_finite() && y.is_finite() && size_x > 0 && size_y > 0) {
-            let reason = "文字の幅と高さが1以上になる、有限の値にしてください";
+        // 上限は、位置の計算であふれないようにするため。
+        let sizes = 1..=i64::from(i32::MAX);
+        if !(x.is_finite() && y.is_finite() && sizes.contains(&size_x) && sizes.contains(&size_y)) {
+            let reason = "文字の幅と高さが、1以上でi32に収まる、有限の値にしてください";
             return Err(CoreError::invalid_argument("ex_rate", reason).into());
         }
         Ok(Self {
@@ -101,14 +103,15 @@ impl<'a> Letters<'a> {
 
     /// 行の間隔。
     pub(super) fn line_height(&self) -> i64 {
-        self.size_y + self.size_y / 10 * 3
+        line_height(self.size_y)
     }
 
     /// 改行のない`text`の幅。
     pub(super) fn width(&self, text: &str) -> Result<i64, Error> {
         let width = self.font.line_width(self.dx.enter(), text)?;
         Ok(match self.ex_rate {
-            Some((x, _)) => (width as f64 * x) as i64,
+            // 長い文字列でも、位置の計算であふれないようにする。
+            Some((x, _)) => saturate((width as f64 * x) as i64).into(),
             None => width,
         })
     }
@@ -162,6 +165,11 @@ impl<'a> Letters<'a> {
     pub(super) fn measure_wrapped(&self, wrap: &Wrap, text: &str) -> Result<WrapEnd, Error> {
         wrap.arrange(text, |letter| self.width(letter), |_| Ok(()))
     }
+}
+
+/// 高さ`size_y`の文字の、行の間隔。
+fn line_height(size_y: i64) -> i64 {
+    size_y + size_y / 10 * 3
 }
 
 fn check_add_y(add_y: i32) -> Result<i64, CoreError> {
@@ -356,5 +364,8 @@ mod tests {
         assert_eq!(check_add_y(1), Ok(1));
         assert!(check_add_y(0).is_err());
         assert!(check_add_y(-5).is_err());
+        for (size, expected) in [(9, 9), (16, 19), (20, 26), (24, 30), (30, 39)] {
+            assert_eq!(line_height(size), expected);
+        }
     }
 }

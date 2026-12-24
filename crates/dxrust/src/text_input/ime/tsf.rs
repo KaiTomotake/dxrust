@@ -120,9 +120,14 @@ impl SinkState {
     }
 }
 
+/// 読み取る候補の数の上限。誤った数を返すIMEのために、限りなく読み続けるのを防ぐ。
+const MAX_CANDIDATES: u32 = 0x1_0000;
+
 fn read_candidates(list: &ITfCandidateListUIElement) -> windows::core::Result<Candidates> {
     // SAFETY: 値を取得するだけである。
-    let (count, selected) = unsafe { (list.GetCount()?, list.GetSelection()?) };
+    let count = unsafe { list.GetCount() }?.min(MAX_CANDIDATES);
+    // SAFETY: 同上。選んでいる候補が分からなくても、一覧は表示する。
+    let selected = unsafe { list.GetSelection() }.unwrap_or(0);
     let strings = (0..count)
         .map(|index| {
             // SAFETY: 番号は、候補の数より小さい。
@@ -224,7 +229,227 @@ impl Drop for Tsf {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use windows::{
+        Win32::{
+            Foundation::{E_FAIL, E_NOTIMPL},
+            UI::TextServices::{
+                IEnumTfUIElements,
+                ITfCandidateListUIElement_Impl,
+                ITfDocumentMgr,
+                ITfUIElement,
+                ITfUIElement_Impl,
+                ITfUIElementMgr_Impl,
+            },
+        },
+        core::{BSTR, GUID, Ref, Result},
+    };
+
     use super::*;
+
+    /// 候補の一覧。`None`の候補は取得できない。
+    #[implement(ITfCandidateListUIElement, ITfUIElement)]
+    struct List {
+        count: Option<u32>,
+        strings: Vec<Option<&'static str>>,
+        selected: Option<u32>,
+    }
+
+    impl ITfUIElement_Impl for List_Impl {
+        fn GetDescription(&self) -> Result<BSTR> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetGUID(&self) -> Result<GUID> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn Show(&self, _: BOOL) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn IsShown(&self) -> Result<BOOL> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    impl ITfCandidateListUIElement_Impl for List_Impl {
+        fn GetUpdatedFlags(&self) -> Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetDocumentMgr(&self) -> Result<ITfDocumentMgr> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetCount(&self) -> Result<u32> {
+            self.count.ok_or_else(|| E_FAIL.into())
+        }
+
+        fn GetSelection(&self) -> Result<u32> {
+            self.selected.ok_or_else(|| E_FAIL.into())
+        }
+
+        fn GetString(&self, index: u32) -> Result<BSTR> {
+            let string = self.strings.get(index as usize).copied().flatten();
+            string.map(BSTR::from).ok_or_else(|| E_FAIL.into())
+        }
+
+        fn GetPageIndex(&self, _: *mut u32, _: u32, _: *mut u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn SetPageIndex(&self, _: *const u32, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetCurrentPage(&self) -> Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    /// 候補の一覧ではない要素。
+    #[implement(ITfUIElement)]
+    struct Other;
+
+    impl ITfUIElement_Impl for Other_Impl {
+        fn GetDescription(&self) -> Result<BSTR> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetGUID(&self) -> Result<GUID> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn Show(&self, _: BOOL) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn IsShown(&self) -> Result<BOOL> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    type ElementMap = Rc<RefCell<HashMap<u32, ITfUIElement>>>;
+
+    /// `ElementMap`の要素を返す、要素の管理者。
+    #[implement(ITfUIElementMgr, Agile = false)]
+    struct Manager(ThreadBound<ElementMap>);
+
+    impl ITfUIElementMgr_Impl for Manager_Impl {
+        fn BeginUIElement(&self, _: Ref<ITfUIElement>, _: *mut BOOL, _: *mut u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn UpdateUIElement(&self, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn EndUIElement(&self, _: u32) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetUIElement(&self, id: u32) -> Result<ITfUIElement> {
+            let elements = self.0.get().unwrap().borrow();
+            elements.get(&id).cloned().ok_or_else(|| E_FAIL.into())
+        }
+
+        fn EnumUIElements(&self) -> Result<IEnumTfUIElements> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    fn list(strings: &[&'static str], selected: u32) -> ITfUIElement {
+        List {
+            count: Some(strings.len() as u32),
+            strings: strings.iter().copied().map(Some).collect(),
+            selected: Some(selected),
+        }
+        .into()
+    }
+
+    /// TSFの代わりに、要素の表示、更新、終了を知らせる。
+    #[test]
+    fn 表示中の候補の一覧を読む() {
+        let map = ElementMap::default();
+        let elements = Rc::<RefCell<Elements>>::default();
+        let sink: ITfUIElementSink = Sink(ThreadBound::new(SinkState {
+            manager: Manager(ThreadBound::new(Rc::clone(&map))).into(),
+            elements: Rc::clone(&elements),
+        }))
+        .into();
+        let current = || elements.borrow().current().cloned();
+        let candidates = |list: &[&str], selected| {
+            Some(Candidates::new(
+                list.iter().map(|text| (*text).to_owned()).collect(),
+                selected,
+            ))
+        };
+        // OSに表示させるかを返す。
+        let begin = |id| {
+            let mut show = BOOL::from(true);
+            // SAFETY: `show`は書き込み可能である。
+            unsafe { sink.BeginUIElement(id, &mut show) }.map(|()| show.as_bool())
+        };
+
+        // 候補の一覧だけを、OSに表示させない。
+        map.borrow_mut().insert(1, Other.into());
+        assert_eq!(begin(1), Ok(true));
+        assert_eq!(current(), None);
+        map.borrow_mut().insert(2, list(&["亜", "阿", "😀"], 1));
+        assert_eq!(begin(2), Ok(false));
+        assert_eq!(current(), candidates(&["亜", "阿", "😀"], 1));
+        // SAFETY: OSに表示させるかを受け取らないときは、NULLを渡せる。
+        unsafe { sink.BeginUIElement(2, std::ptr::null_mut()) }.unwrap();
+        assert!(begin(9).is_err());
+
+        map.borrow_mut().insert(2, list(&["唖"], 0));
+        // SAFETY: 番号を渡すだけである。
+        let update = |id| unsafe { sink.UpdateUIElement(id) };
+        update(2).unwrap();
+        assert_eq!(current(), candidates(&["唖"], 0));
+        update(1).unwrap();
+        assert!(update(9).is_err());
+        assert_eq!(current(), candidates(&["唖"], 0));
+
+        // 取得できない候補は空の文字列に、選んでいる候補が分からなければ0番にする。
+        let partly = List {
+            count: Some(2),
+            strings: vec![None, Some("亜")],
+            selected: None,
+        };
+        map.borrow_mut().insert(3, partly.into());
+        assert_eq!(begin(3), Ok(false));
+        assert_eq!(current(), candidates(&["", "亜"], 0));
+        // 誤った数でも、読み続けない。
+        let endless = List {
+            count: Some(u32::MAX),
+            strings: vec![Some("亜")],
+            selected: Some(u32::MAX),
+        };
+        map.borrow_mut().insert(3, endless.into());
+        update(3).unwrap();
+        let endless = current().unwrap();
+        assert_eq!((endless.list.len(), endless.selected), (0x1_0000, 0));
+        let broken = List {
+            count: None,
+            strings: vec![],
+            selected: None,
+        };
+        map.borrow_mut().insert(3, broken.into());
+        update(3).unwrap();
+        assert_eq!(current(), candidates(&[], 0));
+
+        // 終わった一覧だけを捨てる。
+        // SAFETY: 番号を渡すだけである。
+        let end = |id| unsafe { sink.EndUIElement(id) };
+        end(3).unwrap();
+        assert_eq!(current(), candidates(&["唖"], 0));
+        end(2).unwrap();
+        assert_eq!(current(), None);
+        end(2).unwrap();
+    }
 
     fn candidates(text: &str) -> Candidates {
         Candidates::new(vec![text.to_owned()], 0)

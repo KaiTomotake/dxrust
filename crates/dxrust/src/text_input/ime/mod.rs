@@ -37,16 +37,14 @@ use windows::Win32::{
     },
 };
 
-#[cfg(feature = "testing")]
-pub(crate) use self::composition::RawComposition;
-pub(crate) use self::composition::{Candidates, Composition};
+pub(crate) use self::composition::{Candidates, Composition, RawComposition};
 pub use self::composition::{ImeInputData, ImeInputMode};
 use self::{
     composition::{Reconversion, utf16_range},
     imm::ImmContext,
     tsf::Tsf,
 };
-use super::letter::{floor, letters, take};
+use super::letter::{floor, take};
 use crate::{Error, app::Inner, window::Message};
 
 /// IMEの状態。
@@ -267,19 +265,15 @@ impl Inner {
     /// 入力中の文字列が上限の文字数を超えていれば、超えた部分を捨てる。
     pub(super) fn limit_ime(&self, remaining: usize) {
         let state = &self.text_input.ime;
-        let sync = state.sync_max_length.get().then_some(remaining);
-        let Some(max_length) = [sync, state.max_length.get()].into_iter().flatten().min() else {
-            return;
-        };
         let Some(composition) = state.composition() else {
             return;
         };
-        if letters(&composition.text).count() <= max_length {
+        let remaining = state.sync_max_length.get().then_some(remaining);
+        let Some(text) = truncate(&composition.text, remaining, state.max_length.get()) else {
             return;
-        }
+        };
         if let Some(context) = self.ime_context() {
             context.cancel();
-            let text = take(&composition.text, max_length);
             if !text.is_empty() {
                 context.set_string(&utf16(text));
             }
@@ -343,17 +337,23 @@ impl Inner {
         let Some(context) = ImmContext::get(message.hwnd) else {
             return;
         };
+        let has_result = message.lparam.0 as u32 & GCS_RESULTSTR.0 != 0;
+        let result = has_result.then(|| context.string(GCS_RESULTSTR));
+        self.receive_composition(result.as_deref(), &context.composition());
+    }
+
+    /// 確定した文字列`result`を保管し、入力中の文字列を`raw`に替える。
+    ///
+    /// 確定した後に、続きの文字列が`raw`に残っていることもある。
+    pub(crate) fn receive_composition(&self, result: Option<&[u16]>, raw: &RawComposition) {
         let state = &self.text_input.ime;
-        if message.lparam.0 as u32 & GCS_RESULTSTR.0 != 0 {
-            for ch in char::decode_utf16(context.string(GCS_RESULTSTR)).flatten() {
+        if let Some(result) = result {
+            for ch in char::decode_utf16(result.iter().copied()).flatten() {
                 self.stock_char(ch.into());
             }
             state.clear_candidates();
         }
-        // 確定した後に、続きの文字列が残っていることもある。
-        state
-            .composition
-            .replace(Composition::new(&context.composition()));
+        state.composition.replace(Composition::new(raw));
     }
 
     /// 入力欄の文字列の再変換を始める。
@@ -399,8 +399,8 @@ impl Inner {
             text.add(request.text.len()).write(0);
         }
         let context = ImmContext::get(hwnd)?;
-        // SAFETY: 上で、`dwSize`に収まる文字列と構造体を書き込んだ。
-        if unsafe { context.reconvert(string) } {
+        // SAFETY: 上で、`capacity`に収まる文字列と構造体を書き込んだ。
+        if unsafe { context.reconvert(string, capacity as u32) } {
             // SAFETY: 構造体は、`SendMessage`で受け取った間は有効である。
             let string = unsafe { string.read() };
             let mut editor = editor.borrow_mut();
@@ -422,6 +422,15 @@ impl Inner {
     }
 }
 
+/// 入力中の文字列が、入力欄の残りの文字数`remaining`と上限`max_length`の小さい方を超えていれば、収まる部分を返す。
+///
+/// どちらも`None`なら制限しない。収まっていれば`None`を返す。
+fn truncate(text: &str, remaining: Option<usize>, max_length: Option<usize>) -> Option<&str> {
+    let max_length = [remaining, max_length].into_iter().flatten().min()?;
+    let truncated = take(text, max_length);
+    (truncated.len() < text.len()).then_some(truncated)
+}
+
 fn utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
@@ -440,6 +449,30 @@ fn takes_all_chars(primary_language: u32, ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 入力中の文字列を上限に収める() {
+        for (remaining, max_length, expected) in [
+            (None, None, None),
+            (Some(3), None, None),
+            (Some(2), None, Some("あ葛\u{E0100}")),
+            (Some(0), None, Some("")),
+            (None, Some(3), None),
+            (None, Some(1), Some("あ")),
+            (Some(1), Some(2), Some("あ")),
+            (Some(2), Some(1), Some("あ")),
+            (Some(3), Some(4), None),
+        ] {
+            // 異体字の番号は、前の文字に含める。
+            let text = "あ葛\u{E0100}😀";
+            assert_eq!(
+                truncate(text, remaining, max_length),
+                expected,
+                "{remaining:?} {max_length:?}"
+            );
+        }
+        assert_eq!(truncate("", Some(0), None), None);
+    }
 
     #[test]
     fn 日本語のimeだけが文字をすべて受け取る() {

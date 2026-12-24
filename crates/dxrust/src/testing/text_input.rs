@@ -1,5 +1,7 @@
 //! IMEのための機能。
 
+use std::time::Duration;
+
 use crate::{
     Dx,
     Error,
@@ -21,21 +23,42 @@ pub struct ImeComposition<'a> {
     pub candidates: Option<(&'a [&'a str], usize)>,
 }
 
+impl ImeComposition<'_> {
+    fn raw(&self) -> RawComposition {
+        RawComposition {
+            text: self.text.encode_utf16().collect(),
+            cursor: self.cursor,
+            clauses: self.clauses.to_vec(),
+            attributes: self.attributes.to_vec(),
+        }
+    }
+}
+
+/// `WM_IME_COMPOSITION`で、確定した文字列`result`と、`composition`の入力中の文字列を受け取ったときの処理をします。
+///
+/// `composition`の変換候補は使いません。
+pub fn receive_ime_composition(dx: &Dx, result: Option<&str>, composition: &ImeComposition<'_>) {
+    let result = result.map(|result| result.encode_utf16().collect::<Vec<_>>());
+    dx.enter()
+        .receive_composition(result.as_deref(), &composition.raw());
+}
+
+/// カーソルを表示してから、`elapsed`だけたったことにします。
+pub fn set_cursor_brink_elapsed(dx: &Dx, elapsed: Duration) {
+    dx.enter().text_input.set_brink_elapsed(elapsed);
+}
+
 /// IMEで入力中の文字列と変換候補を設定します。
 pub fn set_ime_composition(dx: &Dx, composition: &ImeComposition<'_>) {
-    let raw = RawComposition {
-        text: composition.text.encode_utf16().collect(),
-        cursor: composition.cursor,
-        clauses: composition.clauses.to_vec(),
-        attributes: composition.attributes.to_vec(),
-    };
     let candidates = composition.candidates.map(|(list, selected)| {
         Candidates::new(
             list.iter().map(|text| (*text).to_owned()).collect(),
             selected,
         )
     });
-    dx.enter().text_input.set_ime_composition(&raw, candidates);
+    dx.enter()
+        .text_input
+        .set_ime_composition(&composition.raw(), candidates);
 }
 
 /// 変換候補をTSFから得る状態かを返します。

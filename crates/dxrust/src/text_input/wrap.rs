@@ -364,6 +364,15 @@ mod tests {
             lines(&wrap, "abcde fg"),
             [(100, 50, "abcde".to_owned()), (100, 62, "fg".to_owned())]
         );
+        // タブも、空白と同じ。
+        assert_eq!(
+            lines(&wrap, "abcde\tfg"),
+            [(100, 50, "abcde".to_owned()), (100, 62, "fg".to_owned())]
+        );
+        assert_eq!(
+            lines(&wrap, "ab\tcde"),
+            [(100, 50, "ab\t".to_owned()), (100, 62, "cde".to_owned())]
+        );
         // かなと漢字は、1文字ずつ折り返す。
         assert_eq!(
             lines(&wrap, "あabcい漢"),

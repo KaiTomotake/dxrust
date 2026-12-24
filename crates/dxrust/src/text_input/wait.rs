@@ -23,6 +23,7 @@ pub enum KeyInputResult<T> {
 /// 描画先が画像でも、裏画面に描きます。
 ///
 /// 終わると、裏画面の内容と、それまでアクティブだった入力欄を元に戻し、入力欄のない画面を表示します。
+/// 待つ間に呼ばれたコールバックがpanicしたときは、元に戻しません。
 ///
 /// ```no_run
 /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
@@ -102,7 +103,7 @@ impl Dx {
 
     /// `range`の整数が入力されるまで待ちます。`KeyInputNumber`に当たります。
     ///
-    /// 整数でない文字列や、範囲の外の整数が入力されると、空の入力欄に戻って待ち続けます。
+    /// 小数点より後の数字は切り捨てます。数値でない文字列か、範囲の外の数値が入力されると、空の入力欄に戻って待ち続けます。
     /// `range`が空のときは、[`CoreError::InvalidArgument`]を返します。
     ///
     /// `cancel_valid`が`true`なら、Escキーで取り消せます。
@@ -143,10 +144,6 @@ impl Dx {
         let graphics = &self.enter().graphics;
         let background = graphics.get()?.copy_main()?;
         let previous = self.active_key_input();
-        let setting = graphics.draw_setting();
-        // 描く処理では裏画面の範囲に制限されるため、ここでは設定された範囲を引き継ぐ。
-        let wait_setting = setting.only_area();
-
         let wait = || {
             self.set_active_key_input(Some(input))?;
             while self.process_message()? {
@@ -163,13 +160,15 @@ impl Dx {
                 }
                 let current = self.enter().graphics.get()?;
                 current.restore_main(&background)?;
-                graphics.set_draw_setting(wait_setting);
+                // メッセージの処理中に、利用者のコールバックが設定を変えることがあるため、毎回保存する。
+                // 描く処理では裏画面の範囲に制限されるため、ここでは設定された範囲を引き継ぐ。
+                let setting = graphics.draw_setting();
+                graphics.set_draw_setting(setting.only_area());
                 let result = current.draw_on_main(|| {
                     let area = self.draw_area();
                     self.draw_key_input_mode_string(area.right, area.bottom)?;
                     self.draw_key_input_string(x, y, input, draw_candidate_list)
                 });
-                // メッセージの処理中に呼ばれる利用者のコールバックには、元の設定を見せる。
                 graphics.set_draw_setting(setting);
                 result?;
                 self.screen_flip()?;

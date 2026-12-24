@@ -116,6 +116,8 @@ pub(super) struct Editor {
     select: Option<(usize, usize)>,
     /// 描き始める位置。
     draw_start: usize,
+    /// 直前の文字を捨てたか。続く異体字の番号も捨てる。
+    dropped: bool,
 }
 
 impl Editor {
@@ -126,6 +128,7 @@ impl Editor {
             cursor: 0,
             select: None,
             draw_start: 0,
+            dropped: false,
         }
     }
 
@@ -194,16 +197,17 @@ impl Editor {
     ) -> Action {
         let code = match input {
             InputChar::Char(ch) => {
-                if !ch.is_control() {
-                    self.insert(ch, mode);
-                }
+                self.insert_char(ch, mode);
                 return Action::None;
             }
             InputChar::Ctrl(code) => code,
         };
+        self.dropped = false;
         let Modifiers { shift, ctrl } = modifiers;
         match code {
-            CtrlCode::Enter if self.options.enable_new_line => self.insert('\n', mode),
+            CtrlCode::Enter if self.options.enable_new_line => {
+                self.insert('\n', mode);
+            }
             CtrlCode::Enter => return Action::End,
             CtrlCode::Esc if self.options.cancel_valid => return Action::Cancel,
             CtrlCode::Copy => {
@@ -264,16 +268,25 @@ impl Editor {
     /// 文字列を1文字ずつ挿入する。改行は、`\n`、`\r`、`\r\n`のどれも1つの改行とみなし、使えない入力欄では無視する。
     /// ほかの制御文字も無視する。
     pub(super) fn paste(&mut self, text: &str, mode: KeyInputEndCharaMode) {
+        self.dropped = false;
         let mut previous = None;
         for ch in text.chars() {
             let is_new_line = ch == '\r' || (ch == '\n' && previous != Some('\r'));
             if is_new_line && self.options.enable_new_line {
                 self.insert('\n', mode);
-            } else if !ch.is_control() {
-                self.insert(ch, mode);
+            } else {
+                self.insert_char(ch, mode);
             }
             previous = Some(ch);
         }
+        self.dropped = false;
+    }
+
+    /// 届いた文字を挿入する。制御文字は捨てる。
+    fn insert_char(&mut self, ch: char, mode: KeyInputEndCharaMode) {
+        // 捨てた文字に続く番号を、その前の文字に加えない。
+        let follows_dropped = self.dropped && is_variation(ch);
+        self.dropped = follows_dropped || ch.is_control() || !self.insert(ch, mode);
     }
 
     /// 選択範囲を消す。なければ`false`を返す。
@@ -352,11 +365,13 @@ impl Editor {
         (end < self.text.len()).then(|| self.in_line(end + 1, self.column()))
     }
 
-    /// カーソルの位置に1文字を挿入する。選択範囲があれば置き換える。入力できない文字なら、何もしない。
-    fn insert(&mut self, ch: char, mode: KeyInputEndCharaMode) {
+    /// カーソルの位置に1文字を挿入する。選択範囲があれば置き換える。
+    ///
+    /// 入力できない文字なら、何もせずに`false`を返す。
+    fn insert(&mut self, ch: char, mode: KeyInputEndCharaMode) -> bool {
         let range = self.select_range().unwrap_or(self.cursor..self.cursor);
         if !self.accepts(ch, &range) {
-            return;
+            return false;
         }
         let before = &self.text[..range.start];
         // 異体字の番号は、前の文字に加える。加えられなければ、意味がないので捨てる。
@@ -365,18 +380,17 @@ impl Editor {
                 .chars()
                 .next_back()
                 .is_some_and(|last| last != '\n' && !is_variation(last));
-            if !joins {
-                return;
+            if joins {
+                self.replace(range, ch);
             }
-            self.replace(range, ch);
-            return;
+            return joins;
         }
 
         let max = self.options.max_length;
         let after = &self.text[range.end..];
         let mut num = letters(before).count() + letters(after).count();
         if num >= max && after.is_empty() && mode == KeyInputEndCharaMode::NotChange {
-            return;
+            return false;
         }
         self.remove(range);
         while num > 0 && num >= max {
@@ -386,6 +400,7 @@ impl Editor {
         }
         self.keep_boundaries();
         self.replace(self.cursor..self.cursor, ch);
+        true
     }
 
     /// `range`を`ch`に置き換え、その後にカーソルを置く。
@@ -508,6 +523,39 @@ mod tests {
     }
 
     #[test]
+    fn 捨てた文字に続く異体字の番号も捨てる() {
+        let mode = KeyInputEndCharaMode::NotChange;
+        let variant = format!("辻{VS}");
+        let double = KeyInputOptions {
+            char_type: KeyInputCharType::DoubleByte,
+            ..KeyInputOptions::new(5)
+        };
+        for (options, input) in [
+            (KeyInputOptions::new(2), variant.clone()),
+            (double, format!("a{VS}")),
+            (KeyInputOptions::new(5), format!("\n{VS}")),
+        ] {
+            let mut typed = editor(options, "a葛|");
+            type_text(&mut typed, &input, mode);
+            assert_text(&typed, "a葛|");
+            let mut pasted = editor(options, "a葛|");
+            pasted.paste(&input, mode);
+            assert_text(&pasted, "a葛|");
+        }
+
+        // ほかの入力があれば、前の文字に加える。
+        let mut editor = editor(KeyInputOptions::new(2), "a葛|");
+        type_text(&mut editor, "辻", mode);
+        press(&mut editor, CtrlCode::End, NONE);
+        type_text(&mut editor, &VS.to_string(), mode);
+        assert_eq!(editor.text(), format!("a葛{VS}"));
+        type_text(&mut editor, "辻", mode);
+        editor.set_text("葛");
+        editor.paste(&VS.to_string(), mode);
+        assert_eq!(editor.text(), format!("葛{VS}"));
+    }
+
+    #[test]
     fn 上限を超えると末尾の文字を消して挿入する() {
         for mode in [
             KeyInputEndCharaMode::Overwrite,
@@ -581,6 +629,21 @@ mod tests {
         assert_eq!(typed(KeyInputCharType::DoubleByte, text), "アあ、😀\u{E9}");
         assert_eq!(typed(KeyInputCharType::Number, "+-1a2-.３3.4e"), "-12.34");
         assert_eq!(typed(KeyInputCharType::Number, ".5-"), ".5");
+        for (text, ch) in [("|1.5", '.'), ("|-1", '2'), ("|-1", '-'), ("1|", '-')] {
+            let mut editor = editor(
+                KeyInputOptions {
+                    char_type: KeyInputCharType::Number,
+                    ..KeyInputOptions::new(10)
+                },
+                text,
+            );
+            type_text(
+                &mut editor,
+                &ch.to_string(),
+                KeyInputEndCharaMode::Overwrite,
+            );
+            assert_text(&editor, text);
+        }
     }
 
     #[test]
@@ -771,6 +834,16 @@ mod tests {
         press(&mut editor, CtrlCode::Down, SHIFT);
         assert_text(&editor, "あ😀c\nde|");
         assert_eq!(editor.select(), None);
+        // バイト数やUTF-16の単位の数ではなく、文字数で数える。
+        for (text, code, expected) in [
+            ("あい|\nabcd", CtrlCode::Down, "あい\nab|cd"),
+            ("abcd\n😀い|", CtrlCode::Up, "ab|cd\n😀い"),
+        ] {
+            let mut editor = multi_line(text);
+            press(&mut editor, code, NONE);
+            assert_text(&editor, expected);
+        }
+        let mut editor = multi_line("あ😀c\nde|");
         // 最後の行では動かず、選択範囲も変わらない。
         editor.set_select(Some((9, 11)));
         press(&mut editor, CtrlCode::Down, SHIFT);
@@ -791,6 +864,12 @@ mod tests {
             press(&mut editor, code, NONE);
             assert_eq!(editor.draw_start(), 0, "{code:?}");
         }
+        // 描き始める位置が行の先頭より前なら、進めない。
+        let mut editor = multi_line("a\nb\nc|");
+        editor.set_draw_start(1);
+        press(&mut editor, CtrlCode::Up, NONE);
+        assert_text(&editor, "a\nb|\nc");
+        assert_eq!(editor.draw_start(), 1);
         // 同じ行の中で動くときは変えない。
         let mut editor = multi_line(text);
         editor.set_draw_start(6);

@@ -387,8 +387,13 @@ mod tests {
         let candidates = numbered(3, 0);
         let rect = |base_y, cursor| window(&candidates, 3, base_y, cursor).unwrap().rect;
         assert_eq!(rect(60, (180, 60)), [138, 90, 200, 182]);
+        // 文字列が2行以上なら、カーソルのある行の下に置く。
+        assert_eq!(rect(60, (100, 86)), [100, 116, 162, 208]);
         // 下端にちょうど接する位置までは、下に置く。
-        assert_eq!(rect(128, (100, 128)), [100, 158, 162, 250]);
+        let one = numbered(1, 0);
+        let one = |y| window(&one, 3, y, (100, y)).unwrap().rect;
+        assert_eq!(one(168), [100, 198, 162, 250]);
+        assert_eq!(one(169), [100, 107, 162, 159]);
         // 高さは92で、文字列の1行目の上に、文字の半分の隙間を空ける。
         assert_eq!(rect(160, (100, 186)), [100, 58, 162, 150]);
         assert_eq!(rect(152, (100, 178)), [100, 50, 162, 142]);

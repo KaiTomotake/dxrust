@@ -170,13 +170,12 @@ impl ImmContext {
     ///
     /// # Safety
     ///
-    /// `string`は、その`dwSize`バイトの、読み書きできるメモリの先頭にある構造体を指し、`dwStrOffset`などは、
+    /// `string`は、`size`バイトの、読み書きできるメモリの先頭にある構造体を指し、`dwStrOffset`などは、
     /// そのメモリの中の文字列を表していなければならない。
-    pub(super) unsafe fn reconvert(&self, string: *mut RECONVERTSTRING) -> bool {
+    pub(super) unsafe fn reconvert(&self, string: *mut RECONVERTSTRING, size: u32) -> bool {
         let set = |kind| {
             // SAFETY: 呼び出し元が保証する。IMEは、変換できる範囲に合わせて、構造体を書き換えることがある。
             unsafe {
-                let size = (*string).dwSize;
                 let string = Some(string.cast_const().cast());
                 ImmSetCompositionStringW(self.context, kind, string, size, None, 0)
             }

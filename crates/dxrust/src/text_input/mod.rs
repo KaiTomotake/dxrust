@@ -146,6 +146,13 @@ impl TextInputState {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) fn set_brink_elapsed(&self, elapsed: Duration) {
+        let start = Instant::now().checked_sub(elapsed);
+        self.brink_start
+            .set(start.expect("OSの起動より前にはできない"));
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) fn uses_tsf(&self) -> bool {
         self.ime.uses_tsf()
     }

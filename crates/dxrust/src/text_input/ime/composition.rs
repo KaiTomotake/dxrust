@@ -168,8 +168,9 @@ pub(crate) struct Candidates {
 }
 
 impl Candidates {
+    /// `selected`が`list`の範囲になければ、選んでいないとみなし、0にする。
     pub(crate) fn new(list: Vec<String>, selected: usize) -> Self {
-        let selected = selected.min(list.len().saturating_sub(1));
+        let selected = if selected < list.len() { selected } else { 0 };
         Self { list, selected }
     }
 
@@ -382,7 +383,7 @@ mod tests {
         let data = candidate_list(u32::MAX, u32::MAX, &[1000, 32], "あ");
         let candidates = Candidates::parse(&data);
         assert_eq!(candidates.list, ["", "あ"]);
-        assert_eq!(candidates.selected, 1);
+        assert_eq!(candidates.selected, 0);
     }
 
     #[test]
@@ -395,6 +396,8 @@ mod tests {
             (11, 5, 10),
             (11, 1, 11),
             (3, 0, 3),
+            // 範囲の外は、選んでいないとみなす。
+            (12, 5, 0),
         ] {
             let candidates = Candidates::new(list.clone(), selected);
             assert_eq!(candidates.page_start(page_size), expected);
