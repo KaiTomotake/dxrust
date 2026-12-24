@@ -3,14 +3,22 @@
 //! モデルのデータと形式ごとの読み書きは、OSに依存しない`dxrust-model`にある。ここでは、ファイルの読み込み、
 //! テクスチャの作成、ハンドルを扱う。モデルの機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
 
+mod control;
+mod draw;
 mod texture;
 
-use std::{fmt, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    path::Path,
+    rc::Rc,
+};
 
-use dxrust_core::{Error as CoreError, FileError};
+use dxrust_core::{Error as CoreError, FileError, math::MatrixD};
 use dxrust_model::{
     AddressMode,
     FilterMode,
+    Frame,
     LayerBlendType,
     LoadModelOptions,
     Material,
@@ -28,7 +36,11 @@ use dxrust_model::{
     save_mv1,
 };
 
-use self::texture::{ModelTexture, ReadFile, TextureLoader};
+pub use self::control::MeshCategory;
+use self::{
+    control::ModelState,
+    texture::{ModelTexture, ReadFile, TextureLoader},
+};
 use crate::{
     ColorF,
     ColorU8,
@@ -38,6 +50,7 @@ use crate::{
     MaterialParam,
     Vector,
     app::Inner,
+    graphics::ModelBuffers,
     handle::{Handle, HandleType, Resource},
 };
 
@@ -61,15 +74,32 @@ impl fmt::Debug for Model {
 /// モデルの資源。モデルごとに変わる状態を持つ。原典の`MV1_MODEL`に当たる。
 struct ModelResource {
     base: Rc<ModelBase>,
+    /// フレームごとの、フレームの座標を親の座標に変える行列。
+    locals: Vec<MatrixD>,
+    state: Cell<ModelState>,
 }
 
 /// 複製したモデルが共有する部分。原典の`MV1_MODEL_BASE`に当たる。
 struct ModelBase {
-    data: ModelData,
+    /// 利用者の関数を呼ぶ間や、値を返した後まで、借用を残さない。
+    data: RefCell<ModelData>,
     /// `data`のテクスチャと同じ順に並ぶ。
     textures: Vec<ModelTexture>,
     /// 1回の命令で複数のモデルを描く準備をするか。
     use_pack_draw: bool,
+    /// `data`の頂点から作ったバッファ。頂点を変えたら、作り直させる。
+    buffers: ModelBuffers,
+}
+
+impl ModelBase {
+    fn new(data: ModelData, textures: Vec<ModelTexture>, use_pack_draw: bool) -> Rc<Self> {
+        Rc::new(Self {
+            data: RefCell::new(data),
+            textures,
+            use_pack_draw,
+            buffers: ModelBuffers::default(),
+        })
+    }
 }
 
 impl Resource for ModelResource {
@@ -81,6 +111,7 @@ impl Resource for ModelResource {
             use_pack_draw,
             ..
         } = &*self.base;
+        let data = data.borrow();
         write!(
             f,
             "名前 {}、フレーム {}、メッシュ {}、共有 {}",
@@ -98,15 +129,25 @@ impl Resource for ModelResource {
 
 impl Model {
     fn new(inner: &Inner, base: Rc<ModelBase>) -> Self {
-        Self(Handle::new(inner, ModelResource { base }))
+        let locals = (base.data.borrow().frames().iter())
+            .map(Frame::local_matrix)
+            .collect();
+        Self(Handle::new(
+            inner,
+            ModelResource {
+                base,
+                locals,
+                state: Cell::default(),
+            },
+        ))
     }
 
     /// モデルのデータと、テクスチャに使う画像を返す。
     #[cfg(feature = "testing")]
-    pub(crate) fn base(&self, inner: &Inner) -> Result<(&ModelData, Vec<Option<&Graph>>), Error> {
+    pub(crate) fn base(&self, inner: &Inner) -> Result<(ModelData, Vec<Option<&Graph>>), Error> {
         let base = &self.0.get(inner)?.base;
         let graphs = base.textures.iter().map(ModelTexture::graph).collect();
-        Ok((&base.data, graphs))
+        Ok((base.data.borrow().clone(), graphs))
     }
 }
 
@@ -283,12 +324,11 @@ impl Dx {
             .iter()
             .map(|texture| texture.duplicate(self))
             .collect::<Result<_, _>>()?;
-        let base = ModelBase {
-            data: base.data.clone(),
-            textures,
-            use_pack_draw: base.use_pack_draw,
-        };
-        Ok(Model::new(inner, Rc::new(base)))
+        let data = base.data.borrow().clone();
+        Ok(Model::new(
+            inner,
+            ModelBase::new(data, textures, base.use_pack_draw),
+        ))
     }
 
     /// 頂点から、1つのメッシュだけを持つモデルを作ります。`MV1CreateSimpleModel`に当たります。
@@ -347,17 +387,15 @@ impl Dx {
             return Err(CoreError::invalid_argument("indices", reason).into());
         }
         let data = simple_model(vertices, indices, material, graph.is_some()).build(options)?;
-        let base = ModelBase {
-            data,
-            textures: graph.cloned().map(ModelTexture::User).into_iter().collect(),
-            use_pack_draw: options.use_pack_draw,
-        };
-        Ok(Model::new(self.enter(), Rc::new(base)))
+        let textures = graph.cloned().map(ModelTexture::User).into_iter().collect();
+        let base = ModelBase::new(data, textures, options.use_pack_draw);
+        Ok(Model::new(self.enter(), base))
     }
 
     /// モデルをMV1ファイルに保存します。`MV1SaveModelToMV1File`に当たります。
     ///
-    /// 読み込んだ直後の内容を保存します。モデルごとの位置や、再生中のアニメーションの状態は保存しません。
+    /// 読み込んだ内容を保存します。[`Dx::refresh_model_vertex_color_from_material`]などで変えた頂点のデータも保存しますが、
+    /// モデルごとの位置や色の倍率、再生中のアニメーションの状態は保存しません。
     /// テクスチャは、画像そのものではなく、画像のファイルの名前を保存します。
     ///
     /// `anim_model`を渡すと、`model`のアニメーションの代わりに、そのモデルのアニメーションを保存します。
@@ -398,9 +436,9 @@ impl Dx {
         let inner = self.enter();
         let base = &model.0.get(inner)?.base;
         let anim_data = anim_model
-            .map(|model| Ok::<_, Error>(&model.0.get(inner)?.base.data))
+            .map(|model| Ok::<_, Error>(model.0.get(inner)?.base.data.borrow()))
             .transpose()?;
-        let file_image = save_mv1(&base.data, anim_data, options)?;
+        let file_image = save_mv1(&base.data.borrow(), anim_data.as_deref(), options)?;
         let path = path.as_ref();
         Ok(std::fs::write(path, file_image).map_err(|error| ModelError::save(path, error))?)
     }
@@ -432,12 +470,8 @@ impl Dx {
                 }
             })
             .collect::<Result<_, _>>()?;
-        let base = ModelBase {
-            data,
-            textures,
-            use_pack_draw: options.use_pack_draw,
-        };
-        Ok(Model::new(self.enter(), Rc::new(base)))
+        let base = ModelBase::new(data, textures, options.use_pack_draw);
+        Ok(Model::new(self.enter(), base))
     }
 }
 

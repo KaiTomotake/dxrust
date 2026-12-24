@@ -160,6 +160,7 @@ pub use dxrust_model::{
     PmdPmxAnimationFpsMode,
     SaveMv1Options,
     SaveMv1Type,
+    SemiTransDrawMode,
 };
 pub use error::{
     Error,
@@ -245,6 +246,7 @@ pub use graphics::{
     MaskChannel,
     MaskTransMode,
     MaterialParam,
+    ModelDrawMode,
     MultiSample,
     PixelShader,
     PointData,
@@ -293,7 +295,7 @@ pub use input::{
     TouchInputData,
     TouchInputPoint,
 };
-pub use model::{Model, ModelVertex};
+pub use model::{MeshCategory, Model, ModelVertex};
 pub use movie::{Movie, MovieError, MoviePlayType, OpenMovieOptions};
 pub use network::{
     IpData,

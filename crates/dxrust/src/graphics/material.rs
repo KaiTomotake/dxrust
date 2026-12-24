@@ -43,7 +43,7 @@ impl Default for MaterialParam {
 const COLOR_LIMIT: f32 = 1e6;
 
 /// 色の成分が、計算に使える範囲にあるかを確かめる。
-pub(super) fn check_color(name: &'static str, color: ColorF) -> Result<ColorF, CoreError> {
+pub(crate) fn check_color(name: &'static str, color: ColorF) -> Result<ColorF, CoreError> {
     let ColorF { r, g, b, a } = color;
     let is_valid = |value: f32| value.abs() <= COLOR_LIMIT;
     if [r, g, b, a].into_iter().all(is_valid) {

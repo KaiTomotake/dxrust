@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use super::{
     device::FeatureLevel,
     light::{LightParam, LightRangeAtten, LightState, LightType},
-    material::MaterialSetting,
+    material::{MaterialParam, MaterialSetting},
     shadow_map::{SLOT_NUM, ShadowConstants},
     transform::Transform,
 };
@@ -149,18 +149,46 @@ fn light_constants(
 }
 
 impl LightState {
+    /// 計算に使うライトの設定と、`lighting.hlsl`に渡す値。`ambient`は、環境光に掛ける値。
+    fn light_rows(
+        &self,
+        transform: &Transform,
+        ambient: [f32; 3],
+    ) -> impl Iterator<Item = (LightParam, [[f32; 4]; LIGHT_ROW_NUM])> {
+        let view = transform.camera.view;
+        self.enabled_params()
+            .take(LIGHT_NUM)
+            .filter_map(move |light| Some((light, light_constants(&light, ambient, &view)?)))
+    }
+
+    /// 計算に使うライトの設定と、材質の色を掛けずに求めた値。
+    pub(super) fn light_constants(
+        &self,
+        transform: &Transform,
+    ) -> Vec<(LightParam, [[f32; 4]; LIGHT_ROW_NUM])> {
+        self.light_rows(transform, [1.0; 3]).collect()
+    }
+
     /// シェーダーに渡す値。`bright`は、描画する色に掛ける輝度。
     pub(super) fn constants(&self, transform: &Transform, bright: [f32; 3]) -> LightingConstants {
+        self.constants_with_material(transform, bright, &self.material.get().param)
+    }
+
+    /// 材質を指定して、ライトの計算の値を求める。
+    pub(super) fn constants_with_material(
+        &self,
+        transform: &Transform,
+        bright: [f32; 3],
+        material: &MaterialParam,
+    ) -> LightingConstants {
         let setting = self.material.get();
-        let material = setting.param;
         let ambient = multiply(material.ambient, bright);
         let emissive = multiply(material.emissive, bright);
         let global = multiply(setting.global_ambient, ambient);
 
         let lights: Vec<_> = self
-            .enabled_params()
-            .take(LIGHT_NUM)
-            .filter_map(|light| light_constants(&light, ambient, &transform.camera.view))
+            .light_rows(transform, ambient)
+            .map(|(_, rows)| rows)
             .collect();
         let mut constants = [[0.0; 4]; 4 + LIGHT_ROW_NUM * LIGHT_NUM];
         constants[0] = if transform.is_parallel_projection() {
