@@ -665,6 +665,16 @@ fn 描画の設定は使わない() {
             BACK
         }
     });
+    // アルファを書き込むかの設定も使う。
+    dx.set_draw_area(Rect::new(0, 0, WIDTH as i32, HEIGHT as i32));
+    let [red, green, blue, _] = BACK;
+    clear(&dx, [red, green, blue, 7]);
+    dx.set_write_alpha_channel_flag(false);
+    dx.draw_model(&model).unwrap();
+    assert_pixels(&screen(&dx), |x, y| {
+        let [red, green, blue, _] = expected.pixel(x, y);
+        [red, green, blue, 7]
+    });
     dx.end().unwrap();
 }
 

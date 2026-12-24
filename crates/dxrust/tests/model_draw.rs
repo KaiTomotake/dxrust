@@ -638,7 +638,8 @@ fn 描けないときは何も描かずにエラーを返す() {
     let _lock = common::lock();
     let dx = init();
     let model = load(&dx, layered_source());
-    let draws: [(&str, &dyn Fn(&Model) -> Result<(), Error>); 5] = [
+    type Draw<'a> = &'a dyn Fn(&Model) -> Result<(), Error>;
+    let draws: [(&str, Draw<'_>); 5] = [
         ("draw_model", &|model| dx.draw_model(model)),
         ("draw_model_frame", &|model| dx.draw_model_frame(model, 0)),
         ("draw_model_mesh", &|model| dx.draw_model_mesh(model, 0)),

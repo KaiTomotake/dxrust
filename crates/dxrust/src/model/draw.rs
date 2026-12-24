@@ -51,7 +51,7 @@ fn check_index(name: &'static str, index: usize, len: usize) -> Result<(), CoreE
 ///
 /// カメラとライトは、ほかの3D描画と同じものを使います。材質の色や画像、合成の方法は、モデルのデータに従い、
 /// [`Dx::set_draw_bright`]、[`Dx::set_draw_blend_mode`]、[`Dx::set_material_param`]などの設定は使いません。
-/// フォグ、描く範囲、シャドウマップの設定は使います。
+/// フォグ、描く範囲、シャドウマップ、[`Dx::set_write_alpha_channel_flag`]の設定は使います。
 ///
 /// [`Dx::shadow_map_draw`]に渡した関数の中で描くと、シャドウマップに影を描きます。
 ///

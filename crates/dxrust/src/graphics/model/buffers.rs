@@ -173,10 +173,11 @@ impl ListGeometry {
     }
 
     fn set_skin(&mut self, skin: &ID3D11Buffer) {
-        for geometry in [Some(&mut self.surface), self.outline.as_mut()] {
-            if let Some(geometry) = geometry {
-                geometry.skin = Some(skin.clone());
-            }
+        for geometry in [Some(&mut self.surface), self.outline.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            geometry.skin = Some(skin.clone());
         }
     }
 }

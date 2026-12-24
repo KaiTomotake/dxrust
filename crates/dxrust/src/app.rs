@@ -13,6 +13,7 @@ use crate::{
     instance::{self, InstanceId, InstanceSlot},
     log::{LogConfig, LogState},
     log_draw::LogDrawState,
+    network::NetworkState,
     sound::{SoundConfig, SoundState},
     system::SystemState,
     window::{WindowConfig, WindowState},
@@ -73,6 +74,7 @@ impl DxBuilder {
                 sound: SoundState::new(&self.sound),
                 image: ImageState::default(),
                 input: InputState::new(&self.input),
+                network: NetworkState::default(),
                 system: SystemState::new(),
                 handles: Rc::default(),
                 #[cfg(feature = "testing")]
@@ -175,6 +177,7 @@ pub(crate) struct Inner {
     pub(crate) sound: SoundState,
     pub(crate) image: ImageState,
     pub(crate) input: InputState,
+    pub(crate) network: NetworkState,
     pub(crate) system: SystemState,
     pub(crate) handles: Rc<HandleList>,
     #[cfg(feature = "testing")]
@@ -198,6 +201,7 @@ impl Inner {
         self.release_window_hooks();
         self.release_input();
         self.sound.shut_down();
+        self.network.shut_down();
         self.log_draw.release();
         self.font.release();
         self.graphics.release();

@@ -299,7 +299,7 @@ fn ライブラリの行列で変換して描く() {
     );
     let skin = |sets: usize| {
         let input = (0..sets)
-            .map(|i| format!(", uint4 b{i} : BLENDINDICES{i}, float4 w{i} : BLENDWEIGHT{i}"))
+            .map(|i| format!(", int4 b{i} : BLENDINDICES{i}, float4 w{i} : BLENDWEIGHT{i}"))
             .collect::<String>();
         let blend = (0..sets)
             .map(|i| {
@@ -402,10 +402,10 @@ fn 頂点のすべての値を渡す() {
             };
             let skin = match num {
                 0 => "",
-                4 => "uint4 i0 : BLENDINDICES0, float4 w0 : BLENDWEIGHT0,",
+                4 => "int4 i0 : BLENDINDICES0, float4 w0 : BLENDWEIGHT0,",
                 _ => {
-                    "uint4 i0 : BLENDINDICES0, float4 w0 : BLENDWEIGHT0,
-                    uint4 i1 : BLENDINDICES1, float4 w1 : BLENDWEIGHT1,"
+                    "int4 i0 : BLENDINDICES0, float4 w0 : BLENDWEIGHT0,
+                    int4 i1 : BLENDINDICES1, float4 w1 : BLENDWEIGHT1,"
                 }
             };
             let read = |rows: [&str; 8]| {
@@ -858,7 +858,13 @@ fn 画像を決まった番号に渡す() {
         if x < 16 { red } else { green }
     });
     let wrap = make(mapped, dxrust_model::AddressMode::Wrap);
-    let is_wrapped = |x: u32, _| if x / 16 % 2 == 0 { red } else { green };
+    let is_wrapped = |x: u32, _| {
+        if (x / 16).is_multiple_of(2) {
+            red
+        } else {
+            green
+        }
+    };
     assert_pixels(&render(&dx, || dx.draw_model(&wrap)), is_wrapped);
     // 画像のない材質では、白い画像になる。
     let plain = load(&dx, source(vec![full()], vec![material([255; 4])]));
@@ -1029,7 +1035,7 @@ fn 輪郭線を利用者のシェーダーで描く() {
         });
         let model = load(&dx, source(meshes.to_vec(), vec![toon.clone()]));
         let skin = if num == 2 {
-            ", uint4 b0 : BLENDINDICES0, float4 w0 : BLENDWEIGHT0"
+            ", int4 b0 : BLENDINDICES0, float4 w0 : BLENDWEIGHT0"
         } else {
             ""
         };
@@ -1130,7 +1136,7 @@ fn 描けないシェーダーを拒む() {
     let bones = vertex_shader(
         &dx,
         "
-        float4 main(float3 position : POSITION, uint4 b : BLENDINDICES0) : SV_Position
+        float4 main(float3 position : POSITION, int4 b : BLENDINDICES0) : SV_Position
         { return float4(position.xy, 0.5, 1.0 + b.x); }",
     );
     let tangent = vertex_shader(

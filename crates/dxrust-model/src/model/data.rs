@@ -20,10 +20,10 @@ use super::{
     RigidBodyType,
 };
 
-/// 読み込んだ3Dモデルの、変わらない部分です。DxLibの`MV1_MODEL_BASE`に当たります。
+/// 読み込んだ3Dモデルの内容です。同じファイルから複製したモデルが共有します。DxLibの`MV1_MODEL_BASE`に当たります。
 ///
 /// 要素どうしの参照は、配列の番号で表します。番号の表す要素が必ずあることは、このクレートが保証します。
-/// そのため、内容はこのクレートの外から変えられません。
+/// そのため、内容は、このクレートの関数でだけ変えられます。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelData {
     pub(crate) name: String,
