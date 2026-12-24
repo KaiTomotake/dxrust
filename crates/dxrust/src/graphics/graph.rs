@@ -612,12 +612,13 @@ impl Dx {
     /// 画像を読み込んだファイルのフルパスを返します。`GetGraphFilePath`に当たります。
     ///
     /// ファイルから読み込んだ画像でなければ、`None`を返します。
+    /// フルパスに変換できない名前で読み込んだ画像では、その名前を返します。
     ///
     /// # Errors
     ///
     /// [`Dx::graph_size`]と同じです。
-    pub fn graph_file_path<'a>(&self, graph: &'a Graph) -> Result<Option<&'a Path>, Error> {
-        Ok(graph.get(self.enter())?.file_path.as_deref())
+    pub fn graph_file_path(&self, graph: &Graph) -> Result<Option<PathBuf>, Error> {
+        Ok(graph.get(self.enter())?.file_path.clone())
     }
 
     /// 画像に使っているテクスチャの、画素の形式を返します。

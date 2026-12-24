@@ -167,7 +167,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | 圧縮形式の画像に`FillGraph`を使うと、無効なポインターを参照する | `ImageError::UnsupportedFormat`を返す | 異常終了を防ぐため |
 | BC7の画像は、幅と高さが4の倍数でなくても読み込める。アルファマスクがあれば無視する | どちらの場合も`ImageError::UnsupportedFormat`を返す | Direct3D 11は幅と高さが4の倍数の圧縮形式だけを認めており、BC7を展開する処理もないため。無視せずにエラーにするのは、マスクが効かないことに気付けるようにするため |
 | DXT1、DXT3、DXT5の画像と、1成分と2成分の画像では、アルファマスクを使わない。ミップマップを持つ画像でも、使わないことがある | 必ず使う。そのために、展開するか4成分に変換し、ミップマップは使わない。ない色の成分は0にする | 画像の形式によって、マスクの扱いが変わらないようにするため |
-| キューブマップの画像ファイルは、必ず立方体のテクスチャになる。`SetCubeMapTextureCreateFlag`は、`MakeGraph`だけに効く | `GraphOptions::cube_map`が`true`のときだけ立方体のテクスチャにする。`false`なら、最初の面だけを2次元の画像として読み込む | 2次元の描画のシェーダーは、立方体のテクスチャを読めないため。読み込みと作成で、同じ設定を使えるようにするため |
+| キューブマップの画像ファイルは、必ず立方体のテクスチャになり、`SetCubeMapTextureCreateFlag`は使わない | `GraphOptions::cube_map`が`true`のときだけ立方体のテクスチャにする。`false`なら、最初の面だけを2次元の画像として読み込む | 2次元の描画のシェーダーは、立方体のテクスチャを読めないため。読み込みと作成で、同じ設定を使えるようにするため |
 | 立方体のテクスチャを`DrawGraph`に渡せる | `CoreError::InvalidArgument`を返す | 同上 |
 | 16ビットと小数の4成分の画像を`DX_BLENDMODE_NOBLEND`で描くと、アルファを不透明度に使わず、透過色と同じように、描くかを決めるためだけに使う | ほかの形式と同じように、不透明度に使う | 画像の形式によって、透過の扱いが変わらないようにするため |
 | `DrawGraphF`に無限大や非数を渡せる | `CoreError::InvalidArgument`を返す | 計算の誤りに気付けるようにするため |
@@ -180,7 +180,9 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `SetTransColor`や`SetUseBlendGraphCreateFlag`などの大域的な設定で、後から作る画像を変える | `GraphOptions`を`load_graph_with_options`と`make_graph_with_options`に渡す | 設定の戻し忘れが、ほかの画像に影響しないようにするため |
 | `SetTransColor`、`SetUseTransColor`、`SetLeftUpColorIsTransColorFlag`、`SetUseAlphaTestGraphCreateFlag`(`SetUseAlphaTestFlag`)で、透過色の扱いを別々に設定する | `TransColor`の1つの値で選ぶ。`TransColor::None`なら、テクスチャもアルファを持たない | 互いに打ち消し合う組み合わせをなくすため |
 | `SetUseTransColorGraphCreateFlag`では、`SetLeftUpColorIsTransColorFlag`を設定しても、`SetTransColor`の色を使う | `TransColor::LeftUp`なら、左上の色を使う | 設定が無視されないようにするため |
-| `SetUsePremulAlphaConvertLoad`は、アルファマスクのアルファを色に掛けない | `GraphOptions::premul_alpha`は、アルファマスクと`blend_graph`のアルファも掛ける | どの方法でアルファを得ても、`BlendMode::Pma…`で正しく描けるようにするため |
+| `SetUseTransColorGraphCreateFlag`では、アルファマスクを無視する | アルファマスクのアルファを使う。透過色の画素は、色だけを置き換える | 指定したマスクが無視されないようにするため |
+| 圧縮形式のまま使う画像では、`SetUseBlendGraphCreateFlag`を設定しても、赤の成分をアルファにしない | 展開して、赤の成分をアルファにする | 画像の形式によって、設定の効果が変わらないようにするため |
+| `SetUsePremulAlphaConvertLoad`では、アルファのない画像のアルファマスクを、透過色を使う設定(既定)なら無視し、使わない設定なら色に掛けない | `GraphOptions::premul_alpha`は、アルファマスクと`blend_graph`のアルファも掛ける | どの方法でアルファを得ても、`BlendMode::Pma…`で正しく描けるようにするため |
 | `SetCreateGraphColorBitDepth`の既定値は0で、アルファのない画像は、画面と同じビット数になる | 既定値は32ビット | 描画画面が、常に32ビットのため |
 | `SetUseMaxTextureSize`で、画像を分割する大きさを決める | 設けない | 画像を複数のテクスチャに分割しないため |
 | `SetUseDivGraphFlag` | 設けない | 原典でも効果がないため |
@@ -192,7 +194,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `GetMaxHandleNum`で、作れるハンドルの数の上限を得る | 設けない | 上限がないため |
 | `GetHandleNum`と`DumpHandleInfo`で、すべての種類のハンドルを調べる | `handle_num`と`dump_handle_info`で、`HandleType`にある種類を調べる。文章は原典と異なる | 種類は、その機能を追加するときに増やすため |
 | `GetTexFormatIndex`と`GetTexColorData`で、番号や設定からテクスチャの形式を得る。使っている画像の形式は得られない | `tex_color_data`で設定から、`graph_texture_format`で作った画像から得る | 番号を介さずに済むようにするため |
-| `GetTransColor`など、設定を取得する関数 | `GraphOptions`のフィールドを読む | 設定が値になっているため |
+| `GetTransColor`など、設定を取得する関数 | `GraphOptions`のフィールドを読む。上で「設けない」とした設定は、取得する関数(`GetCreateGraphHandle`、`GetCreateDivGraphHandle`、`GetCreateGraphInitGraphDelete`、`GetUseGraphBaseDataBackup`)も設けない | 設定が値になっているため |
 
 ### 描画の設定
 

@@ -80,6 +80,7 @@ pub struct GraphOptions {
     /// 上下左右に透過色でない画素があれば、下、右、左、上の順に選びます。
     /// 画像は、アルファを持つ画像になります。元のアルファがあれば、透過色でない画素ではそれを保ちます。
     /// 1成分は8ビットになり、ミップマップは使いません。
+    /// アルファマスクか[`blend_graph`](Self::blend_graph)を使うときは、色だけを置き換えます。アルファはそちらで決まります。
     /// [`trans_color`](Self::trans_color)が[`TransColor::None`]なら、効果はありません。
     #[doc(alias = "SetUseTransColorGraphCreateFlag")]
     pub trans_color_graph: bool,
@@ -107,7 +108,7 @@ pub struct GraphOptions {
     pub premul_alpha: bool,
     /// テクスチャの1画素のビット数。`SetCreateGraphColorBitDepth`に当たります。
     ///
-    /// 圧縮形式と、1成分が8ビットでない画像、1成分と2成分の画像では使いません。
+    /// 圧縮したまま使う画像と、1成分が8ビットでない画像、1成分と2成分の画像では使いません。
     /// 16ビットのテクスチャを扱えないデバイスでは、32ビットにします。
     /// ミップマップを持つ16ビットの画像だけを扱えないデバイスもあります。
     #[doc(alias = "SetCreateGraphColorBitDepth")]
@@ -118,6 +119,7 @@ pub struct GraphOptions {
     /// `true`なら、6つの面を持つキューブマップを作ります。`SetCubeMapTextureCreateFlag`に当たります。
     ///
     /// 画像ファイルは、キューブマップのDDSでなければなりません。`false`なら、キューブマップの最初の面だけを読み込みます。
+    /// アルファマスクがあれば、6つの面に同じものを使います。
     /// キューブマップは、[`Dx::draw_graph`](crate::Dx::draw_graph)などの2次元の描画では使えません。
     #[doc(alias = "SetCubeMapTextureCreateFlag")]
     #[doc(alias = "GetCubeMapTextureCreateFlag")]

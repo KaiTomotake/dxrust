@@ -102,6 +102,7 @@ pub fn read_back_graph_surface(
         (desc.Width >> mip_map).max(1),
         (desc.Height >> mip_map).max(1),
     );
+    assert!(surface < desc.ArraySize && mip_map < desc.MipLevels);
     let row_byte = width as usize * color_data.pixel_byte();
     let subresource = surface * desc.MipLevels + mip_map;
     let data = read_back_rows(&graphics, texture, subresource, row_byte, height as usize)?;
@@ -125,6 +126,7 @@ pub fn read_back_compressed_graph(
         DXGI_FORMAT_BC1_UNORM => 8,
         format => panic!("{format:?}は読み戻せない"),
     };
+    assert!(surface < desc.ArraySize && mip_map < desc.MipLevels);
     let blocks = |size: u32| (size >> mip_map).max(1).div_ceil(4) as usize;
     let row_byte = blocks(desc.Width) * block_byte;
     Ok(read_back_rows(

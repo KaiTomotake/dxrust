@@ -167,19 +167,21 @@ impl Dx {
     /// ログに出力できないとき、[`Error::Log`]を返します。
     pub fn dump_handle_info(&self, handle_type: HandleType) -> Result<(), Error> {
         let inner = self.enter();
-        let entries = inner.handles.entries.borrow();
-        let mut count = 0;
-        for (id, info) in entries.iter() {
-            if info.handle_type != handle_type {
-                continue;
-            }
-            if let Some(resource) = info.resource.upgrade() {
-                inner
-                    .log
-                    .add_system(format_args!("{handle_type:?} {id}: {}", Dump(&*resource)))?;
-                count += 1;
-            }
+        // 出力する間は、一覧の借用を残さない。
+        let resources: Vec<_> = inner
+            .handles
+            .entries
+            .borrow()
+            .iter()
+            .filter(|(_, info)| info.handle_type == handle_type)
+            .filter_map(|(id, info)| Some((*id, info.resource.upgrade()?)))
+            .collect();
+        for (id, resource) in &resources {
+            inner
+                .log
+                .add_system(format_args!("{handle_type:?} {id}: {}", Dump(&**resource)))?;
         }
+        let count = resources.len();
         inner
             .log
             .add_system(format_args!("{handle_type:?}の合計: {count}"))?;

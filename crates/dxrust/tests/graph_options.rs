@@ -6,7 +6,12 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{self, Cursor, ErrorKind},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use common::{
     TempDir,
@@ -25,13 +30,17 @@ use dxrust::{
     Dx,
     Error,
     FileError,
+    FindIterator,
     Graph,
     GraphColorBitDepth,
     GraphOptions,
     GraphicsError,
     HandleType,
     ImageError,
+    LogError,
     Rect,
+    Stream,
+    StreamFunction,
     TextureFormat,
     TextureImage,
     TransColor,
@@ -355,7 +364,7 @@ fn 隣の色に置き換えた画像は不透明度を使う() {
         &[BLACK, [200, 100, 50, 255]],
         &options,
     );
-    // アルファを30にしても描く。透過色だけの画像では、NoBlendで16より大きいアルファは不透明になる。
+    // アルファを51にすると、背景と混ぜる。透過色だけの画像では、NoBlendで16より大きいアルファは不透明になる。
     dx.fill_graph(&graph, color([255, 255, 255, 51])).unwrap();
     // 9 * 0.8 + 255 * 0.2 = 58.2、8では57.4、7では56.6。アルファは、6 * 0.8 + 51 * 0.2 = 15。
     let [r, g, b, _] = draw(&dx, &graph, true)[0];
@@ -512,6 +521,58 @@ fn アルファを掛けた画像にする() {
     let color_data = channels(4, ChannelType::U8);
     let graph = load(&dx, color_data, 3, &source, &default);
     assert_eq!(pixels(&dx, &graph), source);
+}
+
+#[test]
+fn アルファを掛ける前にほかの設定を適用する() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(2, 1).init().unwrap();
+    let premul = GraphOptions {
+        premul_alpha: true,
+        ..Default::default()
+    };
+    // 赤の100をアルファにする。100 * 100 / 255 = 39.2、200 * 100 / 255 = 78.4、50 * 100 / 255 = 19.6
+    let blend = GraphOptions {
+        blend_graph: true,
+        ..premul.clone()
+    };
+    let graph = load(&dx, ColorData::XRGB8, 1, &[[100, 200, 50, 255]], &blend);
+    assert_eq!(pixels(&dx, &graph), [[39, 78, 19, 100]]);
+    // 透過色でない画素には、元のアルファを掛ける。90 * 100 / 255 = 35.2
+    let spread = GraphOptions {
+        trans_color: TransColor::Color(color(KEY)),
+        trans_color_graph: true,
+        ..premul
+    };
+    let source = [KEY, [200, 90, 255, 100]];
+    let graph = load(&dx, ColorData::ARGB8, 2, &source, &spread);
+    assert_eq!(pixels(&dx, &graph), [[0; 4], [78, 35, 100, 100]]);
+}
+
+#[test]
+fn 読み込む画像のアルファの使い方はファイルで決まる() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(1, 1).init().unwrap();
+    let options = GraphOptions {
+        alpha_channel: true,
+        ..Default::default()
+    };
+    let graph = load(&dx, ColorData::XRGB8, 1, &[OTHER], &options);
+    dx.fill_graph(&graph, color([255, 255, 255, 51])).unwrap();
+    clear(&dx, BLACK);
+    dx.draw_graph(0, 0, &graph, true).unwrap();
+    // 不透明度として使うなら、51になる。
+    assert_eq!(screen(&dx).pixel(0, 0)[..3], [255; 3]);
+
+    // 透過色を使わない設定でも、アルファマスクを使う。
+    let options = GraphOptions {
+        trans_color: TransColor::None,
+        ..Default::default()
+    };
+    let image = base_image(ColorData::RGB8, 1, &[OTHER]);
+    let mask = base_image(ColorData::RGB8, 1, &[[0; 4]]);
+    let graph = load_with(&dx, &image, Some(&mask), &options);
+    assert_eq!(draw(&dx, &graph, true), [BACK]);
 }
 
 #[test]
@@ -1054,6 +1115,7 @@ fn テクスチャの形式を調べる() {
             // ファイルから読むと、成分ごとの形式と詰めた形式の区別が変わることがある。
             if matches!(source, ColorData::Channels(_)) {
                 assert_eq!(graph_format.pixel_byte(), expected.pixel_byte());
+                assert_eq!(graph_format.has_alpha(), expected.has_alpha());
             } else {
                 assert_eq!(graph_format, expected, "{source:?} {options:?}");
             }
@@ -1135,7 +1197,7 @@ fn 読み込んだファイルのフルパスを覚える() {
     let image = base_image(ColorData::RGB8, 1, &[OTHER]);
     dx.save_base_image_to_bmp(&path, &image).unwrap();
     let graph = dx.load_graph(dir.0.join(r".\x\..\image.bmp")).unwrap();
-    assert_eq!(dx.graph_file_path(&graph), Ok(Some(path.as_path())));
+    assert_eq!(dx.graph_file_path(&graph), Ok(Some(path)));
 
     // 相対パスは、カレントディレクトリからのパスとする。
     let previous = std::env::current_dir().unwrap();
@@ -1145,7 +1207,7 @@ fn 読み込んだファイルのフルパスを覚える() {
     std::env::set_current_dir(previous).unwrap();
     assert_eq!(
         dx.graph_file_path(&graph.unwrap()),
-        Ok(Some(current.join("image.bmp").as_path()))
+        Ok(Some(current.join("image.bmp")))
     );
 
     let result = dx.load_graph_with_options(dir.0.join("none.bmp"), &GraphOptions::default());
@@ -1153,6 +1215,69 @@ fn 読み込んだファイルのフルパスを覚える() {
         result,
         Err(Error::Core(CoreError::File(FileError::Open { .. })))
     ));
+}
+
+/// カレントディレクトリがなく、`image.bmp`だけを開ける。
+struct NoCurrentDir(Vec<u8>);
+
+impl StreamFunction for NoCurrentDir {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn Stream>> {
+        if path == Path::new("image.bmp") {
+            Ok(Box::new(Cursor::new(self.0.clone())))
+        } else {
+            Err(ErrorKind::NotFound.into())
+        }
+    }
+
+    fn current_dir(&self) -> io::Result<PathBuf> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    fn find(&self, _: &Path) -> io::Result<FindIterator> {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+#[test]
+fn フルパスにできない名前はそのまま覚える() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let dir = TempDir::new();
+    let path = dir.0.join("image.bmp");
+    let image = base_image(ColorData::RGB8, 1, &[OTHER]);
+    dx.save_base_image_to_bmp(&path, &image).unwrap();
+    let data = std::fs::read(&path).unwrap();
+    dx.change_stream_function(Some(Arc::new(NoCurrentDir(data))));
+    let graph = dx.load_graph("image.bmp").unwrap();
+    assert_eq!(dx.graph_file_path(&graph), Ok(Some("image.bmp".into())));
+}
+
+#[test]
+fn ハンドルの情報を出力できないとエラーになる() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = common::builder()
+        .out_application_log_valid_flag(true)
+        .application_log_save_directory(&dir.0)
+        .init()
+        .unwrap();
+    let _graph = dx.make_graph(1, 1).unwrap();
+    // ファイルの全体をロックすると、ほかのハンドルからの書き込みが失敗する。
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(dir.0.join("Log.txt"))
+        .unwrap();
+    file.lock().unwrap();
+    // ハンドルがない種類でも、数を出力できない。
+    for handle_type in [HandleType::Graph, HandleType::Sound] {
+        assert!(matches!(
+            dx.dump_handle_info(handle_type),
+            Err(Error::Log(LogError::Os(_)))
+        ));
+    }
+    file.unlock().unwrap();
+    dx.dump_handle_info(HandleType::Graph).unwrap();
 }
 
 fn wav() -> Vec<u8> {
