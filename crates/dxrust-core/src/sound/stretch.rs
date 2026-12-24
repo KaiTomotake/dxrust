@@ -163,12 +163,13 @@ fn step(
 mod tests {
     use super::*;
 
-    /// 2つ目のチャンネルの`at`と`at + period`だけに値がある波形から求めた周期。
+    /// 3つ目のチャンネルの`at`と`at + period`だけに値がある波形から求めた周期。
     fn period(rate: u32, at: usize, period: usize) -> usize {
         let mut values = vec![0.0; at + period + 1];
         values[at] = 1.0;
         values[at + period] = 1.0;
-        Search::new(rate).period(&[vec![0.0; values.len()], values], 0)
+        let silence = vec![0.0; values.len()];
+        Search::new(rate).period(&[silence.clone(), silence, values], 0)
     }
 
     #[test]

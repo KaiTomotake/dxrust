@@ -149,6 +149,18 @@ mod tests {
     }
 
     #[test]
+    fn 塊の境目でも次の組を返す() {
+        let total = 2 * CHUNK_FRAMES + 3;
+        let mut frames = count_up(0, total);
+        for position in 0..=total {
+            let expected = [position, position + 1]
+                .map(|value| (value < total).then(|| [value as f32, -(value as f32)]));
+            assert_eq!(frames.first_two(), expected, "{position}");
+            frames.advance(1);
+        }
+    }
+
+    #[test]
     fn 長い標本を複製せずにつなげる() {
         let mut frames = count_up(0, 10);
         let added = count_up(10, 3 * CHUNK_FRAMES);

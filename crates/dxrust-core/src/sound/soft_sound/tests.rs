@@ -226,9 +226,12 @@ fn 配置のある小数の音を保存する() {
 
 #[test]
 fn 再生できる音に変換する() {
-    let format = SoundFormat::new(8000, 2, SampleFormat::U8);
+    let format = SoundFormat {
+        channel_mask: 0xB,
+        ..SoundFormat::new(8000, 3, SampleFormat::U8)
+    };
     let mut sound = SoftSound::new(format, 2).unwrap();
-    sound.data_image_mut().copy_from_slice(&[1, 2, 3, 4]);
+    sound.data_image_mut().copy_from_slice(&[1, 2, 3, 4, 5, 6]);
     let pcm = sound.to_pcm().unwrap();
     assert_eq!(pcm.format(), format);
     assert_eq!(pcm.total_samples(), 2);
@@ -247,6 +250,11 @@ fn 書き込みの失敗を返す() {
     }
     let mut buffer = vec![0; 48];
     sound.write_wav(&mut buffer.as_mut_slice()).unwrap();
+    // 偶数の長さなら、標本が最後に書き込むものになる。
+    let sound = SoftSound::new(sound.format(), 2).unwrap();
+    let mut buffer = vec![0; 45];
+    let error = sound.write_wav(&mut buffer.as_mut_slice()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero);
 }
 
 // 標本の読み書き
@@ -587,7 +595,6 @@ fn どの形式でも長さと音程を変える() {
 
 #[test]
 fn 三チャンネル以上でもすべてのチャンネルを変える() {
-    // 最初のチャンネルは無音なので、ほかのチャンネルから周期を求める。
     let wave = sine(73.0, 4000);
     let values: Vec<f32> = wave.iter().flat_map(|&v| [0.0, v * 0.5, v]).collect();
     let source = floats(8000, 3, &values);

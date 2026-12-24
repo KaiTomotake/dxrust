@@ -78,11 +78,15 @@ fn 始めるまで鳴らさず止めたら続きから鳴らす() {
 fn 作った直後の状態に戻す() {
     let (mut mixer, id) = playing(400, &[1.0, 2.0, 3.0, 4.0]);
     assert_next(&mut mixer, &[1.0, 1.4, 1.8, 2.2]);
+    assert_next(&mut mixer, &[2.6, 3.0, 3.4, 3.8]);
     // 戻り値は、戻す前の状態を持つ。
     let before = mixer.player_mut(id).unwrap().reset();
     assert!(before.is_playing());
-    assert_eq!(before.stock(4).samples, 3);
-    assert_eq!(stock(&mut mixer, id, 0), (0, 0));
+    assert_eq!(before.stock(8).samples, 1);
+    // 機器の再生が遅れていても、戻す前の記録を使わない。
+    for played in 0..=8 {
+        assert_eq!(stock(&mut mixer, id, played), (0, 0), "{played}");
+    }
     assert!(!mixer.player_mut(id).unwrap().is_playing());
     let player = mixer.player_mut(id).unwrap();
     player.add(frames(&[5.0, 5.0])).unwrap();
@@ -90,8 +94,7 @@ fn 作った直後の状態に戻す() {
     mixer.player_mut(id).unwrap().start();
     // 端数も残らない。
     assert_next(&mut mixer, &[5.0, 5.0, 5.0, 4.0]);
-    // 記録も残らない。
-    assert_eq!(stock(&mut mixer, id, 5), (1, 1));
+    assert_eq!(stock(&mut mixer, id, 9), (1, 1));
 }
 
 #[test]
@@ -100,10 +103,14 @@ fn すべてのプレイヤーを戻す() {
     let second = mixer.add_player(format(RATE, 1)).unwrap();
     assert_ne!(first, second);
     mixer.player_mut(second).unwrap().start();
-    assert_eq!(mixer.player_count(), 2);
-    assert_eq!(mixer.reset_players().len(), 2);
-    assert_eq!(mixer.player_count(), 2);
-    for id in [first, second] {
+    // 標本があり、始めていないもの
+    let third = mixer.add_player(format(RATE, 1)).unwrap();
+    let player = mixer.player_mut(third).unwrap();
+    player.add(frames(&[1.0, 2.0])).unwrap();
+    assert_eq!(mixer.player_count(), 3);
+    assert_eq!(mixer.reset_players().len(), 3);
+    assert_eq!(mixer.player_count(), 3);
+    for id in [first, second, third] {
         assert!(!mixer.player_mut(id).unwrap().is_playing());
         assert_eq!(stock(&mut mixer, id, 0), (0, 0));
     }
