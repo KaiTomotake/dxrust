@@ -11,7 +11,7 @@ use windows::Win32::{
 /// 字形は、それらを越えてはみ出してよい。
 ///
 /// フォント全体の情報(`head`)には、字形の正しい範囲を書く。範囲を越える字形があると、Windowsは字形の大きさを正しく返さない。
-fn wide_font_file(name: &str, (width, height): (i32, i32)) -> Vec<u8> {
+pub fn wide_font_file(name: &str, (width, height): (i32, i32)) -> Vec<u8> {
     fn join(values: &[i32]) -> Vec<u8> {
         values
             .iter()

@@ -11,12 +11,15 @@ use dxrust_core::{
     Rect,
 };
 
-use super::{Font, StringColor, draw::to_text};
-use crate::{CoreError, Dx, Error};
+use super::{ArrangeOptions, CharShape, Font, StringColor, clamp, draw::to_text};
+use crate::{CoreError, Dx, Error, app::Inner};
 
-fn clamp(value: i64) -> i32 {
-    // イメージの大きさは`i32`に収まるため、端に寄せても、はみ出すことは変わらない。
-    value.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+/// 基本イメージに描く関数での並べ方。画像は、基本イメージに描けない。
+fn arrange_options(inner: &Inner) -> ArrangeOptions {
+    ArrangeOptions {
+        ignore_lf: inner.font.ignore_lf(),
+        uses_images: false,
+    }
 }
 
 /// `glyph`のアルファを濃さとして、`color`を`dest`に混ぜる。`(x, y)`は`glyph`の左上の位置。
@@ -123,7 +126,7 @@ impl Dx {
     /// 字形とメモリのエラーでは、それより前の文字は転送済みです。
     ///
     /// - `dest_edge`の大きさが、`dest`と違うとき: [`CoreError::InvalidArgument`]
-    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)
+    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)。フォントデータファイルに字形がないときは[`FontError::GlyphNotFound`](crate::FontError::GlyphNotFound)
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`](crate::ImageError::OutOfMemory)
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったフォントのとき: [`Error::HandleOwnerMismatch`]
     #[doc(alias = "FontBaseImageBltToHandleWithStrLen")]
@@ -152,22 +155,21 @@ impl Dx {
             .into());
         }
         let options = ColorMatchBltOptions::default();
-        resource.layout(
-            text,
-            vertical,
-            inner.font.ignore_lf(),
-            |glyph_x, glyph_y, glyph| {
-                let x = clamp(i64::from(x) + glyph_x);
-                let y = clamp(i64::from(y) + glyph_y);
-                if let Some(body) = &glyph.body {
-                    body.color_match_blt(body.rect(), dest, x, y, &options)?;
-                }
-                if let (Some(edge), Some(dest)) = (&glyph.edge, &mut dest_edge) {
-                    edge.color_match_blt(edge.rect(), dest, x, y, &options)?;
-                }
-                Ok(())
-            },
-        )?;
+        resource.layout(text, vertical, arrange_options(inner), |placed| {
+            let CharShape::Glyph(glyph) = placed.shape else {
+                return Ok(());
+            };
+            // イメージの大きさは`i32`に収まるため、端に寄せても、はみ出すことは変わらない。
+            let x = clamp(i64::from(x) + placed.x);
+            let y = clamp(i64::from(y) + placed.y);
+            if let Some(body) = &glyph.body {
+                body.color_match_blt(body.rect(), dest, x, y, &options)?;
+            }
+            if let (Some(edge), Some(dest)) = (&glyph.edge, &mut dest_edge) {
+                edge.color_match_blt(edge.rect(), dest, x, y, &options)?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -202,7 +204,7 @@ impl Dx {
     /// 字形とメモリのエラーでは、それより前の文字は描画済みです。
     ///
     /// - `text`の[`Display`](std::fmt::Display)が失敗を返したとき: [`CoreError::InvalidArgument`]
-    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)
+    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)。フォントデータファイルに字形がないときは[`FontError::GlyphNotFound`](crate::FontError::GlyphNotFound)
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`](crate::ImageError::OutOfMemory)
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったフォントのとき: [`Error::HandleOwnerMismatch`]
     #[doc(alias = "FontCacheStringDrawToHandleWithStrLen")]
@@ -232,27 +234,25 @@ impl Dx {
         });
         // 行の並ぶ向きの、画像の端。横書きでは下端、縦書きでは右端になる。
         let mut edge_position = 0;
-        let end = resource.layout(
-            &text,
-            vertical,
-            inner.font.ignore_lf(),
-            |glyph_x, glyph_y, glyph| {
-                let (width, height) = glyph.size();
-                edge_position = edge_position.max(if vertical {
-                    glyph_x + i64::from(width)
-                } else {
-                    glyph_y + i64::from(height)
-                });
-                let position = (i64::from(x) + glyph_x, i64::from(y) + glyph_y);
-                if let Some(edge) = &glyph.edge {
-                    blend_glyph(edge, dest, position, clip, color.edge)?;
-                }
-                if let Some(body) = &glyph.body {
-                    blend_glyph(body, dest, position, clip, color.body)?;
-                }
-                Ok(())
-            },
-        )?;
+        let end = resource.layout(&text, vertical, arrange_options(inner), |placed| {
+            let CharShape::Glyph(glyph) = placed.shape else {
+                return Ok(());
+            };
+            let (width, height) = glyph.size();
+            edge_position = edge_position.max(if vertical {
+                placed.x + i64::from(width)
+            } else {
+                placed.y + i64::from(height)
+            });
+            let position = (i64::from(x) + placed.x, i64::from(y) + placed.y);
+            if let Some(edge) = &glyph.edge {
+                blend_glyph(edge, dest, position, clip, color.edge)?;
+            }
+            if let Some(body) = &glyph.body {
+                blend_glyph(body, dest, position, clip, color.body)?;
+            }
+            Ok(())
+        })?;
         // `u32`に収まらない大きさは、上限にする。
         let size = |value: i64| value.clamp(0, u32::MAX.into()) as u32;
         Ok(if vertical {

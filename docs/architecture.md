@@ -75,7 +75,12 @@
 | `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs`、周りの画素を使う種類は`spatial.rs`。2つの画像の合成は`graph_blend.rs` |
 | `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`shadow.hlsl`が影の計算、`mask.hlsl`がマスクを使った描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルター、`graph_blend.hlsl`が2つの画像の合成に使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
-| `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
+| `crates/dxrust/src/font/source.rs` | 字形の取得元`Source`(GDIのフォントか、フォントデータファイル) |
+| `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`、`font_file.rs`だけがGDIを使う |
+| `crates/dxrust/src/font/data_file.rs` | フォントデータファイルの解析と作成。OSの機能を使わない |
+| `crates/dxrust/src/font/data_font.rs` | フォントデータファイルを読み書きする関数 |
+| `crates/dxrust/src/font/image_font.rs` | 文字の代わりの画像と、代替フォント |
+| `crates/dxrust/src/font/font_file.rs` | インストールしていないフォントの登録`FontFile` |
 | `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
 | `crates/dxrust/src/font/atlas.rs` | 字形をテクスチャに並べる`Atlas` |
 | `crates/dxrust/src/font/placement.rs` | 拡大、回転、自由変形した文字列の、字形の四角形の計算。OSの機能を使わない |
@@ -390,8 +395,12 @@ DxLibのシェーダーは、設定していない定数バッファの0から3�
 
 ### フォント
 
-`FontResource::glyph`で、1文字の字形`Glyph`を得ます。キャッシュになければ、`gdi.rs`で得た画像を`raster.rs`で加工して作ります。
+`FontResource::glyph`で、1文字の字形`Glyph`を得ます。キャッシュになければ、`Source`(`gdi.rs`か`data_file.rs`)から得た画像を`raster.rs`で加工して作ります。
 `Glyph`は、本体と縁の画像、置く位置、次の文字までの幅を持ちます。`Rc`で持つので、キャッシュから追い出されても使い続けられます。
+
+文字を使うフォントは、`FontResource::find`で決めます。文字の代わりの画像と、代替フォントも、ここで探します。
+結果の`FoundFont`から、描くもの(`CharShape`)と、間隔の調整を得ます。字間、縁、行の高さには、見つけたフォントのものを使います。
+代替フォントは、登録したフォントが`Font`として持つので、循環すると解放されません。そのため、登録するときに循環を拒みます。
 
 文字列を並べる位置は、`FontResource::arrange`で計算します。描画と計測が同じ結果になるように、どちらもこの関数を使います。`arrange`は、改行も含む文字ごとの位置と、並べ終えた位置を渡します。描画では、字形の画像の位置に直して渡す`layout`を使い、計測(`measure.rs`)では`arrange`を直接使います。
 

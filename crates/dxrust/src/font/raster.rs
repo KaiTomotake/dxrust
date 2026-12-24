@@ -4,6 +4,8 @@
 
 use dxrust_core::{BaseImage, ColorData, ColorU8, ImageError};
 
+use super::FontImageBitDepth;
+
 /// 指定した長さの、0で埋めた領域を作る。
 pub(super) fn zeroed(len: usize) -> Result<Vec<u8>, ImageError> {
     let mut data = Vec::new();
@@ -68,6 +70,34 @@ impl Coverage {
         for (y, row) in bitmap.rows().enumerate() {
             for x in 0..bitmap.width {
                 coverage.levels[y * bitmap.width + x] = row[x].min(max);
+            }
+        }
+        Ok(coverage)
+    }
+
+    /// フォントデータファイルの画像から作る。`bit16`は、16ビットの形式にするか。このとき、濃さは16段階になる。
+    pub(super) fn from_file(
+        bitmap: &Bitmap<'_>,
+        bit_depth: FontImageBitDepth,
+        bit16: bool,
+    ) -> Result<Self, ImageError> {
+        // 原典の、段階の数を変える表と同じ計算をする。
+        let (max, level): (u8, fn(u16) -> u16) = match (bit_depth, bit16) {
+            (FontImageBitDepth::Bit1, _) => return Self::from_mono(bitmap),
+            (FontImageBitDepth::Bit4, true) => (16, |value| value + u16::from(value > 0)),
+            (FontImageBitDepth::Bit4, false) => (64, |value| value * 64 / 15),
+            (FontImageBitDepth::Bit8, true) => (16, |value| value * 16 / 255),
+            (FontImageBitDepth::Bit8, false) => (255, |value| value),
+        };
+        let mut coverage = Self::new(bitmap.width, bitmap.rows().len(), max)?;
+        for (y, row) in bitmap.rows().enumerate() {
+            for x in 0..bitmap.width {
+                let value = match bit_depth {
+                    // 左の画素が、上位の4ビットにある。
+                    FontImageBitDepth::Bit4 => row[x / 2] >> (4 - x % 2 * 4) & 0xf,
+                    _ => row[x],
+                };
+                coverage.levels[y * bitmap.width + x] = level(value.into()) as u8;
             }
         }
         Ok(coverage)

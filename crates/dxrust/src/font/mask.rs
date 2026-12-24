@@ -1,6 +1,6 @@
 //! マスク画面への文字列の描画。
 
-use super::{Font, draw::to_text};
+use super::{ArrangeOptions, CharShape, Font, draw::to_text};
 use crate::{Dx, Error, graphics::mask_value};
 
 /// 描くとみなす、字形の濃さの下限。255の半分以上。
@@ -58,7 +58,7 @@ impl Dx {
     ///
     /// - マスク画面がないとき: [`GraphicsError::MaskScreenNotCreated`](crate::GraphicsError::MaskScreenNotCreated)
     /// - `text`の[`Display`](std::fmt::Display)が失敗を返したとき: [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
-    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)
+    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)。フォントデータファイルに字形がないときは[`FontError::GlyphNotFound`](crate::FontError::GlyphNotFound)
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`](crate::ImageError::OutOfMemory)
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったフォントのとき: [`Error::HandleOwnerMismatch`]
     /// - 描画を使わない設定のとき、[`Dx::shadow_map_draw`]でシャドウマップに描いているとき、
@@ -78,32 +78,34 @@ impl Dx {
         let inner = self.enter();
         let resource = font.get(inner)?;
         self.write_mask_screen(|screen, area| {
-            resource.layout(
-                &text,
-                false,
-                inner.font.ignore_lf(),
-                |glyph_x, glyph_y, glyph| {
-                    // 描画先の大きさは`i32`に収まるため、`i32`で表せない位置の字形は、必ずはみ出す。
-                    let position = (
-                        i32::try_from(i64::from(x) + glyph_x),
-                        i32::try_from(i64::from(y) + glyph_y),
-                    );
-                    let (Ok(x), Ok(y)) = position else {
-                        return Ok(());
-                    };
-                    let alpha = |image: &Option<_>, x, y| {
-                        let image: Option<&dxrust_core::BaseImage> = image.as_ref();
-                        // 本体と縁の画像は、同じ大きさである。
-                        image
-                            .and_then(|image| image.get_pixel(x, y).ok())
-                            .map_or(0, |color| color.a)
-                    };
-                    screen.draw_shape(area, (x, y), glyph.size(), mask_value(flag), |x, y| {
-                        coverage(alpha(&glyph.body, x, y), alpha(&glyph.edge, x, y)) >= MIN_COVERAGE
-                    });
-                    Ok(())
-                },
-            )?;
+            let options = ArrangeOptions {
+                ignore_lf: inner.font.ignore_lf(),
+                uses_images: false,
+            };
+            resource.layout(&text, false, options, |placed| {
+                let CharShape::Glyph(glyph) = placed.shape else {
+                    return Ok(());
+                };
+                // 描画先の大きさは`i32`に収まるため、`i32`で表せない位置の字形は、必ずはみ出す。
+                let position = (
+                    i32::try_from(i64::from(x) + placed.x),
+                    i32::try_from(i64::from(y) + placed.y),
+                );
+                let (Ok(x), Ok(y)) = position else {
+                    return Ok(());
+                };
+                let alpha = |image: &Option<_>, x, y| {
+                    let image: Option<&dxrust_core::BaseImage> = image.as_ref();
+                    // 本体と縁の画像は、同じ大きさである。
+                    image
+                        .and_then(|image| image.get_pixel(x, y).ok())
+                        .map_or(0, |color| color.a)
+                };
+                screen.draw_shape(area, (x, y), glyph.size(), mask_value(flag), |x, y| {
+                    coverage(alpha(&glyph.body, x, y), alpha(&glyph.edge, x, y)) >= MIN_COVERAGE
+                });
+                Ok(())
+            })?;
             Ok(())
         })
     }
