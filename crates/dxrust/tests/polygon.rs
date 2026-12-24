@@ -7,6 +7,7 @@
 mod common;
 
 use common::{
+    TempDir,
     assert_pixels,
     graph::{Rgba, alpha_graph, clear, color, opaque_graph, screen},
     scene::{
@@ -23,6 +24,8 @@ use common::{
 };
 use dxrust::{
     BlendMode,
+    ChannelFormat,
+    ChannelType,
     ColorU8,
     CoreError,
     Culling,
@@ -37,6 +40,8 @@ use dxrust::{
     PrimitiveType,
     Rect,
     TextureAddressMode,
+    TextureFormat,
+    TextureImage,
     Vector,
     VectorD,
     Vertex2d,
@@ -1073,4 +1078,52 @@ fn 使えない画像を拒む() {
             "{method:?}"
         );
     }
+}
+
+#[test]
+fn 縮小して描くと大きさに合うミップマップを使う() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    set_ortho_camera(&dx);
+    // 32×16から1×1までのミップマップ。大きさごとに色を変える。
+    let level_color = |level: u8| [10 + level * 40, 200 - level * 30, level * 9, 255];
+    let data = (0..6)
+        .flat_map(|level| {
+            let pixel_num = (32 >> level) * (16_usize >> level).max(1);
+            std::iter::repeat_n(level_color(level), pixel_num).flatten()
+        })
+        .collect();
+    let format = ChannelFormat::new(4, ChannelType::U8).unwrap();
+    let format = TextureFormat::Normal(format.into());
+    let image = TextureImage::new(format, 32, 16, 6, false, data).unwrap();
+    let dir = TempDir::new();
+    let path = dir.0.join("texture.dds");
+    dx.save_texture_image_to_dds(&path, &image).unwrap();
+    let graph = dx.load_graph(&path).unwrap();
+    for method in METHODS {
+        for draw_mode in [DrawMode::Nearest, DrawMode::Bilinear] {
+            dx.set_draw_mode(draw_mode);
+            for level in 0..4 {
+                let rect = Rect::new(8, 8, 8 + (32 >> level), 8 + (16 >> level));
+                let points = rectangle(rect, WHITE);
+                let image = render(&dx, || {
+                    method.draw(
+                        &dx,
+                        &points,
+                        PrimitiveType::TriangleList,
+                        Some(&graph),
+                        false,
+                    )
+                });
+                assert_pixels(&image, |x, y| {
+                    if rect.contains_point((x as i32, y as i32)) {
+                        level_color(level)
+                    } else {
+                        BACK
+                    }
+                });
+            }
+        }
+    }
+    dx.end().unwrap();
 }

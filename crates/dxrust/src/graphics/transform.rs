@@ -36,9 +36,19 @@ pub(super) struct Transform {
     /// 画面上で、射影後の原点が移る位置。
     pub(super) screen_center: (f64, f64),
     viewport: MatrixD,
+    /// `viewport`を設定したときの`screen_size`。
+    viewport_screen_size: (f64, f64),
     pub(super) projection_viewport: MatrixD,
     /// `projection_viewport`の逆行列。求められなければ`None`。
     inverse_projection_viewport: Option<MatrixD>,
+}
+
+/// ビュー座標と、画素の座標とZバッファの値の変換。
+pub(super) struct ViewToPixel {
+    pub(super) matrix: MatrixD,
+    pub(super) inverse: MatrixD,
+    /// 手前のクリップ面から奥のクリップ面までの、ビュー座標のZ座標の差。右手座標系では負になる。
+    pub(super) depth_range: f64,
 }
 
 impl Transform {
@@ -60,6 +70,7 @@ impl Transform {
             projection,
             screen_center: (width / 2.0, height / 2.0),
             viewport: MatrixD::IDENTITY,
+            viewport_screen_size: (width, height),
             projection_viewport: MatrixD::IDENTITY,
             inverse_projection_viewport: None,
         };
@@ -132,6 +143,7 @@ impl Transform {
         }
         self.screen_center = center;
         self.viewport = matrix;
+        self.viewport_screen_size = self.screen_size;
         self.refresh_projection_viewport();
         Ok(())
     }
@@ -142,12 +154,48 @@ impl Transform {
         let (width, height) = self.screen_size;
         let scale = self.draw_3d_scale;
         self.viewport = MatrixD::viewport(x, y, width * scale, height * scale);
+        self.viewport_screen_size = self.screen_size;
         self.refresh_projection_viewport();
     }
 
     fn refresh_projection_viewport(&mut self) {
         self.projection_viewport = self.projection_matrix * self.viewport;
         self.inverse_projection_viewport = self.projection_viewport.inverse();
+    }
+
+    /// 描画先の大きさが`size`のときの、ビュー座標と画素の座標の変換を返す。
+    ///
+    /// カメラを設定したときの描画先と大きさが違えば、同じものが映るように拡大か縮小をする。
+    /// `reversed_z`は、Z値が、手前で1、奥で0になるか。逆の変換ができなければ`None`を返す。
+    pub(super) fn view_to_pixel(
+        &self,
+        (width, height): (u32, u32),
+        reversed_z: bool,
+    ) -> Option<ViewToPixel> {
+        let (screen_width, screen_height) = self.viewport_screen_size;
+        let scale = [
+            f64::from(width) / screen_width,
+            f64::from(height) / screen_height,
+        ];
+        let mut matrix = self.projection_viewport;
+        for [x, y, z, w] in &mut matrix.m {
+            *x *= scale[0];
+            *y *= scale[1];
+            if reversed_z {
+                *z = *w - *z;
+            }
+        }
+        let inverse = matrix.inverse()?;
+        let view_z = |depth| {
+            let center = VectorD::new(f64::from(width) / 2.0, f64::from(height) / 2.0, depth);
+            Some(divide_by_w(center.with_w(1.0).transform(&inverse))?.z)
+        };
+        let (near, far) = if reversed_z { (1.0, 0.0) } else { (0.0, 1.0) };
+        Some(ViewToPixel {
+            depth_range: view_z(far)? - view_z(near)?,
+            matrix,
+            inverse,
+        })
     }
 
     /// ワールド座標を、Wで割る前の画面座標に変換する。
