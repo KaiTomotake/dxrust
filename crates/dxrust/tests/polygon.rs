@@ -539,6 +539,90 @@ fn 範囲の外の画像の座標() {
 }
 
 #[test]
+fn 画像がなければ画像の座標は結果を変えない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    set_ortho_camera(&dx);
+    let border = TextureAddressMode::Border;
+    dx.set_texture_address_mode_uv(border, border, Some(0))
+        .unwrap();
+    let points =
+        rectangle(ALL, RED).map(|(position, (u, v), rgba)| (position, (u + 2.0, v - 3.0), rgba));
+    let list = PrimitiveType::TriangleList;
+    for method in METHODS {
+        for trans in [false, true] {
+            let image = render(&dx, || method.draw(&dx, &points, list, None, trans));
+            assert_pixels(&image, |_, _| RED);
+        }
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 種類の違う図形を続けて描く() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    set_ortho_camera(&dx);
+    for method in METHODS {
+        let image = render(&dx, || {
+            let draw = |points: &[Point], primitive_type| {
+                method.draw(&dx, points, primitive_type, None, false)
+            };
+            draw(
+                &[point(2.5, 20.5, GREEN), point(12.5, 20.5, GREEN)],
+                PrimitiveType::LineList,
+            )?;
+            draw(
+                &rectangle(Rect::new(2, 3, 12, 13), RED),
+                PrimitiveType::TriangleList,
+            )?;
+            draw(
+                &[30.5, 32.5, 34.5].map(|x| point(x, 5.5, BLUE)),
+                PrimitiveType::PointList,
+            )?;
+            draw(
+                &rectangle(Rect::new(20, 30, 40, 40), WHITE),
+                PrimitiveType::TriangleList,
+            )
+        });
+        assert_pixels(&image, |x, y| match (x, y) {
+            (2..12, 20) => GREEN,
+            (2..12, 3..13) => RED,
+            (30 | 32 | 34, 5) => BLUE,
+            (20..40, 30..40) => WHITE,
+            _ => BACK,
+        });
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 透過色だけの画像は線形補間のときだけ混ぜる() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    set_ortho_camera(&dx);
+    // `make_graph`で作った画像のアルファは、描くかを決めるためだけに使う。
+    let graph = dx.make_graph(2, 1).unwrap();
+    let texel = [200, 100, 50, 102];
+    dx.fill_graph(&graph, color(texel)).unwrap();
+    let points = rectangle(ALL, WHITE);
+    let list = PrimitiveType::TriangleList;
+    for method in METHODS {
+        for (draw_mode, expected) in [
+            (DrawMode::Nearest, texel),
+            // 色は 200 * 0.4 + 100 * 0.6 など、アルファは 102 * 0.4 + 255 * 0.6 = 40.8 + 153
+            (DrawMode::Bilinear, [140, 100, 80, 194]),
+        ] {
+            dx.set_draw_mode(draw_mode);
+            clear(&dx, [100, 100, 100, 255]);
+            method.draw(&dx, &points, list, Some(&graph), true).unwrap();
+            assert_pixels(&screen(&dx), |_, _| expected);
+        }
+    }
+    dx.end().unwrap();
+}
+
+#[test]
 fn 頂点の色と設定を掛ける() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();
@@ -561,6 +645,13 @@ fn 頂点の色と設定を掛ける() {
         };
         // 画像がなければ、頂点の色になる。混ぜずに、アルファも書き込む。
         let [r, g, b] = diffuse;
+        assert_eq!(draw(None, false), [r as u8, g as u8, b as u8, 128]);
+        // `set_use_no_blend_mode_param`を使うと、`param`も掛ける。
+        dx.set_use_no_blend_mode_param(true);
+        dx.set_draw_blend_mode(BlendMode::NoBlend, 200);
+        let alpha = (128 * 200 / 255) as u8;
+        assert_eq!(draw(None, false), [r as u8, g as u8, b as u8, alpha]);
+        dx.set_use_no_blend_mode_param(false);
         assert_eq!(draw(None, false), [r as u8, g as u8, b as u8, 128]);
         // 画像があれば、画像の色を掛ける。
         let textured = [0, 1, 2].map(|i| diffuse[i] * f64::from(texel[i]) / 255.0);
@@ -787,7 +878,7 @@ fn 二次元の頂点の正しくない値を拒む() {
         check(Vertex2d { position, ..good });
     }
     // 逆数を、`f32`の正規化数で表せない値。
-    for rhw in [0.0, -1.0, 1e-40, 1.5e38] {
+    for rhw in [0.0, -1.0, 1e-40, 5e-39, 1.5e38] {
         check(Vertex2d { rhw, ..good });
     }
     for (z, rhw) in [(0.0, 1e-37), (1.0, 8e37)] {
@@ -809,25 +900,25 @@ fn 三次元の頂点の正しくない値を拒む() {
     set_ortho_camera(&dx);
     clear(&dx, BACK);
     let good = vertex_3d(point(1.0, 1.0, RED));
-    let check = |bad: Vertex3d<f64>, name| {
+    let check = |bad: Vertex3d<f64>| {
         let vertices = [good, good, bad];
-        assert_invalid(dx.draw_polygon_3d(&vertices, None, false), name);
+        assert_invalid(dx.draw_polygon_3d(&vertices, None, false), "vertices");
         assert_invalid(
             dx.draw_polygon_indexed_3d(&vertices, &[0, 1, 2], None, false),
-            name,
+            "vertices",
         );
     };
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         for position in [v(bad, 0.0, 0.0), v(0.0, bad, 0.0), v(0.0, 0.0, bad)] {
-            check(Vertex3d { position, ..good }, "vertices");
+            check(Vertex3d { position, ..good });
         }
         let bad = bad as f32;
         for uv in [(bad, 0.0), (0.0, bad)] {
-            check(Vertex3d { uv, ..good }, "vertices");
+            check(Vertex3d { uv, ..good });
         }
     }
     for position in [v(1e39, 0.0, 0.0), v(0.0, -1e39, 0.0), v(0.0, 0.0, 1e39)] {
-        check(Vertex3d { position, ..good }, "position");
+        check(Vertex3d { position, ..good });
     }
     assert_eq!(painted_bounds(&screen(&dx), BACK), None);
     dx.end().unwrap();

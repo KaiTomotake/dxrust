@@ -368,7 +368,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 
 | DxLib | dxrust | 理由 |
 |---|---|---|
-| `SetUseLarge3DPositionSupport`を有効にしたときだけ、原点から遠い図形の座標を`f64`で計算する | 3D図形、3Dのポリゴン、ビルボードの座標を、常にビュー座標まで`f64`で計算する | 設定し忘れによる誤差をなくすため |
+| `SetUseLarge3DPositionSupport`を有効にしたときだけ、原点から遠い図形の座標を`f64`で計算する。`DrawCubeSet3D`、3Dのポリゴン、ビルボードは、有効にしても`f32`で計算する | 3D図形、3Dのポリゴン、ビルボードの座標を、常にビュー座標まで`f64`で計算する | 設定し忘れによる誤差をなくすため |
 | 鏡面反射光の色`SpcColor`を渡す | 渡さない | ライトを使わない描画では、結果に影響しないため。ライトに対応するときに加える |
 | `Color`や`DifColor`のアルファは使わない。使うのは`CUBEDATA`だけ | `color`のアルファを不透明度として使う | 2D描画の色と揃えるため |
 | `DrawCube3D`、`DrawSphere3D`、`DrawCapsule3D`、`DrawCylinder3D`、`DrawTube3D`、`DrawCone3D`では、`SetDrawBlendMode`の`BlendParam`を2回掛ける | 1回だけ掛ける | ほかの描画と、不透明度を一致させるため |
@@ -376,7 +376,10 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | 直方体は、`Pos1`と`Pos2`の大小の組み合わせによって、面が裏返る | 大小によらず、外側が表になる | カリングで、外側の面が消えるのを防ぐため |
 | `DivNum`を大きくすると、頂点の番号が16ビットに収まらず、形が崩れる。負の値も渡せる | `div_num`を`u8`で受け取る | 正しく描ける範囲だけを渡せるようにするため |
 | 円柱、円錐、管の両端の点が同じだと、座標が非数になる | 何も描かない | 大きさがない図形のため |
-| 半径に負の値を渡すと、裏返った図形などになる | 0以下の半径では何も描かない。管では、負の半径を0とみなす | 同上 |
+| 半径が0なら、塗りつぶさないときに、軸に沿った線などを描く。負なら、裏返った図形などになる | 0以下の半径では何も描かない。管では、負の半径を0とみなす | 同上 |
+| 内側の半径が0の管を塗りつぶさずに描くと、軸の線を、軸の周りの頂点の数だけ重ねる | 1回だけ描く | 半透明で、軸の線だけが濃くなるのを防ぐため |
+| 点、線、三角形のほかの図形では、`DX_BLENDMODE_NOBLEND`のとき、`SetUseNoBlendModeParam`を無視する | どの図形も`set_use_no_blend_mode_param`に従う | ほかの描画と、不透明度を一致させるため |
+| 点、線、三角形のほかの図形では、`DX_BLENDMODE_INVSRC`で、色によらず黒になる | どの図形も色を反転する | 2D描画と揃えるため |
 | 無限大や非数の座標と半径を渡せる | `Error`を返す | 描かれない原因に気付けるようにするため |
 | `DrawPixel3D`、`DrawLine3D`、`DrawTriangle3D`には、フォグがかからない | かかる | 3D描画の見え方を揃えるため |
 
@@ -416,7 +419,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 |---|---|---|
 | `DrawBillboard3D`と`DrawRectBillboard3D`に、中心、大きさ、角度、反転を並べて渡す | `BillboardStyle`にまとめる。既定値を使える | 引数の順序の間違いを防ぐため |
 | `DrawRotaGraph3D`と`DrawRota2Graph3D` | `draw_rota_graph_3d`。中心と縦横の拡大率は`RotaGraph3dStyle`で指定する | 違いが、中心と縦横の拡大率を指定できるかだけのため |
-| `DrawGraph3D`、`DrawExtendGraph3D`、`DrawRotaGraph3D`、`DrawRota2Graph3D`は、頂点の位置をCPUで画面の座標に直し、2D描画と同じ方法で描く。`SetTransformTo2D`の行列も掛かり、視点の後ろに出た頂点は、上下左右が反転した位置になる | ビルボードと同じように、3D描画として描く。`set_transform_to_2d`の行列は掛からない | 視点の近くで形が崩れるのを防ぎ、ビルボードと揃えるため |
+| `DrawGraph3D`、`DrawExtendGraph3D`、`DrawRotaGraph3D`、`DrawRota2Graph3D`は、頂点の位置をCPUで計算し、2D描画のシェーダーで描く。`SetTransformTo2D`の行列が掛かり、`SetTextureAddressTransform`と`SetTextureAddressTransformMatrix`は効かない | ビルボードと同じように、3D描画として描く。`set_transform_to_2d`の行列は掛からず、`set_texture_address_transform`と`set_texture_address_transform_matrix`に従う | ビルボードと揃えるため |
 | ビルボードと、`DrawGraph3D`などの画像には、フォグがかからない | かかる | 3D描画の見え方を揃えるため |
 | `DrawRectBillboard3D`は、範囲が画像の右や下にはみ出すと、内側に縮める。左や上にはみ出すと、何も描かずに成功を返す | `Error`を返す | `derivation_graph`と揃えるため |
 | 無限大や非数の座標、大きさ、角度を渡せる | `Error`を返す | 描かれない原因に気付けるようにするため |

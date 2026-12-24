@@ -266,11 +266,12 @@ impl Painter<'_> {
             .setting
             .graph_state(transparency.filter(|_| trans), false);
         let mut state = match self.texture {
-            Some(_) => state,
+            Some(_) => state.with_texture_address(&self.setting),
+            // 白い画像のどこを読んでも同じ色になるように、範囲の外の扱いは既定のままにする。
             None => without_graph_color(state),
         };
         state.topology = topology;
-        state.with_texture_address(&self.setting)
+        state
     }
 
     /// 頂点をそのまま使って描く。
@@ -290,13 +291,15 @@ impl Painter<'_> {
 
     /// 3D描画の頂点を、`indices`の順に描く。`state`は、2D描画の状態。
     ///
-    /// カメラから見た位置が`f32`で表せる範囲を超える頂点があれば、何も描かずに`Error`を返す。
+    /// `f32`で表せる範囲を超える頂点があれば、何も描かずに、`name`の引数の`Error`を返す。
     pub(super) fn draw_3d(
         &self,
+        name: &'static str,
         state: DrawState,
         vertices: impl IntoIterator<Item = LocalVertex>,
         indices: &[usize],
     ) -> Result<(), Error> {
+        let use_height = self.setting.depth_fog.uses_height();
         let (state, vertices) = self.state.transform(|transform| {
             // 原点から遠くてもずれないように、ビュー座標までは`f64`で計算する。
             let vertices: Option<Vec<_>> = vertices
@@ -304,17 +307,19 @@ impl Painter<'_> {
                 .map(|vertex| {
                     let world_pos = vertex.position.transform(&transform.world);
                     let view_pos = world_pos.transform(&transform.camera.view);
-                    [view_pos.x, view_pos.y, view_pos.z, world_pos.y]
+                    // 高さは、高さによるフォグだけに使う。
+                    let world_y = if use_height { world_pos.y } else { 0.0 };
+                    [view_pos.x, view_pos.y, view_pos.z, world_y]
                         .iter()
                         .all(|&value| (value as f32).is_finite())
-                        .then(|| Vertex::new_3d(view_pos, world_pos.y, vertex.uv, vertex.diffuse))
+                        .then(|| Vertex::new_3d(view_pos, world_y, vertex.uv, vertex.diffuse))
                 })
                 .collect();
             (state.into_3d(&self.setting, transform), vertices)
         });
         let vertices = vertices.ok_or(CoreError::invalid_argument(
-            "position",
-            "カメラから見た位置が、f32で表せる範囲を超えています",
+            name,
+            "カメラから見た位置か、フォグに使う高さが、f32で表せる範囲を超えています",
         ))?;
         let vertices: Vec<_> = indices.iter().map(|&i| vertices[i]).collect();
         self.draw(&state, &vertices)
@@ -323,11 +328,13 @@ impl Painter<'_> {
     /// 単色の3Dの図形を描く。
     pub(super) fn draw_solid_3d(
         &self,
+        name: &'static str,
         topology: Topology,
         vertices: impl IntoIterator<Item = (VectorD, ColorU8)>,
         indices: &[usize],
     ) -> Result<(), Error> {
         self.draw_3d(
+            name,
             self.setting
                 .solid_state(topology)
                 .with_culling(&self.setting),
@@ -432,7 +439,7 @@ impl Dx {
         let state = painter
             .graph_state(order.topology, trans)
             .with_culling(&painter.setting);
-        painter.draw_3d(state, vertices, &order.indices)
+        painter.draw_3d("vertices", state, vertices, &order.indices)
     }
 }
 
@@ -464,7 +471,8 @@ impl Dx {
 ///   [`PrimitiveType::LineList`]なら2の倍数、続けて描く種類なら、1つ目の図形を作れる数以上が必要です。
 /// - 番号が、負の値か、頂点の数以上のとき: [`CoreError::InvalidArgument`]
 /// - 頂点の座標か画像の座標が、無限大か非数のとき: [`CoreError::InvalidArgument`]
-/// - 3D描画で、カメラから見た頂点の位置が、`f32`で表せる範囲を超えるとき: [`CoreError::InvalidArgument`]
+/// - 3D描画で、カメラから見た頂点の位置が、`f32`で表せる範囲を超えるとき: [`CoreError::InvalidArgument`]。
+///   [`Dx::set_vertical_fog_enable`]が有効なら、ワールド座標のY座標が範囲を超えるときも同じです。
 /// - ほかは、[`Dx::draw_graph`]と同じです。
 impl Dx {
     /// 三角形を描きます。`DrawPolygon`に当たります。

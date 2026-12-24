@@ -51,7 +51,8 @@ fn check_radius<T: Real>(name: &'static str, radius: T) -> Result<f64, CoreError
 /// # Errors
 ///
 /// - 座標か半径が無限大か非数のとき: [`CoreError::InvalidArgument`]
-/// - カメラから見た図形の位置が、`f32`で表せる範囲を超えるとき: [`CoreError::InvalidArgument`]
+/// - カメラから見た図形の位置が、`f32`で表せる範囲を超えるとき: [`CoreError::InvalidArgument`]。
+///   [`Dx::set_vertical_fog_enable`]が有効なら、ワールド座標のY座標が範囲を超えるときも同じです。
 /// - 軸の両端の間の長さを、`f64`で表せないとき: [`CoreError::InvalidArgument`]
 /// - 描画を使わない設定のときと、描画の資源を作れないとき: [`Error::Graphics`]
 ///
@@ -69,7 +70,7 @@ impl Dx {
     ) -> Result<(), Error> {
         self.enter();
         let position = check_position("position", position)?;
-        self.draw_shape_3d(Topology::Points, &[position], color, &[0])
+        self.draw_shape_3d("position", Topology::Points, &[position], color, &[0])
     }
 
     /// 太さが1画素の線を描きます。`DrawLine3D`と`DrawLine3DD`に当たります。
@@ -83,7 +84,7 @@ impl Dx {
     ) -> Result<(), Error> {
         self.enter();
         let positions = [check_position("pos1", pos1)?, check_position("pos2", pos2)?];
-        self.draw_shape_3d(Topology::Lines, &positions, color, &[0, 1])
+        self.draw_shape_3d("pos1, pos2", Topology::Lines, &positions, color, &[0, 1])
     }
 
     /// 三角形を描きます。`DrawTriangle3D`と`DrawTriangle3DD`に当たります。
@@ -105,11 +106,18 @@ impl Dx {
             check_position("pos2", pos2)?,
             check_position("pos3", pos3)?,
         ];
-        if fill {
-            self.draw_shape_3d(Topology::Triangles, &positions, color, &[0, 1, 2])
+        let indices: &[_] = if fill {
+            &[0, 1, 2]
         } else {
-            self.draw_shape_3d(Topology::Lines, &positions, color, &[0, 1, 1, 2, 2, 0])
-        }
+            &[0, 1, 1, 2, 2, 0]
+        };
+        self.draw_shape_3d(
+            "pos1, pos2, pos3",
+            mesh_topology(fill),
+            &positions,
+            color,
+            indices,
+        )
     }
 
     /// 辺が座標軸と平行な直方体を描きます。`DrawCube3D`と`DrawCube3DD`に当たります。
@@ -144,7 +152,7 @@ impl Dx {
         self.enter();
         let pos1 = check_position("pos1", pos1)?;
         let pos2 = check_position("pos2", pos2)?;
-        self.draw_mesh(&Mesh::cube(pos1, pos2, fill), color, fill)
+        self.draw_mesh("pos1, pos2", &Mesh::cube(pos1, pos2, fill), color, fill)
     }
 
     /// いくつもの直方体を、まとめて描きます。`DrawCubeSet3D`に当たります。
@@ -176,7 +184,7 @@ impl Dx {
             );
         }
         self.polygon_painter(None)?
-            .draw_solid_3d(mesh_topology(fill), vertices, &indices)
+            .draw_solid_3d("cubes", mesh_topology(fill), vertices, &indices)
     }
 
     /// 球を描きます。`DrawSphere3D`と`DrawSphere3DD`に当たります。
@@ -200,7 +208,7 @@ impl Dx {
         } else {
             Mesh::default()
         };
-        self.draw_mesh(&mesh, color, fill)
+        self.draw_mesh("center, radius", &mesh, color, fill)
     }
 
     /// カプセル(両端を半球にした円柱)を描きます。`DrawCapsule3D`と`DrawCapsule3DD`に当たります。
@@ -227,7 +235,7 @@ impl Dx {
         } else {
             Mesh::default()
         };
-        self.draw_mesh(&mesh, color, fill)
+        self.draw_mesh("pos1, pos2, radius", &mesh, color, fill)
     }
 
     /// 円柱を描きます。`DrawCylinder3D`と`DrawCylinder3DD`に当たります。
@@ -253,7 +261,7 @@ impl Dx {
         } else {
             Mesh::default()
         };
-        self.draw_mesh(&mesh, color, fill)
+        self.draw_mesh("pos1, pos2, radius", &mesh, color, fill)
     }
 
     /// 厚みのある管を描きます。`DrawTube3D`と`DrawTube3DD`に当たります。
@@ -283,7 +291,7 @@ impl Dx {
         } else {
             Mesh::default()
         };
-        self.draw_mesh(&mesh, color, fill)
+        self.draw_mesh("pos1, pos2, radii", &mesh, color, fill)
     }
 
     /// 円錐を描きます。`DrawCone3D`と`DrawCone3DD`に当たります。
@@ -309,15 +317,29 @@ impl Dx {
         } else {
             Mesh::default()
         };
-        self.draw_mesh(&mesh, color, fill)
+        self.draw_mesh("top, bottom, radius", &mesh, color, fill)
     }
 
-    fn draw_mesh(&self, mesh: &Mesh, color: ColorU8, fill: bool) -> Result<(), Error> {
-        self.draw_shape_3d(mesh_topology(fill), &mesh.positions, color, &mesh.indices)
+    /// `name`は、図形の位置と大きさを決める引数の名前。
+    fn draw_mesh(
+        &self,
+        name: &'static str,
+        mesh: &Mesh,
+        color: ColorU8,
+        fill: bool,
+    ) -> Result<(), Error> {
+        self.draw_shape_3d(
+            name,
+            mesh_topology(fill),
+            &mesh.positions,
+            color,
+            &mesh.indices,
+        )
     }
 
     fn draw_shape_3d(
         &self,
+        name: &'static str,
         topology: Topology,
         positions: &[VectorD],
         color: ColorU8,
@@ -325,7 +347,7 @@ impl Dx {
     ) -> Result<(), Error> {
         let vertices = positions.iter().map(|&position| (position, color));
         self.polygon_painter(None)?
-            .draw_solid_3d(topology, vertices, indices)
+            .draw_solid_3d(name, topology, vertices, indices)
     }
 }
 

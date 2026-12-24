@@ -134,7 +134,7 @@ impl Mesh {
         fill: bool,
     ) -> Result<Self, CoreError> {
         // 長さが0なら、球になる。
-        let (frame, length) = match Frame::between(pos1, pos2)? {
+        let (frame, length) = match Frame::between("pos1, pos2", pos1, pos2)? {
             // 頂点の位置が原典と同じになるように、軸の周りに90度回す。
             Some((frame, length)) => (
                 Frame {
@@ -186,7 +186,7 @@ impl Mesh {
         div_num: u8,
         fill: bool,
     ) -> Result<Self, CoreError> {
-        Self::between(pos1, pos2, div_num, fill, false, |length| {
+        Self::between("pos1, pos2", pos1, pos2, div_num, fill, false, |length| {
             let side = [section(length, radius), section(0.0, radius)];
             if fill {
                 vec![section(length, 0.0), side[0], side[1], section(0.0, 0.0)]
@@ -204,7 +204,7 @@ impl Mesh {
         div_num: u8,
         fill: bool,
     ) -> Result<Self, CoreError> {
-        Self::between(pos1, pos2, div_num, fill, true, |length| {
+        Self::between("pos1, pos2", pos1, pos2, div_num, fill, true, |length| {
             vec![
                 section(length, outer),
                 section(0.0, outer),
@@ -222,7 +222,7 @@ impl Mesh {
         div_num: u8,
         fill: bool,
     ) -> Result<Self, CoreError> {
-        Self::between(top, bottom, div_num, fill, false, |length| {
+        Self::between("top, bottom", top, bottom, div_num, fill, false, |length| {
             let mut sections = vec![section(length, 0.0), section(0.0, radius)];
             if fill {
                 sections.push(section(0.0, 0.0));
@@ -233,6 +233,7 @@ impl Mesh {
 
     /// `pos2`から`pos1`への軸の周りに、`sections`が返す断面の線を回した図形。
     fn between(
+        name: &'static str,
         pos1: VectorD,
         pos2: VectorD,
         div_num: u8,
@@ -240,7 +241,7 @@ impl Mesh {
         closed: bool,
         sections: impl FnOnce(f64) -> Vec<Section>,
     ) -> Result<Self, CoreError> {
-        let Some((frame, length)) = Frame::between(pos2, pos1)? else {
+        let Some((frame, length)) = Frame::between(name, pos2, pos1)? else {
             return Ok(Self::default());
         };
         Ok(Self::lathe(
@@ -272,7 +273,10 @@ impl Mesh {
                     lower.index(i + 1),
                 ];
                 if !fill {
-                    mesh.indices.extend([a, c]);
+                    // 軸の上の線は、1回だけ描く。
+                    if i == 0 || a != b || c != d {
+                        mesh.indices.extend([a, c]);
+                    }
                     continue;
                 }
                 // 頂点が軸の上で重なる三角形は、面積がない。
@@ -320,13 +324,17 @@ const UPRIGHT: Frame = Frame {
 };
 
 impl Frame {
-    /// `start`から`end`への向きを軸とするものと、長さ。長さが0なら`None`。
-    fn between(start: VectorD, end: VectorD) -> Result<Option<(Self, f64)>, CoreError> {
+    /// `start`から`end`への向きを軸とするものと、長さ。長さが0なら`None`。`name`は、2点の引数の名前。
+    fn between(
+        name: &'static str,
+        start: VectorD,
+        end: VectorD,
+    ) -> Result<Option<(Self, f64)>, CoreError> {
         let difference = end - start;
         let length = difference.size();
         if !length.is_finite() {
             return Err(CoreError::invalid_argument(
-                "pos1, pos2",
+                name,
                 "2点の間の長さが、有限の値になるようにしてください",
             ));
         }
@@ -607,19 +615,28 @@ mod tests {
     #[test]
     fn 長さが表せない軸はエラーになる() {
         let far = VectorD::new(1e308, 1e308, 1e308);
-        for mesh in [
-            Mesh::capsule(far, -far, 1.0, 0, true),
-            Mesh::cylinder(far, -far, 1.0, 0, true),
-            Mesh::tube(far, -far, (1.0, 2.0), 0, true),
-            Mesh::cone(far, -far, 1.0, 0, true),
+        for (mesh, expected) in [
+            (Mesh::capsule(far, -far, 1.0, 0, true), "pos1, pos2"),
+            (Mesh::cylinder(far, -far, 1.0, 0, true), "pos1, pos2"),
+            (Mesh::tube(far, -far, (1.0, 2.0), 0, true), "pos1, pos2"),
+            (Mesh::cone(far, -far, 1.0, 0, true), "top, bottom"),
         ] {
-            assert!(matches!(
-                mesh,
-                Err(CoreError::InvalidArgument {
-                    name: "pos1, pos2",
-                    ..
-                })
-            ));
+            assert!(
+                matches!(mesh, Err(CoreError::InvalidArgument { name, .. }) if name == expected)
+            );
         }
+    }
+
+    #[test]
+    fn 内側の半径が0の管は軸の線を1回だけ描く() {
+        let mesh = Mesh::tube(POS1, POS2, (0.0, 2.0), 3, false).unwrap();
+        let on_axis = |index: usize| mesh.positions[index] == POS1 || mesh.positions[index] == POS2;
+        let lines = mesh
+            .indices
+            .chunks(2)
+            .filter(|line| on_axis(line[0]) && on_axis(line[1]));
+        assert_eq!(lines.count(), 1);
+        // 外側の側面の線、両端の半径の線、外側の2つの輪が、7本ずつ。
+        assert_eq!(mesh.indices.len(), (1 + 7 * 5) * 2);
     }
 }

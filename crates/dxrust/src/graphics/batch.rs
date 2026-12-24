@@ -103,6 +103,8 @@ pub(super) const SHADER_3D: &str =
 
 /// 1回にまとめる頂点の数の上限。四角形で2048個に当たる。どの[`Topology`]でも、図形の途中で分かれない。
 const VERTEX_NUM: usize = 2048 * 6;
+// どの`Topology`でも、`VERTEX_NUM`個ずつに分けたときに、図形の途中で分かれない。
+const _: () = assert!(VERTEX_NUM.is_multiple_of(6));
 
 /// 並べた頂点から作る図形。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

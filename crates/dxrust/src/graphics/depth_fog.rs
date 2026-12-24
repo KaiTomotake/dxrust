@@ -210,6 +210,13 @@ pub(super) struct DepthFogSetting {
     vertical_fog: FogSetting,
 }
 
+impl DepthFogSetting {
+    /// 3D描画で、ワールド座標のY座標を使うか。
+    pub(super) fn uses_height(&self) -> bool {
+        self.vertical_fog.enable
+    }
+}
+
 impl Default for DepthFogSetting {
     fn default() -> Self {
         let fog = FogSetting {

@@ -78,18 +78,26 @@ struct Board {
 }
 
 impl Painter<'_> {
-    fn draw_board(&self, position: VectorD, board: Board, trans: bool) -> Result<(), Error> {
+    /// `name`は、位置と大きさを決める引数の名前。
+    fn draw_board(
+        &self,
+        name: &'static str,
+        position: VectorD,
+        board: Board,
+        trans: bool,
+    ) -> Result<(), Error> {
         let (left, bottom) = board.left_bottom;
         let (right, top) = (left + board.size.0, bottom + board.size.1);
         let (sin, cos) = board.angle.sin_cos();
         let corners = [(left, top), (right, top), (left, bottom), (right, bottom)]
             .map(|(x, y)| (x * cos - y * sin, x * sin + y * cos));
-        self.draw_corners(position, corners, board.reverse, trans)
+        self.draw_corners(name, position, corners, board.reverse, trans)
     }
 
     /// 画像の左上、右上、左下、右下を、`position`からカメラの右と上の向きに`corners`だけ離れた位置に描く。
     fn draw_corners(
         &self,
+        name: &'static str,
         position: VectorD,
         corners: [(f64, f64); 4],
         (reverse_x, reverse_y): (bool, bool),
@@ -114,7 +122,7 @@ impl Painter<'_> {
                 diffuse,
             });
         let state = self.graph_state(Topology::Triangles, trans);
-        self.draw_3d(state, vertices, &[0, 1, 2, 3, 2, 1])
+        self.draw_3d(name, state, vertices, &[0, 1, 2, 3, 2, 1])
     }
 }
 
@@ -134,7 +142,8 @@ impl Painter<'_> {
 ///
 /// - 座標、大きさ、角度などが無限大か非数のとき: [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
 /// - カメラから見た画像の位置が、`f32`で表せる範囲を超えるとき:
-///   [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)
+///   [`CoreError::InvalidArgument`](crate::CoreError::InvalidArgument)。
+///   [`Dx::set_vertical_fog_enable`]が有効なら、ワールド座標のY座標が範囲を超えるときも同じです。
 /// - ほかは、[`Dx::draw_graph`]と同じです。
 impl Dx {
     /// 画像を、カメラの方を向く板として描きます。`DrawBillboard3D`に当たります。
@@ -181,7 +190,7 @@ impl Dx {
             reverse: (reverse_x, reverse_y),
         };
         self.polygon_painter(Some(graph))?
-            .draw_board(position, board, trans)
+            .draw_board("position, style", position, board, trans)
     }
 
     /// 画像の`rect`の範囲だけを、カメラの方を向く板として描きます。`DrawRectBillboard3D`に当たります。
@@ -223,6 +232,7 @@ impl Dx {
         let [left_top, right_top, right_bottom, left_bottom] =
             corners.map(|(x, y)| (f64::from(x), f64::from(y)));
         self.polygon_painter(Some(graph))?.draw_corners(
+            "position, corners",
             position,
             [left_top, right_top, left_bottom, right_bottom],
             (false, false),
@@ -240,7 +250,13 @@ impl Dx {
         graph: &Graph,
         trans: bool,
     ) -> Result<(), Error> {
-        self.draw_rota_graph_3d(position, &RotaGraph3dStyle::default(), graph, trans)
+        self.draw_rota(
+            "position",
+            position,
+            &RotaGraph3dStyle::default(),
+            graph,
+            trans,
+        )
     }
 
     /// 画像を拡大か縮小し、中心が`position`になるように描きます。`DrawExtendGraph3D`に当たります。
@@ -260,7 +276,7 @@ impl Dx {
             rate,
             ..Default::default()
         };
-        self.draw_rota_graph_3d(position, &style, graph, trans)
+        self.draw_rota("position, rate", position, &style, graph, trans)
     }
 
     /// 画像を拡大、回転、反転して描きます。`DrawRotaGraph3D`と`DrawRota2Graph3D`に当たります。
@@ -270,6 +286,18 @@ impl Dx {
     #[doc(alias = "DrawRota2Graph3D")]
     pub fn draw_rota_graph_3d<T: Real>(
         &self,
+        position: Vector3<T>,
+        style: &RotaGraph3dStyle,
+        graph: &Graph,
+        trans: bool,
+    ) -> Result<(), Error> {
+        self.draw_rota("position, style", position, style, graph, trans)
+    }
+
+    /// `name`は、位置と大きさを決める引数の名前。
+    fn draw_rota<T: Real>(
+        &self,
+        name: &'static str,
         position: Vector3<T>,
         style: &RotaGraph3dStyle,
         graph: &Graph,
@@ -295,6 +323,6 @@ impl Dx {
             reverse: (reverse_x, reverse_y),
         };
         self.polygon_painter(Some(graph))?
-            .draw_board(position, board, trans)
+            .draw_board(name, position, board, trans)
     }
 }

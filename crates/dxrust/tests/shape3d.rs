@@ -24,6 +24,7 @@ use common::{
 };
 use dxrust::{
     BlendMode,
+    CmpType,
     CoreError,
     CubeData,
     Culling,
@@ -672,7 +673,7 @@ fn 色と不透明度の設定に従う() {
     let center = v(0.5, -0.5, 30.0);
     let rgba = [200, 100, 50, 128];
     for (name, draw) in all_shapes() {
-        // 管は穴が中心にあるため、線と同じく、全体で最も濃い色を調べる。
+        // 管は穴が中心にあるため、中心より上の画素を調べる。
         let pixel = |dx: &Dx| {
             let image = render(dx, || draw(dx, center, rgba, true));
             if name == "tube" {
@@ -691,6 +692,23 @@ fn 色と不透明度の設定に従う() {
             "{name}: 輝度を掛ける"
         );
         dx.set_draw_bright(255, 255, 255);
+
+        // `set_use_no_blend_mode_param`を使うと、混ぜずに書き込むアルファに、`param`を掛ける。
+        dx.set_use_no_blend_mode_param(true);
+        dx.set_draw_blend_mode(BlendMode::NoBlend, 200);
+        let alpha = (128 * 200 / 255) as u8;
+        assert_eq!(pixel(&dx), [200, 100, 50, alpha], "{name}: paramを掛ける");
+        dx.set_use_no_blend_mode_param(false);
+
+        // 足す色と、アルファテスト。
+        dx.set_draw_add_color(10, -20, 30);
+        assert_eq!(pixel(&dx), [210, 80, 80, 128], "{name}: 色を足す");
+        dx.set_draw_add_color(0, 0, 0);
+        dx.set_draw_alpha_test(Some((CmpType::Greater, 128)));
+        assert_eq!(pixel(&dx), BACK, "{name}: アルファテストで描かない");
+        dx.set_draw_alpha_test(Some((CmpType::Greater, 127)));
+        assert_eq!(pixel(&dx), rgba, "{name}: アルファテストで描く");
+        dx.set_draw_alpha_test(None);
 
         // 不透明度は、1回だけ掛ける。
         dx.set_draw_blend_mode(BlendMode::Alpha, 128);
@@ -819,6 +837,30 @@ fn 原点から遠くても位置がずれない() {
 }
 
 #[test]
+fn 高さは高さによるフォグを使うときだけ範囲を調べる() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    set_ortho_camera(&dx);
+    for far in [v(1e39, 0.0, 0.0), v(0.0, 1e39, 0.0)] {
+        dx.set_camera_position_and_target_and_up_vec(far, far + v(0.0, 0.0, 1.0), v(0.0, 1.0, 0.0))
+            .unwrap();
+        let position = far + v(0.0, 0.0, 10.0);
+        let image = render(&dx, || dx.draw_pixel_3d(position, color(RED)));
+        assert!(painted_bounds(&image, BACK).is_some());
+
+        dx.set_vertical_fog_enable(true);
+        let result = dx.draw_pixel_3d(position, color(RED));
+        if far.y == 0.0 {
+            result.unwrap();
+        } else {
+            assert_invalid(result, "position");
+        }
+        dx.set_vertical_fog_enable(false);
+    }
+    dx.end().unwrap();
+}
+
+#[test]
 fn 正しくない値を拒む() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();
@@ -860,10 +902,28 @@ fn 正しくない値を拒む() {
     // カメラから見た位置が、`f32`で表せる範囲を超える。
     let too_far = v(0.0, 1e39, 10.0);
     assert_invalid(dx.draw_pixel_3d(too_far, red), "position");
-    assert_invalid(dx.draw_line_3d(ok, too_far, red), "position");
-    assert_invalid(dx.draw_triangle_3d(ok, end, too_far, red, true), "position");
-    assert_invalid(dx.draw_cube_3d(ok, too_far, red, true), "position");
-    assert_invalid(dx.draw_sphere_3d(ok, 1e39, 0, red, true), "position");
+    assert_invalid(dx.draw_line_3d(ok, too_far, red), "pos1, pos2");
+    for fill in [true, false] {
+        let triangle = dx.draw_triangle_3d(ok, end, too_far, red, fill);
+        assert_invalid(triangle, "pos1, pos2, pos3");
+        assert_invalid(dx.draw_cube_3d(ok, too_far, red, fill), "pos1, pos2");
+        let cubes = [end, too_far].map(|pos2| CubeData {
+            pos1: ok,
+            pos2,
+            color: red,
+        });
+        assert_invalid(dx.draw_cube_set_3d(&cubes, fill), "cubes");
+        let sphere = dx.draw_sphere_3d(ok, 1e39, 0, red, fill);
+        assert_invalid(sphere, "center, radius");
+        let capsule = dx.draw_capsule_3d(ok, too_far, 1.0, 0, red, fill);
+        assert_invalid(capsule, "pos1, pos2, radius");
+        let cylinder = dx.draw_cylinder_3d(ok, too_far, 1.0, 0, red, fill);
+        assert_invalid(cylinder, "pos1, pos2, radius");
+        let tube = dx.draw_tube_3d(ok, too_far, (1.0, 2.0), 0, red, fill);
+        assert_invalid(tube, "pos1, pos2, radii");
+        let cone = dx.draw_cone_3d(ok, too_far, 1.0, 0, red, fill);
+        assert_invalid(cone, "top, bottom, radius");
+    }
     // 2点の間の長さを表せない。
     let far = v(1.7e308, 1.7e308, 0.0);
     assert_invalid(
@@ -878,7 +938,7 @@ fn 正しくない値を拒む() {
         dx.draw_tube_3d(far, -far, (1.0, 2.0), 0, red, true),
         "pos1, pos2",
     );
-    assert_invalid(dx.draw_cone_3d(far, -far, 1.0, 0, red, true), "pos1, pos2");
+    assert_invalid(dx.draw_cone_3d(far, -far, 1.0, 0, red, true), "top, bottom");
     assert_eq!(painted_bounds(&screen(&dx), BACK), None);
 
     // 映る範囲より、はるかに大きな図形も描ける。

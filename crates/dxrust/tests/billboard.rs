@@ -26,6 +26,7 @@ use common::{
 use dxrust::{
     BillboardStyle,
     BlendMode,
+    ColorU8,
     CoreError,
     Culling,
     Dx,
@@ -40,6 +41,7 @@ use dxrust::{
     TextureAddressMode,
     Vector,
     VectorD,
+    Vertex3d,
     math::Float2,
     testing::Image,
 };
@@ -188,11 +190,12 @@ fn ビルボードの大きさと位置() {
 
 /// 中心から、画面の右と上へ離れた長さで表した画像の範囲を、左回りに回転した四角形で調べる。
 ///
-/// `quarters`の画像を反転せずに描いたときの、画素の色を返す。
+/// `quarters`の画像を、反転の指定のとおりに描いたときの、画素の色を返す。
 fn rotated(
     (center_x, center_y): (f64, f64),
     [left, bottom, right, top]: [f64; 4],
     angle: f64,
+    (reverse_x, reverse_y): (bool, bool),
 ) -> impl Fn(u32, u32) -> Rgba {
     let (sin, cos) = angle.sin_cos();
     let to_screen =
@@ -218,7 +221,7 @@ fn rotated(
                     to_screen(xs[0], ys[1]),
                 ];
                 if in_polygon(&corners, x, y) {
-                    return quarter(right_half, bottom_half);
+                    return quarter(right_half != reverse_x, bottom_half != reverse_y);
                 }
             }
         }
@@ -235,33 +238,40 @@ fn ビルボードを回転する() {
     // 中心を軸に回る。画素の中心が辺に重ならないように、少しずらす。
     let screen_pos = (30.3, 25.2);
     let position = ortho(screen_pos.0, screen_pos.1, 30.0);
-    for angle in [0.5_f32, -1.2, 2.5] {
+    // 反転しても、回転の向きと画像の範囲は変わらない。
+    for (angle, reverse) in [0.5_f32, -1.2, 2.5]
+        .into_iter()
+        .flat_map(|angle| REVERSES.map(|reverse| (angle, reverse)))
+    {
+        let (reverse_x, reverse_y) = reverse;
         let style = BillboardStyle {
             center: (0.25, 0.75),
             size: 28.0,
             angle,
-            ..Default::default()
+            reverse_x,
+            reverse_y,
         };
         let image = render(&dx, || {
             dx.draw_billboard_3d(position, &style, &graph, false)
         });
         assert_pixels(
             &image,
-            rotated(screen_pos, [-7.0, -10.5, 21.0, 3.5], angle.into()),
+            rotated(screen_pos, [-7.0, -10.5, 21.0, 3.5], angle.into(), reverse),
         );
         // 中心は、画像の左下から画素の数で測る。
         let style = RotaGraph3dStyle {
             center: Some((4.0, 6.0)),
             rate: (1.75, 2.5),
             angle: angle.into(),
-            ..Default::default()
+            reverse_x,
+            reverse_y,
         };
         let image = render(&dx, || {
             dx.draw_rota_graph_3d(position, &style, &graph, false)
         });
         assert_pixels(
             &image,
-            rotated(screen_pos, [-7.0, -15.0, 21.0, 5.0], angle.into()),
+            rotated(screen_pos, [-7.0, -15.0, 21.0, 5.0], angle.into(), reverse),
         );
     }
     dx.end().unwrap();
@@ -325,7 +335,6 @@ fn 自由な形の四角形に画像を描く() {
         dx.draw_modi_billboard_3d(position, corners, &graph, false)
     });
     let points = corners.map(|(x, y): (f32, f32)| (32.0 + f64::from(x), 24.0 - f64::from(y)));
-    let mut colors = [0; 4];
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
             let pixel = image.pixel(x, y);
@@ -341,9 +350,33 @@ fn 自由な形の四角形に画像を描く() {
         let x = point.0 + (32.0 - point.0) * 0.2;
         let y = point.1 + (24.0 - point.1) * 0.2;
         assert_eq!(image.pixel(x as u32, y as u32), expected, "{i}");
-        colors[i] += 1;
     }
-    assert_eq!(colors, [1; 4]);
+
+    // 平行四辺形でなければ、左上と右下ではなく、右上と左下を結ぶ対角線で、2つの三角形に分ける。
+    let corners = [(-20.0, 18.2), (12.0, 10.2), (25.0, -20.2), (-6.0, -8.2)];
+    let image = render(&dx, || {
+        dx.draw_modi_billboard_3d(position, corners, &graph, false)
+    });
+    let [left_top, right_top, right_bottom, left_bottom] =
+        corners.map(|(x, y): (f32, f32)| position + v(x.into(), y.into(), 0.0));
+    let vertices = [
+        (left_top, (0.0, 0.0)),
+        (right_top, (1.0, 0.0)),
+        (left_bottom, (0.0, 1.0)),
+        (right_bottom, (1.0, 1.0)),
+    ]
+    .map(|(position, uv)| Vertex3d {
+        position,
+        uv,
+        diffuse: ColorU8::new(255, 255, 255, 255),
+    });
+    let draw = |indices: [u16; 6]| {
+        render(&dx, || {
+            dx.draw_polygon_indexed_3d(&vertices, &indices, Some(&graph), false)
+        })
+    };
+    assert_eq!(image, draw([0, 1, 2, 3, 2, 1]));
+    assert_ne!(image, draw([0, 1, 3, 0, 3, 2]));
     dx.end().unwrap();
 }
 
@@ -364,7 +397,6 @@ fn 画像の大きさのまま描く() {
         dx.draw_extend_graph_3d(position, (0.5, 3.0), &graph, false)
     });
     assert_quarters(&image, Rect::new(26, 8, 34, 32), normal);
-    // 負の拡大率では、画像の範囲も反対側に移る。
     for reverse in REVERSES {
         for (center, rate, rect) in [
             (None, (2.0, 1.5), Rect::new(14, 14, 46, 26)),
@@ -383,7 +415,46 @@ fn 画像の大きさのまま描く() {
             });
             assert_quarters(&image, rect, reverse);
         }
+
+        // 負の拡大率では、画像の範囲が反対側に移り、裏返る。
+        for (rate, rect, flip) in [
+            ((-1.0, 1.0), Rect::new(14, 12, 30, 20), (true, false)),
+            ((1.0, -2.0), Rect::new(30, 20, 46, 36), (false, true)),
+        ] {
+            let style = RotaGraph3dStyle {
+                center: Some((0.0, 0.0)),
+                rate,
+                angle: 0.0,
+                reverse_x: reverse.0,
+                reverse_y: reverse.1,
+            };
+            let image = render(&dx, || {
+                dx.draw_rota_graph_3d(position, &style, &graph, false)
+            });
+            assert_quarters(&image, rect, (reverse.0 != flip.0, reverse.1 != flip.1));
+        }
     }
+    let image = render(&dx, || {
+        dx.draw_extend_graph_3d(position, (-1.0, 1.0), &graph, false)
+    });
+    assert_quarters(&image, Rect::new(22, 16, 38, 24), (true, false));
+    // 負の大きさでは、幅と高さがどちらも反対側に移る。
+    let style = |size| BillboardStyle {
+        center: (0.0, 0.0),
+        size,
+        ..Default::default()
+    };
+    let image = render(&dx, || {
+        dx.draw_billboard_3d(position, &style(-16.0), &graph, false)
+    });
+    assert_quarters(&image, Rect::new(14, 20, 30, 28), (true, true));
+    // 大きさが0なら、何も描かない。
+    let image = render(&dx, || {
+        dx.draw_billboard_3d(position, &style(0.0), &graph, false)?;
+        dx.draw_extend_graph_3d(position, (0.0, 1.0), &graph, false)?;
+        dx.draw_extend_graph_3d(position, (1.0, 0.0), &graph, false)
+    });
+    assert_eq!(painted_bounds(&image, BACK), None);
     dx.end().unwrap();
 }
 
@@ -637,8 +708,16 @@ fn 正しくない値を拒む() {
             );
         }
     }
-    for (_, draw) in FUNCTIONS {
-        assert_invalid(draw(&dx, v(1e39, 0.0, 0.0), &graph, false), "position");
+    let names = [
+        "position, style",
+        "position, style",
+        "position, corners",
+        "position",
+        "position, rate",
+        "position, style",
+    ];
+    for ((_, draw), name) in FUNCTIONS.into_iter().zip(names) {
+        assert_invalid(draw(&dx, v(1e39, 0.0, 0.0), &graph, false), name);
     }
     let options = GraphOptions {
         cube_map: true,
