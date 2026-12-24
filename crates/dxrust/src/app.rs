@@ -5,6 +5,7 @@ use crate::{
     callback::PanicStore,
     com::Com,
     file::{FileConfig, FileState},
+    font::{FontConfig, FontState},
     graphics::{GraphicsConfig, GraphicsState, enable_dpi_awareness},
     handle::HandleList,
     image::ImageState,
@@ -26,6 +27,7 @@ pub struct DxBuilder {
     pub(crate) graphics: GraphicsConfig,
     pub(crate) log: LogConfig,
     pub(crate) file: FileConfig,
+    pub(crate) font: FontConfig,
     pub(crate) input: InputConfig,
     pub(crate) sound: SoundConfig,
 }
@@ -44,6 +46,7 @@ impl DxBuilder {
         self.window.validate()?;
         self.graphics.validate()?;
         self.log.validate()?;
+        self.font.validate()?;
         let file = FileState::new(&self.file)?;
         let graphics = GraphicsState::new(&self.graphics, self.window.draw_screen_size())?;
 
@@ -64,6 +67,7 @@ impl DxBuilder {
                 graphics,
                 log,
                 file,
+                font: FontState::new(&self.font),
                 sound: SoundState::new(&self.sound),
                 image: ImageState::default(),
                 input: InputState::new(&self.input),
@@ -164,6 +168,7 @@ pub(crate) struct Inner {
     pub(crate) graphics: GraphicsState,
     pub(crate) log: LogState,
     pub(crate) file: FileState,
+    pub(crate) font: FontState,
     pub(crate) sound: SoundState,
     pub(crate) image: ImageState,
     pub(crate) input: InputState,
@@ -190,6 +195,7 @@ impl Inner {
         self.release_window_hooks();
         self.release_input();
         self.sound.shut_down();
+        self.font.release();
         self.graphics.release();
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。

@@ -18,6 +18,11 @@ pub enum HandleType {
     /// 画像([`Graph`](crate::Graph))。
     #[doc(alias = "DX_HANDLETYPE_GRAPH")]
     Graph,
+    /// フォント([`Font`](crate::Font))。
+    ///
+    /// 既定のフォントも、作られていれば数えます。
+    #[doc(alias = "DX_HANDLETYPE_FONT")]
+    Font,
     /// 音([`Sound`](crate::Sound))。
     #[doc(alias = "DX_HANDLETYPE_SOUND")]
     Sound,
@@ -129,6 +134,11 @@ impl<T: Resource> Handle<T> {
                 owner: inner.id(),
             }),
         }
+    }
+
+    /// `get`で所有者を確かめたハンドルの資源を返す。
+    pub(crate) fn resource(&self) -> &T {
+        &self.shared.resource
     }
 
     /// 資源を返す。`inner`が作ったハンドルでなければ`Error`を返す。

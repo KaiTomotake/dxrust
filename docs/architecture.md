@@ -44,6 +44,9 @@
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画、`present.hlsl`が表示に使う |
+| `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
+| `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
+| `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -150,7 +153,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 `Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::device`がデバイスとコンテキストです。
 
-画像や図形は、`Graphics::draw_triangles`に三角形の頂点を渡して描きます。頂点の座標は画面の画素で、色は`DrawSetting::diffuse_color`、
+画像や図形は、`Graphics::draw_triangles`に三角形の頂点を渡して描きます。頂点の座標は描画先の画素で、色は`DrawSetting::diffuse_color`、
 状態は`DrawSetting::graph_state`から得ます。同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
 新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。
 
@@ -158,15 +161,36 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 - 画像の内容を変えるとき
 - コンテキストを直接使って描くとき
-- 描画先を読み書きするとき。`Graphics::screen`は、この処理をしてから現在の裏画面を返します。
+- 描画先を読み書きするとき。`Graphics::screen`は、この処理をしてから現在の描画先を返します。
+
+描画先は、裏画面か、描画先にできる画像です。`Graphics::screen`は現在の描画先を、`Graphics::main_screen`は裏画面を返します。
+`screen_flip`が表示するのは、必ず裏画面です。描画先の`Screen`は、描くためのビューと、読むためのテクスチャを持ちます。
+マルチサンプルの描画先と、ミップマップを持つ描画先では、`Screen::resolve`を呼ぶまで、読むためのテクスチャに
+描いた内容が反映されません。`set_draw_screen`が、描画先を替えるときに呼びます。
+
+- 現在の描画先を読むときは、先に`Graphics::resolve_target`を呼びます。
+- `Batch::copy`と`Batch::fill`で画像に描いたら、`Screen::resolve`を呼びます。描く前には`render_vertex`が必要です。
+
+画像を入力に使う処理は、先に`Graphics::check_not_draw_screen`を呼び、現在の描画先なら`Error`にします。
+Zバッファを使う処理は、`Graphics::z_buffer`で、現在の描画先と一緒に使えるものを得ます。
+画素をそのまま写すときは`Batch::copy`、矩形を塗るときは`Batch::fill`を使います。描画の設定に影響されません。
 
 `Batch`は、描くたびに必要な状態をすべて設定し、ほかの処理が設定した状態に頼りません。
 `screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。コンテキストを直接使う側も、必要な状態をすべて設定します。
 
+### フォント
+
+`FontResource::glyph`で、1文字の字形`Glyph`を得ます。キャッシュになければ、`gdi.rs`で得た画像を`raster.rs`で加工して作ります。
+`Glyph`は、本体と縁の画像、置く位置、次の文字までの幅を持ちます。`Rc`で持つので、キャッシュから追い出されても使い続けられます。
+
+文字列を並べる位置は、`FontResource::layout`で計算します。描画や計測でも、同じ結果になるように、この関数を使います。計測に要る最終位置など、足りない値は、この関数が返すようにします。
+
+`Font`はテクスチャを持ちません。描画の処理は、`Glyph`の画像からテクスチャを作ります。字形は、`font_max_width_to_handle`の値より大きいことがあります。
+
 ### 座標変換
 
 3D描画に使う行列は、`GraphicsState::transform`で読める`Transform`にすべて集めています。行列を変えるときは
-`GraphicsState::update_transform`を使います。失敗したときに何も変えないように、値を確かめてから書き換えます。
+`GraphicsState::update_transform`を使います。射影とビューポートは、現在の描画先の大きさに合わせます。失敗したときに何も変えないように、値を確かめてから書き換えます。
 
 行列は`f64`で持ちます。3Dの頂点は、CPUで`f64`のままビュー座標まで変換するか、ワールド行列とビュー行列を`f64`で
 掛けてから`f32`にしてシェーダーに渡します。原点から遠い座標を`f32`のワールド座標にすると、位置がずれるためです。

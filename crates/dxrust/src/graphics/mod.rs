@@ -14,6 +14,7 @@ mod graph;
 mod graph_options;
 mod layout;
 mod presenter;
+mod render_target;
 mod screen;
 mod shader;
 mod state;
@@ -24,14 +25,11 @@ mod transform;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX,
-    ID3D11DeviceContext1,
-    ID3D11ShaderResourceView,
-};
+use dxrust_core::ColorU8;
+use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
 #[cfg(feature = "testing")]
 pub(crate) use self::shader::compile_all_shaders;
@@ -40,6 +38,8 @@ use self::{
     device::Device,
     frame::FrameInfo,
     presenter::Presenter,
+    render_target::Target,
+    screen::{CLEAR_DEPTH, ScreenDesc},
     state::{DrawSetting, DrawState},
     swap_chain::SwapChain,
     transform::Transform,
@@ -59,6 +59,7 @@ pub use self::{
     },
     graph::Graph,
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
+    render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };
@@ -99,6 +100,8 @@ pub(crate) struct GraphicsConfig {
     wait_vsync: bool,
     device: device::DeviceConfig,
     swap_effect: SwapEffect,
+    multi_sample: MultiSample,
+    z_buffer_bit_depth: ZBufferBitDepth,
     /// 設定していなければ`None`。
     scaling: Option<FullScreenScalingMode>,
     emulation_320x240: bool,
@@ -111,6 +114,8 @@ impl Default for GraphicsConfig {
             wait_vsync: true,
             device: device::DeviceConfig::default(),
             swap_effect: SwapEffect::default(),
+            multi_sample: MultiSample::default(),
+            z_buffer_bit_depth: ZBufferBitDepth::default(),
             scaling: None,
             emulation_320x240: false,
         }
@@ -118,6 +123,14 @@ impl Default for GraphicsConfig {
 }
 
 impl GraphicsConfig {
+    fn screen_desc(&self) -> ScreenDesc {
+        ScreenDesc {
+            multi_sample: self.multi_sample,
+            z_buffer: Some(self.z_buffer_bit_depth),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         self.device.validate()
     }
@@ -164,6 +177,13 @@ impl GraphicsState {
             .ok_or(GraphicsError::Disabled)
     }
 
+    /// 扱えるテクスチャの大きさの上限を返す。描画を使わない設定では、`u32::MAX`を返す。
+    pub(crate) fn max_texture_size(&self) -> u32 {
+        self.get().map_or(u32::MAX, |graphics| {
+            graph::max_texture_size(graphics.device.feature_level)
+        })
+    }
+
     /// 新しい大きさの描画画面を作る。描画を使わない設定では`None`を返す。
     pub(crate) fn prepare_screen(
         &self,
@@ -171,29 +191,31 @@ impl GraphicsState {
         height: u32,
     ) -> Result<Option<Screen>, GraphicsError> {
         match self.get() {
-            Ok(graphics) => Screen::new(&graphics.device, width, height).map(Some),
+            Ok(graphics) => {
+                Screen::new(&graphics.device, width, height, &graphics.main_desc).map(Some)
+            }
             Err(GraphicsError::Disabled) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    /// 描画画面を、`prepare_screen`が作ったものに替える。描く範囲は、画面の全体に戻す。
-    /// 画面の大きさによって決まるため、カメラも既定の状態に戻す。
+    /// 描画画面を、`prepare_screen`が作ったものに替える。
+    ///
+    /// 描画画面が描画先なら、描く範囲とカメラを既定の状態に戻す。画像が描画先なら、描画先もカメラも変えない。
     pub(crate) fn replace_screen(
         &self,
         screen: Option<Screen>,
         screen_size: (u32, u32),
     ) -> Result<(), CoreError> {
-        self.transform.borrow_mut().reset(screen_size)?;
-        let mut setting = self.draw_setting.get();
-        setting.reset_area();
-        self.draw_setting.set(setting);
-        if let (Ok(graphics), Some(screen)) = (self.get(), screen) {
-            // 以前の画面とともに、そこに描くはずだったものを捨てる。
-            graphics.batch.discard();
-            graphics.screen.replace(screen);
-            graphics.fill.replace(None);
-            graphics.user_image.replace(None);
+        let graphics = self.get().ok();
+        if !(graphics.as_ref()).is_some_and(|graphics| graphics.draw_screen().is_graph()) {
+            self.transform.borrow_mut().reset(screen_size)?;
+            let mut setting = self.draw_setting.get();
+            setting.reset_area();
+            self.draw_setting.set(setting);
+        }
+        if let (Some(graphics), Some(screen)) = (graphics, screen) {
+            graphics.replace_main(screen);
         }
         Ok(())
     }
@@ -221,9 +243,15 @@ pub(crate) struct Composition {
 /// 描画の資源。
 pub(crate) struct Graphics {
     pub(crate) device: Device,
-    screen: RefCell<Screen>,
-    /// 矩形を塗るときの複製元。最初に使うときに、画面と同じ大きさで作る。
-    fill: RefCell<Option<Screen>>,
+    /// 描画画面(裏画面)。表示するのは、必ずこの画面になる。
+    main: RefCell<Screen>,
+    main_desc: ScreenDesc,
+    /// 現在の描画先。
+    target: RefCell<Target>,
+    /// Zバッファを使う画像。`None`なら、描画先に合わせて選ぶ。
+    z_buffer_graph: RefCell<Option<Graph>>,
+    /// 表画面に描いているときに、最後に表示した時刻。
+    front_copied_at: Cell<Instant>,
     /// 描画画面の代わりに表示する、利用者の画像。最初に使うときに、画面と同じ大きさで作る。
     user_image: RefCell<Option<Screen>>,
     batch: Batch,
@@ -232,13 +260,25 @@ pub(crate) struct Graphics {
 }
 
 impl Graphics {
-    /// まだ描いていないものを描いた後の、現在の描画画面を返す。
+    /// まだ描いていないものを描いた後の、現在の描画先を返す。
+    ///
+    /// マルチサンプルの描画先では、`texture`に最新の内容がない。内容を読むなら、先に`resolve_target`を呼ぶ。
     pub(crate) fn screen(&self) -> Result<Screen, GraphicsError> {
         self.render_vertex()?;
-        Ok(self.screen.borrow().clone())
+        Ok(self.target.borrow().screen.clone())
     }
 
-    /// 三角形を描画画面に描く。同じ状態で続けて呼ぶと、1回にまとめる。
+    /// まだ描いていないものを描いた後の、描画画面(裏画面)を返す。`texture`に最新の内容がある。
+    pub(crate) fn main_screen(&self) -> Result<Screen, GraphicsError> {
+        self.render_vertex()?;
+        let screen = self.main.borrow().clone();
+        if screen.is_multi_sample() {
+            screen.resolve(&self.device);
+        }
+        Ok(screen)
+    }
+
+    /// 三角形を描画先に描く。同じ状態で続けて呼ぶと、1回にまとめる。
     ///
     /// `vertices`には、三角形ごとに3つずつ並べる。
     pub(crate) fn draw_triangles(
@@ -249,7 +289,7 @@ impl Graphics {
     ) -> Result<(), GraphicsError> {
         self.batch.push(
             &self.device,
-            &self.screen.borrow(),
+            &self.target.borrow().screen,
             state,
             texture,
             vertices,
@@ -260,7 +300,8 @@ impl Graphics {
     ///
     /// 描画画面や画像を、`draw_triangles`によらずに読み書きする前に呼ぶ。
     pub(crate) fn render_vertex(&self) -> Result<(), GraphicsError> {
-        self.batch.render(&self.device, &self.screen.borrow())
+        self.batch
+            .render(&self.device, &self.target.borrow().screen)
     }
 
     /// 描画画面と同じ大きさの`source`のうち、`view`の範囲を`target`へ転送する。
@@ -289,48 +330,6 @@ impl Graphics {
         )
     }
 
-    /// 描画画面の`rect`を`color`で塗る。`rect`は画面の内側になければならない。
-    ///
-    /// `ClearView`は、対応していないドライバーでは失敗を知らせずに何もしないため、使わない。
-    fn fill_rect(&self, rect: Rect, color: &[f32; 4]) -> Result<(), GraphicsError> {
-        let screen = self.screen()?;
-        let cached = self.fill.borrow().clone();
-        let fill = match cached {
-            Some(fill) => fill,
-            None => {
-                let (width, height) = screen.size();
-                let fill = Screen::new(&self.device, width, height)?;
-                self.fill.replace(Some(fill.clone()));
-                fill
-            }
-        };
-        let region = D3D11_BOX {
-            left: rect.left as u32,
-            top: rect.top as u32,
-            front: 0,
-            right: rect.right as u32,
-            bottom: rect.bottom as u32,
-            back: 1,
-        };
-        // SAFETY: 2つのテクスチャは、同じデバイスで作った、同じ大きさと形式の別のものである。
-        // 複製する領域は、両方の内側にある。
-        unsafe {
-            let context = self.context();
-            context.ClearRenderTargetView(&fill.target_view, color);
-            context.CopySubresourceRegion(
-                &screen.texture,
-                0,
-                region.left,
-                region.top,
-                0,
-                &fill.texture,
-                0,
-                Some(&region),
-            );
-        }
-        Ok(())
-    }
-
     #[cfg(feature = "testing")]
     pub(crate) fn swap_chain(&self) -> &windows::Win32::Graphics::Dxgi::IDXGISwapChain1 {
         self.swap_chain.raw()
@@ -353,15 +352,19 @@ impl Inner {
         let hwnd = self.window.hwnd()?;
         let device = Device::new(&config.device, self.window.window_rect()?)?;
         let (width, height) = self.window.screen_size();
-        let screen = Screen::new(&device, width, height)?;
+        let main_desc = config.screen_desc();
+        let main = Screen::new(&device, width, height, &main_desc)?;
         let batch = Batch::new(&device)?;
         let presenter = Presenter::new(&device)?;
         let client = self.window.client_size()?;
         let swap_chain = SwapChain::new(&device, hwnd, client, config.swap_effect)?;
         *self.graphics.graphics.borrow_mut() = Some(Rc::new(Graphics {
             device,
-            screen: RefCell::new(screen),
-            fill: RefCell::new(None),
+            target: RefCell::new(Target::back(&main)),
+            main: RefCell::new(main),
+            main_desc,
+            z_buffer_graph: RefCell::default(),
+            front_copied_at: Cell::new(Instant::now()),
             user_image: RefCell::new(None),
             batch,
             presenter,
@@ -371,7 +374,7 @@ impl Inner {
     }
 
     fn screen_flip(&self) -> Result<(), Error> {
-        let screen = self.graphics.get()?.screen()?;
+        let screen = self.graphics.get()?.main_screen()?;
         self.present_screen(&screen)
     }
 
@@ -486,21 +489,41 @@ impl DxBuilder {
         self.graphics.swap_effect = effect;
         self
     }
+
+    /// 画面に使うマルチサンプルの設定をします。`SetFullSceneAntiAliasingMode`に当たります。
+    ///
+    /// 画面に描くものの縁が滑らかになります。既定では使いません。
+    /// 使えない設定は、[`MultiSample`]で説明するように、使える範囲に下げます。
+    #[doc(alias = "SetFullSceneAntiAliasingMode")]
+    pub fn full_scene_anti_aliasing_mode(mut self, multi_sample: MultiSample) -> Self {
+        self.graphics.multi_sample = multi_sample;
+        self
+    }
+
+    /// 画面に使うZバッファのビット数を設定します。`SetZBufferBitDepth`に当たります。
+    ///
+    /// 既定値は[`ZBufferBitDepth::Bit16`]です。
+    #[doc(alias = "SetZBufferBitDepth")]
+    pub fn z_buffer_bit_depth(mut self, bit_depth: ZBufferBitDepth) -> Self {
+        self.graphics.z_buffer_bit_depth = bit_depth;
+        self
+    }
 }
 
 /// 描画の関数です。
 ///
 /// 描画を使わない設定では、`Result`を返す関数はどれも[`GraphicsError::Disabled`]を返します。
 impl Dx {
-    /// 裏画面の内容を表示します。`ScreenFlip`に当たります。
+    /// 裏画面の内容を表示します。`ScreenFlip`と`ScreenCopy`に当たります。
     ///
-    /// 裏画面の内容は、呼び出した後も残ります。
+    /// 裏画面の内容は、呼び出した後も残ります。画像を描画先にしているときも、裏画面を表示します。
     ///
     /// # Errors
     ///
     /// - グラフィックスデバイスが失われたときは[`GraphicsError::DeviceLost`]。
     /// - ウィンドウが破棄されているときは[`Error::Window`]。
     /// - そのほか、表示か、先に呼んだ描画に失敗したときは[`Error::Graphics`]。
+    #[doc(alias = "ScreenCopy")]
     pub fn screen_flip(&self) -> Result<(), Error> {
         let result = self.enter().screen_flip();
         self.enter();
@@ -520,16 +543,21 @@ impl Dx {
         Ok(())
     }
 
-    /// 裏画面の全体を背景色で塗りつぶします。`ClearDrawScreen`と`ClsDrawScreen`に当たります。
+    /// 描画先の全体を背景色で塗りつぶし、Zバッファを最も遠い値(1.0)にします。
+    /// `ClearDrawScreen`と`ClsDrawScreen`に当たります。
     ///
     /// # Errors
     ///
     /// 描画を使わない設定のときと、先に呼んだ描画に失敗したときは[`Error::Graphics`]を返します。
     /// 失敗したときは、塗りつぶしません。
+    #[doc(alias = "ClsDrawScreen")]
     pub fn clear_draw_screen(&self) -> Result<(), Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
         let screen = graphics.screen()?;
+        if let Some(z_buffer) = graphics.z_buffer() {
+            z_buffer.clear(&graphics.device);
+        }
         // SAFETY: ビューは、このコンテキストと同じデバイスで作った。
         unsafe {
             graphics
@@ -539,23 +567,21 @@ impl Dx {
         Ok(())
     }
 
-    /// 裏画面のうち`rect`の内側を背景色で塗りつぶします。
+    /// 描画先のうち`rect`の内側を背景色で塗りつぶし、Zバッファの同じ範囲を最も遠い値(1.0)にします。
     /// 引数を付けた`ClearDrawScreen`に当たります。
     ///
-    /// 画面からはみ出した部分は無視します。重なる部分がなければ何もしません。
+    /// 描画先からはみ出した部分は無視します。重なる部分がなければ何もしません。
     ///
     /// # Errors
     ///
-    /// 描画を使わない設定のとき、先に呼んだ描画に失敗したとき、塗るための領域を作れないときは
-    /// [`Error::Graphics`]を返します。失敗したときは、塗りつぶしません。
+    /// 描画を使わない設定のときと、描画に失敗したときは[`Error::Graphics`]を返します。
+    /// 失敗したときは、塗りつぶしません。
     pub fn clear_draw_screen_rect(&self, rect: Rect) -> Result<(), Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
-        let (width, height) = graphics.screen()?.size();
-        if let Some(rect) = rect.intersect(Rect::new(0, 0, width as i32, height as i32)) {
-            graphics.fill_rect(rect, &inner.graphics.background_color())?;
-        }
-        Ok(())
+        let [red, green, blue, alpha] = inner.graphics.background.get();
+        let color = ColorU8::new(red, green, blue, alpha);
+        Ok(graphics.fill_target(rect, Some(color), CLEAR_DEPTH)?)
     }
 
     /// 背景色を設定します。`SetBackgroundColor`に当たります。既定値はすべて0です。

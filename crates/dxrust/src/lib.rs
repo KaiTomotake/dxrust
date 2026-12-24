@@ -46,6 +46,7 @@ mod date;
 mod dib;
 mod error;
 mod file;
+mod font;
 mod graphics;
 mod handle;
 mod image;
@@ -150,6 +151,7 @@ pub use dxrust_core::{
 };
 pub use error::{
     Error,
+    FontError,
     GraphicsError,
     InputError,
     LogError,
@@ -159,6 +161,17 @@ pub use error::{
     WindowError,
 };
 pub use file::FindFiles;
+pub use font::{
+    CharSet,
+    Font,
+    FontCharInfo,
+    FontDrawType,
+    FontOptions,
+    FontType,
+    check_font_name,
+    enum_font_name,
+    enum_font_name_ex,
+};
 pub use graphics::{
     AdapterLuid,
     Blend,
@@ -171,17 +184,21 @@ pub use graphics::{
     DisplayInfo,
     DisplayMode,
     DrawMode,
+    DrawScreen,
     FeatureLevel,
     FullScreenResolutionMode,
     FullScreenScalingMode,
     Graph,
     GraphColorBitDepth,
     GraphOptions,
+    MultiSample,
+    ScreenOptions,
     ScreenState,
     SwapEffect,
     TransColor,
     UseDisplay,
     VideoMemorySize,
+    ZBufferBitDepth,
 };
 pub use handle::HandleType;
 pub use input::{

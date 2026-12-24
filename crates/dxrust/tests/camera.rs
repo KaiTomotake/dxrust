@@ -11,6 +11,7 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI};
 use dxrust::{
     CameraClip,
     CoreError,
+    DrawScreen,
     Dx,
     Error,
     Matrix,
@@ -217,6 +218,77 @@ mod 既定の状態 {
         assert_eq!(state(&dx), before);
         dx.set_graph_mode(320, 200).unwrap();
         assert_default(&dx, 320.0, 200.0);
+        dx.end().unwrap();
+    }
+
+    #[test]
+    fn 描画先を替えると新しい描画先に合わせた既定の状態に戻る() {
+        let _lock = common::lock();
+        let dx = common::builder().graph_mode(640, 480).init().unwrap();
+        let graph = dx.make_screen(300, 200, false).unwrap();
+        change_all(&dx);
+        let before = state(&dx);
+        // 失敗すると、何も変わらない。
+        let texture = dx.make_graph(300, 200).unwrap();
+        assert!(dx.set_draw_screen(&texture).is_err());
+        assert_eq!(state(&dx), before);
+
+        dx.set_draw_screen(&graph).unwrap();
+        assert_default(&dx, 300.0, 200.0);
+        change_all(&dx);
+        dx.set_def_transform_matrix().unwrap();
+        assert_default(&dx, 300.0, 200.0);
+
+        // 画像が描画先なら、画面の大きさを変えても戻らない。
+        change_all(&dx);
+        let before = state(&dx);
+        dx.set_graph_mode(320, 200).unwrap();
+        assert_eq!(state(&dx), before);
+        dx.set_draw_screen(DrawScreen::Back).unwrap();
+        assert_default(&dx, 320.0, 200.0);
+        // 同じ描画先を設定し直しても戻る。
+        change_all(&dx);
+        dx.set_draw_screen(DrawScreen::Back).unwrap();
+        assert_default(&dx, 320.0, 200.0);
+        dx.end().unwrap();
+    }
+
+    #[test]
+    fn 描画先を替えても戻さない設定では次の設定から大きさに合わせる() {
+        let _lock = common::lock();
+        let dx = common::builder().graph_mode(640, 480).init().unwrap();
+        let graph = dx.make_screen(300, 200, false).unwrap();
+        dx.set_use_set_draw_screen_setting_reset(false);
+        change_all(&dx);
+        let before = state(&dx);
+        dx.set_draw_screen(&graph).unwrap();
+        assert_eq!(state(&dx), before);
+
+        dx.set_camera_screen_center(10.0, 20.0).unwrap();
+        assert_eq!(
+            dx.transform_to_viewport_matrix(),
+            MatrixD::viewport(10.0, 20.0, 300.0, 200.0)
+        );
+        // 縦横比は、描画先の比に、設定した比の2を掛けたもの。
+        dx.setup_camera_ortho(5.0).unwrap();
+        assert_eq!(
+            dx.transform_to_projection_matrix(),
+            MatrixD::ortho(5.0, 1.0, 2.0, 200.0 / 300.0 * 2.0).unwrap()
+        );
+        // 画面に戻しても同じ。
+        let before = state(&dx);
+        dx.set_draw_screen(DrawScreen::Back).unwrap();
+        assert_eq!(state(&dx), before);
+        dx.set_draw_3d_scale(2.0).unwrap();
+        assert_eq!(
+            dx.transform_to_viewport_matrix(),
+            MatrixD::viewport(10.0, 20.0, 1280.0, 960.0)
+        );
+        dx.setup_camera_ortho(5.0).unwrap();
+        assert_eq!(
+            dx.transform_to_projection_matrix(),
+            MatrixD::ortho(5.0, 1.0, 2.0, 480.0 / 640.0 * 2.0).unwrap()
+        );
         dx.end().unwrap();
     }
 
