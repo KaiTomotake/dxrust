@@ -96,6 +96,15 @@ impl StreamFailure {
         Some(OsError::new("動画ファイルの読み込み", code))
     }
 
+    /// OSの関数から戻った後に呼ぶ。panicを再開し、失敗していれば、読み込みの失敗のほうを原因として返す。
+    pub(super) fn check<T>(
+        &self,
+        result: std::result::Result<T, OsError>,
+    ) -> std::result::Result<T, OsError> {
+        self.resume_panic();
+        result.map_err(|error| self.error().unwrap_or(error))
+    }
+
     /// 記録した読み込みの失敗を忘れる。
     pub(super) fn clear_error(&self) {
         self.lock().error = None;
@@ -105,14 +114,33 @@ impl StreamFailure {
 /// 読み取り専用のストリーム。OSの複数のスレッドから呼ばれる。
 #[implement(IStream)]
 struct ReadStream {
-    file: Mutex<FileRead>,
+    /// `Drop`で取り出すまで、必ず`Some`である。
+    file: Mutex<Option<FileRead>>,
     failure: StreamFailure,
+}
+
+// `#[implement]`は確かめないので、ここで確かめる。
+const _: () = {
+    const fn assert_shared<T: Send + Sync>() {}
+    assert_shared::<ReadStream>();
+};
+
+impl Drop for ReadStream {
+    fn drop(&mut self) {
+        // OSが`Release`を呼んだときに破棄されるので、利用者の`Stream`の破棄で起きたpanicも、FFI境界を越えないように
+        // 捕捉する。開く途中ならその後に再開し、動画を閉じるときは捨てる。
+        let file = (self.file.get_mut().unwrap_or_else(PoisonError::into_inner)).take();
+        let _ = self.failure.catch(|| {
+            drop(file);
+            Ok(())
+        });
+    }
 }
 
 /// `file`を読むストリームを作る。
 pub(super) fn create_stream(file: FileRead, failure: StreamFailure) -> IStream {
     ReadStream {
-        file: Mutex::new(file),
+        file: Mutex::new(Some(file)),
         failure,
     }
     .into()
@@ -120,8 +148,10 @@ pub(super) fn create_stream(file: FileRead, failure: StreamFailure) -> IStream {
 
 impl ReadStream {
     fn with_file<T>(&self, action: impl FnOnce(&mut FileRead) -> Result<T>) -> Result<T> {
-        self.failure
-            .catch(|| action(&mut self.file.lock().unwrap_or_else(PoisonError::into_inner)))
+        self.failure.catch(|| {
+            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            action(file.as_mut().ok_or(E_FAIL)?)
+        })
     }
 }
 
@@ -274,6 +304,84 @@ mod tests {
         unsafe { stream(b"12345").Stat(&mut stat, STATFLAG_NONAME) }.unwrap();
         assert_eq!((stat.cbSize, stat.r#type), (5, STGTY_STREAM.0 as u32));
         assert!(stat.pwcsName.is_null());
+        assert_eq!(stat.grfMode, STGM_READ);
+    }
+
+    #[test]
+    fn ヌルのポインターを扱う() {
+        let stream = stream(b"12345");
+        // SAFETY: ヌルを渡したときの動作を調べる。書き込む先は、どれも1バイト以上ある。
+        unsafe {
+            assert_eq!(
+                stream.Read(std::ptr::null_mut(), 1, None),
+                STG_E_INVALIDPOINTER
+            );
+            let mut byte = 0_u8;
+            assert_eq!(stream.Read((&raw mut byte).cast(), 1, None), S_OK);
+            assert_eq!(byte, b'1');
+            let result = stream.Stat(std::ptr::null_mut(), STATFLAG_NONAME);
+            assert_eq!(result.unwrap_err().code(), STG_E_INVALIDPOINTER);
+        }
+    }
+
+    #[test]
+    fn 対応しない操作をエラーにする() {
+        let stream = stream(b"12345");
+        // SAFETY: 渡す参照は有効である。
+        unsafe {
+            let code = |result: Result<()>| result.unwrap_err().code();
+            assert_eq!(code(stream.CopyTo(&stream, 1, None, None)), E_NOTIMPL);
+            assert_eq!(code(stream.Clone().map(drop)), E_NOTIMPL);
+            assert_eq!(code(stream.Revert()), E_NOTIMPL);
+            let lock = LOCKTYPE(1);
+            assert_eq!(code(stream.LockRegion(0, 1, lock)), STG_E_INVALIDFUNCTION);
+            assert_eq!(code(stream.UnlockRegion(0, 1, 1)), STG_E_INVALIDFUNCTION);
+            // 書き込まないので、確定するものはない。
+            stream.Commit(STGC(0)).unwrap();
+        }
+    }
+
+    #[test]
+    fn 位置の移動と破棄でのpanicを捕捉する() {
+        struct Panicking {
+            seeks: u32,
+        }
+        impl io::Read for Panicking {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl io::Seek for Panicking {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                self.seeks += 1;
+                // 大きさを調べた後の移動で、panicする。
+                assert!(self.seeks <= 3, "移動でのpanic");
+                Ok(5)
+            }
+        }
+        impl Drop for Panicking {
+            fn drop(&mut self) {
+                panic!("破棄でのpanic");
+            }
+        }
+
+        let failure = StreamFailure::default();
+        let file = FileRead::new(Panicking { seeks: 0 }).unwrap();
+        let stream = create_stream(file, failure.clone());
+        let resume = || catch_unwind(AssertUnwindSafe(|| failure.resume_panic()));
+        resume().unwrap();
+        let mut results = (0..5).map(|_| {
+            let mut byte = 0_u8;
+            // SAFETY: `byte`は1バイトの書き込み可能な領域である。
+            let _ = unsafe { stream.Read((&raw mut byte).cast(), 1, None) };
+            let _ = seek(&stream, 1, STREAM_SEEK_SET);
+            resume()
+        });
+        let payload = results.find_map(std::result::Result::err).unwrap();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"移動でのpanic"));
+        drop(stream);
+        let payload = resume().unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"破棄でのpanic"));
     }
 
     #[test]

@@ -1110,6 +1110,7 @@ impl Dx {
     /// - [`DrawScreen::Front`](crate::DrawScreen::Front)を描画先にしているときは、[`Dx::screen_flip`]と同じエラー。
     /// - 再生中の動画を復号できないときは[`MovieError::Decode`](crate::MovieError::Decode)。
     ///   その動画の再生は止まり、ほかの動画の再生は続きます。もう一度呼べば、処理を続けられます。
+    ///   2つ以上の動画が失敗したときは、最初のエラーだけを返します。
     pub fn process_message(&self) -> Result<bool, Error> {
         let running = self.enter().process_message();
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。
@@ -1119,8 +1120,10 @@ impl Dx {
         }
         inner.update_input()?;
         let updated = inner.update_movies();
-        self.copy_front_screen()?;
+        let copied = self.copy_front_screen();
+        // 動画のエラーは1回しか返らないので、優先する。
         updated?;
+        copied?;
         Ok(true)
     }
 

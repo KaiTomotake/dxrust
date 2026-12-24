@@ -45,8 +45,59 @@ use dxrust::windows::{
     core::{GUID, HSTRING, Result},
 };
 
-/// 音声の標本の数え方。毎秒の標本の数で、すべての試験用の動画に共通とする。
-pub const SAMPLES_PER_SEC: u32 = 44100;
+/// 試験用の動画の音声。16ビットの整数で記録する。
+#[derive(Clone, Copy)]
+pub struct Sound {
+    pub samples_per_sec: u32,
+    pub channels: u16,
+    /// チャンネルの配置。指定すると、`WAVEFORMATEXTENSIBLE`で記録する。
+    pub channel_mask: Option<u32>,
+    /// 長さ(標本の組の数)。`None`なら、映像の長さに合わせる。
+    pub len: Option<u32>,
+    /// 位置とチャンネルの番号から、標本を返す。
+    pub sample: fn(u32, u16) -> i16,
+}
+
+impl Sound {
+    fn block_align(&self) -> u16 {
+        self.channels * 2
+    }
+
+    fn byte_rate(&self) -> u32 {
+        self.samples_per_sec * u32::from(self.block_align())
+    }
+
+    fn bytes(&self, range: std::ops::Range<u32>) -> Vec<u8> {
+        range
+            .flat_map(|position| (0..self.channels).map(move |channel| (position, channel)))
+            .flat_map(|(position, channel)| (self.sample)(position, channel).to_le_bytes())
+            .collect()
+    }
+
+    /// `WAVEFORMATEX`か`WAVEFORMATEXTENSIBLE`。
+    fn format(&self) -> Vec<u8> {
+        let tag = if self.channel_mask.is_some() {
+            0xFFFE
+        } else {
+            1
+        };
+        let mut format = [tag, self.channels].map(u16::to_le_bytes).concat();
+        format.extend(dwords(&[self.samples_per_sec, self.byte_rate()]));
+        format.extend([self.block_align(), 16].map(u16::to_le_bytes).concat());
+        match self.channel_mask {
+            None => format.extend([0; 2]),
+            Some(mask) => {
+                format.extend([22_u16, 16].map(u16::to_le_bytes).concat());
+                format.extend(mask.to_le_bytes());
+                // KSDATAFORMAT_SUBTYPE_PCM
+                format.extend([
+                    1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+                ]);
+            }
+        }
+        format
+    }
+}
 
 /// 試験用の動画の内容。
 pub struct Source {
@@ -56,16 +107,25 @@ pub struct Source {
     pub frame_num: u32,
     /// フレームの番号と座標から、画素(赤、緑、青、アルファ)を返す。
     pub pixel: fn(u32, u32, u32) -> [u8; 4],
-    /// 位置から、左右の標本を返す。`None`なら音声を入れない。
-    pub sound: Option<fn(u32) -> [i16; 2]>,
+    pub sound: Option<Sound>,
 }
 
 impl Source {
-    /// 映像の長さに合わせた、音声の標本の数。
-    pub fn sound_len(&self) -> u32 {
-        let samples =
-            u64::from(self.frame_num) * u64::from(self.rate.1) * u64::from(SAMPLES_PER_SEC);
-        (samples / u64::from(self.rate.0)) as u32
+    /// 音声の標本の組の数。
+    fn sound_len(&self, sound: &Sound) -> u32 {
+        sound.len.unwrap_or_else(|| {
+            let samples = u64::from(self.frame_num)
+                * u64::from(self.rate.1)
+                * u64::from(sound.samples_per_sec);
+            (samples / u64::from(self.rate.0)) as u32
+        })
+    }
+
+    /// `frame`のフレームと一緒に記録する、音声の範囲。全体を、フレームの数で等分する。
+    fn sound_range(&self, sound: &Sound, frame: u32) -> std::ops::Range<u32> {
+        let len = u64::from(self.sound_len(sound));
+        let position = |frame: u32| (len * u64::from(frame) / u64::from(self.frame_num)) as u32;
+        position(frame)..position(frame + 1)
     }
 
     /// 1フレームの画素。青、緑、赤、アルファの順に、下の行から並べる。
@@ -80,10 +140,6 @@ impl Source {
             data.resize(data.len().next_multiple_of(4), 0);
         }
         data
-    }
-
-    fn sound_bytes(sound: fn(u32) -> [i16; 2], range: std::ops::Range<u32>) -> Vec<u8> {
-        range.flat_map(sound).flat_map(i16::to_le_bytes).collect()
     }
 
     /// 無圧縮のAVIファイルを作る。`bit_count`は、1画素のビット数(24か32)。
@@ -140,31 +196,27 @@ impl Source {
             &[chunk(b"strh", &header), chunk(b"strf", &format)].concat(),
         ));
 
-        let sound_len = self.sound_len();
-        if self.sound.is_some() {
+        if let Some(sound) = &self.sound {
+            let block_align = u32::from(sound.block_align());
             let mut header = b"auds".to_vec();
             header.extend(dwords(&[
                 0,
                 0,
                 0,
                 0,
-                4,
-                SAMPLES_PER_SEC * 4,
+                block_align,
+                sound.byte_rate(),
                 0,
-                sound_len,
-                SAMPLES_PER_SEC * 4,
+                self.sound_len(sound),
+                sound.byte_rate(),
                 u32::MAX,
-                4,
+                block_align,
                 0,
                 0,
             ]));
-            // WAVEFORMATEX
-            let mut format = [1_u16, 2].map(u16::to_le_bytes).as_flattened().to_vec();
-            format.extend(dwords(&[SAMPLES_PER_SEC, SAMPLES_PER_SEC * 4]));
-            format.extend([4_u16, 16, 0].map(u16::to_le_bytes).as_flattened());
             headers.extend(list(
                 b"strl",
-                &[chunk(b"strh", &header), chunk(b"strf", &format)].concat(),
+                &[chunk(b"strh", &header), chunk(b"strf", &sound.format())].concat(),
             ));
         }
 
@@ -178,12 +230,8 @@ impl Source {
         };
         for frame in 0..self.frame_num {
             add(b"00db", &self.bottom_up(frame, pixel_byte));
-            if let Some(sound) = self.sound {
-                let position = |frame: u32| {
-                    (u64::from(sound_len) * u64::from(frame) / u64::from(self.frame_num)) as u32
-                };
-                let range = position(frame)..position(frame + 1);
-                add(b"01wb", &Self::sound_bytes(sound, range));
+            if let Some(sound) = &self.sound {
+                add(b"01wb", &sound.bytes(self.sound_range(sound, frame)));
             }
         }
         let body = [
@@ -239,13 +287,15 @@ impl Source {
             input.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
             writer.SetInputMediaType(video_stream, &input, None)?;
 
-            let sound_stream = self.sound.map(|_| add_sound_stream(&writer)).transpose()?;
+            let sound = match &self.sound {
+                Some(sound) => Some((sound, add_sound_stream(&writer, sound)?)),
+                None => None,
+            };
             writer.BeginWriting()?;
             let time = |frame: u32| {
                 (u64::from(frame) * u64::from(self.rate.1) * 10_000_000 / u64::from(self.rate.0))
                     as i64
             };
-            let sound_len = self.sound_len();
             for frame in 0..self.frame_num {
                 write_sample(
                     &writer,
@@ -253,15 +303,13 @@ impl Source {
                     &self.bottom_up(frame, 4),
                     time(frame)..time(frame + 1),
                 )?;
-                if let (Some(sound), Some(stream)) = (self.sound, sound_stream) {
-                    let position = |frame: u32| {
-                        u64::from(sound_len) * u64::from(frame) / u64::from(self.frame_num)
+                if let Some((sound, stream)) = sound {
+                    let range = self.sound_range(sound, frame);
+                    let time = |position: u32| {
+                        (u64::from(position) * 10_000_000 / u64::from(sound.samples_per_sec)) as i64
                     };
-                    let time =
-                        |frame| (position(frame) * 10_000_000 / u64::from(SAMPLES_PER_SEC)) as i64;
-                    let range = position(frame) as u32..position(frame + 1) as u32;
-                    let data = Self::sound_bytes(sound, range);
-                    write_sample(&writer, stream, &data, time(frame)..time(frame + 1))?;
+                    let time = time(range.start)..time(range.end);
+                    write_sample(&writer, stream, &sound.bytes(range), time)?;
                 }
             }
             writer.Finalize()
@@ -272,24 +320,24 @@ impl Source {
 /// # Safety
 ///
 /// Media Foundationを使える状態で呼ぶ。
-unsafe fn add_sound_stream(writer: &IMFSinkWriter) -> Result<u32> {
+unsafe fn add_sound_stream(writer: &IMFSinkWriter, sound: &Sound) -> Result<u32> {
     // SAFETY: 渡す参照は有効である。
     unsafe {
-        let sound = |subtype: &GUID, block_align: u32| -> Result<IMFMediaType> {
+        let media_type = |subtype: &GUID, block_align: u32| -> Result<IMFMediaType> {
             let media_type = MFCreateMediaType()?;
             media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
             media_type.SetGUID(&MF_MT_SUBTYPE, subtype)?;
             media_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            media_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, SAMPLES_PER_SEC)?;
-            media_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            media_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sound.samples_per_sec)?;
+            media_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, sound.channels.into())?;
             media_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)?;
             Ok(media_type)
         };
-        let output = sound(&MFAudioFormat_AAC, 1)?;
+        let output = media_type(&MFAudioFormat_AAC, 1)?;
         output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 20000)?;
         let stream = writer.AddStream(&output)?;
-        let input = sound(&MFAudioFormat_PCM, 4)?;
-        input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, SAMPLES_PER_SEC * 4)?;
+        let input = media_type(&MFAudioFormat_PCM, sound.block_align().into())?;
+        input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sound.byte_rate())?;
         writer.SetInputMediaType(stream, &input, None)?;
         Ok(stream)
     }

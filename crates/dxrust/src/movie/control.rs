@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use dxrust_core::{BaseImage, ColorData, MIN_VOLUME, PlayType, clamp_volume};
 
-use super::{Movie, MovieError, Player};
+use super::{Movie, Player};
 use crate::{CoreError, Dx, Error};
 
 /// 100ナノ秒の単位で表した1ミリ秒。
@@ -35,14 +35,8 @@ impl Dx {
     /// [`Dx::seek_movie_to_graph`]で先頭に戻します。
     pub fn play_movie_to_graph(&self, movie: &Movie, play_type: PlayType) -> Result<(), Error> {
         let inner = self.enter();
-        movie.0.get(inner)?.with_player(|player| {
-            if !player.is_playing() {
-                let looping = play_type == PlayType::Loop;
-                player.timeline.play(inner.movie.now(), looping);
-                player.play_sound(&inner.movie);
-            }
-            Ok(())
-        })
+        let looping = play_type == PlayType::Loop;
+        movie.0.get(inner)?.play(inner, looping)
     }
 
     /// 動画の再生を止めます。`PauseMovieToGraph`に当たります。
@@ -54,12 +48,7 @@ impl Dx {
     /// 今のフレームを復号できないときは[`MovieError::Decode`]。この場合も、再生は止まります。
     pub fn pause_movie_to_graph(&self, movie: &Movie) -> Result<(), Error> {
         let inner = self.enter();
-        let movie = movie.0.get(inner)?;
-        movie.update(inner)?;
-        movie.with_player(|player| {
-            player.stop();
-            Ok(())
-        })
+        movie.0.get(inner)?.pause(inner)
     }
 
     /// 止まっている動画のフレームを、`frame_num`だけ進めます。`AddMovieFrameToGraph`に当たります。
@@ -72,23 +61,7 @@ impl Dx {
     /// - 復号できないときは[`MovieError::Decode`]。
     pub fn add_movie_frame_to_graph(&self, movie: &Movie, frame_num: u32) -> Result<(), Error> {
         let inner = self.enter();
-        let movie = movie.0.get(inner)?;
-        // `with_player`の中で失敗すると、再生が止まる。
-        if movie.player.borrow().is_playing() {
-            return Err(MovieError::Playing.into());
-        }
-        movie.with_player(|player| {
-            let (frame, total) = (player.timeline.frame(), player.timeline.total());
-            // フレームの数で割った余りは、和が桁あふれしないほど小さい。
-            let next = (frame + u64::from(frame_num) % total) % total;
-            if next < frame {
-                let result = player.decoder.seek(next);
-                result.map_err(|source| movie.decode_error(source))?;
-            }
-            movie.show(inner, player, next)?;
-            player.timeline.seek(0, next);
-            Ok(())
-        })
+        movie.0.get(inner)?.add_frame(inner, frame_num)
     }
 
     /// 動画の再生位置を、ミリ秒で設定します。`SeekMovieToGraph`に当たります。
@@ -147,13 +120,12 @@ impl Dx {
             return Err(CoreError::invalid_argument("speed_rate", reason).into());
         }
         let inner = self.enter();
-        movie.0.get(inner)?.with_player(|player| {
-            player.timeline.set_speed(inner.movie.now(), speed_rate);
-            if let Some(sound) = &player.sound {
-                sound.set_speed(speed_rate);
-            }
-            Ok(())
-        })
+        let movie = movie.0.get(inner)?;
+        movie.timeline(|timeline| timeline.set_speed(inner.movie.now(), speed_rate));
+        if let Some(sound) = &movie.sound {
+            sound.set_speed(speed_rate);
+        }
+        Ok(())
     }
 
     /// 再生中の動画を、今の時刻のフレームまで進めます。`UpdateMovieToGraph`に当たります。
@@ -251,7 +223,8 @@ impl Dx {
 ///
 /// 音量の表し方は、音の関数([`Dx::set_volume_sound_mem`]など)と同じです。
 /// `set_…`は、100分の1デシベルを単位とし、0を無音、10000を元の音の大きさとします。
-/// `change_…`は、0を無音、255を元の音の大きさとします。
+/// `change_…`は、0を無音、255を元の音の大きさとします。どちらも、元の音より大きい値で音を増幅できます。
+/// 上限は、元の音より100デシベル大きい音です。
 ///
 /// 音声がない動画にも設定でき、設定した値を返します。
 /// どの関数も、別の[`Dx`]で作った動画を渡したときは[`Error::HandleOwnerMismatch`]を返します。
@@ -267,13 +240,12 @@ impl Dx {
     }
 
     fn set_movie_volume(&self, volume: i32, movie: &Movie) -> Result<(), Error> {
-        movie.0.get(self.enter())?.with_player(|player| {
-            player.volume = volume;
-            if let Some(sound) = &player.sound {
-                sound.set_volume(volume);
-            }
-            Ok(())
-        })
+        let movie = movie.0.get(self.enter())?;
+        movie.player.borrow_mut().volume = volume;
+        if let Some(sound) = &movie.sound {
+            sound.set_volume(volume);
+        }
+        Ok(())
     }
 
     /// 動画の音量を、100分の1デシベルで返します。`GetMovieVolumeToGraph`に当たります。

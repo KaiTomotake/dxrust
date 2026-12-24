@@ -63,6 +63,11 @@ pub enum MovieError {
     /// 再生中の動画では使えない機能です。先に[`Dx::pause_movie_to_graph`]で止めてください。
     #[error("再生中の動画では使えません")]
     Playing,
+    /// 同じ動画の復号の途中で、再び操作しました。
+    ///
+    /// 復号の途中に呼ばれた、利用者のコールバックから操作したときのエラーです。
+    #[error("動画の処理の途中です")]
+    Busy,
 }
 
 fn file_name(path: Option<&Path>) -> String {
@@ -99,14 +104,18 @@ struct MovieResource {
     graph: Graph,
     path: Option<PathBuf>,
     right_image_alpha: bool,
+    /// 映像の大きさ。
+    size: (u32, u32),
+    /// 再生位置を変える処理の間、借用し続ける。この間は、利用者のコールバックが呼ばれうる。
+    decoder: RefCell<Box<dyn MovieDecoder>>,
+    /// 音声がないか、鳴らせなければ`None`。
+    sound: Option<MovieSound>,
+    /// 復号や待つ処理の前に、借用を手放す。
     player: RefCell<Player>,
 }
 
 /// 再生の状態。
 struct Player {
-    decoder: Box<dyn MovieDecoder>,
-    /// 音声がないか、鳴らせなければ`None`。
-    sound: Option<MovieSound>,
     timeline: Timeline,
     /// 音量(100分の1デシベル)。
     volume: i32,
@@ -123,7 +132,7 @@ impl Resource for MovieResource {
 
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let player = self.player.borrow();
-        let (width, height) = player.decoder.info().size;
+        let (width, height) = self.size;
         write!(
             f,
             "大きさ {width}×{height}、フレームの数 {}",
@@ -216,23 +225,13 @@ impl Player {
     fn is_playing(&self) -> bool {
         self.timeline.is_playing()
     }
-
-    /// 今の再生位置から、音声を鳴らす。
-    fn play_sound(&self, movies: &MovieState) {
-        if let Some(sound) = &self.sound {
-            sound.play(|| self.timeline.time(movies.now()));
-        }
-    }
-
-    fn stop(&mut self) {
-        self.timeline.stop();
-        if let Some(sound) = &self.sound {
-            sound.stop();
-        }
-    }
 }
 
 impl MovieResource {
+    fn timeline<T>(&self, action: impl FnOnce(&mut Timeline) -> T) -> T {
+        action(&mut self.player.borrow_mut().timeline)
+    }
+
     /// 映像の全体の画像から、`graph`に入れる画像を作る。
     fn graph_image(&self, image: &Rc<BaseImage>) -> Result<Rc<BaseImage>, ImageError> {
         if self.right_image_alpha {
@@ -242,19 +241,6 @@ impl MovieResource {
         }
     }
 
-    /// `frame`の画像に更新する。画像が変わったかを返す。
-    fn show(&self, inner: &Inner, player: &mut Player, frame: u64) -> Result<bool, Error> {
-        let image = player.decoder.read(frame);
-        let Some(image) = image.map_err(|source| self.decode_error(source))? else {
-            return Ok(false);
-        };
-        player.image = Rc::new(image);
-        player.image_updated = true;
-        let image = self.graph_image(&player.image)?;
-        self.graph.write_whole(inner, &image)?;
-        Ok(true)
-    }
-
     fn decode_error(&self, source: OsError) -> MovieError {
         MovieError::Decode {
             path: self.path.clone(),
@@ -262,51 +248,160 @@ impl MovieResource {
         }
     }
 
-    /// 再生の状態を変える。失敗したら、再生を止める。
-    fn with_player(
+    /// 映像と音声を止める。
+    fn stop(&self) {
+        self.timeline(Timeline::stop);
+        if let Some(sound) = &self.sound {
+            sound.stop();
+        }
+    }
+
+    /// 復号器を使って、再生の状態を変える。失敗したら、再生を止める。
+    fn with_decoder(
         &self,
-        action: impl FnOnce(&mut Player) -> Result<(), Error>,
+        action: impl FnOnce(&mut dyn MovieDecoder) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut player = self.player.borrow_mut();
-        action(&mut player).inspect_err(|_| player.stop())
+        let Ok(mut decoder) = self.decoder.try_borrow_mut() else {
+            return Err(MovieError::Busy.into());
+        };
+        action(&mut **decoder).inspect_err(|_| self.stop())
+    }
+
+    /// `frame`の画像に更新する。画像が変わったかを返す。
+    fn show(
+        &self,
+        inner: &Inner,
+        decoder: &mut dyn MovieDecoder,
+        frame: u64,
+    ) -> Result<bool, Error> {
+        let image = decoder.read(frame);
+        let Some(image) = image.map_err(|source| self.decode_error(source))? else {
+            return Ok(false);
+        };
+        let image = Rc::new(image);
+        let graph_image = self.graph_image(&image)?;
+        {
+            let mut player = self.player.borrow_mut();
+            player.image = image;
+            player.image_updated = true;
+        }
+        self.graph.write_whole(inner, &graph_image)?;
+        Ok(true)
+    }
+
+    fn seek_decoder(&self, decoder: &mut dyn MovieDecoder, frame: u64) -> Result<(), Error> {
+        let result = decoder.seek(frame);
+        result.map_err(|source| self.decode_error(source).into())
+    }
+
+    /// 止まっていれば、今のフレームから再生を始める。
+    fn play(&self, inner: &Inner, looping: bool) -> Result<(), Error> {
+        self.with_decoder(|_| {
+            if self.timeline(|timeline| timeline.is_playing()) {
+                return Ok(());
+            }
+            let time = self.timeline(|timeline| timeline.frame_time());
+            self.start(inner, time, |timeline, now| timeline.play(now, looping));
+            Ok(())
+        })
+    }
+
+    /// `time`からの音声を用意してから、`action`で時計を動かし、音声を鳴らす。
+    ///
+    /// 用意を待つ時間の分だけ、再生位置が進まないようにする。
+    fn start(&self, inner: &Inner, time: u64, action: impl FnOnce(&mut Timeline, u64)) {
+        if let Some(sound) = &self.sound {
+            sound.prepare(time);
+        }
+        self.timeline(|timeline| action(timeline, inner.movie.now()));
+        self.play_sound(inner);
+    }
+
+    /// 用意した音声を、今の再生位置から鳴らす。
+    fn play_sound(&self, inner: &Inner) {
+        if let Some(sound) = &self.sound {
+            sound.play(self.timeline(|timeline| timeline.time(inner.movie.now())));
+        }
     }
 
     /// 再生中なら、今の時刻のフレームまで進める。
     fn update(&self, inner: &Inner) -> Result<(), Error> {
-        self.with_player(|player| {
-            let step = player.timeline.advance(inner.movie.now());
-            let frame = player.timeline.frame();
+        if let Some(sound) = &self.sound
+            && let Some(error) = sound.take_error()
+        {
+            // 記録に失敗しても、映像は再生できる。
+            let _ = (inner.log).add_system(format_args!(
+                "動画{}の音声を途中から使えません: {error}",
+                file_name(self.path.as_deref())
+            ));
+        }
+        self.with_decoder(|decoder| {
+            let (step, frame) = self.timeline(|timeline| {
+                let step = timeline.advance(inner.movie.now());
+                (step, timeline.frame())
+            });
             match step {
                 Step::Same => return Ok(()),
                 Step::Forward => {}
-                Step::Restarted => {
-                    let result = player.decoder.seek(frame);
-                    result.map_err(|source| self.decode_error(source))?;
-                }
+                Step::Restarted => self.seek_decoder(decoder, frame)?,
             }
-            if self.show(inner, player, frame)? {
-                player.last_update = Some(inner.movie.clock());
+            if self.show(inner, decoder, frame)? {
+                self.player.borrow_mut().last_update = Some(inner.movie.clock());
             }
-            if step == Step::Restarted {
-                player.play_sound(&inner.movie);
+            if step == Step::Restarted
+                && let Some(sound) = &self.sound
+            {
+                sound.prepare(self.timeline(|timeline| timeline.time(inner.movie.now())));
+                self.play_sound(inner);
             }
             Ok(())
         })
     }
 
+    /// 今の時刻のフレームまで進めてから、再生を止める。
+    fn pause(&self, inner: &Inner) -> Result<(), Error> {
+        self.update(inner)?;
+        self.stop();
+        Ok(())
+    }
+
     /// `frame`に移る。再生中なら、そこから再生を続ける。`frame`は、フレームの数より小さくなければならない。
     fn seek(&self, inner: &Inner, frame: u64) -> Result<(), Error> {
-        self.with_player(|player| {
-            if let Some(sound) = &player.sound {
+        self.with_decoder(|decoder| {
+            // 終わりまで再生した後も、音声の残りが鳴っていることがある。
+            if let Some(sound) = &self.sound {
                 sound.stop();
             }
-            let result = player.decoder.seek(frame);
-            result.map_err(|source| self.decode_error(source))?;
-            self.show(inner, player, frame)?;
-            player.timeline.seek(inner.movie.now(), frame);
-            if player.is_playing() {
-                player.play_sound(&inner.movie);
+            self.seek_decoder(decoder, frame)?;
+            self.show(inner, decoder, frame)?;
+            if self.timeline(|timeline| timeline.is_playing()) {
+                let time = self.timeline(|timeline| timeline.rate().time_of(frame));
+                self.start(inner, time, |timeline, now| timeline.seek(now, frame));
+            } else {
+                self.timeline(|timeline| timeline.seek(0, frame));
             }
+            Ok(())
+        })
+    }
+
+    /// 止まっている動画のフレームを、`frame_num`だけ進める。
+    fn add_frame(&self, inner: &Inner, frame_num: u32) -> Result<(), Error> {
+        let (frame, total, playing) =
+            self.timeline(|timeline| (timeline.frame(), timeline.total(), timeline.is_playing()));
+        if playing {
+            return Err(MovieError::Playing.into());
+        }
+        // フレームの数で割った余りは、和が桁あふれしないほど小さい。
+        let next = (frame + u64::from(frame_num) % total) % total;
+        self.with_decoder(|decoder| {
+            if let Some(sound) = &self.sound {
+                sound.stop();
+            }
+            if next < frame {
+                self.seek_decoder(decoder, next)?;
+            }
+            self.show(inner, decoder, next)?;
+            self.timeline(|timeline| timeline.seek(0, next));
             Ok(())
         })
     }
@@ -324,7 +419,12 @@ impl Inner {
         };
         let mut result = Ok(());
         for movie in &movies {
-            result = result.and(movie.resource().update(self));
+            let updated = match movie.resource().update(self) {
+                // 復号の途中に呼ばれたコールバックから、呼ばれた。元の処理が、続きを行う。
+                Err(Error::Movie(MovieError::Busy)) => Ok(()),
+                updated => updated,
+            };
+            result = result.and(updated);
         }
         result
     }

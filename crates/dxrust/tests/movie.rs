@@ -12,7 +12,8 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -20,7 +21,7 @@ use std::{
 use common::{
     TempDir,
     graph::{Rgba, clear, screen},
-    movie::{SAMPLES_PER_SEC, Source},
+    movie::{Sound, Source},
 };
 use dxrust::{
     ColorData,
@@ -32,6 +33,8 @@ use dxrust::{
     FileError,
     FindIterator,
     HandleType,
+    ImageError,
+    InputError,
     Movie,
     MovieError,
     MoviePlayType,
@@ -40,17 +43,23 @@ use dxrust::{
     Rect,
     Stream,
     StreamFunction,
+    now_count,
     testing::{
         ManualSoundOutput,
+        presentation,
         read_back_graph,
         set_message_hook,
         set_movie_clock,
         sound_count,
         use_missing_sound_device,
     },
-    windows::Win32::UI::{
-        Input::KeyboardAndMouse::{SetKeyboardState, VK_Z},
-        WindowsAndMessaging::{WM_ACTIVATE, WM_APP, WM_CLOSE},
+    windows::Win32::{
+        Foundation::{ERROR_DISK_FULL, POINT},
+        Graphics::Gdi::ClientToScreen,
+        UI::{
+            Input::KeyboardAndMouse::{SetKeyboardState, VK_LBUTTON, VK_Z},
+            WindowsAndMessaging::{SetCursorPos, WM_ACTIVATE, WM_APP, WM_CLOSE},
+        },
     },
 };
 
@@ -78,9 +87,24 @@ const SILENT: Source = Source {
     sound: None,
 };
 
-/// 左は位置に比例し、右は一定の音声が付いた、1秒の動画。
+/// 左は位置に比例し、右は一定の音声。
+const RAMP: Sound = Sound {
+    samples_per_sec: 44100,
+    channels: 2,
+    channel_mask: None,
+    len: None,
+    sample: |position, channel| {
+        if channel == 0 {
+            (position / 2) as i16
+        } else {
+            -4000
+        }
+    },
+};
+
+/// 音声が付いた、1秒の動画。
 const WITH_SOUND: Source = Source {
-    sound: Some(|position| [(position / 2) as i16, -4000]),
+    sound: Some(RAMP),
     ..SILENT
 };
 
@@ -385,6 +409,113 @@ fn 速度を変える() {
 }
 
 #[test]
+fn 再生による更新の時刻だけを返す() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    let movie = open(&dx, &SILENT);
+    dx.seek_movie_to_graph_to_frame(&movie, 4).unwrap();
+    dx.add_movie_frame_to_graph(&movie, 1).unwrap();
+    assert_eq!(dx.last_update_time_movie_to_graph(&movie), Ok(None));
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    process(&dx, 100);
+    set_movie_clock(&dx, Some(150_000));
+    dx.seek_movie_to_graph_to_frame(&movie, 2).unwrap();
+    assert_eq!(dx.last_update_time_movie_to_graph(&movie), Ok(Some(100)));
+
+    // `now_count`と同じ時計を使う。非アクティブで待った時間も含む。
+    set_movie_clock(&dx, None);
+    common::post(&dx, WM_ACTIVATE, 1);
+    assert_eq!(dx.process_message(), Ok(true));
+    dx.set_always_run_flag(false);
+    common::post(&dx, WM_ACTIVATE, 0);
+    let thread = common::post_later(&dx, Duration::from_millis(300), WM_ACTIVATE, 1);
+    while !thread.is_finished() {
+        assert_eq!(dx.process_message(), Ok(true));
+    }
+    thread.join().unwrap();
+    dx.set_always_run_flag(true);
+    dx.pause_movie_to_graph(&movie).unwrap();
+    dx.seek_movie_to_graph_to_frame(&movie, 0).unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let before = now_count();
+    dx.update_movie_to_graph(&movie).unwrap();
+    let after = now_count();
+    let updated = dx.last_update_time_movie_to_graph(&movie).unwrap().unwrap();
+    assert!(
+        (before..=after).contains(&updated),
+        "{before} {updated} {after}"
+    );
+}
+
+#[test]
+fn 動画の情報をログに出力する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let (dx, _output) = manual_with(
+        common::builder()
+            .out_application_log_valid_flag(true)
+            .application_log_save_directory(&dir.0),
+    );
+    let path = dir.write("動画.avi", SILENT.avi(32));
+    let file = dx.open_movie_to_graph(&path).unwrap();
+    // 毎秒100万標本の音声は、扱わない。
+    let sound = Sound {
+        samples_per_sec: 1_000_000,
+        ..RAMP
+    };
+    let unsupported = Source {
+        sound: Some(sound),
+        ..SILENT
+    };
+    let options = OpenMovieOptions::default();
+    let memory = dx
+        .open_movie_to_graph_from_mem(unsupported.avi(32), &options)
+        .unwrap();
+    assert_eq!(sound_count(&dx), 0);
+    dx.seek_movie_to_graph_to_frame(&memory, 9).unwrap();
+    assert_frame(&dx, &memory, 9);
+    dx.dump_handle_info(HandleType::Movie).unwrap();
+    drop((file, memory));
+    dx.end().unwrap();
+    let log = std::fs::read_to_string(dir.0.join("Log.txt")).unwrap();
+    let info = "大きさ 32×18、フレームの数 10";
+    assert_eq!(log.matches(info).count(), 2, "{log}");
+    let with_path = format!("{info}、ファイル `{}`", path.display());
+    assert_eq!(log.matches(&with_path).count(), 1, "{log}");
+    assert_eq!(log.matches("動画の音声を使えません: ").count(), 1, "{log}");
+}
+
+#[test]
+fn 途中で音声だけを読めなくなると原因をログに出力する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let (dx, output) = manual_with(
+        common::builder()
+            .out_application_log_valid_flag(true)
+            .application_log_save_directory(&dir.0),
+    );
+    let reading = Reading::new(&dx, &LONG);
+    let movie = dx.open_movie_to_graph("a.avi").unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    reading.set(FAIL);
+    // 音声だけを進めて、溜めた分を使い切る。
+    let silent = (0..700).any(|_| {
+        std::thread::sleep(Duration::from_millis(2));
+        output.render(1) == [[0.0; 2]; BLOCK]
+    });
+    assert!(silent);
+    for _ in 0..3 {
+        assert_eq!(dx.process_message(), Ok(true));
+    }
+    assert_eq!(dx.movie_state_to_graph(&movie), Ok(true));
+    dx.end().unwrap();
+    let log = std::fs::read_to_string(dir.0.join("Log.txt")).unwrap();
+    let text = "動画`a.avi`の音声を途中から使えません: ";
+    assert_eq!(log.matches(text).count(), 1, "{log}");
+}
+
+#[test]
 fn 自分で更新する() {
     let _lock = common::lock();
     let (dx, _output) = manual();
@@ -496,6 +627,88 @@ fn 無圧縮の動画のアルファを使う() {
 }
 
 #[test]
+fn アルファの設定を組み合わせる() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    let options = OpenMovieOptions {
+        right_image_alpha: true,
+        color_a8r8g8b8: true,
+    };
+    // 幅が奇数なら、右端の1画素は使わない。
+    let source = Source {
+        size: (33, 18),
+        ..SILENT
+    };
+    let movie = open_with(&dx, &source, &options);
+    let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
+    assert_eq!((image.width, image.height), (16, 18));
+    // 赤は、位置によらず10になる。
+    common::assert_pixels(&image, |x, y| {
+        let [red, green, blue, _] = pixel(0, x, y);
+        [red, green, blue, 10]
+    });
+    let (base, _) = dx.movie_base_image_to_graph(&movie).unwrap();
+    let color = base.get_pixel(32, 17).unwrap();
+    assert_eq!(common::graph::rgba(color), pixel(0, 32, 17));
+
+    let options = OpenMovieOptions {
+        color_a8r8g8b8: true,
+        ..OpenMovieOptions::default()
+    };
+    let movie = open_with(&dx, &SILENT, &options);
+    let full = dx.full_color_image(&movie).unwrap();
+    let color = full.get_pixel(7, 9).unwrap();
+    assert_eq!(common::graph::rgba(color), pixel(0, 7, 9));
+
+    let options = OpenMovieOptions {
+        right_image_alpha: true,
+        ..OpenMovieOptions::default()
+    };
+    let narrow = Source {
+        size: (1, 18),
+        ..SILENT
+    };
+    let result = dx.open_movie_to_graph_from_mem(narrow.avi(32), &options);
+    let Err(Error::Core(CoreError::Image(ImageError::InvalidSize { width, height }))) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!((width, height), (0, 18));
+}
+
+#[test]
+fn 画素が24ビットの動画を開く() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    for size in [(31, 17), (32, 18)] {
+        for color_a8r8g8b8 in [false, true] {
+            let options = OpenMovieOptions {
+                color_a8r8g8b8,
+                ..OpenMovieOptions::default()
+            };
+            let source = Source { size, ..SILENT };
+            let movie = dx
+                .open_movie_to_graph_from_mem(source.avi(24), &options)
+                .unwrap();
+            dx.seek_movie_to_graph_to_frame(&movie, 4).unwrap();
+            let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
+            assert_eq!((image.width, image.height), size);
+            common::assert_pixels(&image, |x, y| opaque(pixel(4, x, y)));
+            let (base, _) = dx.movie_base_image_to_graph(&movie).unwrap();
+            assert_eq!(base.color_data(), ColorData::XRGB8);
+        }
+    }
+}
+
+#[test]
+fn 映像の画像を描画先にできない() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    let movie = open(&dx, &SILENT);
+    assert!(dx.set_draw_screen(movie.graph()).is_err());
+}
+
+#[test]
 fn 動画を破棄しても画像は残る() {
     let _lock = common::lock();
     let (dx, output) = manual();
@@ -574,7 +787,40 @@ fn 動画でないものを開けない() {
         let result = dx.movie_image_size_mem(data);
         assert!(matches!(result, Err(Error::Movie(MovieError::Open(_)))));
     }
+    // フレームが1つもない動画。
+    let empty = Source {
+        frame_num: 0,
+        ..SILENT
+    };
+    let result = dx.open_movie_to_graph_from_mem(empty.avi(32), &options);
+    assert!(
+        matches!(result, Err(Error::Movie(MovieError::Open(_)))),
+        "{result:?}"
+    );
     assert_eq!(dx.handle_num(HandleType::Graph), 0);
+}
+
+#[test]
+fn 途中で切れた動画でもpanicしない() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    let data = SILENT.avi(32);
+    // 5フレームほどと、見出しの途中まで。
+    for len in [data.len() / 2, 100] {
+        let options = OpenMovieOptions::default();
+        match dx.open_movie_to_graph_from_mem(data[..len].to_vec(), &options) {
+            Ok(movie) => {
+                assert_frame(&dx, &movie, 0);
+                let last = dx.movie_total_frame_to_graph(&movie).unwrap() - 1;
+                let result = dx.seek_movie_to_graph_to_frame(&movie, last);
+                assert!(matches!(
+                    result,
+                    Ok(()) | Err(Error::Movie(MovieError::Decode { .. }))
+                ));
+            }
+            Err(error) => assert!(matches!(error, Error::Movie(MovieError::Open(_)))),
+        }
+    }
 }
 
 #[test]
@@ -593,27 +839,36 @@ fn 映像の大きさを調べる() {
     );
 }
 
-/// 指定した回数だけ読める、メモリにあるファイル。
-struct Limited {
+/// 読み方を途中で変えられる、メモリにあるファイル。どの名前でも、同じ内容を返す。
+struct Switchable {
     data: Arc<[u8]>,
-    /// 残りの回数。0になると失敗する。`PANIC`ならpanicする。
-    reads: Arc<AtomicU32>,
+    mode: Arc<AtomicU32>,
+    /// 開いていて、まだ破棄されていないストリームの数。
+    streams: Arc<AtomicU32>,
 }
 
-const PANIC: u32 = u32::MAX;
-const UNLIMITED: u32 = u32::MAX - 1;
+/// 正しく読む。
+const NORMAL: u32 = 0;
+/// `ERROR_DISK_FULL`で失敗する。
+const FAIL: u32 = 1;
+/// panicする。
+const PANIC: u32 = 2;
+/// ほかの読み方に変わるまで戻らない。
+const BLOCK_READING: u32 = 3;
 
-struct LimitedStream {
+struct SwitchableStream {
     file: io::Cursor<Arc<[u8]>>,
-    reads: Arc<AtomicU32>,
+    mode: Arc<AtomicU32>,
+    streams: Arc<AtomicU32>,
 }
 
-impl StreamFunction for Limited {
-    fn open(&self, path: &Path) -> io::Result<Box<dyn Stream>> {
-        assert_eq!(path, Path::new("架空の動画.avi"));
-        Ok(Box::new(LimitedStream {
+impl StreamFunction for Switchable {
+    fn open(&self, _: &Path) -> io::Result<Box<dyn Stream>> {
+        self.streams.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(SwitchableStream {
             file: io::Cursor::new(Arc::clone(&self.data)),
-            reads: Arc::clone(&self.reads),
+            mode: Arc::clone(&self.mode),
+            streams: Arc::clone(&self.streams),
         }))
     }
 
@@ -626,102 +881,259 @@ impl StreamFunction for Limited {
     }
 }
 
-impl Read for LimitedStream {
+impl Drop for SwitchableStream {
+    fn drop(&mut self) {
+        self.streams.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Read for SwitchableStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self.reads.load(Ordering::SeqCst) {
+        while self.mode.load(Ordering::SeqCst) == BLOCK_READING {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match self.mode.load(Ordering::SeqCst) {
             PANIC => panic!("読み込みでのpanic"),
-            0 => Err(io::ErrorKind::BrokenPipe.into()),
+            FAIL => Err(io::Error::from_raw_os_error(ERROR_DISK_FULL.0 as i32)),
             _ => self.file.read(buffer),
         }
     }
 }
 
-impl Seek for LimitedStream {
+impl Seek for SwitchableStream {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.file.seek(position)
     }
 }
 
-/// OSが先に読む量より十分に長い動画。
+/// 読み込み方法を`Switchable`に変える。
+struct Reading {
+    mode: Arc<AtomicU32>,
+    streams: Arc<AtomicU32>,
+}
+
+impl Reading {
+    fn new(dx: &Dx, source: &Source) -> Self {
+        let reading = Self {
+            mode: Arc::default(),
+            streams: Arc::default(),
+        };
+        dx.change_stream_function(Some(Arc::new(Switchable {
+            data: source.avi(32).into(),
+            mode: Arc::clone(&reading.mode),
+            streams: Arc::clone(&reading.streams),
+        })));
+        reading
+    }
+
+    fn set(&self, mode: u32) {
+        self.mode.store(mode, Ordering::SeqCst);
+    }
+}
+
+/// OSが先に読む量より十分に長い、6秒の動画。
 const LONG: Source = Source {
     size: (320, 240),
     frame_num: 60,
-    ..SILENT
+    ..WITH_SOUND
 };
+
+/// 途中で読めなくなったときの、`path`の動画のエラーであることを確かめる。
+#[track_caller]
+fn assert_decode_error<T: std::fmt::Debug>(result: Result<T, Error>, expected: &str) {
+    let Err(Error::Movie(MovieError::Decode { path, source })) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(path.as_deref(), Some(Path::new(expected)));
+    assert_eq!(source.operation(), "動画ファイルの読み込み");
+    assert_eq!(source.code(), ERROR_DISK_FULL.to_hresult().0);
+}
+
+/// 0.5秒ずつ時計を進め、`process_message`が返した最初のエラーを返す。
+#[track_caller]
+fn process_until_error(dx: &Dx, clock: &mut u64) -> Error {
+    for _ in 0..12 {
+        *clock += 500;
+        set_movie_clock(dx, Some(*clock * 1000));
+        if let Err(error) = dx.process_message() {
+            return error;
+        }
+    }
+    panic!("読み込みの失敗が伝わらない");
+}
 
 #[test]
 fn 途中で読めなくなると再生を止める() {
     let _lock = common::lock();
-    let (dx, _output) = manual();
-    let reads = Arc::new(AtomicU32::new(UNLIMITED));
-    let default = dx.stream_function();
-    dx.change_stream_function(Some(Arc::new(Limited {
-        data: LONG.avi(32).into(),
-        reads: Arc::clone(&reads),
-    })));
-    let [first, last] = [(); 2].map(|()| open(&dx, &SILENT));
-    let broken = dx.open_movie_to_graph("架空の動画.avi").unwrap();
-    let after = open(&dx, &SILENT);
-    drop(last);
-    for movie in [&first, &broken, &after] {
+    let (dx, output) = manual();
+    let reading = Reading::new(&dx, &LONG);
+    let first = open(&dx, &SILENT);
+    let broken = dx.open_movie_to_graph("a.avi").unwrap();
+    let broken2 = dx.open_movie_to_graph("b.avi").unwrap();
+    let last = open(&dx, &SILENT);
+    for movie in [&first, &broken, &broken2, &last] {
         dx.play_movie_to_graph(movie, PlayType::Back).unwrap();
     }
-    reads.store(0, Ordering::SeqCst);
-    set_movie_clock(&dx, Some(500_000));
-    let mut clock = 500;
-    // OSが先に読んだ分は、復号できる。
-    let error = loop {
-        match dx.process_message() {
-            Ok(running) => assert!(running),
-            Err(error) => break error,
-        }
-        clock += 500;
-        assert!(clock < 6000, "読み込みの失敗が伝わらない");
-        set_movie_clock(&dx, Some(clock * 1000));
-    };
-    let Error::Movie(MovieError::Decode { path, .. }) = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(path.as_deref(), Some(Path::new("架空の動画.avi")));
-    assert_eq!(dx.movie_state_to_graph(&broken), Ok(false));
+    assert_ne!(next_block(&output)[0], [0.0; 2]);
+    reading.set(FAIL);
+    let mut clock = 0;
+    // OSが先に読んだ分は、復号できる。先に開いた動画のエラーを返す。
+    let error = process_until_error(&dx, &mut clock);
+    assert_decode_error(Err::<(), _>(error), "a.avi");
+    for movie in [&broken, &broken2] {
+        assert_eq!(dx.movie_state_to_graph(movie), Ok(false));
+    }
+    assert_silent(&output);
     // ほかの動画は、同じ呼び出しで進む。エラーは1回だけ返る。
     let frame = (clock / 100).min(9);
     assert_eq!(position(&dx, &first).0, frame);
-    assert_eq!(position(&dx, &after).0, frame);
+    assert_eq!(position(&dx, &last).0, frame);
     assert_eq!(dx.process_message(), Ok(true));
+
     // 位置を変えたときの失敗も返す。
-    assert!(matches!(
-        dx.seek_movie_to_graph_to_frame(&broken, 59),
-        Err(Error::Movie(MovieError::Decode { .. }))
-    ));
-    // 再び読めるようになれば、開き直せる。
-    reads.store(UNLIMITED, Ordering::SeqCst);
-    let reopened = dx.open_movie_to_graph("架空の動画.avi").unwrap();
-    dx.seek_movie_to_graph_to_frame(&reopened, 59).unwrap();
-    assert_eq!(position(&dx, &reopened).0, 59);
-    dx.change_stream_function(Some(default));
+    assert_decode_error(dx.seek_movie_to_graph_to_frame(&broken, 59), "a.avi");
+    assert_decode_error(dx.add_movie_frame_to_graph(&broken2, 40), "b.avi");
+    // 再び読めるようになれば、同じ動画を続けて使える。
+    reading.set(NORMAL);
+    dx.seek_movie_to_graph_to_frame(&broken, 30).unwrap();
+    dx.play_movie_to_graph(&broken, PlayType::Back).unwrap();
+    process(&dx, clock + 2950);
+    assert_eq!(position(&dx, &broken), (59, true));
+    process(&dx, clock + 3000);
+    assert_eq!(position(&dx, &broken), (59, false));
+}
+
+#[test]
+fn 再生中の操作で失敗しても再生を止める() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let reading = Reading::new(&dx, &LONG);
+    let operations: [Operation; 3] = [
+        |dx, movie| dx.seek_movie_to_graph_to_frame(movie, 59),
+        |dx, movie| dx.pause_movie_to_graph(movie),
+        |dx, movie| dx.update_movie_to_graph(movie),
+    ];
+    for operation in operations {
+        reading.set(NORMAL);
+        set_movie_clock(&dx, Some(0));
+        let movie = dx.open_movie_to_graph("a.avi").unwrap();
+        dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+        assert_ne!(next_block(&output)[0], [0.0; 2]);
+        reading.set(FAIL);
+        // 5.9秒のフレームは、まだ読まれていない。
+        set_movie_clock(&dx, Some(5_950_000));
+        assert_decode_error(operation(&dx, &movie), "a.avi");
+        assert_eq!(dx.movie_state_to_graph(&movie), Ok(false));
+        assert_silent(&output);
+    }
+}
+
+fn panic_message<T>(action: impl FnOnce() -> T) -> &'static str {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
+    let payload = result.err().expect("panicしなかった");
+    payload.downcast_ref::<&str>().unwrap()
 }
 
 #[test]
 fn 読み込み方法のpanicを呼び出し側に伝える() {
+    const MESSAGE: &str = "読み込みでのpanic";
     let _lock = common::lock();
     let (dx, _output) = manual();
-    let reads = Arc::new(AtomicU32::new(PANIC));
-    dx.change_stream_function(Some(Arc::new(Limited {
-        data: SILENT.avi(32).into(),
-        reads: Arc::clone(&reads),
-    })));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dx.open_movie_to_graph("架空の動画.avi")
-    }));
-    assert_eq!(
-        result.unwrap_err().downcast_ref::<&str>(),
-        Some(&"読み込みでのpanic")
-    );
-    reads.store(UNLIMITED, Ordering::SeqCst);
-    let movie = dx.open_movie_to_graph("架空の動画.avi").unwrap();
-    assert_frame(&dx, &movie, 0);
+    let reading = Reading::new(&dx, &LONG);
+    reading.set(PANIC);
+    let open = || dx.open_movie_to_graph("a.avi");
+    assert_eq!(panic_message(open), MESSAGE);
+    assert_eq!(panic_message(|| dx.movie_image_size_file("a.avi")), MESSAGE);
+    reading.set(NORMAL);
+    let movie = open().unwrap();
+
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    reading.set(PANIC);
+    let mut clock = 0;
+    let message = panic_message(|| {
+        for _ in 0..12 {
+            clock += 500;
+            process(&dx, clock);
+        }
+    });
+    assert_eq!(message, MESSAGE);
+    // 映像と音声で、1回ずつ伝わる。
+    let seek = || dx.seek_movie_to_graph_to_frame(&movie, 59);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(seek));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dx.process_message()));
+    assert_eq!(panic_message(seek), MESSAGE);
+    // panicした後も、破棄できる。
+    drop(movie);
+    assert_eq!(dx.process_message(), Ok(true));
 }
+
+#[test]
+fn 音声のpanicも呼び出し側に伝える() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let reading = Reading::new(&dx, &LONG);
+    let movie = dx.open_movie_to_graph("a.avi").unwrap();
+    // 映像は読まずに、音声だけを先へ進める。
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    reading.set(PANIC);
+    let message = panic_message(|| {
+        for _ in 0..600 {
+            output.render(1);
+            assert_eq!(dx.process_message(), Ok(true));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    assert_eq!(message, "読み込みでのpanic");
+    // 1回だけ伝わり、映像は続けて使える。
+    reading.set(NORMAL);
+    assert_eq!(dx.process_message(), Ok(true));
+    dx.seek_movie_to_graph_to_frame(&movie, 59).unwrap();
+    assert_eq!(position(&dx, &movie), (59, true));
+}
+
+#[test]
+fn 動画を破棄するとファイルを閉じる() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    let reading = Reading::new(&dx, &LONG);
+    let streams = || reading.streams.load(Ordering::SeqCst);
+    let movie = dx.open_movie_to_graph("a.avi").unwrap();
+    // 映像と音声で、1つずつ開く。
+    assert_eq!(streams(), 2);
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    drop(movie);
+    assert_eq!(streams(), 0);
+    assert_eq!(dx.movie_image_size_file("a.avi"), Ok(LONG.size));
+    assert_eq!(streams(), 0);
+}
+
+#[test]
+fn 音声の用意を待つ間は再生位置が進まない() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let source = Source {
+        rate: (2, 1),
+        frame_num: 12,
+        ..LONG
+    };
+    let reading = Reading::new(&dx, &source);
+    let movie = dx.open_movie_to_graph("a.avi").unwrap();
+    dx.seek_movie_to_graph(&movie, 3000).unwrap();
+    set_movie_clock(&dx, None);
+    reading.set(BLOCK_READING);
+    let start = Instant::now();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    let waited = start.elapsed();
+    reading.set(NORMAL);
+    dx.update_movie_to_graph(&movie).unwrap();
+    // 待つ時間には上限がある。待った時間は、2フレーム分に当たる。
+    assert!(waited >= Duration::from_millis(900), "{waited:?}");
+    assert_eq!(position(&dx, &movie), (6, true));
+    drop(output);
+}
+
+/// 動画の操作。
+type Operation = fn(&Dx, &Movie) -> Result<(), Error>;
 
 /// 続きの1ブロックを受け取り、16ビットの整数で表した標本を返す。
 fn next_block(output: &ManualSoundOutput) -> Vec<[f32; 2]> {
@@ -774,6 +1186,143 @@ fn 音声を映像と同じ位置から鳴らす() {
     assert_silent(&output);
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
     assert_sound(&output, 22050.0, 1.0);
+}
+
+#[test]
+fn 終わった後に残っている音は位置を変えると止まる() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let movie = open(&dx, &WITH_SOUND);
+    let operations: [Operation; 3] = [
+        |dx, movie| dx.seek_movie_to_graph(movie, 0),
+        |dx, movie| dx.add_movie_frame_to_graph(movie, 1),
+        |dx, movie| dx.pause_movie_to_graph(movie),
+    ];
+    for operation in operations {
+        dx.seek_movie_to_graph(&movie, 900).unwrap();
+        set_movie_clock(&dx, Some(0));
+        dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+        process(&dx, 100);
+        assert_eq!(position(&dx, &movie), (9, false));
+        assert_ne!(next_block(&output)[0], [0.0; 2]);
+        operation(&dx, &movie).unwrap();
+        assert_silent(&output);
+    }
+}
+
+#[test]
+fn 映像より短い音声は途中で終わる() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let sound = Sound {
+        len: Some(4410),
+        ..RAMP
+    };
+    let movie = open(
+        &dx,
+        &Source {
+            sound: Some(sound),
+            ..SILENT
+        },
+    );
+    dx.play_movie_to_graph(&movie, PlayType::Loop).unwrap();
+    for i in 0..10 {
+        assert_sound(&output, f64::from(i) * 441.0, 1.0);
+    }
+    assert_silent(&output);
+    process(&dx, 500);
+    assert_eq!(position(&dx, &movie), (5, true));
+    assert_silent(&output);
+    // 繰り返すと、また鳴る。
+    process(&dx, 1000);
+    assert_sound(&output, 0.0, 1.0);
+    // 音声の終わりより後に移っても、待ち続けない。
+    let start = Instant::now();
+    dx.seek_movie_to_graph(&movie, 700).unwrap();
+    assert!(start.elapsed() < Duration::from_millis(900));
+    assert_silent(&output);
+}
+
+#[test]
+fn 映像より長い音声は映像の長さで終わる() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let sound = Sound {
+        // 16ビットで表せる65534標本より短くする。
+        len: Some(60000),
+        ..RAMP
+    };
+    let movie = open(
+        &dx,
+        &Source {
+            sound: Some(sound),
+            ..SILENT
+        },
+    );
+    // ファイルの長さは、OSが、映像か、長いほうに合わせる。どちらでも、フレームの数で終わる。
+    // 長いほうに合わせると、60000標本は13.6フレームで、13フレームになる。
+    let end = dx.movie_total_frame_to_graph(&movie).unwrap() * 4410;
+    let last = dx.movie_total_frame_to_graph(&movie).unwrap() - 1;
+    dx.seek_movie_to_graph_to_frame(&movie, last).unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    for i in 0..10 {
+        assert_sound(&output, (end - 4410 + i * 441) as f64, 1.0);
+    }
+    assert_silent(&output);
+}
+
+#[test]
+fn 周波数とチャンネルの数が違う音声を鳴らす() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let sound = Sound {
+        samples_per_sec: 22050,
+        channels: 1,
+        sample: |position, _| position as i16,
+        ..RAMP
+    };
+    let movie = open(
+        &dx,
+        &Source {
+            sound: Some(sound),
+            ..SILENT
+        },
+    );
+    dx.seek_movie_to_graph(&movie, 300).unwrap();
+    dx.set_play_speed_rate_movie_to_graph(&movie, 2.0).unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    // 毎秒22050の標本を2倍の速さで鳴らすので、44100Hzの出力では、1つずつ進む。
+    let block = next_block(&output);
+    for (i, frame) in block.iter().enumerate() {
+        for value in frame {
+            assert!((value - (6615 + i) as f32).abs() <= 1.0, "{i}: {value}");
+        }
+    }
+}
+
+#[test]
+fn 音声のチャンネルの配置を使う() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    // 3つ目のチャンネルだけに音がある。前方左右と、このマスクでは中央。既定の配置では、低音用になる。
+    let sound = Sound {
+        channels: 3,
+        channel_mask: Some(0x7),
+        sample: |_, channel| if channel == 2 { 1000 } else { 0 },
+        ..RAMP
+    };
+    let movie = open(
+        &dx,
+        &Source {
+            sound: Some(sound),
+            ..SILENT
+        },
+    );
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    // 中央の音は、左右に1/√2ずつ振り分ける。
+    for value in next_block(&output)[BLOCK - 1] {
+        assert!((value - 707.1).abs() < 1.0, "{value}");
+    }
 }
 
 #[test]
@@ -855,6 +1404,36 @@ fn 音量を設定する() {
     dx.change_movie_volume_to_graph(255, &movie).unwrap();
     assert_eq!(volumes(), (10000, 255));
 
+    // 元の音より大きくでき、上限は100デシベル。log10(510 / 255) × 50 × 100 = 1505.1…
+    dx.change_movie_volume_to_graph(510, &movie).unwrap();
+    assert_eq!(volumes(), (11505, 510));
+    for volume in [20000, 20001, u32::MAX] {
+        dx.set_movie_volume_to_graph(0, &movie).unwrap();
+        dx.set_movie_volume_to_graph(volume, &movie).unwrap();
+        assert_eq!(volumes().0, 20000);
+    }
+    dx.set_movie_volume_to_graph(0, &movie).unwrap();
+    dx.change_movie_volume_to_graph(u32::MAX, &movie).unwrap();
+    assert_eq!(volumes().0, 20000);
+    // 古い式では、log10(128 / 255) × 10 × 100 = -299.3…
+    dx.set_use_old_volume_calc_flag(true);
+    dx.change_movie_volume_to_graph(128, &movie).unwrap();
+    assert_eq!(volumes(), (9701, 128));
+    // 10^(-1000 / 1000) × 255 = 25.5
+    dx.set_movie_volume_to_graph(9000, &movie).unwrap();
+    assert_eq!(volumes(), (9000, 26));
+    dx.set_use_old_volume_calc_flag(false);
+
+    // 音量は、位置を変えても、繰り返しても変わらない。-10デシベル。
+    let quiet = -4000.0 * 10_f32.powf(-0.5);
+    dx.seek_movie_to_graph(&movie, 500).unwrap();
+    right(quiet);
+    dx.pause_movie_to_graph(&movie).unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Loop).unwrap();
+    right(quiet);
+    process(&dx, 700);
+    right(quiet);
+
     // 音声がない動画でも、設定した値を返す。
     let silent = open(&dx, &SILENT);
     dx.set_movie_volume_to_graph(3000, &silent).unwrap();
@@ -927,10 +1506,12 @@ fn 圧縮した動画を再生する() {
         frame_num: 60,
         pixel: encoded_pixel,
         // 100Hzの正弦波。
-        sound: Some(|position| {
-            let phase = f64::from(position) * 100.0 / f64::from(SAMPLES_PER_SEC);
-            let sample = (phase * std::f64::consts::TAU).sin() * 10000.0;
-            [sample as i16; 2]
+        sound: Some(Sound {
+            sample: |position, _| {
+                let phase = f64::from(position) * 100.0 / 44100.0;
+                ((phase * std::f64::consts::TAU).sin() * 10000.0) as i16
+            },
+            ..RAMP
         }),
     };
     source.write_mp4(&path).unwrap();
@@ -947,7 +1528,18 @@ fn 圧縮した動画を再生する() {
             Ok(u64::from(frame))
         );
         let image = read_back_graph(&dx, movie.graph(), 0).unwrap();
-        for (x, y) in [(5, 5), (40, 25), (90, 5), (5, 60), (97, 65), (70, 50)] {
+        for (x, y) in [
+            // 四隅と、白い範囲との境目の両側。余白が混ざったり、位置がずれたりすると、色が変わる。
+            (0, 0),
+            (99, 0),
+            (0, 67),
+            (99, 67),
+            (46, 5),
+            (53, 5),
+            (5, 30),
+            (5, 37),
+            (70, 50),
+        ] {
             assert_near(image.pixel(x, y), encoded_pixel(frame, x, y));
         }
     };
@@ -962,10 +1554,15 @@ fn 圧縮した動画を再生する() {
     check(5);
     process(&dx, 990);
     check(29);
-    let sound = output.render(20);
-    let amplitude = sound.iter().map(|[left, _]| left.abs()).fold(0.0, f32::max);
-    let expected = 10000.0 / 32768.0;
-    assert!((amplitude - expected).abs() < expected * 0.1, "{amplitude}");
+    // 1ブロックに、ちょうど1周期が入る。
+    for _ in 0..20 {
+        let block = next_block(&output);
+        for channel in 0..2 {
+            let samples = block.iter().map(|frame| frame[channel].abs());
+            let amplitude = samples.fold(0.0, f32::max);
+            assert!((amplitude - 10000.0).abs() < 1000.0, "{amplitude}");
+        }
+    }
 }
 
 /// 位置だけで色が決まる動画。どのフレームを表示していても、同じ画素になる。
@@ -995,6 +1592,8 @@ fn 動画を画面の中央に表示して終わるまで待つ() {
     assert_eq!(dx.graph_size(&restored), Ok((64, 64)));
     assert_eq!(dx.handle_num(HandleType::Movie), 0);
 
+    let shown = presentation(&dx).unwrap().image;
+    assert_eq!(shown.pixel(128, 102), opaque(pixel(0, 0, 0)));
     dx.set_draw_screen(DrawScreen::Back).unwrap();
     let image = screen(&dx);
     assert_eq!((image.width, image.height), (320, 240));
@@ -1033,21 +1632,38 @@ fn 表示できない指定では描画先を変えない() {
     assert_eq!(dx.handle_num(HandleType::Graph), 0);
 }
 
-/// 試験で送る、キーの状態を変えるメッセージ。
+/// 試験で送る、入力の状態を変えるメッセージ。`PRESS`は、`wparam`のキーかボタンを押した状態にする。
 const RELEASE: u32 = WM_APP + 1;
 const PRESS: u32 = WM_APP + 2;
+/// 動画を表示する処理が、メッセージを処理し始めたことを知るために送る。
+const START: u32 = WM_APP + 3;
 
-/// このスレッドで、Zキーを押したか、離した状態にする。
-fn set_key(pressed: bool) {
+const KEY: usize = VK_Z.0 as usize;
+
+/// このスレッドで、`key`のキーかボタンだけを押した状態にする。
+fn set_key(key: Option<usize>) {
     let mut state = [0; 256];
-    state[usize::from(VK_Z.0)] = if pressed { 0x80 } else { 0 };
+    if let Some(key) = key {
+        state[key] = 0x80;
+    }
     // SAFETY: このスレッドの状態を変えるだけで、前提条件はない。
     unsafe { SetKeyboardState(&state) }.unwrap();
 }
 
-/// 時計を止めたまま動画を表示し、`messages`を150ミリ秒ごとに送る。
+/// カーソルを、ウィンドウの中に置く。
+fn move_cursor_inside(dx: &Dx) {
+    let mut point = POINT { x: 5, y: 5 };
+    // SAFETY: `point`は書き込み可能で、ほかに前提条件はない。
+    unsafe {
+        ClientToScreen(dx.main_window_handle().unwrap(), &mut point).unwrap();
+        SetCursorPos(point.x, point.y).unwrap();
+    }
+}
+
+/// 時計を止めたまま動画を表示し、`messages`を順に送る。
 ///
-/// 動画は終わらないので、中断したときだけ戻る。戻るまでに届いた、`WM_ACTIVATE`以外のメッセージの数を返す。
+/// 前のメッセージが処理されてから300ミリ秒後に次を送るので、間に必ず表示の処理が行われる。
+/// 動画は終わらないので、中断したときだけ戻る。戻るまでに処理した、`WM_ACTIVATE`以外の`messages`の数を返す。
 fn play_with_messages(play_type: MoviePlayType, messages: &[(u32, usize)]) -> usize {
     let (dx, _output) = manual();
     let dir = TempDir::new();
@@ -1055,32 +1671,59 @@ fn play_with_messages(play_type: MoviePlayType, messages: &[(u32, usize)]) -> us
     assert_eq!(dx.process_message(), Ok(true));
     common::post(&dx, WM_ACTIVATE, 1);
     assert_eq!(dx.process_message(), Ok(true));
+    move_cursor_inside(&dx);
     let count = Rc::new(Cell::new(0));
     let counter = Rc::clone(&count);
-    set_message_hook(&dx, move |message, _| {
+    let (sender, receiver) = mpsc::channel();
+    // ほかのウィンドウの影響で、OSがアクティブの状態を変えたら、試験で決めた状態に戻す。
+    let active = Arc::new(AtomicBool::new(true));
+    let wanted = Arc::clone(&active);
+    let restore = [0, 1].map(|state| common::repeated_poster(&dx, WM_ACTIVATE, state));
+    set_message_hook(&dx, move |message, wparam| {
         match message {
-            RELEASE => set_key(false),
-            PRESS => set_key(true),
+            START => {}
+            WM_ACTIVATE => {
+                let wanted = wanted.load(Ordering::SeqCst);
+                if (wparam & 0xFFFF != 0) != wanted {
+                    restore[usize::from(wanted)]();
+                }
+            }
+            RELEASE => set_key(None),
+            PRESS => set_key(Some(wparam)),
             WM_CLOSE => {}
             _ => return,
         }
-        counter.set(counter.get() + 1);
+        if !matches!(message, START | WM_ACTIVATE) {
+            counter.set(counter.get() + 1);
+        }
+        // 表示を終えた後は、受け取る側がない。
+        let _ = sender.send(message);
     });
+    common::post(&dx, START, 0);
     let posts: Vec<_> = messages
         .iter()
-        .map(|&(message, wparam)| common::poster(&dx, message, wparam))
+        .map(|&(message, wparam)| (message, wparam, common::poster(&dx, message, wparam)))
         .collect();
     let thread = std::thread::spawn(move || {
-        for post in posts {
-            std::thread::sleep(Duration::from_millis(150));
+        let mut previous = START;
+        for (message, wparam, post) in posts {
+            // ほかの原因で届いた`WM_ACTIVATE`は、数えない。
+            while receiver.recv().is_ok_and(|received| received != previous) {}
+            std::thread::sleep(Duration::from_millis(300));
+            if message == WM_ACTIVATE {
+                active.store(wparam != 0, Ordering::SeqCst);
+            }
             post();
+            previous = message;
         }
     });
     dx.play_movie(&path, 1, play_type).unwrap();
     let received = count.get();
     assert!(matches!(dx.draw_screen(), DrawScreen::Back));
+    // 送る側が待ち続けないように、フックを破棄する。
+    set_message_hook(&dx, |_, _| {});
     thread.join().unwrap();
-    set_key(false);
+    set_key(None);
     received
 }
 
@@ -1088,9 +1731,31 @@ fn play_with_messages(play_type: MoviePlayType, messages: &[(u32, usize)]) -> us
 fn キーを押し直すと表示を中断する() {
     let _lock = common::lock();
     // 呼んだときに押されていたキーは、離して押し直すまで判定しない。
-    set_key(true);
-    let messages = [(PRESS, 0), (RELEASE, 0), (PRESS, 0), (WM_CLOSE, 0)];
+    set_key(Some(KEY));
+    let messages = [(PRESS, KEY), (RELEASE, 0), (PRESS, KEY), (WM_CLOSE, 0)];
     assert_eq!(play_with_messages(MoviePlayType::BCancel, &messages), 3);
+}
+
+#[test]
+fn マウスのボタンを押すと表示を中断する() {
+    let _lock = common::lock();
+    let messages = [(PRESS, VK_LBUTTON.0.into()), (WM_CLOSE, 0)];
+    assert_eq!(play_with_messages(MoviePlayType::BCancel, &messages), 1);
+}
+
+#[test]
+fn 表示の途中で失敗しても描画先を戻す() {
+    let _lock = common::lock();
+    let (dx, _output) = manual_with(common::builder().not_input(true));
+    let dir = TempDir::new();
+    let path = dir.write("movie.avi", STILL.avi(32));
+    dx.set_draw_screen(DrawScreen::Front).unwrap();
+    assert_eq!(
+        dx.play_movie(&path, 1, MoviePlayType::BCancel),
+        Err(InputError::Disabled.into())
+    );
+    assert!(matches!(dx.draw_screen(), DrawScreen::Front));
+    assert_eq!(dx.handle_num(HandleType::Movie), 0);
 }
 
 #[test]
@@ -1098,10 +1763,10 @@ fn 非アクティブの間は表示を中断しない() {
     let _lock = common::lock();
     let messages = [
         (WM_ACTIVATE, 0),
-        (PRESS, 0),
+        (PRESS, KEY),
         (RELEASE, 0),
         (WM_ACTIVATE, 1),
-        (PRESS, 0),
+        (PRESS, KEY),
         (WM_CLOSE, 0),
     ];
     assert_eq!(play_with_messages(MoviePlayType::BCancel, &messages), 3);
@@ -1110,7 +1775,7 @@ fn 非アクティブの間は表示を中断しない() {
 #[test]
 fn 中断できない指定ではウィンドウが閉じるまで表示する() {
     let _lock = common::lock();
-    let messages = [(PRESS, 0), (RELEASE, 0), (WM_CLOSE, 0)];
+    let messages = [(PRESS, KEY), (RELEASE, 0), (WM_CLOSE, 0)];
     assert_eq!(play_with_messages(MoviePlayType::Normal, &messages), 3);
 }
 
@@ -1140,4 +1805,12 @@ fn ウィンドウが非アクティブの間は時計を止める() {
     let (frame, playing) = position(&dx, &movie);
     assert!(frame <= 2, "{frame}");
     assert!(playing);
+    // 戻った後は、続きから進む。
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1100) {
+        assert_eq!(dx.process_message(), Ok(true));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (after, _) = position(&dx, &movie);
+    assert!(after >= frame + 2, "{frame} {after}");
 }

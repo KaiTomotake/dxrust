@@ -3,7 +3,9 @@
 //! 復号は専用のスレッドで行い、ミキサーが読む少し先まで[`Buffer`]に溜める。
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
+    panic::resume_unwind,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
@@ -13,7 +15,7 @@ use dxrust_core::{FileRead, SampleFormat, SampleSource, SoundFormat, SoundId};
 
 use super::{
     MovieError,
-    media_foundation::{AudioChunk, AudioDecoder},
+    media_foundation::{AudioChunk, AudioDecoder, AudioFormat},
 };
 use crate::{com::Com, error::OsError, sound::backend::Shared};
 
@@ -35,6 +37,8 @@ struct State {
     seek: Option<u64>,
     /// これより先の標本がない。
     finished: bool,
+    /// 復号の失敗の原因。`take_error`で取り出すまで残す。
+    error: Option<OsError>,
     /// 音の持ち主がいなくなったか、復号するスレッドが終わった。
     closed: bool,
 }
@@ -55,6 +59,7 @@ impl Buffer {
                 read_position: 0,
                 seek: None,
                 finished: false,
+                error: None,
                 closed: false,
             }),
             changed: Condvar::new(),
@@ -169,8 +174,12 @@ impl Buffer {
                         // 無音で埋めている途中なら、残りも時刻に合わせる。
                         exact = held.is_some() || exact && state.samples.is_empty();
                     }
+                    Ok(None) => state.finished = true,
                     // 途中で復号できなくなっても、映像の再生は続ける。残りは無音になる。
-                    Ok(None) | Err(_) => state.finished = true,
+                    Err(error) => {
+                        state.finished = true;
+                        state.error = Some(error);
+                    }
                 }
             }
             drop(state);
@@ -219,12 +228,12 @@ trait Decode {
 
 impl Decode for AudioDecoder {
     fn seek(&mut self, position: u64) -> Result<(), OsError> {
-        let time = u128::from(position) * 10_000_000 / u128::from(self.samples_per_sec);
+        let time = u128::from(position) * 10_000_000 / u128::from(self.format.samples_per_sec);
         Self::seek(self, u64::try_from(time).unwrap_or(u64::MAX))
     }
 
     fn read(&mut self) -> Result<Option<Samples>, OsError> {
-        let samples_per_sec = self.samples_per_sec;
+        let samples_per_sec = self.format.samples_per_sec;
         Ok(
             Self::read(self)?.map(|AudioChunk { timestamp, samples }| Samples {
                 position: samples_of_time(u64::try_from(timestamp).unwrap_or(0), samples_per_sec),
@@ -268,7 +277,7 @@ pub(super) struct MovieSound {
     shared: Arc<Shared>,
     buffer: Arc<Buffer>,
     samples_per_sec: u32,
-    thread: Option<JoinHandle<()>>,
+    thread: Cell<Option<JoinHandle<()>>>,
 }
 
 impl MovieSound {
@@ -300,9 +309,14 @@ impl MovieSound {
                         return;
                     }
                 };
+                let AudioFormat {
+                    samples_per_sec,
+                    channels,
+                    channel_mask,
+                } = decoder.format;
                 let format = SoundFormat {
-                    channel_mask: decoder.channel_mask,
-                    ..SoundFormat::new(decoder.samples_per_sec, decoder.channels, SampleFormat::F32)
+                    channel_mask,
+                    ..SoundFormat::new(samples_per_sec, channels, SampleFormat::F32)
                 };
                 let channels = usize::from(format.channels);
                 let buffer = Arc::new(Buffer::new(channels, format.samples_per_sec));
@@ -311,9 +325,11 @@ impl MovieSound {
                 }
             })
             .map_err(|error| MovieError::Open(OsError::from_io("CreateThread", &error)))?;
-        // 音声がないときと、スレッドがpanicしたときは、何も送られない。
         let Ok(result) = receiver.recv() else {
-            return Ok(None);
+            // 何も送られないのは、音声がないときか、利用者の`Stream`でpanicしたとき。
+            return thread
+                .join()
+                .map_or_else(|payload| resume_unwind(payload), |()| Ok(None));
         };
         let (format, buffer) = result?;
         let source = Source {
@@ -327,23 +343,45 @@ impl MovieSound {
             shared,
             buffer,
             samples_per_sec: format.samples_per_sec,
-            thread: Some(thread),
+            thread: Cell::new(Some(thread)),
         }))
     }
 
-    /// `time`が返す、動画の中の時刻(100ナノ秒)から鳴らす。
+    /// 音を止め、`time`(100ナノ秒)から鳴らせるだけの標本が溜まるまで待つ。
     ///
-    /// 標本を待つ間にも時刻が進むため、鳴らす直前に、もう一度`time`を呼ぶ。
-    pub(super) fn play(&self, time: impl Fn() -> u64) {
+    /// 待つ間にも時計が進むので、鳴らす時刻は、この後に求める。
+    pub(super) fn prepare(&self, time: u64) {
         self.stop();
-        let position = || samples_of_time(time(), self.samples_per_sec);
-        self.buffer.prepare(position());
-        let position = position();
+        self.buffer
+            .prepare(samples_of_time(time, self.samples_per_sec));
+    }
+
+    /// 動画の中の時刻`time`(100ナノ秒)から鳴らす。先に`prepare`を呼ぶ。
+    pub(super) fn play(&self, time: u64) {
+        let position = samples_of_time(time, self.samples_per_sec);
         let mut mixer = self.shared.mixer();
         // 音声の長さ以上の位置では、鳴らすものがない。
         if mixer.set_position(self.id, position).is_ok() {
             mixer.play(self.id, false, false);
         }
+    }
+
+    /// 復号に失敗していれば、その原因を1回だけ返す。
+    ///
+    /// 利用者の`Stream`で起きたpanicは、ここで再開する。
+    pub(super) fn take_error(&self) -> Option<OsError> {
+        let (error, closed) = {
+            let mut state = self.buffer.lock();
+            (state.error.take(), state.closed)
+        };
+        // 持ち主がいる間に閉じるのは、スレッドがpanicしたときだけである。
+        if closed
+            && let Some(thread) = self.thread.take()
+            && let Err(payload) = thread.join()
+        {
+            resume_unwind(payload);
+        }
+        error
     }
 
     pub(super) fn stop(&self) {
@@ -374,7 +412,7 @@ impl Drop for MovieSound {
         drop(released);
         self.buffer.close();
         if let Some(thread) = self.thread.take() {
-            // panicした場合は、標準エラーに出力済みで、残りが無音になっている。
+            // 閉じる動画の音声で起きたpanicは、伝えない。
             let _ = thread.join();
         }
     }
@@ -394,7 +432,8 @@ mod tests {
         key: u64,
         /// 標本がない範囲。
         gap: std::ops::Range<u64>,
-        fails_at: u64,
+        /// この範囲の標本を読むと失敗する。
+        fails: std::ops::Range<u64>,
     }
 
     impl Ramp {
@@ -404,7 +443,7 @@ mod tests {
                 total,
                 key: 1,
                 gap: 0..0,
-                fails_at: u64::MAX,
+                fails: 0..0,
             }
         }
     }
@@ -419,7 +458,7 @@ mod tests {
             if self.gap.contains(&self.position) {
                 self.position = self.gap.end;
             }
-            if self.position >= self.fails_at {
+            if self.fails.contains(&self.position) {
                 return Err(OsError::new("試験", E_FAIL));
             }
             if self.position >= self.total {
@@ -546,12 +585,30 @@ mod tests {
     #[test]
     fn 途中で復号できなくなると無音になる() {
         let mut decoder = Ramp::new(6000);
-        decoder.fails_at = 164;
+        decoder.fails = 164..5000;
         with_buffer(decoder, |buffer| {
             buffer.prepare(100);
             let mut expected = ramp(100..164);
             expected.resize(100, 0.0);
             assert_eq!(read(buffer, 100, 100), expected);
+            let error = buffer.lock().error.take();
+            assert_eq!(error, Some(OsError::new("試験", E_FAIL)));
+            // 終わりに達しただけなら、エラーにならない。
+            buffer.prepare(5990);
+            assert_eq!(buffer.lock().error, None);
+        });
+    }
+
+    #[test]
+    fn 最初の標本の時刻が遅ければ先頭を無音にする() {
+        let mut decoder = Ramp::new(6000);
+        // 誤差とみなす幅(50標本)より小さい。
+        decoder.gap = 0..30;
+        with_buffer(decoder, |buffer| {
+            buffer.prepare(0);
+            let mut expected = vec![0.0; 30];
+            expected.extend(ramp(30..100));
+            assert_eq!(read(buffer, 0, 100), expected);
         });
     }
 

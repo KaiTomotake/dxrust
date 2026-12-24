@@ -364,6 +364,9 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 - Media Foundation: DLLは、初めて動画を開くときに読み込みます。Windowsに機能がなければ`MovieError::Unavailable`になります。
   ファイルは、`FileRead`を包んだ`IStream`(`movie/stream.rs`)を通して読みます。OSのスレッドから呼ばれるので、
   利用者の`Stream`で起きたpanicと読み込みの失敗は記録しておき、OSの関数から戻った後に伝えます。
+  音声のスレッドで起きたものは、次に動画を更新するときに、panicは再開し、失敗はログに出力します。
+- 借用: 復号する間は`MovieResource::decoder`だけを借用し、`player`の借用は手放します。復号の途中で利用者の
+  コールバックが呼ばれても、状態を調べられます。再生を操作すると`MovieError::Busy`になります。
 
 ## 試験
 
