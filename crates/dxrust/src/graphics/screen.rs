@@ -12,6 +12,7 @@ use windows::Win32::Graphics::{
         D3D11_BIND_DEPTH_STENCIL,
         D3D11_BIND_RENDER_TARGET,
         D3D11_BIND_SHADER_RESOURCE,
+        D3D11_BOX,
         D3D11_CLEAR_DEPTH,
         D3D11_CLEAR_STENCIL,
         D3D11_DEPTH_STENCIL_VIEW_DESC,
@@ -62,6 +63,7 @@ use super::{
 };
 use crate::{
     GraphicsError,
+    Rect,
     error::{OsResultExt as _, required},
 };
 
@@ -348,6 +350,77 @@ impl Screen {
                 && let Some(view) = &self.shader_view
             {
                 context.GenerateMips(view);
+            }
+        }
+    }
+
+    /// 描画先の部分と大きさと形式が同じで、Zバッファのない描画先を作る。
+    ///
+    /// `multi_sample`なら、マルチサンプルの設定も同じにする。`false`なら、マルチサンプルを使わない。
+    pub(super) fn new_work(
+        &self,
+        device: &Device,
+        multi_sample: bool,
+    ) -> Result<Self, GraphicsError> {
+        let multi_sample = if multi_sample {
+            MultiSample {
+                samples: self.sample.Count,
+                quality: self.sample.Quality,
+            }
+        } else {
+            MultiSample::default()
+        };
+        let desc = ScreenDesc {
+            format: self.format,
+            multi_sample,
+            ..Default::default()
+        };
+        Self::new(device, self.width, self.height, &desc)
+    }
+
+    /// 大きさ、形式、マルチサンプルの設定が、`other`と同じか。
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        self.size() == other.size() && self.format == other.format && self.sample == other.sample
+    }
+
+    /// 描画先の部分の`area`の内容を、`result`と`before`に複製する。
+    ///
+    /// `result`と`before`は、`new_work`で作った、マルチサンプルの設定が同じものと、使わないものでなければならない。
+    /// `area`は、空でなく、描画先の内側になければならない。その外側の、複製先の内容は決まっていない。
+    pub(super) fn copy_to(&self, device: &Device, result: &Self, before: &Self, area: Rect) {
+        debug_assert!(self.is_same(result) && !before.is_multi_sample());
+        let context = &device.context;
+        let (surface, mip_level) = self.part;
+        let subresource = surface * self.mip_map_count + mip_level;
+        let region = D3D11_BOX {
+            left: area.left as u32,
+            top: area.top as u32,
+            front: 0,
+            right: area.right as u32,
+            bottom: area.bottom as u32,
+            back: 1,
+        };
+        // SAFETY: テクスチャは同じデバイスで作り、複製する部分の大きさと形式が等しい。`region`は、どのテクスチャの
+        // 部分でも内側にある。マルチサンプルのテクスチャは、サンプル数も等しいものに、全体を複製する。
+        unsafe {
+            // 描画先として結び付いたままのテクスチャを、読み書きしないようにする。
+            context.OMSetRenderTargets(None, None);
+            if let (Some(source), Some(result)) = (&self.multi_sample, &result.multi_sample) {
+                context.CopyResource(result, source);
+                context.ResolveSubresource(&before.texture, 0, source, 0, self.format);
+                return;
+            }
+            for dest in [result, before] {
+                context.CopySubresourceRegion(
+                    &dest.texture,
+                    0,
+                    region.left,
+                    region.top,
+                    0,
+                    &self.texture,
+                    subresource,
+                    Some(&region),
+                );
             }
         }
     }

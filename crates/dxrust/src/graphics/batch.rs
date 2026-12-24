@@ -294,7 +294,12 @@ pub(super) struct Destination<'a> {
     pub(super) screen: &'a Screen,
     /// `screen`と一緒に使うZバッファを探す関数。必要なときだけ呼ぶ。
     pub(super) z_buffer: &'a dyn Fn() -> Option<ZBuffer>,
+    /// `screen`の範囲に描く関数を受け取り、マスクを使って`screen`に描く。
+    pub(super) with_mask: &'a dyn Fn(Rect, &DrawTo<'_>) -> Result<(), GraphicsError>,
 }
+
+/// 渡されたビューに描く関数。
+pub(super) type DrawTo<'a> = dyn Fn(&ID3D11RenderTargetView) -> Result<(), GraphicsError> + 'a;
 
 /// 描く先。
 struct Output<'a> {
@@ -403,6 +408,47 @@ fn constants(state: &DrawState, (width, height): (u32, u32), reversed_z: bool) -
     constants
 }
 
+/// 頂点を画素に直す計算の誤差と、線の太さを含めるために、描く範囲に足す画素の数。
+const AREA_MARGIN: f32 = 2.0;
+
+impl DrawState {
+    /// `size`の描画先のうち、`vertices`の図形が変えることのある範囲。
+    fn area_of(&self, vertices: &[Vertex], size: (u32, u32)) -> Rect {
+        let area = self.area_in(size);
+        if self.three_d.is_some() {
+            return area;
+        }
+        let [row_x, row_y, origin] = self.transform_2d;
+        let mut bounds = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for vertex in vertices {
+            let [x, y, ..] = vertex.position;
+            let [x, y, w]: [f32; 3] =
+                std::array::from_fn(|i| x * row_x[i] + y * row_y[i] + origin[i]);
+            let (x, y) = (x / w, y / w);
+            // 視点の後ろにある頂点からは、範囲を求められない。
+            if !(w > 0.0 && x.is_finite() && y.is_finite()) {
+                return area;
+            }
+            let [left, top, right, bottom] = bounds;
+            bounds = [left.min(x), top.min(y), right.max(x), bottom.max(y)];
+        }
+        let [left, top, right, bottom] = bounds;
+        // `as`は、表せない値を端の値にする。
+        let bounds = Rect::new(
+            (left - AREA_MARGIN) as i32,
+            (top - AREA_MARGIN) as i32,
+            (right + AREA_MARGIN) as i32,
+            (bottom + AREA_MARGIN) as i32,
+        );
+        area.intersect(bounds).unwrap_or_default()
+    }
+}
+
 /// 描く画像に合成する画像。
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct BlendTexture {
@@ -418,8 +464,8 @@ pub(super) type EffectConstants = [[f32; 4]; 16];
 pub(super) struct Effect<'a> {
     pub(super) shader: EffectShader,
     pub(super) constants: EffectConstants,
-    /// 2つ目に読む画像。シェーダーの`t1`になる。
-    pub(super) sub_texture: Option<&'a ID3D11ShaderResourceView>,
+    /// 2つ目と3つ目に読む画像。シェーダーの`t1`と`t2`になる。
+    pub(super) sub_textures: [Option<&'a ID3D11ShaderResourceView>; 2],
     /// 画素の間の色の決め方。
     pub(super) draw_mode: DrawMode,
     pub(super) blend: CustomBlend,
@@ -742,18 +788,23 @@ impl Batch {
             blend,
         } = material;
         let z_buffer = state.depth.and_then(|_| (destination.z_buffer)());
-        let output = Output {
-            z_buffer: z_buffer.as_ref(),
-            ..Output::color(destination.screen)
-        };
-        let result = self.draw(
-            destination.device,
-            &output,
-            &state,
-            texture,
-            blend.as_ref().map(Extra::BlendGraph),
-            &pending.vertices,
-        );
+        let size = destination.screen.size();
+        let vertices = &pending.vertices;
+        let result = (destination.with_mask)(state.area_of(vertices, size), &|target_view| {
+            let output = Output {
+                target_view: Some(target_view),
+                z_buffer: z_buffer.as_ref(),
+                size,
+            };
+            self.draw(
+                destination.device,
+                &output,
+                &state,
+                texture.clone(),
+                blend.as_ref().map(Extra::BlendGraph),
+                vertices,
+            )
+        });
         pending.vertices.clear();
         result?;
         self.draw_call_count
@@ -890,10 +941,11 @@ impl Batch {
                 })
             })
             .transpose()?;
-        let sub_texture = effect
-            .and_then(|effect| effect.sub_texture)
-            .or(blend.map(|blend| &blend.view))
-            .cloned();
+        let [sub_texture, third_texture] = effect
+            .map_or([blend.map(|blend| &blend.view), None], |effect| {
+                effect.sub_textures
+            })
+            .map(Option::<&_>::cloned);
         let blend_state = cached(device, &self.blend_states, state.blend, |key| {
             create_blend_state(device, key)
         })?;
@@ -998,7 +1050,8 @@ impl Batch {
             let textures = [
                 Some(texture),
                 sub_texture,
-                shadow_map0,
+                // `Effect`とシャドウマップは、同時に使わない。
+                third_texture.or(shadow_map0),
                 shadow_map1,
                 shadow_map2,
             ];

@@ -235,11 +235,10 @@ impl Inner {
         state.topology = topology;
 
         let screen = graphics.screen()?;
-        let output = ShaderOutput {
-            target_views: graphics.shader_target_views(&screen)?,
-            z_buffer: state.depth.and_then(|_| graphics.z_buffer()),
-            size: screen.size(),
-        };
+        graphics.check_mask_graph()?;
+        let target_views = graphics.shader_target_views(&screen)?;
+        let z_buffer = state.depth.and_then(|_| graphics.z_buffer());
+        let size = screen.size();
         let shaders = ShaderSet {
             vertex: &vertex.0.resource().shader,
             geometry: (user.geometry.as_ref()).map(|shader| &shader.0.resource().shader),
@@ -248,13 +247,24 @@ impl Inner {
             textures,
             texture_address: setting.depth_fog.texture_address,
         };
-        Ok(graphics.batch.draw_with_shaders(
-            &graphics.device,
-            &output,
-            &state,
-            &shaders,
-            vertex_num,
-        )?)
+        // 2つ目以降の描画先には、マスクを使わない。
+        graphics.with_mask(state.area_in(size), &|target_view| {
+            let mut target_views = target_views.clone();
+            target_views[0] = Some(target_view.clone());
+            let output = ShaderOutput {
+                target_views,
+                z_buffer: z_buffer.clone(),
+                size,
+            };
+            graphics.batch.draw_with_shaders(
+                &graphics.device,
+                &output,
+                &state,
+                &shaders,
+                vertex_num,
+            )
+        })?;
+        Ok(())
     }
 }
 

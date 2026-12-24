@@ -61,18 +61,21 @@
 | `crates/dxrust/src/graphics/material.rs` | マテリアルと、ライトの使い方の設定 |
 | `crates/dxrust/src/graphics/lighting.rs` | ライトとマテリアルの設定からシェーダーに渡す値を求める処理、法線の変換 |
 | `crates/dxrust/src/graphics/shadow_map.rs` | シャドウマップ`ShadowMap`の作成、設定、シャドウマップへの描画、影の計算に使う値 |
+| `crates/dxrust/src/graphics/mask.rs` | マスク`Mask`、マスク画面の作成、設定、マスク画面への描画 |
+| `crates/dxrust/src/graphics/mask/render.rs` | マスクを使った描画 |
 | `crates/dxrust/src/graphics/billboard.rs` | カメラの方を向く画像の描画 |
 | `crates/dxrust/src/graphics/glyph.rs` | 字形を置くテクスチャ`GlyphTexture`と、字形の四角形の描画 |
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs`、周りの画素を使う種類は`spatial.rs` |
-| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`shadow.hlsl`が影の計算、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルターに使う |
+| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`shadow.hlsl`が影の計算、`mask.hlsl`がマスクを使った描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルターに使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
 | `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
 | `crates/dxrust/src/font/atlas.rs` | 字形をテクスチャに並べる`Atlas` |
 | `crates/dxrust/src/font/placement.rs` | 拡大、回転、自由変形した文字列の、字形の四角形の計算。OSの機能を使わない |
 | `crates/dxrust/src/font/draw.rs` | 文字列を描画する関数 |
+| `crates/dxrust/src/font/mask.rs` | マスク画面への文字列の描画 |
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
 | `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
@@ -243,6 +246,12 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 3D描画の状態を`DrawState::into_shadow_map`で深度だけを描く状態に変え、2D描画を`Error`にします。`draw_vertices`を通らずに
 描く処理は、自分で`into_shadow_map`に当たる状態にするか、`Graphics::check_not_shadow_map`で`Error`にします。
 `Graphics::screen`はこの検査をします。`Graphics::z_buffer`や`Graphics::target`を直接使って描画先を変える処理は、自分で検査します。
+
+マスクは、`Graphics::with_mask`で働きます。`Batch`は、描く命令を出すときに、描く範囲とともにこの関数を呼びます。
+マスクを使う設定なら、描画先の内容を作業用のテクスチャに複製し、そこに描いてから、`mask.hlsl`で描画先に書き戻します。
+図形のシェーダーは、マスクを考えなくてかまいません。`Batch`を通らずに図形を描く処理では、自分で`with_mask`を使います。
+マスクを使わない描画先では、`Target::uses_mask`を`false`にします。`Batch::copy`、`Batch::copy_with`、`Batch::fill`には働きません。
+画像をマスクにするときは、図形1つごとに混ぜるため、`draw_vertices`が毎回`render_vertex`を呼びます。
 
 描く内容はすぐには実行されません。次の場合は、先に`Graphics::render_vertex`を呼びます。
 

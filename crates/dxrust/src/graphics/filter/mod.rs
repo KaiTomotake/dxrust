@@ -588,10 +588,13 @@ impl Graphics {
         let effect = Effect {
             shader: pass.shader,
             constants: pass.constants,
-            sub_texture: pass.sub_texture.as_ref().map(|texture| match texture {
-                SubTexture::Graph(graph) => &graph.view,
-                SubTexture::Depth(view) => view,
-            }),
+            sub_textures: [
+                pass.sub_texture.as_ref().map(|texture| match texture {
+                    SubTexture::Graph(graph) => &graph.view,
+                    SubTexture::Depth(view) => view,
+                }),
+                None,
+            ],
             draw_mode: pass.draw_mode,
             blend: blend_mode.preset().blend,
         };
