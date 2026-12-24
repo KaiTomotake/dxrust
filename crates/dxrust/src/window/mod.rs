@@ -82,7 +82,6 @@ use windows::{
     core::PCWSTR,
 };
 
-#[cfg(feature = "testing")]
 pub(crate) use self::message::Message;
 use self::{
     basic::WindowIcon,
@@ -332,10 +331,21 @@ impl WindowState {
 
     /// メインウィンドウのハンドルを返す。
     pub(crate) fn hwnd(&self) -> Result<HWND, WindowError> {
+        self.check_enabled()?;
+        self.hwnd.get().ok_or(WindowError::Destroyed)
+    }
+
+    /// ウィンドウを使わない設定なら`Error`にする。
+    pub(crate) fn check_enabled(&self) -> Result<(), WindowError> {
         if self.not_win {
             return Err(WindowError::Disabled);
         }
-        self.hwnd.get().ok_or(WindowError::Destroyed)
+        Ok(())
+    }
+
+    /// 通知から記録した、アクティブ状態を返す。
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.get()
     }
 
     /// 描画画面の大きさを返す。
@@ -908,8 +918,17 @@ fn monitor_areas(monitor: HMONITOR) -> Result<(Rect, Rect), WindowError> {
     Ok((to_rect(info.rcMonitor), to_rect(info.rcWork)))
 }
 
-fn to_rect(rect: RECT) -> Rect {
+pub(crate) fn to_rect(rect: RECT) -> Rect {
     Rect::new(rect.left, rect.top, rect.right, rect.bottom)
+}
+
+pub(crate) fn to_win32(rect: Rect) -> RECT {
+    RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
 }
 
 pub(crate) fn instance() -> Result<HINSTANCE, WindowError> {
@@ -986,7 +1005,7 @@ impl DxBuilder {
 
 /// ウィンドウとメッセージ処理の関数です。
 impl Dx {
-    /// ウィンドウメッセージを処理します。`ProcessMessage`に当たります。
+    /// ウィンドウメッセージを処理し、キーとマウスのボタンの状態を取得します。`ProcessMessage`に当たります。
     ///
     /// 続けてよいときは`true`、ウィンドウが閉じられるなどして終了するときは`false`を返します。
     /// 一度`false`を返した後は、常に`false`を返します。
@@ -996,12 +1015,16 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// メッセージを待てないときは[`Error::Window`]を返します。
+    /// メッセージを待てないときは[`Error::Window`]、キーやマウスの状態を取得できないときは[`Error::Input`]を返します。
     pub fn process_message(&self) -> Result<bool, Error> {
         let running = self.enter().process_message();
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。
-        self.enter();
-        Ok(running?)
+        let inner = self.enter();
+        if !running? {
+            return Ok(false);
+        }
+        inner.update_input()?;
+        Ok(true)
     }
 
     /// メインウィンドウのハンドルを返します。`GetMainWindowHandle`に当たります。

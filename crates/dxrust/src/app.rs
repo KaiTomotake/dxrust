@@ -8,6 +8,7 @@ use crate::{
     graphics::{GraphicsConfig, GraphicsState},
     handle::HandleList,
     image::ImageState,
+    input::{InputConfig, InputState},
     instance::{self, InstanceId, InstanceSlot},
     log::{LogConfig, LogState},
     sound::{SoundConfig, SoundState},
@@ -25,6 +26,7 @@ pub struct DxBuilder {
     pub(crate) graphics: GraphicsConfig,
     pub(crate) log: LogConfig,
     pub(crate) file: FileConfig,
+    pub(crate) input: InputConfig,
     pub(crate) sound: SoundConfig,
 }
 
@@ -36,7 +38,7 @@ impl DxBuilder {
     /// - すでに初期化されているときは[`Error::AlreadyInitialized`]。
     /// - 設定の値が不正なときは[`Error::Core`]。
     /// - ログファイルを作れないときは[`Error::Log`]。
-    /// - ウィンドウや描画の準備に失敗したときは、その原因。途中まで準備したものは解放します。
+    /// - ウィンドウ、描画、入力の準備に失敗したときは、その原因。途中まで準備したものは解放します。
     pub fn init(self) -> Result<Dx, Error> {
         self.window.validate()?;
         self.graphics.validate()?;
@@ -59,6 +61,7 @@ impl DxBuilder {
                 file: FileState::new(&self.file),
                 sound: SoundState::new(&self.sound),
                 image: ImageState::default(),
+                input: InputState::new(&self.input),
                 system: SystemState::new(),
                 handles: Rc::default(),
                 #[cfg(feature = "testing")]
@@ -77,6 +80,7 @@ impl DxBuilder {
     fn prepare(&self, inner: &Rc<Inner>) -> Result<(), Error> {
         inner.create_window(&self.window)?;
         inner.create_graphics(&self.window, &self.graphics)?;
+        inner.create_input()?;
         inner.finish_window_init(&self.window)?;
         inner.log_initialized()
     }
@@ -157,6 +161,7 @@ pub(crate) struct Inner {
     pub(crate) file: FileState,
     pub(crate) sound: SoundState,
     pub(crate) image: ImageState,
+    pub(crate) input: InputState,
     pub(crate) system: SystemState,
     pub(crate) handles: Rc<HandleList>,
     #[cfg(feature = "testing")]
@@ -178,6 +183,7 @@ impl Inner {
     /// 終了処理。2回目以降は何もしない。
     fn shut_down(&self) -> Result<(), Error> {
         self.release_window_hooks();
+        self.release_input();
         self.sound.shut_down();
         self.graphics.release();
         let result = self.destroy_window();

@@ -32,6 +32,7 @@ use windows::{
                 IDXGIDevice1,
             },
         },
+        UI::Input::Touch::TOUCHINPUT,
     },
     core::Interface as _,
 };
@@ -331,6 +332,13 @@ impl Resource for ProbeResource {
     fn dump_info(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Ok(())
     }
+}
+
+/// `WM_TOUCH`で`inputs`が届いたときと同じ処理をします。
+///
+/// タッチパネルがなくても試験できるように、OSから情報を取得する部分だけを省きます。
+pub fn record_touch(dx: &Dx, inputs: &[TOUCHINPUT]) {
+    dx.enter().record_touch(inputs);
 }
 
 struct ProbeResource {

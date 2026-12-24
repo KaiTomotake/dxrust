@@ -49,6 +49,7 @@ mod graphics;
 mod handle;
 mod image;
 mod image_wic;
+mod input;
 mod instance;
 mod log;
 mod soft_image;
@@ -137,7 +138,16 @@ pub use dxrust_core::{
         VectorD,
     },
 };
-pub use error::{Error, GraphicsError, LogError, OsError, SoundError, SystemError, WindowError};
+pub use error::{
+    Error,
+    GraphicsError,
+    InputError,
+    LogError,
+    OsError,
+    SoundError,
+    SystemError,
+    WindowError,
+};
 pub use file::FindFiles;
 pub use graphics::{
     AdapterLuid,
@@ -156,6 +166,21 @@ pub use graphics::{
     TransColor,
 };
 pub use handle::HandleType;
+pub use input::{
+    CheckInput,
+    DirectInputMouseMode,
+    HitInput,
+    HitKeyCounts,
+    HitKeys,
+    KeyInput,
+    MouseButton,
+    MouseButtons,
+    MouseInputLog,
+    MouseInputLog2,
+    MouseLogType,
+    TouchInputData,
+    TouchInputPoint,
+};
 pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, Sound};
 pub use system::{
