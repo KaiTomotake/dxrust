@@ -8,10 +8,18 @@ use std::{
     os::windows::{ffi::OsStringExt as _, fs::OpenOptionsExt as _},
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
-use dxrust_core::{FileError, FileInfo, FileRead, FindIterator, Stream, StreamFunction};
+use dxrust_core::{
+    FileError,
+    FileInfo,
+    FileRead,
+    FindIterator,
+    Stream,
+    StreamFunction,
+    system_time_from_file_time,
+};
 use windows::{
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE},
@@ -27,7 +35,13 @@ use windows::{
     core::HSTRING,
 };
 
-use crate::{Dx, DxBuilder, Error, app::Inner};
+use crate::{
+    Dx,
+    DxBuilder,
+    Error,
+    app::Inner,
+    archive::{ArchiveConfig, ArchiveState},
+};
 
 type SharedStreamFunction = Arc<dyn StreamFunction>;
 
@@ -35,6 +49,7 @@ type SharedStreamFunction = Arc<dyn StreamFunction>;
 #[derive(Clone, Default)]
 pub(crate) struct FileConfig {
     stream_function: Option<SharedStreamFunction>,
+    pub(crate) archive: ArchiveConfig,
 }
 
 impl fmt::Debug for FileConfig {
@@ -44,6 +59,7 @@ impl fmt::Debug for FileConfig {
                 "is_stream_function_default",
                 &self.stream_function.is_none(),
             )
+            .field("archive", &self.archive)
             .finish()
     }
 }
@@ -51,21 +67,24 @@ impl fmt::Debug for FileConfig {
 pub(crate) struct FileState {
     /// 利用者が設定した読み込み方法。既定では`None`。
     stream_function: RefCell<Option<SharedStreamFunction>>,
+    pub(crate) archive: ArchiveState,
 }
 
 impl FileState {
-    pub(crate) fn new(config: &FileConfig) -> Self {
-        Self {
+    pub(crate) fn new(config: &FileConfig) -> Result<Self, Error> {
+        Ok(Self {
             stream_function: RefCell::new(config.stream_function.clone()),
-        }
+            archive: ArchiveState::new(&config.archive, Arc::new(ReadOnlyFileAccess))?,
+        })
     }
 }
 
 impl Inner {
-    /// 利用者が設定した読み込み方法を手放す。終了処理で呼ぶ。
+    /// 利用者が設定した読み込み方法と、開いた書庫を手放す。終了処理で呼ぶ。
     pub(crate) fn release_stream_function(&self) {
         let stream_function = self.file.stream_function.borrow_mut().take();
         self.panics.catch(|| drop(stream_function));
+        self.panics.catch(|| self.file.archive.release_all());
     }
 }
 
@@ -170,6 +189,9 @@ impl Dx {
 
     /// ファイルを読む方法を変えます。`ChangeStreamFunction`に当たります。`None`で既定に戻します。
     ///
+    /// 既定の方法は、OSのファイルとDXアーカイブを読みます。別の方法に変えると、DXアーカイブは使われません。
+    /// 変える前に[`Dx::stream_function`]で得た既定の方法を呼べば、独自の方法からも使えます。
+    ///
     /// すでに開いたファイルには影響しません。
     pub fn change_stream_function(&self, stream_function: Option<Arc<dyn StreamFunction>>) {
         let previous = self.enter().file.stream_function.replace(stream_function);
@@ -186,8 +208,9 @@ impl Dx {
     ///
     /// 独自の[`StreamFunction`]から、変更する前の方法を呼ぶときなどに使います。
     pub fn stream_function(&self) -> Arc<dyn StreamFunction> {
-        let stream_function = self.enter().file.stream_function.borrow().clone();
-        stream_function.unwrap_or_else(|| Arc::new(ReadOnlyFileAccess))
+        let file = &self.enter().file;
+        let stream_function = file.stream_function.borrow().clone();
+        stream_function.unwrap_or_else(|| file.archive.stream_function())
     }
 
     /// パスをフルパスに変換します。`ConvertFullPath`に当たります。
@@ -248,7 +271,7 @@ impl fmt::Debug for FindFiles {
     }
 }
 
-/// OSのファイルを直接読む、既定の読み込み方法。
+/// OSのファイルを直接読む方法。
 struct ReadOnlyFileAccess;
 
 impl StreamFunction for ReadOnlyFileAccess {
@@ -343,23 +366,14 @@ fn join(high: u32, low: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 
-/// 0は、ファイルシステムが日時を記録していないことを表す。
 fn system_time(time: FILETIME) -> Option<SystemTime> {
-    /// 1601年1月1日から1970年1月1日までの秒数。
-    const UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
-    let ticks = join(time.dwHighDateTime, time.dwLowDateTime);
-    if ticks == 0 {
-        return None;
-    }
-    let since_1601 =
-        Duration::from_secs(ticks / 10_000_000) + Duration::from_nanos(ticks % 10_000_000 * 100);
-    UNIX_EPOCH
-        .checked_sub(Duration::from_secs(UNIX_EPOCH_SECONDS))?
-        .checked_add(since_1601)
+    system_time_from_file_time(join(time.dwHighDateTime, time.dwLowDateTime))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
     use super::*;
 
     const fn file_time(ticks: u64) -> FILETIME {

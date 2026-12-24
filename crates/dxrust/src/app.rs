@@ -6,6 +6,7 @@ use crate::{
     com::Com,
     file::{FileConfig, FileState},
     graphics::{GraphicsConfig, GraphicsState, enable_dpi_awareness},
+    handle::HandleList,
     image::ImageState,
     input::{InputConfig, InputState},
     instance::{self, InstanceId, InstanceSlot},
@@ -43,6 +44,7 @@ impl DxBuilder {
         self.window.validate()?;
         self.graphics.validate()?;
         self.log.validate()?;
+        let file = FileState::new(&self.file)?;
 
         let slot = InstanceSlot::acquire()?;
         // DPIに関わるWin32の関数を呼ぶ前に設定する。
@@ -60,11 +62,12 @@ impl DxBuilder {
                 window: WindowState::new(&self.window),
                 graphics: GraphicsState::new(&self.graphics),
                 log,
-                file: FileState::new(&self.file),
+                file,
                 sound: SoundState::new(&self.sound),
                 image: ImageState::default(),
                 input: InputState::new(&self.input),
                 system: SystemState::new(),
+                handles: Rc::default(),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
                 com,
@@ -164,6 +167,7 @@ pub(crate) struct Inner {
     pub(crate) image: ImageState,
     pub(crate) input: InputState,
     pub(crate) system: SystemState,
+    pub(crate) handles: Rc<HandleList>,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
     // フィールドは宣言順に破棄される。COM、初期化の権利の順に最後まで残す。

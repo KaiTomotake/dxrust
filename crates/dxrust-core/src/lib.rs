@@ -2,6 +2,7 @@
 //!
 //! 利用者は通常、このクレートを直接使わず、`dxrust`が再公開する型を使います。
 
+mod archive;
 mod charcode;
 mod color;
 mod error;
@@ -14,6 +15,13 @@ mod random;
 mod rect;
 mod sound;
 
+pub use archive::{
+    ArchiveError,
+    ArchiveStreamFunction,
+    DxArchivePreLoadTask,
+    DxArchivePriority,
+    hash_crc32,
+};
 pub use charcode::{CharCodeError, CharCodeFormat, convert_string_char_code_format};
 pub use color::{
     ChannelFormat,
@@ -37,6 +45,7 @@ pub use file::{
     Stream,
     StreamFunction,
     convert_full_path,
+    system_time_from_file_time,
 };
 pub use image::{
     AlphaSource,

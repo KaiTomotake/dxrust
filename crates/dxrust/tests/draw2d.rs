@@ -814,7 +814,7 @@ fn 圧縮形式のミップマップを読み込む() {
     for (mip_map, count) in [16, 4, 1, 1, 1].into_iter().enumerate() {
         let (level, next) = rest.split_at(count);
         rest = next;
-        let data = read_back_compressed_graph(&dx, &graph, mip_map as u32).unwrap();
+        let data = read_back_compressed_graph(&dx, &graph, 0, mip_map as u32).unwrap();
         assert_eq!(data, level.concat(), "{mip_map}");
     }
 }

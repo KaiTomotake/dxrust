@@ -19,7 +19,11 @@ use dxrust_core::{Mixer, MixerSound, PcmSound, SoundCurrentTimeType, SoundId, Vo
 
 use self::backend::{Backend, OutputThread, Shared, XAudio2};
 pub use self::load::ReadSoundFunction;
-use crate::{Error, app::Inner, handle::Handle};
+use crate::{
+    Error,
+    app::Inner,
+    handle::{Handle, HandleType, Resource},
+};
 
 /// 初期化前の設定。
 #[derive(Clone, Default)]
@@ -117,6 +121,21 @@ struct SoundResource {
     id: SoundId,
     data: PcmSound,
     shared: Arc<Shared>,
+}
+
+impl Resource for SoundResource {
+    const HANDLE_TYPE: Option<HandleType> = Some(HandleType::Sound);
+
+    fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let format = self.data.format();
+        write!(
+            f,
+            "周波数 {}Hz、チャンネル数 {}、長さ {}サンプル",
+            format.samples_per_sec,
+            format.channels,
+            self.data.total_samples(),
+        )
+    }
 }
 
 impl Drop for SoundResource {

@@ -11,6 +11,7 @@
 | `crates/dxrust-core/src/image/` | 画素を操作できる`BaseImage`と、圧縮形式などの`TextureImage` |
 | `crates/dxrust-core/src/sound/` | 音のデータの読み取りと、音を混ぜる`Mixer` |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
+| `crates/dxrust-core/src/archive/` | DXアーカイブの解析と展開。`stream_function.rs`の`ArchiveStreamFunction`が、書庫をフォルダーに見立てる |
 | `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
@@ -21,6 +22,7 @@
 | `crates/dxrust/src/error.rs` | `Error`と、OSのエラーを包む`OsError` |
 | `crates/dxrust/src/log.rs` | ログファイルとデバッガーへの出力 |
 | `crates/dxrust/src/file.rs` | OSのファイルを開く処理と検索、読み込み方法の変更 |
+| `crates/dxrust/src/archive.rs` | DXアーカイブの設定と、書庫の操作 |
 | `crates/dxrust/src/image.rs` | 画像ファイルの読み込みと保存、読み込み関数の登録 |
 | `crates/dxrust/src/image_wic.rs` | 組み込みの処理が対応しない画像の、OSの画像コーデック(WIC)による読み込み |
 | `crates/dxrust/src/soft_image.rs` | ソフトウェア画像。`BaseImage`の別名`SoftImage`だけを置き、処理は`dxrust-core`に書く |
@@ -32,6 +34,8 @@
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
 | `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
 | `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`、画像の読み込みと塗りつぶし、変形しない描画 |
+| `crates/dxrust/src/graphics/graph_options.rs` | 画像の作成の設定`GraphOptions` |
+| `crates/dxrust/src/graphics/surfaces.rs` | 画像を、設定に従ってテクスチャの画素に変換する処理 |
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 三角形をまとめて描く`Batch` |
@@ -105,6 +109,7 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 
 `pub struct Graph(Handle<GraphResource>);`のように、資源ごとの型で包みます。作成には`Handle::new`、
 使用には`Handle::get`を使います。`get`は、終了した`Dx`や別の`Dx`のハンドルを`Error`にします。
+資源には`Resource`を実装します。`HANDLE_TYPE`に種類を書くと、`handle_num`と`dump_handle_info`の対象になります。
 解放の処理は、資源の型の`Drop`に書きます。`Dx`より後に呼ばれることがあります。
 
 ### エラー
@@ -122,7 +127,7 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 ### ファイルの読み込み
 
 ファイルを読む機能は、`std::fs`ではなく、`Dx::file_read_open`か`Dx::file_read_fully_load`を使います。
-利用者が`change_stream_function`で変えた読み込み方法を、すべての機能に適用するためです。
+DXアーカイブと、利用者が`change_stream_function`で変えた読み込み方法を、すべての機能に適用するためです。
 別のスレッドで開くときは、`Dx::stream_function`が返す`Arc<dyn StreamFunction>`を渡します。
 OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け取ります。
 
@@ -174,6 +179,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 ログは出力しません。`Dx::builder()`から始める試験では、`out_application_log_valid_flag(false)`を設定するか、
 一時フォルダーに出力します。
 画素は、`dxrust::testing::read_back_screen`と`read_back_graph`で読み戻し、`common::assert_pixels`で比べます。
+16ビットの形式とキューブマップの面は、`read_back_graph_surface`で、テクスチャの形式のまま読み戻します。
 
 音の試験では、`dxrust::testing::ManualSoundOutput`を機器の代わりに使い、出力された標本を比べます。
 

@@ -225,9 +225,10 @@ fn 検索に合うものがない場合とフォルダーがない場合を区�
     // 空のフォルダーには、自身と親のフォルダーだけがある。
     assert_eq!(find(&dx, dir.0.join("*")), []);
     assert_eq!(find(&dx, dir.0.join("*.txt")), []);
-    for (pattern, kind) in [
-        (dir.0.join("none").join("*"), ErrorKind::NotFound),
-        (dir.0.join("a\0*"), ErrorKind::InvalidInput),
+    for (pattern, kind, code) in [
+        // ERROR_PATH_NOT_FOUND
+        (dir.0.join("none").join("*"), ErrorKind::NotFound, Some(3)),
+        (dir.0.join("a\0*"), ErrorKind::InvalidInput, None),
     ] {
         let expected = pattern.clone();
         for error in [
@@ -238,6 +239,7 @@ fn 検索に合うものがない場合とフォルダーがない場合を区�
                 panic!("{error:?}");
             };
             assert_eq!((&pattern, source.kind()), (&expected, kind));
+            assert_eq!(source.raw_os_error(), code);
         }
     }
 }
