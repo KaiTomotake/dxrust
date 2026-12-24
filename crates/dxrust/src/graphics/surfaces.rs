@@ -38,16 +38,59 @@ pub(super) struct Surfaces {
 }
 
 impl Surfaces {
-    /// 画素を、テクスチャの形式に変換する。`supports`は、その形式のテクスチャを作れるかを返す。
+    /// 画素を、設定から決まるテクスチャの形式に変換する。`supports`は、その形式のテクスチャを作れるかを返す。
     /// 2つ目の引数は、ミップマップを持つか。
     pub(super) fn new(
         image: GraphImage,
-        alpha_mask: Option<&BaseImage>,
+        alpha_mask: Option<BaseImage>,
         options: &GraphOptions,
         supports: impl Fn(ColorData, bool) -> bool,
     ) -> Result<Self, ImageError> {
+        Self::convert(
+            image,
+            alpha_mask,
+            options,
+            |_| true,
+            |source, transparency, mip_map| {
+                texture_color_data(source, transparency, options, |color_data| {
+                    supports(color_data, mip_map)
+                })
+            },
+        )
+    }
+
+    /// 画素を、すでにある`format`のテクスチャに合わせて変換する。
+    ///
+    /// 圧縮形式のテクスチャには、同じ形式の画像を変えずに使える場合だけ対応する。
+    pub(super) fn for_texture(
+        image: GraphImage,
+        alpha_mask: Option<BaseImage>,
+        options: &GraphOptions,
+        format: TextureFormat,
+    ) -> Result<Self, ImageError> {
+        Self::convert(
+            image,
+            alpha_mask,
+            options,
+            |compressed| format == TextureFormat::Compressed(compressed),
+            |_, _, _| match format {
+                TextureFormat::Normal(color_data) => Ok(color_data),
+                TextureFormat::Compressed(_) => Err(ImageError::UnsupportedFormat),
+            },
+        )
+    }
+
+    /// `keeps_compressed`は、圧縮形式を展開せずに使うか。`color_data`は、変換する前の形式、透過の種類、
+    /// ミップマップを持つかから、テクスチャの形式を決める。
+    fn convert(
+        image: GraphImage,
+        mut alpha_mask: Option<BaseImage>,
+        options: &GraphOptions,
+        keeps_compressed: impl Fn(CompressedFormat) -> bool,
+        color_data: impl FnOnce(ColorData, Option<Transparency>, bool) -> Result<ColorData, ImageError>,
+    ) -> Result<Self, ImageError> {
         // ブレンド画像では、マスクより赤の成分を優先する。
-        let alpha_mask = alpha_mask.filter(|_| !options.blend_graph);
+        alpha_mask = alpha_mask.filter(|_| !options.blend_graph);
         let spread = options.spreads_trans_color();
         let (width, height) = (image.width(), image.height());
 
@@ -62,8 +105,10 @@ impl Surfaces {
             GraphImage::BaseImage(image) => vec![image],
             GraphImage::TextureImage(image) => {
                 if let TextureFormat::Compressed(format) = image.format()
+                    && keeps_compressed(format)
                     && can_use_compressed(format, width, height)
-                    && !(alpha_mask.is_some()
+                    && !(options.reverse
+                        || alpha_mask.is_some()
                         || spread
                         || options.blend_graph
                         || options.premul_alpha)
@@ -81,6 +126,11 @@ impl Surfaces {
             }
         };
 
+        if options.reverse {
+            for image in images.iter_mut().chain(&mut alpha_mask) {
+                image.reverse_h();
+            }
+        }
         if spread {
             for image in &mut images {
                 if matches!(image.color_data(), ColorData::Channels(_)) {
@@ -102,7 +152,7 @@ impl Surfaces {
         }
 
         let source = images[0].color_data();
-        let mask = alpha_mask.map(BaseImage::as_image_ref);
+        let mask = alpha_mask.as_ref().map(BaseImage::as_image_ref);
         let transparency = transparency(source, mask.is_some(), options);
         let alpha = match (&mask, trans_color) {
             _ if options.blend_graph => AlphaSource::Red,
@@ -125,9 +175,7 @@ impl Surfaces {
         };
 
         let mip_map_count = images.len() as u32 / surface_num;
-        let color_data = texture_color_data(source, transparency, options, |color_data| {
-            supports(color_data, mip_map_count > 1)
-        })?;
+        let color_data = color_data(source, transparency, mip_map_count > 1)?;
         let levels = images
             .into_iter()
             .map(|image| {
@@ -137,7 +185,7 @@ impl Surfaces {
                     if packed && color_data == source && matches!(alpha, AlphaSource::Source) {
                         image
                     } else {
-                        convert(&image, color_data, alpha)?
+                        convert_to_texture(&image, color_data, alpha)?
                     };
                 let pitch = image.pitch();
                 Ok((image.into_data(), pitch))
@@ -218,7 +266,8 @@ fn surfaces(surface_num: u32, mip_map_count: u32) -> impl Iterator<Item = (u32, 
     (0..surface_num).flat_map(move |surface| (0..mip_map_count).map(move |mip| (surface, mip)))
 }
 
-/// `image`を、`color_data`の形式に変換した画像を作る。
+/// `image`を、`color_data`の形式に変換した画像を作る。1成分か2成分の画像では、
+/// `color_data`は、同じ形式か、4成分の形式か、`ARGB8`でなければならない。
 ///
 /// 1成分か2成分の画像にない色の成分は、0にする。`color_match_blt`では最大値になるが、
 /// 1成分か2成分のテクスチャでは0になるため、それに合わせる。
@@ -237,6 +286,28 @@ fn convert(
         clear_missing_colors(&mut converted, image.color_data());
     }
     Ok(converted)
+}
+
+/// `convert`と同じ。ただし、`color_data`は、1成分か2成分の画像より広い形式でなくてもよい。
+fn convert_to_texture(
+    image: &BaseImage,
+    color_data: ColorData,
+    alpha: AlphaSource<'_>,
+) -> Result<BaseImage, ImageError> {
+    if let ColorData::Channels(format) = image.color_data()
+        && format.channel_num() < 3
+        && color_data != image.color_data()
+    {
+        // `convert`は、足りない成分を0にした4成分の画像を作れる。
+        let four_channels = ChannelFormat::new(4, format.channel_type())?.into();
+        let image = convert(image, four_channels, alpha)?;
+        return if color_data == four_channels {
+            Ok(image)
+        } else {
+            convert(&image, color_data, AlphaSource::Source)
+        };
+    }
+    convert(image, color_data, alpha)
 }
 
 fn clear_missing_colors(image: &mut BaseImage, source: ColorData) {

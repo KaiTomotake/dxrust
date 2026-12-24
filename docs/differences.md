@@ -160,7 +160,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 
 | DxLib | dxrust | 理由 |
 |---|---|---|
-| `DeleteGraph`と`InitGraph`で画像を削除する | `Graph`のすべての複製を破棄すると解放する。描いた直後に破棄してもよい | 解放の漏れと、解放した後の使用を防ぐため |
+| `DeleteGraph`と`InitGraph`で画像を削除する。`DeleteSharingGraph`で、同じテクスチャを使う画像をまとめて削除する | `Graph`のすべての複製を破棄すると画像を、同じテクスチャを使うすべての画像を破棄するとテクスチャを解放する。描いた直後に破棄してもよい | 解放の漏れと、解放した後の使用を防ぐため |
 | `MakeGraph`で作った直後の内容は決まっていない | 透明な黒で塗る | 実行のたびに結果が変わるのを防ぐため |
 | `MakeGraph`の`NotUse3DFlag` | 設けない | Direct3D 11では、すべての画像がテクスチャになるため |
 | デバイスの上限より大きい画像を、複数のテクスチャに分割する | `ImageError::InvalidSize`を返す | 上限は機能レベル11で16384で、分割を必要とする画像がほとんどないため。分割すると、補間やシェーダーで境目が見えるため |
@@ -177,7 +177,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 
 | DxLib | dxrust | 理由 |
 |---|---|---|
-| `SetTransColor`や`SetUseBlendGraphCreateFlag`などの大域的な設定で、後から作る画像を変える | `GraphOptions`を`load_graph_with_options`と`make_graph_with_options`に渡す | 設定の戻し忘れが、ほかの画像に影響しないようにするため |
+| `SetTransColor`や`SetUseBlendGraphCreateFlag`などの大域的な設定で、後から作る画像を変える | `GraphOptions`を、`load_graph_with_options`、`create_graph`、`make_graph_with_options`などに渡す | 設定の戻し忘れが、ほかの画像に影響しないようにするため |
 | `SetTransColor`、`SetUseTransColor`、`SetLeftUpColorIsTransColorFlag`、`SetUseAlphaTestGraphCreateFlag`(`SetUseAlphaTestFlag`)で、透過色の扱いを別々に設定する | `TransColor`の1つの値で選ぶ。`TransColor::None`なら、テクスチャもアルファを持たない | 互いに打ち消し合う組み合わせをなくすため |
 | `SetUseTransColorGraphCreateFlag`では、`SetLeftUpColorIsTransColorFlag`を設定しても、`SetTransColor`の色を使う | `TransColor::LeftUp`なら、左上の色を使う | 設定が無視されないようにするため |
 | `SetUseTransColorGraphCreateFlag`では、アルファマスクを無視する | アルファマスクのアルファを使う。透過色の画素は、色だけを置き換える | 指定したマスクが無視されないようにするため |
@@ -187,7 +187,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `SetUseMaxTextureSize`で、画像を分割する大きさを決める | 設けない | 画像を複数のテクスチャに分割しないため |
 | `SetUseDivGraphFlag` | 設けない | 原典でも効果がないため |
 | `SetUseGraphBaseDataBackup`で、画像ファイルの情報を残すかを決める | 設けない。フルパスを必ず残す | 残すのがフルパスだけで、使うメモリが少ないため |
-| `SetUseLoadDivGraphSizeCheckFlag`で、画像からはみ出す分割を失敗にするかを決める。`GetUseLoadDivGraphSizeCheckFlag`は、設定と逆の値を返す | 設けない。画像の分割(`u21-graph-create`)では、はみ出す指定を必ずエラーにする | 画像の外を指す画像を作らないため |
+| `SetUseLoadDivGraphSizeCheckFlag`で、画像からはみ出す分割を失敗にするかを決める。`GetUseLoadDivGraphSizeCheckFlag`は、設定と逆の値を返す | 設けない。`create_div_graph`などでは、はみ出す指定を必ずエラーにする | 画像の外を指す画像を作らないため |
 | `SetCreateGraphHandle`と`SetCreateDivGraphHandle`で、作る画像のハンドルの値を決める | 設けない | ハンドルが整数ではないため |
 | `SetCreateGraphInitGraphDelete`で、`InitGraph`で削除しない画像を作る | 設けない | `InitGraph`に当たる関数がないため |
 | `SetDeleteHandleFlag`で、ハンドルを削除したときに-1にする変数を登録する | 設けない。使わなくなるまで値を持つか、`Option<Graph>`を使う | 値を持っている間は削除されないため |
@@ -195,6 +195,41 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `GetHandleNum`と`DumpHandleInfo`で、すべての種類のハンドルを調べる | `handle_num`と`dump_handle_info`で、`HandleType`にある種類を調べる。文章は原典と異なる。`SoftSound`はハンドルではないため数えない | 種類は、その機能を追加するときに増やすため |
 | `GetTexFormatIndex`と`GetTexColorData`で、番号や設定からテクスチャの形式を得る。使っている画像の形式は得られない | `tex_color_data`で設定から、`graph_texture_format`で作った画像から得る | 番号を介さずに済むようにするため |
 | `GetTransColor`など、設定を取得する関数 | `GraphOptions`のフィールドを読む。上で「設けない」とした設定は、取得する関数(`GetCreateGraphHandle`、`GetCreateDivGraphHandle`、`GetCreateGraphInitGraphDelete`、`GetUseGraphBaseDataBackup`)も設けない | 設定が値になっているため |
+
+### 画像の作成と転送
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `LoadGraph`、`CreateGraphFromMem`、`CreateGraphFromBmp`、`CreateGraphFromSoftImage`、`LoadGraphToResource`など、作成元ごとに関数がある | `create_graph`、`create_div_graph`、`re_create_graph`、`re_create_div_graph`、`blt_to_graph`に、`GraphSource`を実装した値を渡す。ファイルから作る`load_graph`と`load_div_graph`もある | 作成元と操作の組み合わせごとに関数を増やさず、独自の作成元も使えるようにするため |
+| `LoadReverseGraph`や`LoadBlendGraph`など、反転とブレンド画像のための関数がある | `GraphOptions`の`reverse`と`blend_graph`で指定する | 作成元や分割と自由に組み合わせられるようにするため |
+| アルファの画像を引数で渡す。`CreateGraphFromMem`では`NULL`にもできる | 必要なときだけ、作成元を`AlphaMasked`で包む | ほとんどの場合に使わない引数を省くため |
+| `CreateGraph`と`ReCreateGraph`に、24ビットの画素と1行のバイト数を渡す | `BaseImage::from_raw`で作ったイメージを渡す | データの長さを確かめ、ほかの形式も使えるようにするため |
+| `CreateDXGraph`で、基本イメージと同じ大きさの、画素を転送しない画像を作る | `make_graph_with_options`に大きさを渡す。`alpha_channel`で、アルファを使うかを選ぶ | 画像の大きさとアルファの有無しか使わないため |
+| `CreateGraphFromRectSoftImage`や`BltBmpOrGraphImageToGraph2`に、イメージの一部を示す矩形を渡す | `BaseImage::derivation`で切り出したイメージを渡す | どの関数でも、同じ方法で一部を使えるようにするため |
+| `BltBmpToGraph`に、`HBITMAP`と画素の形式を渡す | `DibGraph`か`BmpImage`を渡す。ビットマップのアルファは読まない | ハンドルと形式の組み合わせが正しいことを、呼び出し側が保証せずに済むようにするため |
+| `BltBmpToGraph`と`BltBmpOrGraphImageToGraph`の`CopyPointX`と`CopyPointY`は、転送元の位置として使われる。その位置から画像の大きさの分を転送するため、0以外では転送元の外を読む | `blt_to_graph`の`x`と`y`は、転送先の位置にする | 画像の外を読まないようにするため |
+| 画像の内容を変えるとき、透過色とブレンド画像の設定には、画像を作ったときのものを使う | 渡した`GraphOptions`を使う。テクスチャの形式とアルファの使い方は変えない | どの関数でも、結果が引数だけで決まるようにするため |
+| `ReCreateGraphFrom…`などでは、`SetUseTransColorGraphCreateFlag`の設定を使わない | `GraphOptions::trans_color_graph`を使う | 作り直した画像が、新しく作った画像と同じ内容になるようにするため |
+| 画像の内容を変えたとき、`GetGraphFilePath`が返すファイル名の扱いは、関数によって異なる | `re_create_graph`と`re_create_div_graph`では作成元のファイルに変わり、`blt_to_graph`では変わらない | 画像の全体を置き換えたときだけ、作成元が変わったとみなすため |
+| ビットマップのリソースのうち、16ビットと32ビットのものは、色のマスクがなくても12バイトを読み飛ばす。パレットは、色数の指定にかかわらず最大の数を読む | ヘッダーのとおりに読む | 画素がずれないようにするため |
+| 番号で指定する`LoadDivGraphToResource`は、画像の作成に失敗しても0を返す | `Error`を返す | 失敗に気付けるようにするため |
+| 画像ファイルとして読めないファイルは、動画として開く | エラーになる。動画は`u52-movie`で扱う | 画像と動画の型を分けるため |
+| `GraphLock`で、画素のアドレス、1行のバイト数、画素の形式を得て、`GraphUnLock`で書き込む | `graph_lock`が返す`GraphLock`を`BaseImage`として読み書きし、`unlock`で書き込む。`unlock`を呼ばずに破棄すると、書き込まない | 画素の範囲の外に触れないようにするため |
+| `GraphLock`を2回呼ぶと失敗する | 呼べる。最後に`unlock`したものの内容が残る | 取り出した画素が、それぞれ独立しているため |
+| 画像の一部を使う画像に`GraphUnLock`で書き込むと、元の画像の左上に書き込まれる | その画像が使う範囲に書き込む | 読んだ位置と書く位置を合わせるため |
+
+### 画像の分割
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `DerivationGraph`は、範囲の右と下が画像からはみ出すと、画像の内側に縮める。幅と高さが0以下でも失敗しない | はみ出すか、空なら、エラーにする。小数の範囲では、計算の誤差として0.01画素まで端に合わせ、幅と高さは1以上に限る | 指定と違う大きさの画像を、気付かずに使わないようにするため |
+| 分割した画像の枚数、並び、大きさ、間隔を、別々の引数で渡す | `GraphDivision`の1つの値で渡す | 整数の引数の順序を間違えにくくするため |
+| 分割した画像を、利用者が用意した配列に書き込む | `Vec<Graph>`を返す | 配列の長さが足りない誤りを防ぐため |
+| 分割する画像には、最後の行と列の画像の後ろにも、間隔の分の画素が必要になる。`ReCreateDivGraphFrom…`では、使わない範囲も含めた大きさが必要になる | 使う画像の範囲だけが収まっていればよい | 使わない画素を用意せずに済むようにするため |
+| 反転して分割すると、画像の幅が、間隔と横の数の積と違うときや、画像の間にすき間があるときに、位置がずれる | 反転する前と同じ部分を、反転した画像にする | 番号と絵柄の対応を保つため |
+| 別々に作った画像に分割して転送すると(`BltBmpToDivGraph`、`ReloadDivGraph`など)、2番目以降の画像に、1つ前の番号の部分が転送される。反転するときは、最初の画像の部分も正しくない | 同じ番号の部分を転送する | 番号と絵柄の対応を保つため |
+| 分割して転送するとき、すべての画像が同じテクスチャを使っていれば、分割の指定にかかわらず、テクスチャの全体を置き換える | テクスチャを指定のとおりに分けた画像で、転送元がテクスチャと同じ大きさのときだけ、全体を置き換える。ほかの場合は、それぞれの画像の範囲だけに転送する | 指定した分割と違う部分が転送されないようにするため |
+| 分割して転送するとき、画像の大きさが分割の大きさと違っても、画像の大きさの分を転送する | エラーにする | 誤った分割の指定に気付けるようにするため |
 
 ### 描画の設定
 

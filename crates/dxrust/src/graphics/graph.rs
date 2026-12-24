@@ -1,8 +1,10 @@
 //! 画像ハンドルと、変形しない描画。
 
 use std::{
+    cell::RefCell,
     fmt,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use dxrust_core::{
@@ -21,11 +23,14 @@ use windows::Win32::Graphics::{
         D3D11_BIND_RENDER_TARGET,
         D3D11_BIND_SHADER_RESOURCE,
         D3D11_BOX,
+        D3D11_CPU_ACCESS_READ,
         D3D11_FORMAT_SUPPORT_MIP_AUTOGEN,
         D3D11_FORMAT_SUPPORT_RENDER_TARGET,
         D3D11_FORMAT_SUPPORT_SHADER_SAMPLE,
         D3D11_FORMAT_SUPPORT_TEXTURE2D,
         D3D11_FORMAT_SUPPORT_TEXTURECUBE,
+        D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE,
         D3D11_RESOURCE_MISC_GENERATE_MIPS,
         D3D11_RESOURCE_MISC_TEXTURECUBE,
         D3D11_SHADER_RESOURCE_VIEW_DESC,
@@ -34,6 +39,7 @@ use windows::Win32::Graphics::{
         D3D11_TEXCUBE_SRV,
         D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT,
+        D3D11_USAGE_STAGING,
         ID3D11ShaderResourceView,
         ID3D11Texture2D,
     },
@@ -70,15 +76,14 @@ use super::{
     batch::Vertex,
     device::FeatureLevel,
     graph_options::GraphOptions,
+    graph_source::GraphData,
     state::Transparency,
     surfaces::{self, CUBE_MAP_SURFACE_NUM, Surfaces},
 };
 use crate::{
     Dx,
     Error,
-    GraphImage,
     GraphicsError,
-    LoadImageOptions,
     Rect,
     app::Inner,
     error::{OsError, OsResultExt as _, required},
@@ -87,11 +92,15 @@ use crate::{
 
 /// 描画に使う画像です。DxLibのグラフィックハンドルに当たります。
 ///
-/// [`Dx::load_graph`]か[`Dx::make_graph`]で作ります。複製すると、同じ画像を共有します。
-/// すべての複製を破棄すると、画像を解放します。`DeleteGraph`に当たる関数はありません。
+/// [`Dx::load_graph`]、[`Dx::create_graph`]、[`Dx::make_graph`]などで作ります。複製すると、同じ画像を共有します。
+/// [`Dx::derivation_graph`]と[`Dx::create_div_graph`]は、1つのテクスチャの一部を使う画像を作ります。
+///
+/// 同じテクスチャを使うすべての画像を破棄すると、テクスチャを解放します。
+/// `DeleteGraph`と`DeleteSharingGraph`に当たる関数はありません。
 /// 描いた直後に破棄しても、描画の結果は変わりません。
 #[derive(Clone)]
 #[doc(alias = "DeleteGraph")]
+#[doc(alias = "DeleteSharingGraph")]
 #[doc(alias = "InitGraph")]
 pub struct Graph(Handle<GraphResource>);
 
@@ -103,25 +112,52 @@ impl fmt::Debug for Graph {
 
 /// 画像の資源。
 pub(super) struct GraphResource {
+    pub(super) texture: Rc<GraphTexture>,
+    /// テクスチャのうち、この画像が使う範囲。
+    pub(super) area: GraphArea,
+    /// 読み込んだファイルのフルパス。
+    pub(super) file_path: RefCell<Option<Rc<Path>>>,
+}
+
+/// 1つ以上の画像が使うテクスチャ。
+pub(super) struct GraphTexture {
     texture: ID3D11Texture2D,
     pub(super) view: ID3D11ShaderResourceView,
-    format: TextureFormat,
+    pub(super) format: TextureFormat,
     pub(super) width: u32,
     pub(super) height: u32,
     mip_map_count: u32,
     /// アルファを使わない画像では`None`。
     pub(super) transparency: Option<Transparency>,
-    cube_map: bool,
-    /// 読み込んだファイルのフルパス。
-    file_path: Option<PathBuf>,
+    pub(super) cube_map: bool,
+}
+
+/// テクスチャの一部。必ずテクスチャの内側にある。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct GraphArea {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) width: f32,
+    pub(super) height: f32,
+}
+
+impl GraphArea {
+    /// 画素を読み書きする範囲。原典と同じく、位置と大きさの小数を切り捨てる。
+    pub(super) fn rect(self) -> Rect {
+        let (left, top) = (self.x as i32, self.y as i32);
+        // 端に合わせて縮めた誤差で、1より小さくなることがある。
+        let (width, height) = (self.width.max(1.0) as i32, self.height.max(1.0) as i32);
+        Rect::new(left, top, left + width, top + height)
+    }
 }
 
 impl Resource for GraphResource {
     const HANDLE_TYPE: Option<HandleType> = Some(HandleType::Graph);
 
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "大きさ {}x{}", self.width, self.height)?;
-        match &self.file_path {
+        let (width, height) = self.size();
+        write!(f, "大きさ {width}x{height}")?;
+        match &*self.file_path.borrow() {
             Some(path) => write!(f, "、ファイル {}", path.display()),
             None => f.write_str("、ファイルなし"),
         }
@@ -231,24 +267,19 @@ fn supports_format(
     support.is_ok_and(|support| support & required == required)
 }
 
-fn image_error(error: ImageError) -> Error {
+pub(super) fn image_error(error: ImageError) -> Error {
     CoreError::from(error).into()
 }
 
-impl Graph {
-    fn new(
-        inner: &Inner,
-        graphics: &Graphics,
-        surfaces: &Surfaces,
-        file_path: Option<PathBuf>,
-    ) -> Result<Self, Error> {
+impl GraphTexture {
+    fn new(graphics: &Graphics, surfaces: &Surfaces) -> Result<Self, Error> {
         let format =
             dxgi_format(surfaces.format).ok_or(image_error(ImageError::UnsupportedFormat))?;
         let mip_map_count = surfaces.mip_map_count;
         let mut bind = D3D11_BIND_SHADER_RESOURCE.0;
         let mut misc = 0;
         if mip_map_count > 1 && matches!(surfaces.format, TextureFormat::Normal(_)) {
-            // 塗りつぶした後に、小さいミップマップを作り直せるようにする。
+            // 内容を変えた後に、小さいミップマップを作り直せるようにする。
             bind |= D3D11_BIND_RENDER_TARGET.0;
             misc |= D3D11_RESOURCE_MISC_GENERATE_MIPS.0;
         }
@@ -276,46 +307,282 @@ impl Graph {
         };
         let (texture, view) =
             create_texture(graphics, &desc, surfaces).map_err(GraphicsError::from)?;
-        Ok(Self(Handle::new(
+        Ok(Self {
+            texture,
+            view,
+            format: surfaces.format,
+            width: surfaces.width,
+            height: surfaces.height,
+            mip_map_count,
+            transparency: surfaces.transparency,
+            cube_map: surfaces.cube_map,
+        })
+    }
+
+    /// `data`の画素を入れたテクスチャを作る。
+    pub(super) fn from_data(
+        graphics: &Graphics,
+        data: GraphData,
+        options: &GraphOptions,
+    ) -> Result<Self, Error> {
+        data.check_alpha_mask()?;
+        let GraphData {
+            image, alpha_mask, ..
+        } = data;
+        check_size(graphics, image.width(), image.height(), options).map_err(image_error)?;
+        let surfaces = Surfaces::new(image, alpha_mask, options, |color_data, mip_map| {
+            supports_format(graphics, color_data, options.cube_map, mip_map)
+        })
+        .map_err(image_error)?;
+        Self::new(graphics, &surfaces)
+    }
+
+    pub(super) fn rect(&self) -> Rect {
+        Rect::new(0, 0, self.width as i32, self.height as i32)
+    }
+
+    fn surface_num(&self) -> u32 {
+        if self.cube_map {
+            CUBE_MAP_SURFACE_NUM
+        } else {
+            1
+        }
+    }
+
+    /// `surfaces`の`src`からの範囲の画素を、すべての面の`rect`に書き込む。
+    /// 残りのミップマップを`generate_mips`で作り直す必要があるかを返す。
+    ///
+    /// `surfaces`は、`Surfaces::for_texture`でこのテクスチャの形式にしたもので、面の数が等しくなければならない。
+    /// 先に`Graphics::render_vertex`を呼ぶ。
+    pub(super) fn transfer(
+        &self,
+        graphics: &Graphics,
+        surfaces: &Surfaces,
+        src: (u32, u32),
+        rect: Rect,
+    ) -> Result<bool, Error> {
+        let src_rect = Rect::new(0, 0, surfaces.width as i32, surfaces.height as i32);
+        let whole = src == (0, 0) && rect == self.rect() && rect == src_rect;
+        let all_mip_maps = whole && surfaces.mip_map_count >= self.mip_map_count;
+        let level = |surface: u32, mip_map: u32| {
+            let (data, pitch) =
+                &surfaces.levels[(surface * surfaces.mip_map_count + mip_map) as usize];
+            (data.as_slice(), *pitch)
+        };
+        if all_mip_maps {
+            for surface in 0..self.surface_num() {
+                for mip_map in 0..self.mip_map_count {
+                    self.update(graphics, (surface, mip_map), None, level(surface, mip_map));
+                }
+            }
+            return Ok(false);
+        }
+        // 圧縮形式では、残りのミップマップを作り直せない。
+        let TextureFormat::Normal(color_data) = self.format else {
+            return Err(image_error(ImageError::UnsupportedFormat));
+        };
+        for surface in 0..self.surface_num() {
+            let (data, pitch) = level(surface, 0);
+            let start = src.1 as usize * pitch + src.0 as usize * color_data.pixel_byte();
+            self.update(graphics, (surface, 0), Some(rect), (&data[start..], pitch));
+        }
+        Ok(self.mip_map_count > 1)
+    }
+
+    /// 最も大きい画像から、残りのミップマップを作り直す。圧縮していない、ミップマップを持つテクスチャで呼ぶ。
+    pub(super) fn generate_mips(&self, graphics: &Graphics) {
+        // SAFETY: ミップマップを持つ圧縮していないテクスチャは、`GenerateMips`を使える設定で作った。
+        unsafe { graphics.context().GenerateMips(&self.view) };
+    }
+
+    /// 1つの面の1つのミップマップに、`data`を書き込む。`rect`が`None`なら、全体に書き込む。
+    /// `data`は、画素のデータと、1行(圧縮形式ではブロックの1行)のバイト数の組。
+    fn update(
+        &self,
+        graphics: &Graphics,
+        (surface, mip_map): (u32, u32),
+        rect: Option<Rect>,
+        (data, pitch): (&[u8], usize),
+    ) {
+        let (width, height) = match rect {
+            Some(rect) => (rect.width(), rect.height()),
+            None => (
+                (self.width >> mip_map).max(1),
+                (self.height >> mip_map).max(1),
+            ),
+        };
+        let (row_byte, row_num) = match self.format {
+            TextureFormat::Normal(color_data) => {
+                (width as usize * color_data.pixel_byte(), height as usize)
+            }
+            TextureFormat::Compressed(format) => (
+                width.div_ceil(4) as usize * format.block_byte(),
+                height.div_ceil(4) as usize,
+            ),
+        };
+        assert!(surface < self.surface_num() && mip_map < self.mip_map_count);
+        assert!(rect.is_none_or(|rect| mip_map == 0 && self.rect().contains_rect(rect)));
+        assert!(row_byte <= pitch && pitch * (row_num - 1) + row_byte <= data.len());
+        let region = rect.map(d3d11_box);
+        // SAFETY: 面とミップマップはテクスチャにあり、書き込む領域はその内側にある。
+        // `data`は、`pitch`バイトごとに、領域のすべての行を持つ。
+        unsafe {
+            graphics.context().UpdateSubresource(
+                &self.texture,
+                surface * self.mip_map_count + mip_map,
+                region.as_ref().map(std::ptr::from_ref),
+                data.as_ptr().cast(),
+                pitch as u32,
+                0,
+            );
+        }
+    }
+
+    /// 最初の面の`rect`の画素を読み込む。`rect`は空でなく、テクスチャの内側になければならない。
+    /// 先に`Graphics::render_vertex`を呼ぶ。
+    pub(super) fn read(&self, graphics: &Graphics, rect: Rect) -> Result<BaseImage, Error> {
+        let TextureFormat::Normal(color_data) = self.format else {
+            return Err(image_error(ImageError::UnsupportedFormat));
+        };
+        assert!(self.rect().contains_rect(rect));
+        let mut image =
+            BaseImage::new(rect.width(), rect.height(), color_data).map_err(image_error)?;
+        self.read_to(graphics, rect, &mut image)
+            .map_err(GraphicsError::from)?;
+        Ok(image)
+    }
+
+    /// `rect`と`image`は、`read`が用意したものでなければならない。
+    fn read_to(
+        &self,
+        graphics: &Graphics,
+        rect: Rect,
+        image: &mut BaseImage,
+    ) -> Result<(), OsError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `desc`は書き込み可能である。
+        unsafe { self.texture.GetDesc(&mut desc) };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: rect.width(),
+            Height: rect.height(),
+            MipLevels: 1,
+            ArraySize: 1,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let context = graphics.context();
+        let region = d3d11_box(rect);
+        let mut staging = None;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `desc`は有効で、`staging`と`mapped`は書き込み可能である。
+        // コピーする領域は、テクスチャの最初の面の内側にあり、同じデバイスで作った`staging`の全体と同じ大きさと形式である。
+        // `Map`が成功してから`Unmap`まで、`pData`から`RowPitch`ごとに、各行の画素を読める。
+        unsafe {
+            graphics
+                .device
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .os("CreateTexture2D")?;
+            let staging = required(staging, "CreateTexture2D")?;
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &self.texture, 0, Some(&region));
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .os("Map")?;
+            for (y, row) in image.rows_mut().enumerate() {
+                let src = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                row.copy_from_slice(std::slice::from_raw_parts(src, row.len()));
+            }
+            context.Unmap(&staging, 0);
+        }
+        Ok(())
+    }
+
+    /// すべての面の`rect`を`color`で塗る。`rect`は空でなく、テクスチャの内側になければならない。
+    fn fill_rect(&self, graphics: &Graphics, rect: Rect, color: ColorU8) -> Result<(), Error> {
+        let TextureFormat::Normal(color_data) = self.format else {
+            return Err(image_error(ImageError::UnsupportedFormat));
+        };
+        let mut image =
+            BaseImage::new(rect.width(), rect.height(), color_data).map_err(image_error)?;
+        image.fill(color);
+        self.write(graphics, self.surface_num(), rect, &image)
+    }
+
+    /// 先頭から`surface_num`個の面の`rect`に、テクスチャと同じ形式で、`rect`と同じ大きさの`image`を書き込む。
+    /// `rect`は、テクスチャの内側になければならない。
+    pub(super) fn write(
+        &self,
+        graphics: &Graphics,
+        surface_num: u32,
+        rect: Rect,
+        image: &BaseImage,
+    ) -> Result<(), Error> {
+        // このテクスチャを使う、先に呼ばれた描画を済ませる。
+        graphics.render_vertex()?;
+        for surface in 0..surface_num {
+            let data = (image.data(), image.pitch());
+            self.update(graphics, (surface, 0), Some(rect), data);
+        }
+        if self.mip_map_count > 1 {
+            self.generate_mips(graphics);
+        }
+        Ok(())
+    }
+}
+
+fn d3d11_box(rect: Rect) -> D3D11_BOX {
+    D3D11_BOX {
+        left: rect.left as u32,
+        top: rect.top as u32,
+        front: 0,
+        right: rect.right as u32,
+        bottom: rect.bottom as u32,
+        back: 1,
+    }
+}
+
+impl GraphResource {
+    /// 画像の大きさ。小数は切り捨てる。
+    pub(super) fn size(&self) -> (u32, u32) {
+        let rect = self.area.rect();
+        (rect.width(), rect.height())
+    }
+}
+
+impl Graph {
+    /// `texture`の`area`の部分を使う画像を作る。
+    pub(super) fn new(
+        inner: &Inner,
+        texture: Rc<GraphTexture>,
+        area: GraphArea,
+        file_path: Option<Rc<Path>>,
+    ) -> Self {
+        Self(Handle::new(
             inner,
             GraphResource {
                 texture,
-                view,
-                format: surfaces.format,
-                width: surfaces.width,
-                height: surfaces.height,
-                mip_map_count,
-                transparency: surfaces.transparency,
-                cube_map: surfaces.cube_map,
-                file_path,
+                area,
+                file_path: RefCell::new(file_path),
             },
-        )))
+        ))
     }
 
-    /// 画像を作る。`alpha_mask`があれば、その赤の成分をアルファにする。
-    /// `file_path`は、画像を読み込んだファイルのフルパス。
-    pub(super) fn from_graph_image(
+    /// `texture`の全体を使う画像を作る。
+    pub(super) fn from_texture(
         inner: &Inner,
-        image: GraphImage,
-        alpha_mask: Option<&BaseImage>,
-        options: &GraphOptions,
-        file_path: Option<PathBuf>,
-    ) -> Result<Self, Error> {
-        let graphics = inner.graphics.get()?;
-        let (width, height) = (image.width(), image.height());
-        check_size(&graphics, width, height, options).map_err(image_error)?;
-        if alpha_mask.is_some_and(|mask| (mask.width(), mask.height()) != (width, height)) {
-            return Err(CoreError::invalid_argument(
-                "alpha_mask",
-                "画像と同じ大きさのアルファマスクが必要です",
-            )
-            .into());
-        }
-        let surfaces = Surfaces::new(image, alpha_mask, options, |color_data, mip_map| {
-            supports_format(&graphics, color_data, options.cube_map, mip_map)
-        })
-        .map_err(image_error)?;
-        Self::new(inner, &graphics, &surfaces, file_path)
+        texture: GraphTexture,
+        file_path: Option<Rc<Path>>,
+    ) -> Self {
+        let area = GraphArea {
+            x: 0.0,
+            y: 0.0,
+            width: texture.width as f32,
+            height: texture.height as f32,
+        };
+        Self::new(inner, Rc::new(texture), area, file_path)
     }
 
     pub(super) fn get(&self, inner: &Inner) -> Result<&GraphResource, Error> {
@@ -327,8 +594,8 @@ impl Graph {
         &self,
         inner: &Inner,
     ) -> Result<(&ID3D11Texture2D, TextureFormat), Error> {
-        let resource = self.get(inner)?;
-        Ok((&resource.texture, resource.format))
+        let texture = &self.get(inner)?.texture;
+        Ok((&texture.texture, texture.format))
     }
 }
 
@@ -383,56 +650,6 @@ fn create_texture(
     }
 }
 
-impl GraphResource {
-    fn rect(&self) -> Rect {
-        Rect::new(0, 0, self.width as i32, self.height as i32)
-    }
-
-    /// すべての面の`rect`を`color`で塗る。`rect`は空でなく、画像の内側になければならない。
-    fn fill_rect(&self, graphics: &Graphics, rect: Rect, color: ColorU8) -> Result<(), Error> {
-        let TextureFormat::Normal(color_data) = self.format else {
-            return Err(image_error(ImageError::UnsupportedFormat));
-        };
-        let mut image =
-            BaseImage::new(rect.width(), rect.height(), color_data).map_err(image_error)?;
-        image.fill(color);
-        // この画像を使う、先に呼ばれた描画を済ませる。
-        graphics.render_vertex()?;
-        let region = D3D11_BOX {
-            left: rect.left as u32,
-            top: rect.top as u32,
-            front: 0,
-            right: rect.right as u32,
-            bottom: rect.bottom as u32,
-            back: 1,
-        };
-        let surface_num = if self.cube_map {
-            CUBE_MAP_SURFACE_NUM
-        } else {
-            1
-        };
-        // SAFETY: 書き込む領域は、`surface_num`個のどの面でも内側にある。`image`は、領域と同じ大きさで、テクスチャと同じ形式である。
-        // ミップマップを持つ圧縮していないテクスチャは、`GenerateMips`を使える設定で作った。
-        unsafe {
-            let context = graphics.context();
-            for surface in 0..surface_num {
-                context.UpdateSubresource(
-                    &self.texture,
-                    surface * self.mip_map_count,
-                    Some(&region),
-                    image.data().as_ptr().cast(),
-                    image.pitch() as u32,
-                    0,
-                );
-            }
-            if self.mip_map_count > 1 {
-                context.GenerateMips(&self.view);
-            }
-        }
-        Ok(())
-    }
-}
-
 /// 画像ハンドルの関数です。
 ///
 /// 描画を使わない設定では、[`GraphicsError::Disabled`]を返します。
@@ -463,6 +680,7 @@ impl Dx {
     ///
     /// - キューブマップで、幅と高さが違うとき: [`ImageError::InvalidSize`]
     /// - ほかは、[`Dx::make_graph`]と同じです。
+    #[doc(alias = "CreateDXGraph")]
     pub fn make_graph_with_options(
         &self,
         width: u32,
@@ -476,7 +694,8 @@ impl Dx {
             supports_format(&graphics, color_data, options.cube_map, mip_map)
         })
         .map_err(image_error)?;
-        Graph::new(inner, &graphics, &surfaces, None)
+        let texture = GraphTexture::new(&graphics, &surfaces)?;
+        Ok(Graph::from_texture(inner, texture, None))
     }
 
     /// 画像ファイルを読み込みます。`LoadGraph`に当たります。
@@ -509,19 +728,22 @@ impl Dx {
     /// - BC7の画像で、幅か高さが4の倍数でないときと、アルファマスクがあるとき: [`ImageError::UnsupportedFormat`]
     /// - 画像を作れないとき: [`Error::Graphics`]
     #[doc(alias = "LoadGraphWithStrLen")]
+    #[doc(alias = "LoadBmpToGraph")]
+    #[doc(alias = "LoadBmpToGraphWithStrLen")]
     pub fn load_graph(&self, path: impl AsRef<Path>) -> Result<Graph, Error> {
         self.load_graph_with_options(path, &GraphOptions::default())
     }
 
     /// 設定を指定して、画像ファイルを読み込みます。`LoadGraph`に当たります。
     ///
+    /// 左右を反転するには[`GraphOptions::reverse`]を、ブレンド画像にするには[`GraphOptions::blend_graph`]を使います。
     /// 設定の効果は[`GraphOptions`]を、ほかの点は[`Dx::load_graph`]を参照してください。
     ///
     /// # Errors
     ///
     /// - キューブマップを作る設定で、画像がキューブマップでないとき: [`ImageError::SurfaceNotFound`]
     /// - キューブマップを作る設定で、面が正方形でないとき: [`ImageError::InvalidSize`]
-    /// - BC7の画像で、`blend_graph`、`premul_alpha`、`trans_color_graph`のために展開が必要なとき:
+    /// - BC7の画像で、`blend_graph`、`premul_alpha`、`trans_color_graph`、`reverse`のために展開が必要なとき:
     ///   [`ImageError::UnsupportedFormat`]
     /// - ほかは、[`Dx::load_graph`]と同じです。
     pub fn load_graph_with_options(
@@ -529,45 +751,25 @@ impl Dx {
         path: impl AsRef<Path>,
         options: &GraphOptions,
     ) -> Result<Graph, Error> {
-        let path = path.as_ref();
-        // 描画を使わない設定では、ファイルを読む前に失敗させる。
-        self.enter().graphics.get()?;
-        let load_options = LoadImageOptions::default();
-        let image = self.create_graph_image_to_file(path, &load_options)?;
-        // ブレンド画像では、マスクより赤の成分を優先するため、読む必要がない。
-        let alpha_mask = if options.alpha_image_load && !options.blend_graph {
-            self.create_alpha_mask(path, &load_options)?
-        } else {
-            None
-        };
-        // 独自の読み込み関数だけが扱える、フルパスにできない名前は、そのまま覚える。
-        let full_path = self
-            .convert_full_path(path, None)
-            .unwrap_or_else(|_| path.to_owned());
-        Graph::from_graph_image(
-            self.enter(),
-            image,
-            alpha_mask.as_ref(),
-            options,
-            Some(full_path),
-        )
+        self.create_graph(path.as_ref(), options)
     }
 
     /// 作られている画像の数を返します。`GetGraphNum`に当たります。
     ///
-    /// 複製した[`Graph`]は、合わせて1つと数えます。
+    /// 複製した[`Graph`]は、合わせて1つと数えます。1つのテクスチャを分けて使う画像は、それぞれ数えます。
     pub fn graph_num(&self) -> usize {
         self.handle_num(HandleType::Graph)
     }
 
     /// 画像の幅と高さを返します。`GetGraphSize`に当たります。
     ///
+    /// 小数の大きさで分割した画像では、小数を切り捨てます。
+    ///
     /// # Errors
     ///
     /// 終了した[`Dx`]か別の[`Dx`]で作った画像のとき、[`Error::HandleOwnerMismatch`]を返します。
     pub fn graph_size(&self, graph: &Graph) -> Result<(u32, u32), Error> {
-        let resource = graph.get(self.enter())?;
-        Ok((resource.width, resource.height))
+        Ok(graph.get(self.enter())?.size())
     }
 
     /// 画像の幅と高さを、小数で返します。`GetGraphSizeF`に当たります。
@@ -576,28 +778,31 @@ impl Dx {
     ///
     /// [`Dx::graph_size`]と同じです。
     pub fn graph_size_f(&self, graph: &Graph) -> Result<(f32, f32), Error> {
-        let (width, height) = self.graph_size(graph)?;
-        Ok((width as f32, height as f32))
+        let area = graph.get(self.enter())?.area;
+        Ok((area.width, area.height))
     }
 
     /// 画像に使っているテクスチャの幅と高さを返します。`GetGraphTextureSize`に当たります。
     ///
-    /// 1つの画像に、同じ大きさの1つのテクスチャを使うため、[`Dx::graph_size`]と同じ値です。
+    /// 別の画像の一部を使う画像では、元の画像の大きさです。ほかの画像では、[`Dx::graph_size`]と同じ値です。
     ///
     /// # Errors
     ///
     /// [`Dx::graph_size`]と同じです。
     pub fn graph_texture_size(&self, graph: &Graph) -> Result<(u32, u32), Error> {
-        self.graph_size(graph)
+        let texture = &graph.get(self.enter())?.texture;
+        Ok((texture.width, texture.height))
     }
 
     /// 画像が、テクスチャのどの部分を使っているかを返します。`GetGraphUseBaseGraphArea`に当たります。
+    ///
+    /// 小数の位置や大きさで分割した画像では、位置と大きさの小数を切り捨てます。
     ///
     /// # Errors
     ///
     /// [`Dx::graph_size`]と同じです。
     pub fn graph_use_base_graph_area(&self, graph: &Graph) -> Result<Rect, Error> {
-        Ok(graph.get(self.enter())?.rect())
+        Ok(graph.get(self.enter())?.area.rect())
     }
 
     /// ミップマップの数を返します。`GetGraphMipmapCount`に当たります。最も大きい画像も数えるため、1以上です。
@@ -606,19 +811,21 @@ impl Dx {
     ///
     /// [`Dx::graph_size`]と同じです。
     pub fn graph_mipmap_count(&self, graph: &Graph) -> Result<u32, Error> {
-        Ok(graph.get(self.enter())?.mip_map_count)
+        Ok(graph.get(self.enter())?.texture.mip_map_count)
     }
 
     /// 画像を読み込んだファイルのフルパスを返します。`GetGraphFilePath`に当たります。
     ///
-    /// ファイルから読み込んだ画像でなければ、`None`を返します。
+    /// ファイルから読み込んだ画像でなければ、`None`を返します。別の画像の一部を使う画像では、元の画像のファイルです。
+    /// [`Dx::re_create_graph`]などで作り直した画像では、そのとき読み込んだファイルです。
     /// フルパスに変換できない名前で読み込んだ画像では、その名前を返します。
     ///
     /// # Errors
     ///
     /// [`Dx::graph_size`]と同じです。
     pub fn graph_file_path(&self, graph: &Graph) -> Result<Option<PathBuf>, Error> {
-        Ok(graph.get(self.enter())?.file_path.clone())
+        let path = graph.get(self.enter())?.file_path.borrow();
+        Ok(path.as_deref().map(Path::to_owned))
     }
 
     /// 画像に使っているテクスチャの、画素の形式を返します。
@@ -628,7 +835,7 @@ impl Dx {
     /// [`Dx::graph_size`]と同じです。
     #[doc(alias = "GetTexColorData3")]
     pub fn graph_texture_format(&self, graph: &Graph) -> Result<TextureFormat, Error> {
-        Ok(graph.get(self.enter())?.format)
+        Ok(graph.get(self.enter())?.texture.format)
     }
 
     /// `source`の形式の画像を`options`の設定で読み込むときの、テクスチャの画素の形式を返します。
@@ -684,6 +891,7 @@ impl Dx {
     /// 画像の全体を、`color`で塗ります。`FillGraph`に当たります。アルファも`color`の値にします。
     ///
     /// ミップマップがあれば、作り直します。キューブマップでは、6つの面をすべて塗ります。
+    /// 同じテクスチャを使うほかの画像では、重なる部分だけが変わります。
     ///
     /// # Errors
     ///
@@ -691,11 +899,12 @@ impl Dx {
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     /// - 描画を使わない設定のときと、先に呼んだ描画に失敗したとき: [`Error::Graphics`]。画像は塗りません。
     pub fn fill_graph(&self, graph: &Graph, color: ColorU8) -> Result<(), Error> {
-        let rect = graph.get(self.enter())?.rect();
+        let (width, height) = self.graph_size(graph)?;
+        let rect = Rect::new(0, 0, width as i32, height as i32);
         self.fill_rect_graph(graph, rect, color)
     }
 
-    /// 画像のうち`rect`の内側を、`color`で塗ります。`FillRectGraph`に当たります。
+    /// 画像のうち`rect`の内側を、`color`で塗ります。`FillRectGraph`に当たります。座標は、画像の左上が(0, 0)です。
     ///
     /// # Errors
     ///
@@ -705,10 +914,17 @@ impl Dx {
         let inner = self.enter();
         let resource = graph.get(inner)?;
         let graphics = inner.graphics.get()?;
-        if !resource.rect().contains_rect(rect) {
+        let area = resource.area.rect();
+        if !Rect::new(0, 0, area.width() as i32, area.height() as i32).contains_rect(rect) {
             return Err(image_error(ImageError::InvalidRect(rect)));
         }
-        resource.fill_rect(&graphics, rect, color)
+        let rect = Rect::new(
+            area.left + rect.left,
+            area.top + rect.top,
+            area.left + rect.right,
+            area.top + rect.bottom,
+        );
+        resource.texture.fill_rect(&graphics, rect, color)
     }
 
     /// 画像を、左上が`(x, y)`になるように描きます。`DrawGraph`に当たります。
@@ -754,9 +970,9 @@ impl Dx {
         integer: bool,
     ) -> Result<(), Error> {
         let inner = self.enter();
-        let resource = graph.get(inner)?;
+        let GraphResource { texture, area, .. } = graph.get(inner)?;
         let graphics = inner.graphics.get()?;
-        if resource.cube_map {
+        if texture.cube_map {
             return Err(CoreError::invalid_argument(
                 "graph",
                 "キューブマップは、2次元の描画では使えません",
@@ -764,15 +980,19 @@ impl Dx {
             .into());
         }
         let setting = inner.graphics.draw_setting.get();
-        let transparency = resource.transparency.filter(|_| trans);
+        let transparency = texture.transparency.filter(|_| trans);
         let state = setting.graph_state(transparency, integer);
         let diffuse = setting.diffuse_color();
-        let (right, bottom) = (x + resource.width as f32, y + resource.height as f32);
+        let (right, bottom) = (x + area.width, y + area.height);
+        let (width, height) = (texture.width as f32, texture.height as f32);
+        let (u1, v1) = (area.x / width, area.y / height);
+        let u2 = (area.x + area.width) / width;
+        let v2 = (area.y + area.height) / height;
         let [left_top, right_top, left_bottom, right_bottom] = [
-            ([x, y], [0.0, 0.0]),
-            ([right, y], [1.0, 0.0]),
-            ([x, bottom], [0.0, 1.0]),
-            ([right, bottom], [1.0, 1.0]),
+            ([x, y], [u1, v1]),
+            ([right, y], [u2, v1]),
+            ([x, bottom], [u1, v2]),
+            ([right, bottom], [u2, v2]),
         ]
         .map(|(position, uv)| Vertex::new(position, uv, diffuse));
         let vertices = [
@@ -783,7 +1003,7 @@ impl Dx {
             left_bottom,
             right_top,
         ];
-        Ok(graphics.draw_triangles(&state, &resource.view, &vertices)?)
+        Ok(graphics.draw_triangles(&state, &texture.view, &vertices)?)
     }
 }
 

@@ -9,7 +9,11 @@ mod blend;
 mod device;
 mod frame;
 mod graph;
+mod graph_create;
+mod graph_div;
+mod graph_lock;
 mod graph_options;
+mod graph_source;
 mod layout;
 mod presenter;
 mod screen;
@@ -44,7 +48,10 @@ pub use self::{
     blend::{Blend, BlendDesc, BlendMode, BlendOp, CustomBlend},
     device::{AdapterLuid, FeatureLevel},
     graph::Graph,
+    graph_div::GraphDivision,
+    graph_lock::GraphLock,
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
+    graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
 };

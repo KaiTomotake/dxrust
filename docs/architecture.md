@@ -31,7 +31,11 @@
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
 | `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
-| `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`、画像の読み込みと塗りつぶし、変形しない描画 |
+| `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`とテクスチャ`GraphTexture`、画像の読み込みと塗りつぶし、変形しない描画 |
+| `crates/dxrust/src/graphics/graph_source.rs` | 画像の作成元のトレイト`GraphSource`と、その実装 |
+| `crates/dxrust/src/graphics/graph_create.rs` | 作成元からの画像の作成、作り直し、転送 |
+| `crates/dxrust/src/graphics/graph_div.rs` | 画像の一部を使う画像の作成と、画像の分割 |
+| `crates/dxrust/src/graphics/graph_lock.rs` | 画像の画素の直接の読み書き |
 | `crates/dxrust/src/graphics/graph_options.rs` | 画像の作成の設定`GraphOptions` |
 | `crates/dxrust/src/graphics/surfaces.rs` | 画像を、設定に従ってテクスチャの画素に変換する処理 |
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
@@ -147,6 +151,10 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 - 画像の内容を変えるとき
 - コンテキストを直接使って描くとき
 - 描画先を読み書きするとき。`Graphics::screen`は、この処理をしてから現在の裏画面を返します。
+
+`Graph`は、1つ以上の画像で共有する`GraphTexture`と、その中で使う範囲`GraphArea`を持ちます。描くときは小数の範囲から
+テクスチャの座標を求め、画素を読み書きするときは`GraphArea::rect`の整数の範囲だけに触れます。
+新しい画像の作成元は、`GraphSource`を実装するだけで、作成、分割、作り直し、転送のすべてに使えます。
 
 `Batch`は、描くたびに必要な状態をすべて設定し、ほかの処理が設定した状態に頼りません。
 `screen_flip`の後は、コンテキストの状態がすべて既定値に戻ります。コンテキストを直接使う側も、必要な状態をすべて設定します。

@@ -136,6 +136,7 @@ fn 設定の既定値() {
             premul_alpha: false,
             color_bit_depth: GraphColorBitDepth::Bit32,
             cube_map: false,
+            reverse: false,
             alpha_image_load: true,
         }
     );
@@ -770,6 +771,7 @@ const CUBE_MAP: GraphOptions = GraphOptions {
     premul_alpha: false,
     color_bit_depth: GraphColorBitDepth::Bit32,
     cube_map: true,
+    reverse: false,
     alpha_image_load: true,
 };
 
