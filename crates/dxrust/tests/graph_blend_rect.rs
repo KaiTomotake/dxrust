@@ -968,7 +968,7 @@ fn 縮小ではミップマップを使う() {
     dx.set_graph_blend_scaling_filter_mode(GraphBlendScalingFilterMode::Nearest);
     for rect in [Rect::new(0, 0, 8, 6), Rect::new(0, 0, 6, 8)] {
         let part = dx.derivation_graph(&mip_map, rect).unwrap();
-        let (width, height) = (rect.width() as u32, rect.height() as u32);
+        let (width, height) = (rect.width(), rect.height());
         dx.graph_blend_blt(&source, &part, &dest, 255, COPY)
             .unwrap();
         // 偶数の縮小では、境界の右か下の画素を使う。
