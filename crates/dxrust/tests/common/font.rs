@@ -137,15 +137,10 @@ impl WideFont {
     /// 大きさ1000のときの字形の大きさを指定して、`name`のフォントを使えるようにする。
     pub fn new(name: &str, size: (i32, i32)) -> Self {
         let file = wide_font_file(name, size);
-        let num = 0;
-        // SAFETY: `file`は、渡した長さの読み取れるデータである。`num`は読み取れる。
+        let mut num = 0;
+        // SAFETY: `file`は、渡した長さの読み取れるデータである。`num`は書き込み可能である。
         let font = unsafe {
-            AddFontMemResourceEx(
-                file.as_ptr().cast(),
-                file.len() as u32,
-                None,
-                &raw const num,
-            )
+            AddFontMemResourceEx(file.as_ptr().cast(), file.len() as u32, None, &raw mut num)
         };
         assert!(!font.is_invalid());
         Self(font)

@@ -625,13 +625,15 @@ impl Dx {
         Ok(())
     }
 
-    /// すべての頂点の色を、材質の色に書き換えます。`MV1RefreshVertColorFromMaterial`に当たります。
+    /// すべての頂点の色を、`model`の材質の色に書き換えます。`MV1RefreshVertColorFromMaterial`に当たります。
     ///
     /// ディフューズカラーとスペキュラカラーを書き換えます。[`Dx::set_model_diffuse_color_scale`]などの倍率は使いません。
     #[doc(alias = "MV1RefreshVertColorFromMaterial")]
     pub fn refresh_model_vertex_color_from_material(&self, model: &Model) -> Result<(), Error> {
-        let base = &model.0.get(self.enter())?.base;
-        base.data.borrow_mut().refresh_vertex_colors_from_material();
+        let resource = model.0.get(self.enter())?;
+        let base = &resource.base;
+        let materials = resource.materials.borrow();
+        (base.data.borrow_mut()).refresh_vertex_colors_from_material(&materials.materials);
         base.buffers.clear();
         Ok(())
     }
@@ -714,7 +716,20 @@ impl Dx {
     /// 変換する行列にし、`ViewMatrix`は何も変えない行列にします。ライトの位置と向き、影の計算に使う行列も、ビュー座標が基準です。
     /// ワールド座標が必要なら、利用者の定数バッファで渡してください。
     ///
-    /// 画像の番号の0にディフューズマップ、8から10にシャドウマップを渡します。ディフューズマップがなければ、白い画像を渡します。
+    /// 画像の番号には、次のものを渡します。
+    ///
+    /// | 番号 | 画像 |
+    /// |---|---|
+    /// | 0 | ディフューズマップ。なければ、白い画像 |
+    /// | 1 | 法線マップ。なければ、渡さない |
+    /// | 2 | スペキュラマップ。なければ、白い画像 |
+    /// | 3 | トゥーンレンダリングの材質だけ: 拡散光のグラデーション |
+    /// | 4 | トゥーンレンダリングの材質だけ: 鏡面反射光のグラデーション |
+    /// | 5 | トゥーンレンダリングの材質だけ: スフィアマップ。なければ、渡さない |
+    /// | 6 | トゥーンレンダリングの材質だけ: 赤、緑、青を座標にして読むと、その色の、最も明るい色になる3次元の画像 |
+    /// | 7 | 2枚目のディフューズマップ。なければ、渡さない |
+    /// | 8から10 | シャドウマップ |
+    ///
     /// [`Dx::set_use_texture_to_shader`]で同じ番号を設定すると、設定した方を渡します。
     ///
     /// 合成の方法、カリング、Zバッファは、ライブラリのシェーダーで描くときと同じ設定になります。

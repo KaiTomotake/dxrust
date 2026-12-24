@@ -7,7 +7,17 @@ use dxrust_core::{
     math::{MatrixD, Vector, VectorD},
 };
 
-use super::{DrawBlendMode, Frame, ModelData, SkinBone, source::to_color_u8};
+use super::{
+    DrawBlendMode,
+    Frame,
+    Material,
+    ModelData,
+    SkinBone,
+    Texture,
+    make_tangents,
+    source::{check_material, to_color_u8},
+};
+use crate::ModelError;
 
 /// モデルの回転の指定方法です。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -286,19 +296,20 @@ impl ModelData {
 
     /// `mesh`番目のメッシュに、半透明の部分があるかを返します。
     ///
-    /// `texture_semi_trans`は、番号の表すテクスチャが半透明かを返す関数です。
+    /// `materials`は、モデルの材質の現在の値です。`texture_semi_trans`は、番号の表すテクスチャが半透明かを返す関数です。
     ///
     /// # Panics
     ///
-    /// `mesh`番目のメッシュがないとき。
+    /// `mesh`番目のメッシュがないときと、`materials`がモデルの材質の数より少ないとき。
     pub fn mesh_semi_trans_state(
         &self,
         mesh: usize,
+        materials: &[Material],
         draw_material: &DrawMaterial,
         texture_semi_trans: impl Fn(usize) -> bool,
     ) -> bool {
         let mesh = &self.meshes[mesh];
-        let material = &self.materials[mesh.material];
+        let material = &materials[mesh.material];
         let is_opaque_color = if mesh.use_vertex_diffuse_color {
             !mesh.not_one_diffuse_alpha
         } else {
@@ -314,15 +325,19 @@ impl ModelData {
 
     /// `frame`のメッシュ(`None`なら全てのメッシュ)のうち、描くものの番号を、描く順に返します。
     ///
+    /// `materials`は、モデルの材質の現在の値です。
+    ///
     /// 不透明なもの、色の倍率などを変えたために半透明になったもの、元から半透明のものの順に並べます。
     /// ただし、モデルの全体を、材質の番号の順に描く設定で描くときは、材質の番号の順に並べ、全て不透明とみなします。
     ///
     /// # Panics
     ///
-    /// `frame`番目のフレームがないときと、`draw_materials`が全てのメッシュの数より少ないとき。
+    /// `frame`番目のフレームがないとき、`materials`がモデルの材質の数より少ないとき、`draw_materials`が全てのメッシュの数より
+    /// 少ないとき。
     pub fn draw_order(
         &self,
         frame: Option<usize>,
+        materials: &[Material],
         draw_materials: &[DrawMaterial],
         mode: SemiTransDrawMode,
         texture_semi_trans: impl Fn(usize) -> bool,
@@ -341,7 +356,7 @@ impl ModelData {
             return meshes;
         }
         let state = |mesh, draw_material: &DrawMaterial| {
-            self.mesh_semi_trans_state(mesh, draw_material, &texture_semi_trans)
+            self.mesh_semi_trans_state(mesh, materials, draw_material, &texture_semi_trans)
         };
         let mut meshes: Vec<_> = visible
             .map(|mesh| {
@@ -375,10 +390,14 @@ impl ModelData {
         }
     }
 
-    /// 全ての頂点の色を、材質の色にします。0から1の範囲の外の値は、範囲に収めます。
-    pub fn refresh_vertex_colors_from_material(&mut self) {
+    /// 全ての頂点の色を、`materials`の色にします。0から1の範囲の外の値は、範囲に収めます。
+    ///
+    /// # Panics
+    ///
+    /// `materials`がモデルの材質の数より少ないとき。
+    pub fn refresh_vertex_colors_from_material(&mut self, materials: &[Material]) {
         for mesh in &mut self.meshes {
-            let material = &self.materials[mesh.material];
+            let material = &materials[mesh.material];
             let [diffuse, specular] = [material.diffuse, material.specular].map(to_color_u8);
             for vertex in &mut mesh.vertices {
                 vertex.diffuse = diffuse;
@@ -386,5 +405,43 @@ impl ModelData {
             }
             mesh.not_one_diffuse_alpha = !mesh.vertices.is_empty() && diffuse.a != u8::MAX;
         }
+    }
+
+    /// 接線と従法線を持たないフレームで、テクスチャの座標から計算します。変えたフレームがあれば`true`を返します。
+    pub fn make_missing_tangents(&mut self) -> bool {
+        let mut is_changed = false;
+        for frame in self.frames.iter_mut() {
+            if !frame.has_tangent_binormal && !frame.meshes.is_empty() {
+                let meshes = &self.meshes[frame.meshes.clone()];
+                make_tangents(frame, meshes);
+                is_changed = true;
+            }
+        }
+        is_changed
+    }
+
+    /// 材質とテクスチャだけを替えた、別のデータを返します。
+    ///
+    /// # Errors
+    ///
+    /// 材質の数が変わるとき、材質が使うテクスチャがないとき、1つの種類のマップが[`MATERIAL_LAYER_MAX_NUM`](super::MATERIAL_LAYER_MAX_NUM)枚を超えるとき:
+    /// [`ModelError::InvalidSource`]
+    pub fn with_materials(
+        &self,
+        materials: Vec<Material>,
+        textures: Vec<Texture>,
+    ) -> Result<Self, ModelError> {
+        if materials.len() != self.materials.len() {
+            let reason = "材質の数が違います";
+            return Err(ModelError::InvalidSource { reason });
+        }
+        for material in &materials {
+            check_material(material, textures.len())?;
+        }
+        Ok(Self {
+            materials,
+            textures,
+            ..self.clone()
+        })
     }
 }

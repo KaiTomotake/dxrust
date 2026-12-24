@@ -10,13 +10,14 @@ mod header;
 mod mdct;
 mod reader;
 mod residue;
+mod stream;
 
 use std::io::{Cursor, Read, Seek};
 
 use dxrust_core::{LoopArea, PcmSound, SampleFormat, SoundDataError, SoundFormat};
 
 pub(crate) use self::reader::Span;
-pub use self::reader::VorbisReader;
+pub use self::{reader::VorbisReader, stream::VorbisStream};
 
 /// Ogg Vorbisのファイルに書かれたコメントの1つです。曲名などを表します。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -82,9 +83,7 @@ pub fn read_sound(file_image: &[u8]) -> Result<PcmSound, SoundDataError> {
             break;
         }
         for &sample in &samples[..count * channels] {
-            // 整数への変換は、範囲を超える値を端に収める。
-            let value = (sample * 32768.0).round_ties_even() as i16;
-            bytes.extend_from_slice(&value.to_le_bytes());
+            bytes.extend_from_slice(&to_i16(sample).to_le_bytes());
         }
     }
     let sound = PcmSound::new(format, bytes)?;
@@ -92,6 +91,11 @@ pub fn read_sound(file_image: &[u8]) -> Result<PcmSound, SoundDataError> {
         Some(area) => sound.with_loop_area(area),
         None => sound,
     })
+}
+
+/// 16ビットの整数に丸める。範囲を超える値は端に収める。
+fn to_i16(sample: f32) -> i16 {
+    (sample * 32768.0).round_ties_even() as i16
 }
 
 /// コメントだけを、書かれた順に読みます。

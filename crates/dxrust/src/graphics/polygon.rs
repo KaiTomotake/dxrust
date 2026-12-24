@@ -510,6 +510,7 @@ impl Painter<'_> {
                 geometry,
                 constants: &constants,
                 bones: None,
+                maps: None,
                 second_target: None,
             },
             None,

@@ -137,6 +137,7 @@ pub use dxrust_core::{
     SoundFormat,
     Stream,
     StreamFunction,
+    StreamLoop,
     TextureFormat,
     TextureImage,
     convert_string_char_code_format,
@@ -157,7 +158,9 @@ pub use dxrust_core::{
     },
 };
 pub use dxrust_model::{
+    GradTexture,
     LoadModelOptions,
+    MaterialBlendType,
     ModelError,
     PmdPmxAnimationFpsMode,
     SaveMv1Options,
@@ -301,7 +304,7 @@ pub use input::{
     TouchInputData,
     TouchInputPoint,
 };
-pub use model::{MeshCategory, Model, ModelVertex};
+pub use model::{MeshCategory, Model, ModelMaterialType, ModelTextureOptions, ModelVertex};
 pub use movie::{Movie, MovieDecodeError, MovieError, MoviePlayType, OpenMovieOptions};
 pub use network::{
     IpData,
@@ -317,7 +320,7 @@ pub use network::{
     my_ip_address_ipv6,
 };
 pub use soft_image::SoftImage;
-pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
+pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound, SoundDataType, StreamSound};
 pub use system::{
     PcInfo,
     ResourceId,

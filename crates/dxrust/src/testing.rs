@@ -48,7 +48,13 @@ use windows::{
 };
 
 pub use self::{
-    sound::{ManualSoundOutput, player_count, sound_count, use_missing_sound_device},
+    sound::{
+        ManualSoundOutput,
+        player_count,
+        sound_count,
+        use_missing_sound_device,
+        wait_stream_sound,
+    },
     text_input::{
         ImeComposition,
         draw_ime_mode,
@@ -109,13 +115,12 @@ pub fn read_back_screen(dx: &Dx) -> Result<Image, Error> {
 
 /// モデルのデータを返します。
 pub fn model_data(dx: &Dx, model: &Model) -> Result<ModelData, Error> {
-    Ok(model.base(dx.enter())?.0)
+    model.data(dx.enter())
 }
 
 /// モデルのテクスチャに使う画像を、テクスチャの番号の順に返します。
 pub fn model_textures(dx: &Dx, model: &Model) -> Result<Vec<Option<Graph>>, Error> {
-    let (_, textures) = model.base(dx.enter())?;
-    Ok(textures.into_iter().map(Option::<&Graph>::cloned).collect())
+    model.graphs(dx.enter())
 }
 
 /// 現在の描画先と一緒に使うZバッファの、`rect`の内側のZ値を`depth`(手前が0、奥が1)にします。描画先の内側だけを変えます。

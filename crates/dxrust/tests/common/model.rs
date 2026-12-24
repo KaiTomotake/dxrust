@@ -5,6 +5,7 @@
 use std::{collections::HashMap, path::Path};
 
 use dxrust::{ColorData, Dx, LoadModelOptions, Model, SaveMv1Options, Vector, VectorD};
+use dxrust_core::{dxa_decode, dxa_encode};
 use dxrust_model::{
     AddressMode,
     BoneWeight,
@@ -49,6 +50,44 @@ pub fn load_with_images(
     source: SourceModel,
     images: &[(&str, ColorData, u32, &[Rgba])],
 ) -> Model {
+    let options = LoadModelOptions::default();
+    let file_image = save_mv1(&source.build(&options).unwrap(), None, &lossless()).unwrap();
+    load_file_image(dx, &file_image, images)
+}
+
+/// `load_with_images`と同じモデルを、接線と従法線を記録していないファイルから作る。
+///
+/// `source`のモデルは、1つのフレームと、1つの法線だけを持つこと。
+#[track_caller]
+pub fn load_without_tangents(
+    dx: &Dx,
+    source: SourceModel,
+    images: &[(&str, ColorData, u32, &[Rgba])],
+) -> Model {
+    let model = source.build(&LoadModelOptions::default()).unwrap();
+    assert_eq!(model.frames().len(), 1);
+    assert_eq!(model.frames()[0].normals.len(), 1);
+    let file_image = save_mv1(&model, None, &lossless()).unwrap();
+    // 先頭の4バイトのほかは、圧縮してある。位置は、`DxModelFile.h`の構造体の定義による。
+    let mut data = file_image[..4].to_vec();
+    data.extend(dxa_decode(&file_image[4..]).unwrap());
+    // `MV1MODEL_FILEHEADER_F1::Frame`と、`MV1_FRAME_F1::VertFlag`。
+    let frame = u32::from_le_bytes(data[36..40].try_into().unwrap()) as usize;
+    let flag = &mut data[frame + 176..][..2];
+    // 接線を持つことを表す値を外すと、法線の値だけを読み、後に続く接線と従法線は読まない。
+    assert_eq!(flag[0] & 0x40, 0x40);
+    flag[0] &= !0x40;
+    let mut file_image = data[..4].to_vec();
+    file_image.extend(dxa_encode(&data[4..]).unwrap());
+    load_file_image(dx, &file_image, images)
+}
+
+#[track_caller]
+fn load_file_image(
+    dx: &Dx,
+    file_image: &[u8],
+    images: &[(&str, ColorData, u32, &[Rgba])],
+) -> Model {
     let dir = TempDir::new();
     let path = dir.0.join("image.dds");
     let files: HashMap<_, _> = images
@@ -60,9 +99,8 @@ pub fn load_with_images(
         })
         .collect();
     let options = LoadModelOptions::default();
-    let file_image = save_mv1(&source.build(&options).unwrap(), None, &lossless()).unwrap();
     let read = |name: &Path| files.get(name.to_str().unwrap()).cloned();
-    dx.load_model_from_mem(&file_image, read, &options).unwrap()
+    dx.load_model_from_mem(file_image, read, &options).unwrap()
 }
 
 #[track_caller]

@@ -9,7 +9,7 @@
 | `crates/dxrust-core` | OSに依存しない型と処理。`Rect`、文字コードの変換、乱数、iniファイルの解析、ファイルの読み取り、共通の`Error` |
 | `crates/dxrust-core/src/color/` | 画素の形式`ColorData`、色、パレット。成分の変換は`component.rs`にまとめる |
 | `crates/dxrust-core/src/image/` | 画素を操作できる`BaseImage`と、圧縮形式などの`TextureImage` |
-| `crates/dxrust-core/src/sound/` | 音のデータの読み取り、音を混ぜる`Mixer`、標本を操作できる`SoftSound`と波形の計算 |
+| `crates/dxrust-core/src/sound/` | 音のデータの読み取り、音を混ぜる`Mixer`、標本を操作できる`SoftSound`と波形の計算。再生する順の計算は`route.rs`、ストリーム再生の先読みは`stream.rs` |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
 | `crates/dxrust-core/src/archive/` | DXアーカイブの解析と展開。`stream_function.rs`の`ArchiveStreamFunction`が、書庫をフォルダーに見立てる |
 | `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
@@ -61,9 +61,10 @@
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
 | `crates/dxrust/src/graphics/vertex_buffer.rs` | 頂点バッファと索引バッファの作成、更新と、それを使う描画 |
 | `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点と法線の計算は`shape3d/mesh.rs` |
-| `crates/dxrust/src/graphics/model.rs` | モデルの描画。三角形のリストは`model/list.rs`、頂点バッファは`model/buffers.rs`、利用者のシェーダーに渡す頂点の並びは`model/layout.rs`、定数は`model/shader_constants.rs` |
+| `crates/dxrust/src/graphics/model.rs` | モデルの描画。三角形のリストは`model/list.rs`、頂点バッファは`model/buffers.rs`、材質の種類と画像の使い方は`model/material.rs`、ファイルに記録する値との変換は`model/convert.rs`、利用者のシェーダーに渡す頂点の並びは`model/layout.rs`、定数は`model/shader_constants.rs` |
 | `crates/dxrust/src/graphics/light.rs` | ライトハンドル`Light`と、ライトの設定 |
 | `crates/dxrust/src/graphics/material.rs` | マテリアルと、ライトの使い方の設定 |
+| `crates/dxrust/src/graphics/toon.rs` | トゥーンレンダリングで使う、ライブラリの画像 |
 | `crates/dxrust/src/graphics/lighting.rs` | ライトとマテリアルの設定からシェーダーに渡す値を求める処理、法線の変換 |
 | `crates/dxrust/src/graphics/shadow_map.rs` | シャドウマップ`ShadowMap`の作成、設定、シャドウマップへの描画、影の計算に使う値 |
 | `crates/dxrust/src/graphics/mask.rs` | マスク`Mask`、マスク画面の作成、設定、マスク画面への描画 |
@@ -73,7 +74,7 @@
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs`、周りの画素を使う種類は`spatial.rs`。2つの画像の合成は`graph_blend.rs` |
-| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`shadow.hlsl`が影の計算、`mask.hlsl`がマスクを使った描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルター、`graph_blend.hlsl`が2つの画像の合成に使う |
+| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`model_material.hlsl`がモデルの材質の画像の計算、`shadow.hlsl`が影の計算、`mask.hlsl`がマスクを使った描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルター、`graph_blend.hlsl`が2つの画像の合成に使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/source.rs` | 字形の取得元`Source`(GDIのフォントか、フォントデータファイル) |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`、`font_file.rs`だけがGDIを使う |
@@ -88,9 +89,9 @@
 | `crates/dxrust/src/font/mask.rs` | マスク画面への文字列の描画 |
 | `crates/dxrust/src/font/measure.rs` | 文字列の大きさと、文字ごとの位置を調べる関数 |
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
-| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、描画する関数は`draw.rs`、画像の読み込みは`texture.rs` |
+| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、描画する関数は`draw.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
-| `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
+| `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。ストリーム再生のスレッドと、音をつなぐ関数は`stream.rs`、機器への出力は`backend/` |
 | `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`と`theora.rs`、音声は`sound.rs` |
 | `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -214,7 +215,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 モデルは、2つに分けて持ちます。
 
 - `ModelBase`: 複製したモデルと共有する内容。ファイルから決まる`ModelData`、画像、GPUの頂点バッファ(`ModelBuffers`)を持ちます。`ModelData`は`dxrust-model`にあり、OSを使わずに試験できます
-- `ModelResource`: 位置(`ModelState`)、フレームごとの設定(`FrameState`)など、モデルごとに変わる状態。`duplicate_model`は、`ModelBase`を`Rc`で共有する新しい`ModelResource`を作ります
+- `ModelResource`: 位置(`ModelState`)、フレームごとの設定(`FrameState`)、材質(`MaterialStates`)、テクスチャ(`TextureState`)など、モデルごとに変わる状態。`duplicate_model`は、`ModelBase`を`Rc`で共有する新しい`ModelResource`を作ります
 
 `ModelData`の番号と範囲は、作るときに確かめます。フィールドを公開せず、変える処理は`dxrust-model`の中に書くことで、
 使う側が番号を確かめずに済むようにします。`ModelBase`の`ModelData`は`RefCell`に入れ、頂点の色のように共有する内容を
@@ -225,7 +226,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel::build`で`ModelData`にします。面の三角形への分割、
 法線の計算、ボーンの数による分割は`build`が行います。形式の判定は、`Dx::load_model_with_options`と`load_model_from_mem`の
-`load_mv1`の呼び出しに加えます。テクスチャの画像は、どの形式でも`model/texture.rs`で読みます。
+`load_mv1`の呼び出しに加えます。テクスチャの画像は、どの形式でも`model/texture/loader.rs`で読みます。
 
 モデルの描画は、次の順に進みます。
 
@@ -244,6 +245,15 @@ MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel:
 材質の色や合成の方法などの状態は、`ModelPainter::mesh_state`が、`DrawSetting`のうちモデルに影響するものだけを使って決めます。
 輪郭線(`outline_draw`)は、頂点を法線の向きに広げて、裏の面だけを描きます。広げる処理は、GPUではシェーダーの`OUTLINE`、
 CPUでは`moved_points`がします。
+
+`ModelData`の材質とテクスチャは、読み込んだときの値です。描画と設定では、`ModelResource`の`materials`と`textures`を使います。
+保存するときは、`ModelData::with_materials`で現在の値に替えます。
+
+1枚目のディフューズマップのほかの画像を使う材質と、トゥーンレンダリングの材質は、`model_material.hlsl`を`base.hlsl`の前につなげ、
+`MATERIAL_MAPS`を定義してコンパイルしたシェーダーで描きます。`MapSource::material_maps`が、使う画像と合成の方法を
+`MaterialMaps`にまとめます。何も要らなければ`None`を返し、ほかの3D描画と同じシェーダーを使います。接線、従法線、2組目の画像の
+座標は、`MapVertex`の並びで、別の頂点バッファに入れます。トゥーンレンダリングで使う、ライブラリの画像は`toon.rs`が作ります。
+材質の値を描く種類(`MatSpec…`)では、`MeshDraw::show_value`が、値をCPUで計算し、ライトを使わない単色の面にします。
 
 利用者のシェーダーで描くときは、頂点を`ModelVertexLayout`の並びで、定数を`ShaderConstants`の並びで渡します。どちらも、
 DxLibのシェーダー用のヘッダーと同じ並びです。
@@ -428,15 +438,26 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 音を出力するスレッドの両方から使います。`Shared::mixer`のロックを持ったまま、待つ処理、ファイルの読み込み、
 利用者のコールバックの呼び出し、長い標本の複製と解放をしません。出力が途切れるためです。
 
-- 新しい音声形式: 標本をすべて展開するなら、`PcmSound`を作る関数を`Dx::read_sound`に加え、`ReadSoundFunction`に
-  列挙子を加えます。少しずつ展開するなら、`SampleSource`を実装した型を`Mixer::add`に渡します。
-  Ogg Vorbisを少しずつ復号するには、`dxrust_codec::vorbis::VorbisReader`を使います。
+- 新しい音声形式: 標本をすべて展開する処理と、任意の位置から少しずつ読む`SampleDecoder`の実装を作り、
+  `Dx::read_sound`と`Dx::open_sound`に加えます。`ReadSoundFunction`にも列挙子を加えます。
+  `SampleDecoder`は、ストリーム再生の音ごとのスレッドから呼ばれるので、時間がかかってもかまいません。
+- 新しい供給元: 標本を自分で用意する音は、`SampleSource`を実装した型を`Mixer::add`に渡します。
   `SampleSource`は、音を出力するスレッドから、`Mixer`のロックを持ったまま呼ばれます。時間のかかる処理は
   別のスレッドで済ませておきます。
 - 標本を追加しながら鳴らす音: `Mixer::add_player`で作る`SamplePlayer`を使います。位置の移動やループがある音には、
   `SampleSource`を使います。
 - 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundConfig::backend`に設定します。
   機器の探し直しと、機器がない間の再生位置の更新は、`Shared::run`が共通に行います。
+
+ストリーム再生では、`Mixer`が、混ぜるたびに、再生の予定`PlayPlan`(位置、ループ範囲、つないだ部分、周波数)を
+`SampleSource::plan`で`StreamSource`に伝えます。`StreamBuffer::run`を動かすスレッドが、その予定をたどって、約2秒先までの
+標本を4096サンプルの塊で用意します。ループの継ぎ目の先も用意するので、継ぎ目で途切れません。
+
+- 再生の開始や位置の変更では、先に`Mixer::plan`で変更後の予定を求め、ミキサーのロックを手放して、`StreamBuffer::prepare`で
+  約0.2秒分がそろうのを待ってから、変更を適用します(`Sound::prepare`)。待つのは最長で1秒です。
+- 鳴り終わって外された音は、`Mixer::take_finished`で受け取り、ロックを手放してから解放します。`StreamSource`を破棄すると、
+  用意するスレッドが終わり、ファイルを閉じます。
+- 利用者の`Stream`で起きたpanicは、次に音を再生するときや状態を調べるときに、呼んだスレッドで再開します。
 
 ### 動画
 
@@ -492,6 +513,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 16ビットの形式とキューブマップの面は、`read_back_graph_surface`で、テクスチャの形式のまま読み戻します。
 
 音の試験では、`dxrust::testing::ManualSoundOutput`を機器の代わりに使い、出力された標本を比べます。
+ストリーム再生の音では、`wait_stream_sound`で標本がそろうのを待ってから、次の音を受け取ります。
 
 動画の試験では、`dxrust::testing::set_movie_clock`で時計を止め、時刻を1つずつ進めます。
 試験用の動画は、`common::movie::Source`に、大きさ、フレームレート、フレームと座標から画素を決める関数、位置から音声の標本を

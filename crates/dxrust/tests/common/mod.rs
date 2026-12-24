@@ -11,6 +11,7 @@ pub mod model;
 pub mod movie;
 pub mod scene;
 pub mod shader;
+pub mod sound;
 pub mod sprite;
 
 use std::{

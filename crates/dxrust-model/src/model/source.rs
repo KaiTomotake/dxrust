@@ -334,40 +334,45 @@ impl ModelData {
     }
 }
 
+/// 材質が、多すぎない層を持ち、存在するテクスチャだけを使うかを確かめる。
+pub(super) fn check_material(material: &Material, texture_num: usize) -> Result<()> {
+    let layers = [
+        &material.diffuse_layers,
+        &material.specular_layers,
+        &material.normal_layers,
+        &material.emissive_layers,
+        &material.shininess_layers,
+        &material.reflection_factor_layers,
+    ];
+    if layers
+        .iter()
+        .any(|layers| layers.len() > super::MATERIAL_LAYER_MAX_NUM)
+    {
+        return Err(invalid("材質の層が多すぎます"));
+    }
+    let grad_texture = |texture| match texture {
+        super::GradTexture::Texture(index) => Some(index),
+        _ => None,
+    };
+    let toon = &material.toon;
+    if layers
+        .into_iter()
+        .flatten()
+        .filter_map(|layer| layer.texture)
+        .chain(grad_texture(toon.diffuse_grad_texture))
+        .chain(grad_texture(toon.specular_grad_texture))
+        .chain(toon.sphere_map_texture)
+        .any(|texture| texture >= texture_num)
+    {
+        return Err(invalid("材質のテクスチャがありません"));
+    }
+    Ok(())
+}
+
 /// メッシュ以外の要素が、存在する要素だけを参照しているかを確かめる。
 fn check_references(model: &ModelData) -> Result<()> {
-    let texture_num = model.textures.len();
     for material in &model.materials {
-        let layers = [
-            &material.diffuse_layers,
-            &material.specular_layers,
-            &material.normal_layers,
-            &material.emissive_layers,
-            &material.shininess_layers,
-            &material.reflection_factor_layers,
-        ];
-        if layers
-            .iter()
-            .any(|layers| layers.len() > super::MATERIAL_LAYER_MAX_NUM)
-        {
-            return Err(invalid("材質の層が多すぎます"));
-        }
-        let grad_texture = |texture| match texture {
-            super::GradTexture::Texture(index) => Some(index),
-            _ => None,
-        };
-        let toon = &material.toon;
-        if layers
-            .into_iter()
-            .flatten()
-            .filter_map(|layer| layer.texture)
-            .chain(grad_texture(toon.diffuse_grad_texture))
-            .chain(grad_texture(toon.specular_grad_texture))
-            .chain(toon.sphere_map_texture)
-            .any(|texture| texture >= texture_num)
-        {
-            return Err(invalid("材質のテクスチャがありません"));
-        }
+        check_material(material, model.textures.len())?;
     }
     let frame_num = model.frames.len();
     if model.skin_bones.iter().any(|bone| bone.frame >= frame_num) {

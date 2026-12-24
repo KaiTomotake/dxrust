@@ -14,8 +14,10 @@ mod mixer;
 mod pcm;
 mod player;
 mod resample;
+mod route;
 mod soft_sound;
 mod source;
+mod stream;
 mod stretch;
 mod voice;
 mod wav;
@@ -33,9 +35,19 @@ pub use level::{
     samples_to_milli_seconds,
 };
 pub use loop_area::LoopArea;
-pub use mixer::{Mixer, MixerSound, SoundId};
+pub use mixer::{Mixer, MixerSound, PlanChange, SoundId};
 pub use pcm::PcmSound;
 pub use player::{SamplePlayer, SoftSoundPlayerStock};
+pub use route::{PlayPlan, StreamSection};
 pub use soft_sound::SoftSound;
 pub use source::{MAX_CHANNELS, SampleSource};
+pub use stream::{
+    PreparedStream,
+    SampleDecoder,
+    StreamBuffer,
+    StreamLoop,
+    StreamParts,
+    StreamSource,
+};
 pub use voice::{PlayType, SoundCurrentTimeType};
+pub use wav::WavReader;
