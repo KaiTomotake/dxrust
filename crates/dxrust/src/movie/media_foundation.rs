@@ -899,12 +899,13 @@ impl AudioDecoder {
                 let Some(sample) = self.reader.read()? else {
                     return Ok(None);
                 };
-                if sample.format_changed
-                    && AudioFormat::of_media_type(&self.reader.current_type()?)? != self.format
-                {
-                    // 続きは、開いたときの形式では読めない。
+                if sample.format_changed {
+                    // 形式が同じだと分かるまでは、続きを読めない。
                     self.reader.is_broken = true;
-                    return Err(OsError::new("音声の形式の変更", MF_E_INVALIDMEDIATYPE));
+                    if AudioFormat::of_media_type(&self.reader.current_type()?)? != self.format {
+                        return Err(OsError::new("音声の形式の変更", MF_E_INVALIDMEDIATYPE));
+                    }
+                    self.reader.is_broken = false;
                 }
                 sample
             }
