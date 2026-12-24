@@ -43,6 +43,7 @@ mod surfaces;
 mod swap_chain;
 mod transform;
 mod user_shader;
+mod vertex_buffer;
 
 use std::{
     cell::{Cell, RefCell},
@@ -53,10 +54,8 @@ use std::{
 use dxrust_core::ColorU8;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext1, ID3D11ShaderResourceView};
 
-#[cfg(feature = "testing")]
-pub(crate) use self::{batch::Topology, shader::compile_all_shaders};
 use self::{
-    batch::{Batch, BlendTexture, Destination, Vertex},
+    batch::{Batch, BlendTexture, BufferConstants, Destination, Vertex},
     device::Device,
     frame::FrameInfo,
     graph::GraphTexture,
@@ -72,6 +71,11 @@ use self::{
     swap_chain::SwapChain,
     transform::Transform,
     user_shader::UserShaderSetting,
+};
+#[cfg(feature = "testing")]
+pub(crate) use self::{
+    batch::{Geometry, Topology},
+    shader::compile_all_shaders,
 };
 pub use self::{
     billboard::{BillboardStyle, RotaGraph3dStyle},
@@ -116,6 +120,7 @@ pub use self::{
     state::{CmpType, DrawMode},
     swap_chain::SwapEffect,
     user_shader::{GeometryShader, PixelShader, ShaderModel, ShaderType, VertexShader},
+    vertex_buffer::{BufferIndex, BufferVertex, IndexBuffer, Vertex3dShader, VertexBuffer},
 };
 pub(crate) use self::{
     display::{
@@ -380,27 +385,39 @@ impl Graphics {
         blend: Option<&BlendTexture>,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
-        let shadow_state;
-        let state = if self.draws_shadow_map() {
-            // 2D描画には、光源から見た位置がない。
-            if state.three_d.is_none() {
-                return Err(GraphicsError::ShadowMapDrawing);
-            }
-            shadow_state = state.into_shadow_map();
-            &shadow_state
-        } else {
-            state
-        };
-        let uses_mask_graph = self.check_mask_graph()?;
+        let state = self.target_state(state)?;
+        // 画像をマスクにすると、途中の値で混ぜるため、重なる図形をまとめると、結果が変わる。
+        let separately = self.check_mask_graph()?;
         self.with_destination(|destination| {
-            self.batch
-                .push(destination, state, texture, blend, vertices)
-        })?;
-        if uses_mask_graph {
-            // 途中の値で混ぜるため、重なる図形をまとめると、結果が変わる。
-            self.render_vertex()?;
+            (self.batch).push(destination, &state, texture, blend, vertices, separately)
+        })
+    }
+
+    /// 現在の描画先に`state`で描くときの状態。シャドウマップに描いている間の2D描画では、`Error`を返す。
+    fn target_state(&self, state: &DrawState) -> Result<DrawState, GraphicsError> {
+        if !self.draws_shadow_map() {
+            return Ok(*state);
         }
-        Ok(())
+        // 2D描画には、光源から見た位置がない。
+        if state.three_d.is_none() {
+            return Err(GraphicsError::ShadowMapDrawing);
+        }
+        Ok(state.into_shadow_map())
+    }
+
+    /// 頂点バッファの図形を、3D描画の`state`で描画先に描く。
+    fn draw_buffer(
+        &self,
+        state: &DrawState,
+        texture: &ID3D11ShaderResourceView,
+        geometry: &batch::Geometry,
+        constants: &BufferConstants,
+    ) -> Result<(), GraphicsError> {
+        let state = self.target_state(state)?;
+        self.check_mask_graph()?;
+        self.with_destination(|destination| {
+            (self.batch).draw_buffer(destination, &state, texture, geometry, constants)
+        })
     }
 
     /// `Surface::lighting`を使う図形の、ライトの計算の値を設定する。

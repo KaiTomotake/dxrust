@@ -386,6 +386,7 @@ impl Screen {
     /// 描画先の部分の`area`の内容を、`result`と`before`に複製する。
     ///
     /// `result`と`before`は、`new_work`で作った、マルチサンプルの設定が同じものと、使わないものでなければならない。
+    /// 作った後に描画先を替えたら、`is_same`で`result`を確かめる。
     /// `area`は、空でなく、描画先の内側になければならない。その外側の、複製先の内容は決まっていない。
     pub(super) fn copy_to(&self, device: &Device, result: &Self, before: &Self, area: Rect) {
         debug_assert!(self.is_same(result) && !before.is_multi_sample());

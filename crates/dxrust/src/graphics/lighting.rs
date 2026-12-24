@@ -204,6 +204,12 @@ impl NormalTransform {
         Self(cofactors.map(|row| row * sign))
     }
 
+    /// シェーダーに渡す行。法線のX、Y、Zに順に掛けて足すと、変換後の向きになる。長さは1にならない。
+    pub(super) fn to_f32(&self) -> [[f32; 4]; 3] {
+        scaled_rows(self.0)
+            .map(|VectorD { x, y, z }| with_w([x, y, z].map(|value| value as f32), 0.0))
+    }
+
     /// 長さを1にした、変換後の法線を返す。向きが決まらなければ、長さが0になる。
     pub(super) fn apply(&self, normal: VectorD) -> VectorD {
         let zero = VectorD::new(0.0, 0.0, 0.0);
@@ -345,6 +351,29 @@ mod tests {
         let point = MatrixD::scaling(zero);
         assert_eq!(NormalTransform::new(&point, &IDENTITY).apply(normal), zero);
         assert_eq!(NormalTransform::new(&IDENTITY, &IDENTITY).apply(zero), zero);
+    }
+
+    /// シェーダーは、渡された行を使って、`apply`と同じ向きを求める。
+    #[test]
+    fn シェーダーに渡す法線の行は極端な行列でも桁があふれない() {
+        let normal = v(0.0, 0.6, 0.8);
+        for scale in [
+            v(1.0, 1.0, 1.0),
+            v(3.0, 0.2, -5.0),
+            v(1.0, 1e-30, 1e-30),
+            v(1e200, 1e200, 1e200),
+        ] {
+            let world = MatrixD::scaling(scale) * MatrixD::rotation_x(0.4);
+            let transform = NormalTransform::new(&world, &MatrixD::rotation_y(0.7));
+            let rows = transform.to_f32();
+            let largest = (rows.as_flattened().iter()).fold(0.0_f32, |a, b| a.max(b.abs()));
+            assert_eq!(largest, 1.0, "{scale:?}");
+            let sum =
+                |i: usize| f64::from(rows[1][i]) * normal.y + f64::from(rows[2][i]) * normal.z;
+            let actual = v(sum(0), sum(1), sum(2)).normalize().unwrap();
+            let difference = (actual - transform.apply(normal)).size();
+            assert!(difference < 1e-6, "{scale:?} {difference}");
+        }
     }
 
     #[test]

@@ -50,12 +50,14 @@
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 図形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/batch/geometry.rs` | GPUのバッファにある頂点の並び`Geometry`と、頂点バッファの図形を描く命令 |
 | `crates/dxrust/src/graphics/batch/user_shader.rs` | 利用者のシェーダーで描く命令 |
 | `crates/dxrust/src/graphics/user_shader.rs` | 利用者のシェーダーの読み込みと、シェーダーを使う描画の設定。データの検査は`shader_code.rs` |
 | `crates/dxrust/src/graphics/constant_buffer.rs` | 利用者のシェーダーに値を渡す定数バッファ |
 | `crates/dxrust/src/graphics/shader_target.rs` | 画像の面とミップマップ`GraphSurface`と、シェーダーが同時に描く2つ目以降の描画先 |
 | `crates/dxrust/src/graphics/shape2d.rs` | 2D図形。`shape2d/raster.rs`は画素の並び、`shape2d/mesh.rs`は縁を滑らかにする三角形の計算 |
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
+| `crates/dxrust/src/graphics/vertex_buffer.rs` | 頂点バッファと索引バッファの作成、更新と、それを使う描画 |
 | `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点と法線の計算は`shape3d/mesh.rs` |
 | `crates/dxrust/src/graphics/light.rs` | ライトハンドル`Light`と、ライトの設定 |
 | `crates/dxrust/src/graphics/material.rs` | マテリアルと、ライトの使い方の設定 |
@@ -80,6 +82,7 @@
 | `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。画像の読み込みは`texture.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。機器への出力は`backend/` |
+| `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
 `Dx`は`Rc<Inner>`を持ちます。`Inner`は機能ごとの状態(`WindowState`、`GraphicsState`など)を持ち、
@@ -242,8 +245,8 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 影は、画素ごとのライトのシェーダーに`shadow.hlsl`を加えたもので付けます。`Graphics::shadow`が、使うシャドウマップと、
 ビュー座標からシャドウマップの座標への行列を求め、3つ目の定数バッファと、3つ目から5つ目のテクスチャで渡します。
 
-シャドウマップへの描画(`Dx::shadow_map_draw`)は、描画先とカメラを一時的に替えます。その間、`Graphics::draw_vertices`は、
-3D描画の状態を`DrawState::into_shadow_map`で深度だけを描く状態に変え、2D描画を`Error`にします。`draw_vertices`を通らずに
+シャドウマップへの描画(`Dx::shadow_map_draw`)は、描画先とカメラを一時的に替えます。その間、`Graphics::draw_vertices`と`Graphics::draw_buffer`は、
+3D描画の状態を`DrawState::into_shadow_map`で深度だけを描く状態に変え、2D描画を`Error`にします。これらを通らずに
 描く処理は、自分で`into_shadow_map`に当たる状態にするか、`Graphics::check_not_shadow_map`で`Error`にします。
 `Graphics::screen`はこの検査をします。`Graphics::z_buffer`や`Graphics::target`を直接使って描画先を変える処理は、自分で検査します。
 
@@ -251,7 +254,18 @@ Zバッファ、カリング、テクスチャ座標、フォグの設定は、`
 マスクを使う設定なら、描画先の内容を作業用のテクスチャに複製し、そこに描いてから、`mask.hlsl`で描画先に書き戻します。
 図形のシェーダーは、マスクを考えなくてかまいません。`Batch`を通らずに図形を描く処理では、自分で`with_mask`を使います。
 マスクを使わない描画先では、`Target::uses_mask`を`false`にします。`Batch::copy`、`Batch::copy_with`、`Batch::fill`には働きません。
-画像をマスクにするときは、図形1つごとに混ぜるため、`draw_vertices`が毎回`render_vertex`を呼びます。
+画像をマスクにするときは、重なる図形をまとめると結果が変わるため、`draw_vertices`が、呼ばれるたびに1回で描きます。
+頂点が多くて命令を分けるときも、`with_mask`は1回だけ呼びます。
+
+頂点バッファを使う3D描画は、`Painter::draw_buffer_3d`で、まとめずにすぐ描きます。先に呼ばれた描画は、その前に済ませます。
+描く頂点の並びは`Geometry`で表します。頂点の並びは、まとめて描く頂点(`batch::Vertex`)と同じで、変換前の座標を入れます。
+シェーダーは、`base.hlsl`を`VERTEX_BUFFER`も定義してコンパイルしたものです。頂点シェーダーの始めで、4つ目の定数バッファ
+(`BufferConstants`)の値を使って、CPUで変換する頂点と同じ値にします。ワールド行列とビュー行列は、CPUで`f64`のまま掛けます。
+ライトを頂点ごとに計算するものは、機能レベル9.1の命令数の上限にほとんど余裕がありません。処理を足すときは、CPUで先に計算できないかを
+考えます。上限を超えると、`compile_all_shaders`を使う試験が失敗します。
+
+`BufferResource`は、GPUのバッファと同じ内容を、CPU側にも持ちます。描く前に、索引バッファの番号が頂点バッファに収まるかを調べ、
+結果を、内容が変わるまで残します。
 
 描く内容はすぐには実行されません。次の場合は、先に`Graphics::render_vertex`を呼びます。
 
@@ -322,7 +336,8 @@ DxLibのシェーダーは、設定していない定数バッファの0から3�
 描く処理は`Inner::draw_with_user_shader`から始めます。先に呼ばれた描画を済ませ、使うものを確かめてから、
 `Batch::draw_with_shaders`がすぐに描きます。描いた後は、画像、描画先、定数バッファの結び付きを外します。
 同時に使えない描画先の組み合わせは、Direct3D 11が知らせずに拒むため、`Graphics::shader_target_views`で調べます。
-今は頂点のデータを渡さないため、`SV_VertexID`などから座標を作る頂点シェーダーだけを使えます。
+頂点は`Geometry`で渡し、その並びを`VertexLayout`で選びます。入力レイアウトは、シェーダーごとに最初に使うときに作って残します。
+頂点シェーダーが、並びにない値を読むなら、`GraphicsError::VertexLayoutMismatch`にします。
 
 シェーダーのデータは、`ShaderCode::parse`で種類と必要な機能レベルを調べてから、Direct3D 11に渡します。
 
@@ -366,6 +381,18 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
   `SampleSource`を使います。
 - 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundConfig::backend`に設定します。
   機器の探し直しと、機器がない間の再生位置の更新は、`Shared::run`が共通に行います。
+
+### 通信
+
+待たない設定のソケットを、`Inner::process_net_message`のたびに調べます。`process_message`のループと、接続を待つ関数などが呼びます。
+接続を渡す関数は、その接続の`Connection::pump`だけを呼びます。
+ウィンドウへの通知(`WSAAsyncSelect`)や、別のスレッドは使いません。ソケットは標準ライブラリの型で持ち、標準ライブラリにない
+待たない接続、Unicodeの名前の解決、UDPの設定だけを、`socket.rs`でWinSockを呼んで行います。
+
+1つの接続の送受信は、`Connection::pump`にまとめます。届いたデータはすべて`RecvBuffer`に移すので、切断もここで分かります。
+`Connection`は`Inner`を参照せず、使う関数はどれも利用者のコードを呼びません。
+
+`Dx`が終了するときは、`NetworkState::shut_down`がすべてのソケットを閉じます。残っているハンドルは、ソケットを持ちません。
 
 ## 試験
 

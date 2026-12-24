@@ -68,6 +68,9 @@ pub enum Error {
     /// 3Dモデルのエラーです。
     #[error(transparent)]
     Model(#[from] dxrust_model::ModelError),
+    /// 通信のエラーです。
+    #[error(transparent)]
+    Network(#[from] NetworkError),
     /// 日時を変換できません。
     #[error("日時を変換できません")]
     DateTime(#[source] OsError),
@@ -174,6 +177,11 @@ pub enum GraphicsError {
         /// データの種類。
         actual: crate::ShaderType,
     },
+    /// 頂点シェーダーが読む値のうち、頂点バッファの頂点にないものがあります。
+    ///
+    /// 使えるセマンティクスは、[`Vertex3dShader`](crate::Vertex3dShader)にあります。
+    #[error("頂点シェーダーが読む値のうち、頂点バッファの頂点にないものがあります")]
+    VertexLayoutMismatch,
     /// 同時に使えない描画先の組み合わせで、利用者のシェーダーを使って描きました。
     ///
     /// 条件は、[`Dx::set_render_target_to_shader`](crate::Dx::set_render_target_to_shader)にあります。
@@ -266,6 +274,73 @@ pub enum SoundError {
         /// 原因。
         source: OsError,
     },
+}
+
+/// 通信で起きるエラーです。
+///
+/// [`OsError::code`]の下位16ビットは、WinSockのエラーコード(`WSAECONNREFUSED`など)です。
+/// `GetWinSockLastError`に当たる情報は、ここから得られます。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+#[doc(alias = "GetWinSockLastError")]
+pub enum NetworkError {
+    /// ホスト名が見つからないか、DNSサーバーに問い合わせられません。
+    #[error("ホストが見つかりません")]
+    HostNotFound(#[source] OsError),
+    /// ホストに、指定した種類(IPv4かIPv6)のアドレスがありません。
+    #[error("ホストに、指定した種類のIPアドレスがありません")]
+    AddressNotFound,
+    /// 接続できません。
+    #[error("接続できません")]
+    Connect(#[source] OsError),
+    /// 制限時間までに接続できませんでした。
+    #[error("制限時間までに接続できませんでした")]
+    ConnectTimeOut,
+    /// まだ接続が完了していません。
+    #[error("まだ接続が完了していません")]
+    NotConnected,
+    /// 接続が切れています。
+    #[error("接続が切れています")]
+    Disconnected {
+        /// 原因。相手が正常に切断したときは`None`です。
+        source: Option<OsError>,
+    },
+    /// 負の長さが届きました。接続は切れています。
+    ///
+    /// 相手がDxLib独自の通信形式を使っていないときに起きます。
+    /// 詳細は[`NetWorkOptions::use_dx_protocol`](crate::NetWorkOptions::use_dx_protocol)にあります。
+    #[error("受信したデータの長さが不正です: {length}")]
+    InvalidDataLength {
+        /// 届いた値。
+        length: i32,
+    },
+    /// 送受信するデータを置くメモリが足りません。受信中に起きたときは、接続は切れています。
+    #[error("送受信するデータを置くメモリが足りません")]
+    OutOfMemory,
+    /// すでに接続を受け付けています。
+    #[error("すでに接続を受け付けています")]
+    AlreadyListening,
+    /// 接続を受け付けていません。
+    #[error("接続を受け付けていません")]
+    NotListening,
+    /// ソケットとIPアドレスの一方がIPv4で、もう一方がIPv6です。
+    #[error("ソケットとIPアドレスの種類(IPv4、IPv6)が違います")]
+    AddressFamilyMismatch,
+    /// 送信専用のソケットで、送信先のポート番号を省略しました。
+    #[error("送信先のポート番号がありません")]
+    NoSendPort,
+    /// UDPで1回に送れる長さを超えています。
+    #[error("UDPで1回に送れる長さを超えています")]
+    DataTooLarge,
+    /// 届いたデータより、受け取るバッファーが小さいです。
+    #[error("届いたデータより、受け取るバッファーが小さいです")]
+    BufferTooSmall,
+    /// OSの送信の準備ができていません。
+    #[error("送信の準備ができていません")]
+    NotReady,
+    /// OSの機能が失敗しました。
+    #[error(transparent)]
+    Os(#[from] OsError),
 }
 
 /// ログの出力で起きるエラーです。

@@ -56,6 +56,7 @@ mod instance;
 mod log;
 mod log_draw;
 mod model;
+mod network;
 mod soft_image;
 mod sound;
 mod system;
@@ -165,6 +166,7 @@ pub use error::{
     GraphicsError,
     InputError,
     LogError,
+    NetworkError,
     OsError,
     SoundError,
     SystemError,
@@ -197,6 +199,8 @@ pub use graphics::{
     BlendOp,
     BmpImage,
     BrightClipType,
+    BufferIndex,
+    BufferVertex,
     CameraClip,
     ChipMap,
     CircleGaugeStyle,
@@ -226,6 +230,7 @@ pub use graphics::{
     GraphSource,
     GraphSurface,
     HueType,
+    IndexBuffer,
     Light,
     LightRangeAtten,
     LightType,
@@ -258,6 +263,8 @@ pub use graphics::{
     UseDisplay,
     Vertex2d,
     Vertex3d,
+    Vertex3dShader,
+    VertexBuffer,
     VertexShader,
     VideoMemorySize,
     WriteZMode,
@@ -280,6 +287,19 @@ pub use input::{
     TouchInputPoint,
 };
 pub use model::{Model, ModelVertex};
+pub use network::{
+    IpData,
+    Ipv6Data,
+    NetWork,
+    NetWorkOptions,
+    NetWorkState,
+    UdpReceived,
+    UdpSocket,
+    host_ip_by_name,
+    host_ip_by_name_ipv6,
+    my_ip_address,
+    my_ip_address_ipv6,
+};
 pub use soft_image::SoftImage;
 pub use sound::{ReadSoundFunction, SoftSoundPlayer, Sound};
 pub use system::{

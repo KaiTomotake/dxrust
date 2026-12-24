@@ -523,10 +523,15 @@ impl Dx {
         let areas = division
             .areas(image.width(), image.height(), false)
             .map_err(image_error)?;
-        areas
-            .into_iter()
-            .map(|area| Mask::from_base_image(&image, area.pixels).map_err(image_error))
-            .collect()
+        let mut masks = Vec::new();
+        masks.try_reserve_exact(areas.len()).map_err(|_| {
+            let bytes = areas.len().saturating_mul(size_of::<Mask>());
+            image_error(ImageError::OutOfMemory { bytes })
+        })?;
+        for area in areas {
+            masks.push(Mask::from_base_image(&image, area.pixels).map_err(image_error)?);
+        }
+        Ok(masks)
     }
 
     fn mask_source(&self, source: &(impl GraphSource + ?Sized)) -> Result<BaseImage, Error> {
@@ -612,7 +617,8 @@ impl Dx {
 
     /// マスクを使って描くかを設定します。`SetUseMaskScreenFlag`に当たります。
     ///
-    /// [`Dx::create_mask_screen`]を呼ぶと`true`になります。`false`にしても、マスク画面の値は残ります。
+    /// [`Dx::create_mask_screen`]を呼ぶと`true`になります。`false`にしても、マスク画面とその値は残ります。
+    /// マスク画面のメモリを解放するには、[`Dx::delete_mask_screen`]を使います。
     ///
     /// # Errors
     ///
@@ -657,7 +663,8 @@ impl Dx {
     /// 画像の左上を描画先の左上に合わせ、拡大せずに使います。画像の外側は、最も近い端の画素とみなします。
     /// [`Dx::set_mask_screen_graph_use_channel`]で選んだ成分が0の画素には、普通に描きます。255の画素には描きません。
     /// 間の値では、描く前と、マスクを使わずに描いた後の色とアルファを、値の割合で混ぜます。
-    /// 混ぜる処理は、図形、画像、文字などを1つ描くごとに行います。
+    /// 混ぜる処理は、図形、画像、文字などを1つ描くごとに行います。1回の関数の呼び出しで描いたポリゴンは、
+    /// 重なっていても、まとめて1回だけ混ぜます。
     ///
     /// 画像を描画先にして内容を変えると、後から描くものに反映します。描画先にしている間は、マスクとして使えません。
     /// その間にマスクを使って描くと、[`GraphicsError::DrawScreenInUse`]を返します。
@@ -695,7 +702,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// マスク画面がないときは、[`GraphicsError::MaskScreenNotCreated`]を返します。
+    /// [`Dx::draw_mask`]と同じです。
     pub fn fill_mask_screen(&self, flag: bool) -> Result<(), Error> {
         let value = mask_value(flag);
         let graphics = self.enter().graphics.get()?;
@@ -718,6 +725,7 @@ impl Dx {
     ///
     /// - マスク画面がないとき: [`GraphicsError::MaskScreenNotCreated`]
     /// - [`Dx::shadow_map_draw`]でシャドウマップに描いているとき: [`GraphicsError::ShadowMapDrawing`]
+    /// - 描画先の大きさに広げるメモリが足りないとき: [`Error::Graphics`]
     #[doc(alias = "DrawMaskToDirectData")]
     pub fn draw_mask(
         &self,

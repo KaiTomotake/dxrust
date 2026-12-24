@@ -16,6 +16,8 @@ use common::{
 };
 use dxrust::{
     BaseImage,
+    BlendGraph,
+    BlendGraphType,
     BlendMode,
     ChannelFormat,
     ChannelType,
@@ -45,6 +47,9 @@ use dxrust::{
     ShapeStyle,
     Vector,
     VectorD,
+    Vertex2d,
+    Vertex3d,
+    WriteZMode,
     get_color,
     testing::{
         Image,
@@ -184,6 +189,15 @@ fn fill_screen(dx: &Dx, rgba: Rgba) {
     .unwrap();
 }
 
+/// `options`の描画先にできる、64×32の画像。
+fn make(dx: &Dx, options: ScreenOptions) -> Graph {
+    let options = GraphOptions {
+        draw_valid: Some(options),
+        ..Default::default()
+    };
+    dx.make_graph_with_options(64, 32, &options).unwrap()
+}
+
 #[test]
 fn マスクを作る() {
     let made = Mask::new(3, 2).unwrap();
@@ -197,6 +211,10 @@ fn マスクを作る() {
     assert_eq!(mask.data(), [1, 2, 3, 4, 9, 255]);
     assert_ne!(mask, made);
     assert_eq!(mask, mask.clone());
+
+    // 別のスレッドで作って使える。
+    fn assert_thread_safe<T: Send + Sync>(_: &T) {}
+    assert_thread_safe(&mask);
 
     for (width, height) in [(0, 1), (1, 0), (u32::MAX, 1), (1, 1 << 31)] {
         let error = ImageError::InvalidSize { width, height };
@@ -288,13 +306,8 @@ fn 画像からマスクを作る() {
     let dir = TempDir::new();
     let path = dir.0.join("mask.png");
     dx.save_base_image_to_png(&path, &image, 6).unwrap();
-    // 大きさの違うアルファマスクがあっても、読み込まない。
-    dx.save_base_image_to_png(
-        dir.0.join("mask_a.png"),
-        &base_image(ColorData::XRGB8, 1, &[RED]),
-        6,
-    )
-    .unwrap();
+    // アルファマスクは読み込まないので、壊れていても失敗しない。
+    std::fs::write(dir.0.join("mask_a.png"), "壊れた画像").unwrap();
     let bmp = dir.0.join("mask.bmp");
     dx.save_base_image_to_bmp(&bmp, &image).unwrap();
     let file = std::fs::read(&path).unwrap();
@@ -1380,7 +1393,8 @@ fn text_shape(dx: &Dx, font: &dxrust::Font, text: &str, (x, y): (i32, i32)) -> V
 fn マスク画面に文字列を描く() {
     let _lock = common::lock();
     let dx = init();
-    let _wide = WideFont::new("DxrustMaskText", (500, 700));
+    // 濃さが半分より少し小さい画素もできる幅にする。
+    let _wide = WideFont::new("DxrustMaskText", (505, 700));
     for (font_type, edge_size) in [
         (FontType::Normal, 0),
         (FontType::Normal, 2),
@@ -1554,4 +1568,359 @@ fn 画像の破棄は描いた結果を変えない() {
             if pattern(x, y) == 0 { GREEN } else { BACK }
         },
     );
+}
+
+#[test]
+fn 画像のマスクは一度に描く頂点が多くても一回だけ混ぜる() {
+    let _lock = common::lock();
+    let dx = init();
+    let graph = alpha_graph(&dx, 1, &[[0, 0, 0, 102]]);
+    dx.create_mask_screen().unwrap();
+    dx.set_mask_screen_graph(Some(&graph)).unwrap();
+    let position = [(0.0, 0.0), (700.0, 0.0), (0.0, 700.0)];
+    let triangle = position.map(|(x, y)| Vertex2d {
+        position: Vector::new(x, y, 0.0),
+        rhw: 1.0,
+        uv: (0.0, 0.0),
+        diffuse: color(RED),
+    });
+    // 1回の命令で描く頂点の上限は、三角形4096個。
+    for num in [2, 4096, 4097, 9000] {
+        clear(&dx, BACK);
+        dx.draw_polygon_2d(&triangle.repeat(num), None, false)
+            .unwrap();
+        assert_mixed(&screen(&dx), |_, _| mix(BACK.map(f64::from), RED, 0.6));
+    }
+}
+
+#[test]
+fn 頂点バッファの描画にマスクが働く() {
+    let _lock = common::lock();
+    let dx = init();
+    set_ortho_camera(&dx);
+    let position = |(x, y)| {
+        let VectorD { x, y, z } = ortho(x, y, 50.0);
+        Vector::new(x as f32, y as f32, z as f32)
+    };
+    let vertices = [(10.0, 15.0), (300.0, 40.0), (60.0, 220.0)].map(|point| Vertex3d {
+        position: position(point),
+        normal: Vector::new(0.0, 0.0, -1.0),
+        uv: (0.0, 0.0),
+        diffuse: color(RED),
+        specular: color([0; 4]),
+    });
+    let buffer = dx.create_vertex_buffer(3).unwrap();
+    dx.set_vertex_buffer_data(0, &vertices, &buffer).unwrap();
+    let indices = dx.create_index_buffer(3).unwrap();
+    dx.set_index_buffer_data(0, &[0_u16, 1, 2], &indices)
+        .unwrap();
+    assert_masked(&dx, "頂点バッファ", || {
+        dx.draw_polygon_3d_use_vertex_buffer(&buffer, None, false)
+            .unwrap();
+    });
+    assert_masked(&dx, "索引バッファ", || {
+        dx.draw_polygon_indexed_3d_use_vertex_buffer(&buffer, &indices, None, false)
+            .unwrap();
+    });
+
+    // マスクにしている画像が描画先なら、エラーになる。
+    let target = dx.make_screen(320, 240, true).unwrap();
+    dx.set_mask_screen_graph(Some(&target)).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    assert_eq!(
+        dx.draw_polygon_3d_use_vertex_buffer(&buffer, None, false),
+        graphics_error(GraphicsError::DrawScreenInUse)
+    );
+}
+
+#[test]
+fn マスク画面を消しても設定は残る() {
+    let _lock = common::lock();
+    let dx = init();
+    let graph = alpha_graph(&dx, 1, &[[255, 0, 0, 0]]);
+    dx.set_mask_reverse_effect_flag(true).unwrap();
+    dx.create_mask_screen().unwrap();
+    dx.delete_mask_screen().unwrap();
+    dx.create_mask_screen().unwrap();
+    clear(&dx, BACK);
+    fill_screen(&dx, RED);
+    assert_pixels(&screen(&dx), |_, _| BACK);
+    dx.set_mask_screen_graph(Some(&graph)).unwrap();
+    dx.set_mask_screen_graph_use_channel(MaskChannel::Red)
+        .unwrap();
+    dx.delete_mask_screen().unwrap();
+    dx.create_mask_screen().unwrap();
+    fill_screen(&dx, RED);
+    assert_pixels(&screen(&dx), |_, _| RED);
+}
+
+#[test]
+fn 広がったマスク画面でも描画先の範囲だけを取り出す() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.create_mask_screen().unwrap();
+    let wide = dx.make_screen(400, 300, true).unwrap();
+    dx.set_draw_screen(&wide).unwrap();
+    dx.fill_mask_screen(true).unwrap();
+    assert!(dx.mask_screen_data(Rect::new(0, 0, 400, 300)).is_ok());
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    for rect in [Rect::new(300, 0, 321, 5), Rect::new(0, 200, 5, 241)] {
+        assert_eq!(
+            dx.mask_screen_data(rect),
+            image_error(ImageError::InvalidRect(rect))
+        );
+    }
+}
+
+#[test]
+fn 改行を無視する設定で文字列を描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let _wide = WideFont::new("DxrustMaskLf", (600, 700));
+    dx.change_font(Some("DxrustMaskLf"), None).unwrap();
+    dx.create_mask_screen().unwrap();
+    dx.draw_string_mask(10, 10, true, "AA").unwrap();
+    let line = mask_screen(&dx);
+    dx.fill_mask_screen(false).unwrap();
+    dx.draw_string_mask(10, 10, true, "A\nA").unwrap();
+    assert_ne!(mask_screen(&dx), line);
+    dx.fill_mask_screen(false).unwrap();
+    dx.set_font_ignore_lf_flag(true);
+    dx.draw_string_mask(10, 10, true, "A\nA").unwrap();
+    assert_eq!(mask_screen(&dx), line);
+}
+
+#[test]
+fn 小数の大きさで分割する() {
+    let _lock = common::lock();
+    let dx = init();
+    let blue = |x: u32, y: u32| (x * 20 + y) as u8;
+    let pixels: Vec<Rgba> = (0..70).map(|i| [0, 0, blue(i % 10, i / 10), 255]).collect();
+    let image = base_image(ColorData::XRGB8, 10, &pixels);
+    let masks = dx
+        .create_div_mask(&image, &GraphDivision::new_f(8, 4, 2, 2.5, 3.5))
+        .unwrap();
+    for (mask, i) in masks.iter().zip(0..8_u32) {
+        assert_eq!(mask.size(), (2, 3));
+        let (l, t) = ([0, 2, 5, 7][(i % 4) as usize], i / 4 * 3);
+        assert_mask(mask, |x, y| blue(l + x, t + y));
+    }
+}
+
+#[test]
+fn ブレンド画像を使う描画にマスクが働く() {
+    let _lock = common::lock();
+    let dx = init();
+    let texels: Vec<Rgba> = (0..64_u8)
+        .map(|i| [i * 3, 255 - i * 2, 90, i * 4])
+        .collect();
+    let graph = alpha_graph(&dx, 8, &texels);
+    let blend = alpha_graph(&dx, 8, &texels);
+    let wipe = BlendGraph::new(
+        &blend,
+        BlendGraphType::Wipe {
+            border: 100,
+            range: 64,
+        },
+    );
+    assert_masked(&dx, "合成", || {
+        dx.draw_blend_graph(8, 5, &graph, true, &wipe).unwrap();
+        dx.draw_box(Rect::new(2, 2, 50, 9), color(GREEN), ShapeStyle::Fill)
+            .unwrap();
+        dx.draw_blend_graph(13, 7, &graph, false, &wipe).unwrap();
+    });
+}
+
+#[test]
+fn zバッファへの描画にはマスクが働かない() {
+    let _lock = common::lock();
+    let dx = init();
+    let draw = || {
+        dx.clear_draw_screen_z_buffer().unwrap();
+        dx.draw_to_z_buffer(WriteZMode::Mask, || {
+            dx.draw_box(Rect::new(20, 10, 90, 50), color(RED), ShapeStyle::Fill)
+        })
+        .unwrap();
+        read_back_z_buffer(&dx).unwrap().unwrap()
+    };
+    clear(&dx, BACK);
+    let plain = draw();
+    dx.create_mask_screen().unwrap();
+    dx.fill_mask_screen(true).unwrap();
+    assert_eq!(draw(), plain);
+    assert_pixels(&screen(&dx), |_, _| BACK);
+}
+
+#[test]
+fn 利用者のシェーダーに画像のマスクが働く() {
+    let _lock = common::lock();
+    let dx = init();
+    let vertex = vertex_shader(&dx, FULL_SCREEN);
+    let pixel = pixel_shader(
+        &dx,
+        "float4 main() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }",
+    );
+    dx.set_use_vertex_shader(Some(&vertex)).unwrap();
+    dx.set_use_pixel_shader(Some(&pixel)).unwrap();
+    let graph = alpha_graph(&dx, 1, &[[0, 0, 0, 102]]);
+    dx.create_mask_screen().unwrap();
+    dx.set_mask_screen_graph(Some(&graph)).unwrap();
+    for three_d in [false, true] {
+        clear(&dx, BACK);
+        draw_with_user_shader(&dx, 3, three_d).unwrap();
+        assert_mixed(&screen(&dx), |_, _| {
+            mix(BACK.map(f64::from), [255, 0, 0, 255], 0.6)
+        });
+    }
+}
+
+#[test]
+fn 表画面でマスクが働く() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_draw_screen(DrawScreen::Front).unwrap();
+    set_mask_screen(&dx, pattern);
+    clear(&dx, BACK);
+    fill_screen(&dx, RED);
+    assert_pixels(
+        &screen(&dx),
+        |x, y| if pattern(x, y) == 0 { RED } else { BACK },
+    );
+}
+
+#[test]
+fn 画像のマスクは描画先の大きさと描く範囲によらず同じ位置で働く() {
+    let _lock = common::lock();
+    let dx = init();
+    let texels: Vec<Rgba> = (0..40 * 30_u32)
+        .map(|i| [0, 0, 0, pattern(i % 40, i / 40)])
+        .collect();
+    let graph = alpha_graph(&dx, 40, &texels);
+    dx.create_mask_screen().unwrap();
+    dx.set_mask_screen_graph(Some(&graph)).unwrap();
+    let target = dx.make_screen(400, 70, true).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    dx.set_background_color(BACK[0], BACK[1], BACK[2], BACK[3]);
+    dx.clear_draw_screen().unwrap();
+    dx.set_draw_area(Rect::new(5, 6, 300, 60));
+    fill_screen(&dx, RED);
+    dx.set_draw_area_full();
+    assert_mixed(&read_back_graph(&dx, &target, 0).unwrap(), |x, y| {
+        let before = BACK.map(f64::from);
+        if !((5..300).contains(&x) && (6..60).contains(&y)) {
+            return before;
+        }
+        mix(
+            before,
+            RED,
+            1.0 - f64::from(pattern(x.min(39), y.min(29))) / 255.0,
+        )
+    });
+}
+
+#[test]
+fn 形式だけが違う描画先を続けて使う() {
+    let _lock = common::lock();
+    let dx = init();
+    let one = make(
+        &dx,
+        ScreenOptions {
+            channel_format: ChannelFormat::new(1, ChannelType::U8).unwrap(),
+            ..Default::default()
+        },
+    );
+    let four = make(
+        &dx,
+        ScreenOptions {
+            alpha_channel: true,
+            ..Default::default()
+        },
+    );
+    dx.create_mask_screen().unwrap();
+    dx.fill_mask_screen(false).unwrap();
+    dx.draw_mask(0, 0, &mask(64, 32, pattern), MaskTransMode::None)
+        .unwrap();
+    for (graph, back, box_color) in [(&one, BACK, RED), (&four, [40, 90, 7, 200], GREEN)] {
+        dx.set_draw_screen(graph).unwrap();
+        dx.set_background_color(back[0], back[1], back[2], back[3]);
+        dx.clear_draw_screen().unwrap();
+        dx.draw_box(Rect::new(3, 4, 50, 20), color(box_color), ShapeStyle::Fill)
+            .unwrap();
+    }
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    assert_pixels(&read_back_graph(&dx, &four, 0).unwrap(), |x, y| {
+        let inside = (3..50).contains(&x) && (4..20).contains(&y);
+        if inside && pattern(x, y) == 0 {
+            GREEN
+        } else {
+            [40, 90, 7, 200]
+        }
+    });
+}
+
+#[test]
+fn 小さい描画先でマスク画面に書き込む() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.create_mask_screen().unwrap();
+    let small = dx.make_screen(50, 30, true).unwrap();
+    dx.set_draw_screen(&small).unwrap();
+    dx.draw_mask(0, 0, &mask(320, 240, |_, _| 255), MaskTransMode::None)
+        .unwrap();
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    assert_mask(
+        &mask_screen(&dx),
+        |x, y| if x < 50 && y < 30 { 255 } else { 0 },
+    );
+    dx.set_draw_screen(&small).unwrap();
+    dx.fill_mask_screen(true).unwrap();
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    assert_mask(&mask_screen(&dx), |_, _| 255);
+}
+
+#[test]
+fn マルチサンプルの描画先では描かなかった画素のサンプルを保つ() {
+    let _lock = common::lock();
+    let dx = init();
+    let graph = make(
+        &dx,
+        ScreenOptions {
+            alpha_channel: true,
+            multi_sample: MultiSample {
+                samples: 4,
+                quality: 0,
+            },
+            ..Default::default()
+        },
+    );
+    dx.set_draw_screen(&graph).unwrap();
+    let triangle = |rgba| {
+        dx.draw_triangle([(3, 2), (60, 9), (17, 29)], color(rgba), true)
+            .unwrap()
+    };
+    let line = || dx.draw_line((0, 31), (63, 0), color(RED), 1).unwrap();
+    let draw = |masked: bool| {
+        dx.set_background_color(BACK[0], BACK[1], BACK[2], BACK[3]);
+        dx.clear_draw_screen().unwrap();
+        triangle(RED);
+        if masked {
+            dx.create_mask_screen().unwrap();
+        }
+        // 線を囲む範囲は全体だが、変えるのは線の画素だけ。
+        line();
+        dx.delete_mask_screen().unwrap();
+        triangle(GREEN);
+        read_back_graph(&dx, &graph, 0).unwrap()
+    };
+    let (plain, masked) = (draw(false), draw(true));
+    dx.clear_draw_screen().unwrap();
+    line();
+    let lines = read_back_graph(&dx, &graph, 0).unwrap();
+    for y in 0..32 {
+        for x in 0..64 {
+            if lines.pixel(x, y) == BACK {
+                assert_eq!(masked.pixel(x, y), plain.pixel(x, y), "({x}, {y})");
+            }
+        }
+    }
 }

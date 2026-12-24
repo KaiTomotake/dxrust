@@ -134,10 +134,10 @@ impl MaskTexture {
             bottom: dirty.bottom as u32,
             back: 1,
         };
-        let data = mask.row(dirty.left as usize, dirty.top as usize);
         let (width, _) = mask.size();
+        let data = &mask.data()[dirty.top as usize * width as usize + dirty.left as usize..];
         // SAFETY: テクスチャは同じデバイスで作った。`region`は、マスク画面に書き込んだ範囲を合わせたもので、
-        // テクスチャの内側にある。`data`は`region`の左上の値を指し、`width`バイトごとに、次の行の値が`mask`の中にある。
+        // テクスチャの内側にある。`data`は、`region`の左上から`mask`の最後までの値で、`width`バイトごとに次の行の値がある。
         unsafe {
             device.context.UpdateSubresource(
                 &self.texture,
@@ -246,10 +246,10 @@ impl Graphics {
 
     /// 現在の描画先の`area`に`draw`で描く。マスクを使う設定なら、マスクに従う。
     ///
-    /// `draw`は、渡されたビューの`area`の外に描いてはならない。
+    /// `area`は、マスクを使うときだけ呼ぶ。`draw`は、渡されたビューの、`area`が返す範囲の外に描いてはならない。
     pub(in crate::graphics) fn with_mask(
         &self,
-        area: Rect,
+        area: &dyn Fn() -> Rect,
         draw: &DrawTo<'_>,
     ) -> Result<(), GraphicsError> {
         let target = self.target.borrow();
@@ -258,6 +258,7 @@ impl Graphics {
         if !(target.uses_mask && state.is_valid()) {
             return draw(&screen.target_view);
         }
+        let area = area();
         if area.is_empty() {
             return Ok(());
         }
