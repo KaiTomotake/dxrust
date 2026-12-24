@@ -416,7 +416,7 @@ impl Config {
 }
 
 /// `packets`を新しいページから入れる。最後のページの位置だけを`granule`とする。
-fn add_packets(pages: &mut Vec<Page>, granule: i64, packets: &[&[u8]]) {
+pub fn add_packets(pages: &mut Vec<Page>, granule: i64, packets: &[&[u8]]) {
     let serial = pages[0].serial;
     let all = Page::new(0, granule, serial, 0, packets);
     let mut body = all.body.as_slice();

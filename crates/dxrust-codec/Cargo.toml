@@ -1,6 +1,6 @@
 [package]
 name = "dxrust-codec"
-description = "Platform-independent image and audio codecs for dxrust"
+description = "Platform-independent image, audio and video codecs for dxrust"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
