@@ -241,6 +241,8 @@ trait Decode {
 
 impl Decode for AudioDecoder {
     fn seek(&mut self, position: u64) -> Result<(), OsError> {
+        // Windowsは、AVIでは、移った位置から約2ミリ秒の音を返さない。10ミリ秒前に移り、余分な音は`append`で捨てる。
+        let position = position.saturating_sub(u64::from(self.format.samples_per_sec) / 100);
         let time = u128::from(position) * 10_000_000 / u128::from(self.format.samples_per_sec);
         Self::seek(self, u64::try_from(time).unwrap_or(u64::MAX))
     }
@@ -326,7 +328,6 @@ impl MovieSound {
                     samples_per_sec,
                     channels,
                     channel_mask,
-                    ..
                 } = decoder.format;
                 let format = SoundFormat {
                     channel_mask,

@@ -2,7 +2,7 @@
 
 use std::{ffi::c_void, sync::OnceLock};
 
-use dxrust_core::{BaseImage, ColorData, FileRead, MAX_CHANNELS, SampleFormat};
+use dxrust_core::{BaseImage, ColorData, FileRead, MAX_CHANNELS};
 use windows::{
     Win32::{
         Foundation::{E_FAIL, E_OUTOFMEMORY},
@@ -18,7 +18,6 @@ use windows::{
             MF_E_END_OF_STREAM,
             MF_E_INVALIDMEDIATYPE,
             MF_E_INVALIDSTREAMNUMBER,
-            MF_MT_AUDIO_BITS_PER_SAMPLE,
             MF_MT_AUDIO_CHANNEL_MASK,
             MF_MT_AUDIO_NUM_CHANNELS,
             MF_MT_AUDIO_SAMPLES_PER_SECOND,
@@ -41,7 +40,6 @@ use windows::{
             MF_VERSION,
             MF2DBuffer_LockFlags_Read,
             MFAudioFormat_Float,
-            MFAudioFormat_PCM,
             MFMediaType_Audio,
             MFMediaType_Video,
             MFSTARTUP_LITE,
@@ -800,44 +798,10 @@ pub(super) struct AudioFormat {
     /// 1以上`MAX_CHANNELS`以下。
     pub(super) channels: u16,
     pub(super) channel_mask: u32,
-    /// OSから受け取る標本の形式。
-    sample: SampleFormat,
-}
-
-/// 標本の形式。直接読めない形式なら`None`を返す。
-fn sample_format(subtype: &GUID, bits: u32) -> Option<SampleFormat> {
-    if *subtype == MFAudioFormat_Float {
-        match bits {
-            32 => Some(SampleFormat::F32),
-            64 => Some(SampleFormat::F64),
-            _ => None,
-        }
-    } else if *subtype == MFAudioFormat_PCM {
-        match bits {
-            8 => Some(SampleFormat::U8),
-            16 => Some(SampleFormat::I16),
-            24 => Some(SampleFormat::I24),
-            32 => Some(SampleFormat::I32),
-            _ => None,
-        }
-    } else {
-        None
-    }
-}
-
-/// `media_type`の標本の形式。直接読めない形式なら`None`を返す。
-fn sample_format_of(media_type: &IMFMediaType) -> Result<Option<SampleFormat>, OsError> {
-    let bits = number(media_type, &MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0);
-    Ok(sample_format(&subtype(media_type)?, bits))
 }
 
 impl AudioFormat {
-    fn new(
-        samples_per_sec: u32,
-        channels: u32,
-        channel_mask: u32,
-        sample: SampleFormat,
-    ) -> Result<Self, OsError> {
+    fn new(samples_per_sec: u32, channels: u32, channel_mask: u32) -> Result<Self, OsError> {
         if (1..=MAX_SAMPLES_PER_SEC).contains(&samples_per_sec)
             && (1..=MAX_CHANNELS as u32).contains(&channels)
         {
@@ -845,7 +809,6 @@ impl AudioFormat {
                 samples_per_sec,
                 channels: channels as u16,
                 channel_mask,
-                sample,
             })
         } else {
             Err(OsError::new("音声の形式の取得", MF_E_INVALIDMEDIATYPE))
@@ -853,13 +816,10 @@ impl AudioFormat {
     }
 
     fn of_media_type(media_type: &IMFMediaType) -> Result<Self, OsError> {
-        let sample = sample_format_of(media_type)?
-            .ok_or_else(|| OsError::new("音声の形式の取得", MF_E_INVALIDMEDIATYPE))?;
         Self::new(
             number(media_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND).os("GetUINT32")?,
             number(media_type, &MF_MT_AUDIO_NUM_CHANNELS).os("GetUINT32")?,
             number(media_type, &MF_MT_AUDIO_CHANNEL_MASK).unwrap_or(0),
-            sample,
         )
     }
 }
@@ -891,13 +851,7 @@ impl AudioDecoder {
     }
 
     fn with_reader(mut reader: Reader) -> Result<Self, OsError> {
-        // OSの変換は、読み始めの2ミリ秒ほどの音を捨てる。変換しなくても読める形式なら、記録されたまま受け取る。
-        let native = reader.native_type()?;
-        let output = match sample_format_of(&native)? {
-            Some(_) => subtype(&native)?,
-            None => MFAudioFormat_Float,
-        };
-        reader.set_type(&MFMediaType_Audio, &output)?;
+        reader.set_type(&MFMediaType_Audio, &MFAudioFormat_Float)?;
         // AACの拡張(SBRとPS)のように、復号して初めて、周波数とチャンネルの数が分かる形式がある。
         let first = reader.read()?;
         let format = AudioFormat::of_media_type(&reader.current_type()?)?;
@@ -946,10 +900,9 @@ impl AudioDecoder {
         } else {
             // SAFETY: ロックしている間、`data`は`len`バイトの読み取り可能な領域である。
             let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
-            let format = self.format.sample;
-            let count = bytes.len() / format.bytes();
-            let mut samples = vec![0.0; count - count % usize::from(self.format.channels)];
-            format.decode(bytes, &mut samples);
+            let (samples, _) = bytes.as_chunks::<4>();
+            let mut samples: Vec<_> = samples.iter().copied().map(f32::from_le_bytes).collect();
+            samples.truncate(samples.len() - samples.len() % usize::from(self.format.channels));
             samples
         };
         // SAFETY: 上で成功したロックと対応する。`bytes`は、もう使わない。
@@ -1068,7 +1021,7 @@ mod tests {
     #[test]
     fn 音声の形式を制限する() {
         for (samples_per_sec, channels) in [(1, 1), (768_000, 8)] {
-            let format = AudioFormat::new(samples_per_sec, channels, 3, SampleFormat::I16).unwrap();
+            let format = AudioFormat::new(samples_per_sec, channels, 3).unwrap();
             assert_eq!(format.samples_per_sec, samples_per_sec);
             assert_eq!(
                 (u32::from(format.channels), format.channel_mask),
@@ -1083,30 +1036,7 @@ mod tests {
             (44100, MAX_CHANNELS as u32 + 1),
             (44100, 65537),
         ] {
-            assert!(AudioFormat::new(samples_per_sec, channels, 0, SampleFormat::F32).is_err());
-        }
-    }
-
-    #[test]
-    fn 直接読める標本の形式を選ぶ() {
-        for (subtype, bits, expected) in [
-            (MFAudioFormat_PCM, 8, Some(SampleFormat::U8)),
-            (MFAudioFormat_PCM, 16, Some(SampleFormat::I16)),
-            (MFAudioFormat_PCM, 24, Some(SampleFormat::I24)),
-            (MFAudioFormat_PCM, 32, Some(SampleFormat::I32)),
-            (MFAudioFormat_PCM, 0, None),
-            (MFAudioFormat_PCM, 12, None),
-            (MFAudioFormat_PCM, 64, None),
-            (MFAudioFormat_Float, 32, Some(SampleFormat::F32)),
-            (MFAudioFormat_Float, 64, Some(SampleFormat::F64)),
-            (MFAudioFormat_Float, 16, None),
-            (MFVideoFormat_RGB24, 16, None),
-        ] {
-            assert_eq!(
-                sample_format(&subtype, bits),
-                expected,
-                "{subtype:?} {bits}"
-            );
+            assert!(AudioFormat::new(samples_per_sec, channels, 0).is_err());
         }
     }
 

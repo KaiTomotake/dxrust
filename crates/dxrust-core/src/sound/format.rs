@@ -30,8 +30,7 @@ impl SampleFormat {
     }
 
     /// `bytes`の標本を、-1から1までを基準とする値に変換します。長さは`samples`に合わせてください。
-    #[doc(hidden)]
-    pub fn decode(self, bytes: &[u8], samples: &mut [f32]) {
+    pub(crate) fn decode(self, bytes: &[u8], samples: &mut [f32]) {
         fn each<const N: usize>(bytes: &[u8], samples: &mut [f32], f: impl Fn([u8; N]) -> f32) {
             let (bytes, _) = bytes.as_chunks::<N>();
             for (sample, bytes) in samples.iter_mut().zip(bytes) {

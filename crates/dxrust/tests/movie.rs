@@ -93,7 +93,6 @@ const SILENT: Source = Source {
 const RAMP: Sound = Sound {
     samples_per_sec: 44100,
     channels: 2,
-    bits: 16,
     channel_mask: None,
     len: None,
     sample: |position, channel| {
@@ -1015,7 +1014,7 @@ fn 途中で読めなくなると再生を止める() {
     for movie in [&first, &broken, &broken2, &last] {
         dx.play_movie_to_graph(movie, PlayType::Back).unwrap();
     }
-    assert_ne!(next_block(&output)[0], [0.0; 2]);
+    assert_ne!(next_block(&output)[BLOCK - 1], [0.0; 2]);
     reading.set(FAIL);
     let mut clock = 0;
     // OSが先に読んだ分は、復号できる。先に開いた動画のエラーを返す。
@@ -1100,7 +1099,7 @@ fn 再生中の操作で失敗しても再生を止める() {
         set_movie_clock(&dx, Some(0));
         let movie = dx.open_movie_to_graph("a.avi").unwrap();
         dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
-        assert_ne!(next_block(&output)[0], [0.0; 2]);
+        assert_ne!(next_block(&output)[BLOCK - 1], [0.0; 2]);
         reading.set(FAIL);
         // 5.9秒のフレームは、まだ読まれていない。
         set_movie_clock(&dx, Some(5_950_000));
@@ -1233,11 +1232,19 @@ fn next_block(output: &ManualSoundOutput) -> Vec<[f32; 2]> {
     block
 }
 
+/// ファイルの先頭で、音がないことを認める標本の数。
+///
+/// Windowsは、AVIでは、読み始めの約2ミリ秒(88標本)の音を返さない。続きの音の時刻は正しい。
+const START_GAP: f64 = 100.0;
+
 /// 左が、`start`から1標本ごとに`step`ずつ増える位置の音であることを確かめる。
 #[track_caller]
 fn assert_sound(output: &ManualSoundOutput, start: f64, step: f64) {
     for (i, [left, right]) in next_block(output).into_iter().enumerate() {
         let position = start + i as f64 * step;
+        if position < START_GAP && [left, right] == [0.0; 2] {
+            continue;
+        }
         // 整数の位置の間は、前後の標本から補う。標本は、位置の半分を切り捨てたもの。
         let expected = position / 2.0;
         assert!(
@@ -1361,36 +1368,30 @@ fn 映像より長い音声は動画の長さで終わる() {
 }
 
 #[test]
-fn 周波数とチャンネルの数と標本の形式が違う音声を鳴らす() {
+fn 周波数とチャンネルの数が違う音声を鳴らす() {
     let _lock = common::lock();
     let (dx, output) = manual();
-    for bits in [16, 24, 32, 64] {
-        let sound = Sound {
-            bits,
-            samples_per_sec: 22050,
-            channels: 1,
-            sample: |position, _| position as i16,
-            ..RAMP
-        };
-        let movie = open(
-            &dx,
-            &Source {
-                sound: Some(sound),
-                ..SILENT
-            },
-        );
-        dx.seek_movie_to_graph(&movie, 300).unwrap();
-        dx.set_play_speed_rate_movie_to_graph(&movie, 2.0).unwrap();
-        dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
-        // 毎秒22050の標本を2倍の速さで鳴らすので、44100Hzの出力では、1つずつ進む。
-        let block = next_block(&output);
-        for (i, frame) in block.iter().enumerate() {
-            for value in frame {
-                assert!(
-                    (value - (6615 + i) as f32).abs() <= 1.0,
-                    "{bits} {i}: {value}"
-                );
-            }
+    let sound = Sound {
+        samples_per_sec: 22050,
+        channels: 1,
+        sample: |position, _| position as i16,
+        ..RAMP
+    };
+    let movie = open(
+        &dx,
+        &Source {
+            sound: Some(sound),
+            ..SILENT
+        },
+    );
+    dx.seek_movie_to_graph(&movie, 300).unwrap();
+    dx.set_play_speed_rate_movie_to_graph(&movie, 2.0).unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    // 毎秒22050の標本を2倍の速さで鳴らすので、44100Hzの出力では、1つずつ進む。
+    let block = next_block(&output);
+    for (i, frame) in block.iter().enumerate() {
+        for value in frame {
+            assert!((value - (6615 + i) as f32).abs() <= 1.0, "{i}: {value}");
         }
     }
 }
@@ -1593,7 +1594,7 @@ fn 音量を設定する() {
     assert_eq!(volumes(), (10000, 255));
     dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
     let right = |expected: f32| {
-        let [_, right] = next_block(&output)[0];
+        let [_, right] = next_block(&output)[BLOCK - 1];
         assert!((right - expected).abs() < 1.0, "{right} {expected}");
     };
     right(-4000.0);
