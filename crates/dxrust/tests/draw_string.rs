@@ -1487,8 +1487,11 @@ fn 最大幅より大きい字形を描く() {
             .unwrap();
         assert_eq!(dx.font_name_to_handle(&font).unwrap(), NAME);
         let info = dx.font_char_info(&font, "A").unwrap();
-        let max_width = dx.font_max_width_to_handle(&font).unwrap();
-        assert!(info.size_x > max_width as u32, "{info:?}, {max_width}");
+        let size = dx.font_size_to_handle(&font).unwrap();
+        assert!(
+            info.size_x > size && info.size_x as i32 > info.next_char_x,
+            "{info:?}"
+        );
         let placed = place(&dx, &font, "AA");
         // 字形は、幅120、高さ24の長方形になる。
         let dots = (0..placed[0].body.height() as i32)
@@ -2169,21 +2172,34 @@ fn 基本イメージの範囲の外には描かない() {
 #[test]
 fn 一時的な調査() {
     let _lock = common::lock();
-    for (i, width) in [500, 700, 1000, 3000, 6000].into_iter().enumerate() {
+    let shapes = [
+        (500, 1500),
+        (500, 3000),
+        (300, 1000),
+        (900, 800),
+        (900, 1500),
+    ];
+    for (i, shape) in shapes.into_iter().enumerate() {
         let name = format!("Dxrust Probe {i}");
-        let _font = WideFont::new(&name, (width, 600));
+        let _font = WideFont::new(&name, shape);
         let dx = init();
-        for size in [40, 1000, 4096] {
+        for (size, italic) in [(40, false), (40, true), (500, false), (500, true)] {
             let font = dx.create_font_to_handle(&FontOptions {
                 name: Some(name.clone()),
                 char_set: Some(CharSet::WesternEuropean),
                 size,
+                italic,
                 thickness: 4,
                 ..Default::default()
             });
             let font = font.unwrap();
+            let placed = place(&dx, &font, "A");
+            let dots = (0..placed[0].body.height() as i32)
+                .flat_map(|y| (0..placed[0].body.width() as i32).map(move |x| (x, y)))
+                .filter(|(x, y)| placed[0].body.get_pixel(*x, *y).unwrap().a > 0)
+                .count();
             println!(
-                "PROBE {width} {size} {:?} {:?}",
+                "PROBE {shape:?} {size} {italic} {:?} {:?} {dots}",
                 dx.font_max_width_to_handle(&font),
                 dx.font_char_info(&font, "A")
             );
