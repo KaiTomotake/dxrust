@@ -46,6 +46,7 @@
 | `crates/dxrust/src/graphics/state.rs` | 描画の設定`DrawSetting`と、設定から決まる描画の状態`DrawState` |
 | `crates/dxrust/src/graphics/blend.rs` | ブレンドモードと、その係数やシェーダーの計算 |
 | `crates/dxrust/src/graphics/batch.rs` | 図形をまとめて描く`Batch` |
+| `crates/dxrust/src/graphics/shape2d.rs` | 2D図形。`shape2d/raster.rs`は画素の並び、`shape2d/mesh.rs`は縁を滑らかにする三角形の計算 |
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
 | `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点の計算は`shape3d/mesh.rs` |
 | `crates/dxrust/src/graphics/billboard.rs` | カメラの方を向く画像の描画 |
@@ -170,6 +171,8 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 画像や図形は、`Graphics::draw_vertices`に頂点を渡して描きます。頂点は、`DrawState::topology`の図形(三角形、線分、点)ごとに並べます。
 頂点の座標は描画先の画素で、色は`DrawSetting::diffuse_color`、状態は`DrawSetting::graph_state`から得ます。
 単色の図形では、`DrawSetting::shape_color`、`DrawSetting::solid_state`と、白い画像の`Batch::white`を使います。
+縁を滑らかにする図形では、`DrawSetting::smooth_setting`が返す設定から、`shape_color`、`smooth_draw`の順に得ます。
+`needs_premul_edge`が`true`なら、縁の不透明度を色にも掛けた画像を使います。
 同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
 2D描画のZ値は、`DrawState::z`です。`None`にすると、`Vertex::new_2d_with_z`で渡した頂点ごとの値を使います。
 新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。

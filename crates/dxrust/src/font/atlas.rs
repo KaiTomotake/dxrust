@@ -406,7 +406,7 @@ mod tests {
             image.fill(ColorU8::new(255, 255, 255, alpha));
             let padded = with_margin(&image, false).unwrap();
             assert_eq!(
-                padded.get_pixel(1, 1).unwrap(),
+                padded.get_pixel(2, 2).unwrap(),
                 ColorU8::new(255, 255, 255, expected)
             );
         }
