@@ -149,7 +149,19 @@ pub use error::{
     WindowError,
 };
 pub use file::FindFiles;
-pub use graphics::{AdapterLuid, FeatureLevel, SwapEffect};
+pub use graphics::{
+    AdapterLuid,
+    Blend,
+    BlendDesc,
+    BlendMode,
+    BlendOp,
+    CmpType,
+    CustomBlend,
+    DrawMode,
+    FeatureLevel,
+    Graph,
+    SwapEffect,
+};
 pub use input::{
     CheckInput,
     DirectInputMouseMode,

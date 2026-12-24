@@ -1,0 +1,415 @@
+//! 描画の設定。
+
+use dxrust_core::ColorU8;
+
+use super::blend::{BlendMode, CustomBlend, ShaderBlend};
+use crate::{Dx, Error, Rect};
+
+/// 画像を拡大、縮小するときの、画素の選び方です。DxLibの`DX_DRAWMODE_…`に当たります。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum DrawMode {
+    /// 最も近い画素を使います。
+    #[default]
+    #[doc(alias = "DX_DRAWMODE_NEAREST")]
+    Nearest,
+    /// 周りの画素から線形に補間します。
+    #[doc(alias = "DX_DRAWMODE_BILINEAR")]
+    Bilinear,
+    /// 傾きに応じて、多くの画素から補間します。品質は[`Dx::set_max_anisotropy`]で変えます。
+    #[doc(alias = "DX_DRAWMODE_ANISOTROPIC")]
+    Anisotropic,
+}
+
+/// アルファテストの比べ方です。DxLibの`DX_CMP_…`に当たります。
+///
+/// 描画する画素のアルファを、基準の値と比べます。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CmpType {
+    /// 描きません。
+    #[doc(alias = "DX_CMP_NEVER")]
+    Never,
+    /// 基準より小さければ描きます。
+    #[doc(alias = "DX_CMP_LESS")]
+    Less,
+    /// 基準と等しければ描きます。
+    #[doc(alias = "DX_CMP_EQUAL")]
+    Equal,
+    /// 基準以下なら描きます。
+    #[doc(alias = "DX_CMP_LESSEQUAL")]
+    LessEqual,
+    /// 基準より大きければ描きます。
+    #[doc(alias = "DX_CMP_GREATER")]
+    Greater,
+    /// 基準と違えば描きます。
+    #[doc(alias = "DX_CMP_NOTEQUAL")]
+    NotEqual,
+    /// 基準以上なら描きます。
+    #[doc(alias = "DX_CMP_GREATEREQUAL")]
+    GreaterEqual,
+    /// 必ず描きます。
+    #[doc(alias = "DX_CMP_ALWAYS")]
+    Always,
+}
+
+impl CmpType {
+    /// アルファが、基準より小さい、等しい、大きいときに描くか。
+    fn passes(self) -> [bool; 3] {
+        match self {
+            Self::Never => [false, false, false],
+            Self::Less => [true, false, false],
+            Self::Equal => [false, true, false],
+            Self::LessEqual => [true, true, false],
+            Self::Greater => [false, false, true],
+            Self::NotEqual => [true, false, true],
+            Self::GreaterEqual => [false, true, true],
+            Self::Always => [true, true, true],
+        }
+    }
+}
+
+/// 画像の透過の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transparency {
+    /// アルファは、透過色の画素を消すためだけに使う。原典の`AlphaTestFlag`に当たる。
+    AlphaTest,
+    /// アルファを不透明度として使う。原典の`AlphaChFlag`に当たる。
+    AlphaChannel,
+}
+
+/// 描画の設定。原典の`GSYS.DrawSetting`に当たる。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DrawSetting {
+    draw_mode: DrawMode,
+    max_anisotropy: u8,
+    blend_mode: BlendMode,
+    blend_param: u8,
+    alpha_test: Option<(CmpType, u8)>,
+    bright: [u8; 3],
+    add_color: [i32; 3],
+    write_alpha_channel: bool,
+    ignore_graph_color: bool,
+    /// 画面の全体なら`None`。空の矩形なら、何も描かない。
+    area: Option<Rect>,
+}
+
+impl Default for DrawSetting {
+    fn default() -> Self {
+        Self {
+            draw_mode: DrawMode::default(),
+            max_anisotropy: 1,
+            blend_mode: BlendMode::default(),
+            blend_param: 0,
+            alpha_test: None,
+            bright: [255; 3],
+            add_color: [0; 3],
+            write_alpha_channel: true,
+            ignore_graph_color: false,
+            area: None,
+        }
+    }
+}
+
+/// 同時に描けるかを決める、描画の状態。シェーダーとデバイスの設定がすべて決まる。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DrawState {
+    pub(super) sampler: SamplerKey,
+    pub(super) blend: BlendKey,
+    pub(super) shader: ShaderBlend,
+    pub(super) ignore_graph_color: bool,
+    pub(super) ignore_graph_alpha: bool,
+    /// アルファが基準より小さい、等しい、大きいときに描くかと、基準の値。
+    pub(super) alpha_test: ([bool; 3], u8),
+    pub(super) add_color: [i32; 3],
+    /// 画面の全体なら`None`。
+    pub(super) area: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SamplerKey {
+    pub(super) draw_mode: DrawMode,
+    /// [`DrawMode::Anisotropic`]でなければ1。
+    pub(super) max_anisotropy: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct BlendKey {
+    pub(super) blend: CustomBlend,
+    pub(super) write_alpha: bool,
+}
+
+impl DrawSetting {
+    /// 描く範囲を、画面の全体に戻す。
+    pub(super) fn reset_area(&mut self) {
+        self.area = None;
+    }
+
+    /// 頂点の色。原典の`GetDiffuseColor`に当たる。
+    pub(crate) fn diffuse_color(&self) -> ColorU8 {
+        let [r, g, b] = self.bright;
+        let a = match self.blend_mode {
+            BlendMode::NoBlend => 255,
+            _ => self.blend_param,
+        };
+        ColorU8::new(r, g, b, a)
+    }
+
+    /// 画像を描くときの状態。
+    ///
+    /// `transparency`は、透過を有効にして描く画像の種類。透過を無効にして描くなら`None`にする。
+    /// `integer`は、座標が整数か。原典は、小数の座標では、線形補間した縁をアルファブレンドする。
+    ///
+    /// 原典の`Graphics_D3D11_DrawPreparation`と`Graphics_D3D11_DeviceState_NormalDrawSetup`に当たる。
+    pub(crate) fn graph_state(
+        &self,
+        transparency: Option<Transparency>,
+        integer: bool,
+    ) -> DrawState {
+        // 描画先と混ぜる設定と、補間した縁では、透過色だけの画像のアルファも不透明度として使う。
+        let use_alpha_channel =
+            !matches!(self.blend_mode, BlendMode::NoBlend | BlendMode::DestColor)
+                || (!integer && self.draw_mode == DrawMode::Bilinear);
+        let transparency = transparency.map(|transparency| {
+            if use_alpha_channel {
+                Transparency::AlphaChannel
+            } else {
+                transparency
+            }
+        });
+        let blend_mode = match (self.blend_mode, transparency) {
+            (BlendMode::NoBlend, Some(Transparency::AlphaChannel)) => BlendMode::Alpha,
+            (blend_mode, _) => blend_mode,
+        };
+        let preset = blend_mode.preset();
+        let (cmp_type, alpha_ref) = match (self.alpha_test, transparency) {
+            (Some(alpha_test), _) => alpha_test,
+            (None, Some(Transparency::AlphaTest)) => (CmpType::Greater, 16),
+            (None, _) if preset.skip_zero_alpha => (CmpType::Greater, 0),
+            (None, _) => (CmpType::Always, 0),
+        };
+        DrawState {
+            sampler: SamplerKey {
+                draw_mode: self.draw_mode,
+                max_anisotropy: match self.draw_mode {
+                    DrawMode::Anisotropic => self.max_anisotropy,
+                    _ => 1,
+                },
+            },
+            blend: BlendKey {
+                blend: preset.blend,
+                write_alpha: self.write_alpha_channel,
+            },
+            shader: preset.shader,
+            ignore_graph_color: self.ignore_graph_color,
+            ignore_graph_alpha: transparency.is_none(),
+            alpha_test: (cmp_type.passes(), alpha_ref),
+            add_color: self.add_color,
+            area: self.area,
+        }
+    }
+}
+
+/// 2D描画の設定です。
+///
+/// 設定は、後から描くものに適用されます。描画を使わない設定でも、値を変えて取得できます。
+impl Dx {
+    fn update_draw_setting(&self, update: impl FnOnce(&mut DrawSetting)) {
+        let graphics = &self.enter().graphics;
+        let mut setting = graphics.draw_setting.get();
+        update(&mut setting);
+        graphics.draw_setting.set(setting);
+    }
+
+    pub(super) fn draw_setting(&self) -> DrawSetting {
+        self.enter().graphics.draw_setting.get()
+    }
+
+    /// 画像を拡大、縮小するときの、画素の選び方を設定します。`SetDrawMode`に当たります。
+    ///
+    /// 既定値は[`DrawMode::Nearest`]です。
+    pub fn set_draw_mode(&self, draw_mode: DrawMode) {
+        self.update_draw_setting(|setting| setting.draw_mode = draw_mode);
+    }
+
+    /// 画像を拡大、縮小するときの、画素の選び方を返します。`GetDrawMode`に当たります。
+    pub fn draw_mode(&self) -> DrawMode {
+        self.draw_setting().draw_mode
+    }
+
+    /// [`DrawMode::Anisotropic`]で補間に使う画素の量を設定します。`SetMaxAnisotropy`に当たります。
+    ///
+    /// 大きいほど、傾いた画像がきれいになります。1から16の範囲に収めます。既定値は1です。
+    pub fn set_max_anisotropy(&self, max_anisotropy: u8) {
+        self.update_draw_setting(|setting| setting.max_anisotropy = max_anisotropy.clamp(1, 16));
+    }
+
+    /// [`DrawMode::Anisotropic`]で補間に使う画素の量を返します。`GetMaxAnisotropy`に当たります。
+    pub fn max_anisotropy(&self) -> u8 {
+        self.draw_setting().max_anisotropy
+    }
+
+    /// 描画する色と描画先の色を混ぜる方法と、不透明度を設定します。
+    /// `SetDrawBlendMode`と`SetDrawCustomBlendMode`に当たります。
+    ///
+    /// `param`は、[`BlendMode::NoBlend`]以外で、描画する色の不透明度になります。
+    /// 既定値は[`BlendMode::NoBlend`]と0です。
+    #[doc(alias = "SetDrawCustomBlendMode")]
+    pub fn set_draw_blend_mode(&self, blend_mode: BlendMode, param: u8) {
+        self.update_draw_setting(|setting| {
+            setting.blend_mode = blend_mode;
+            setting.blend_param = param;
+        });
+    }
+
+    /// 色を混ぜる方法と、不透明度を返します。`GetDrawBlendMode`と`GetDrawCustomBlendMode`に当たります。
+    #[doc(alias = "GetDrawCustomBlendMode")]
+    pub fn draw_blend_mode(&self) -> (BlendMode, u8) {
+        let setting = self.draw_setting();
+        (setting.blend_mode, setting.blend_param)
+    }
+
+    /// アルファによって画素を描くかを決める方法を、比べ方と基準の値で設定します。
+    /// `SetDrawAlphaTest`に当たります。
+    ///
+    /// `None`(既定値)では、次のように決めます。
+    ///
+    /// - アルファを持たない画像を、透過を有効にし、[`BlendMode::NoBlend`]か[`BlendMode::DestColor`]で描くときは、
+    ///   16より大きければ描きます。
+    /// - `Alpha`、`Add`、`Sub`、`InvSrc`、`MulAlpha`、`AlphaX4`、`AddX4`と、これらに当たる`Pma…`では、
+    ///   0より大きければ描きます。
+    /// - ほかの場合は、必ず描きます。
+    pub fn set_draw_alpha_test(&self, alpha_test: Option<(CmpType, u8)>) {
+        self.update_draw_setting(|setting| setting.alpha_test = alpha_test);
+    }
+
+    /// アルファによって画素を描くかを決める方法を返します。`GetDrawAlphaTest`に当たります。
+    pub fn draw_alpha_test(&self) -> Option<(CmpType, u8)> {
+        self.draw_setting().alpha_test
+    }
+
+    /// 描画する色に掛ける輝度を設定します。`SetDrawBright`に当たります。
+    ///
+    /// 255で元の明るさ、0で黒になります。既定値はすべて255です。
+    pub fn set_draw_bright(&self, red: u8, green: u8, blue: u8) {
+        self.update_draw_setting(|setting| setting.bright = [red, green, blue]);
+    }
+
+    /// 描画する色に掛ける輝度を、赤、緑、青の順で返します。`GetDrawBright`に当たります。
+    pub fn draw_bright(&self) -> (u8, u8, u8) {
+        self.draw_setting().bright.into()
+    }
+
+    /// 描画する色に、輝度を掛けた後で足す値を設定します。`SetDrawAddColor`に当たります。
+    ///
+    /// 255で、最大の明るさを足します。負の値では暗くなります。既定値はすべて0です。
+    pub fn set_draw_add_color(&self, red: i32, green: i32, blue: i32) {
+        self.update_draw_setting(|setting| setting.add_color = [red, green, blue]);
+    }
+
+    /// 描画する色に足す値を、赤、緑、青の順で返します。`GetDrawAddColor`に当たります。
+    pub fn draw_add_color(&self) -> (i32, i32, i32) {
+        self.draw_setting().add_color.into()
+    }
+
+    /// 描画先のアルファを書き換えるかを設定します。`SetWriteAlphaChannelFlag`に当たります。
+    ///
+    /// 既定値は`true`です。
+    pub fn set_write_alpha_channel_flag(&self, write: bool) {
+        self.update_draw_setting(|setting| setting.write_alpha_channel = write);
+    }
+
+    /// 描画先のアルファを書き換えるかを返します。`GetWriteAlphaChannelFlag`に当たります。
+    pub fn write_alpha_channel_flag(&self) -> bool {
+        self.draw_setting().write_alpha_channel
+    }
+
+    /// 画像の色を白とみなすかを設定します。`SetIgnoreDrawGraphColor`に当たります。
+    ///
+    /// `true`にすると、画像の形だけを、輝度の色で描きます。既定値は`false`です。
+    pub fn set_ignore_draw_graph_color(&self, ignore: bool) {
+        self.update_draw_setting(|setting| setting.ignore_graph_color = ignore);
+    }
+
+    /// 画像の色を白とみなすかを返します。`GetIgnoreDrawGraphColor`に当たります。
+    pub fn ignore_draw_graph_color(&self) -> bool {
+        self.draw_setting().ignore_graph_color
+    }
+
+    /// 描く範囲を設定します。`SetDrawArea`に当たります。
+    ///
+    /// 範囲の外には描きません。座標の原点は変わりません。左右か上下が逆なら入れ替え、画面からはみ出す部分は
+    /// 切り捨てます。範囲が空なら、何も描かなくなります。
+    ///
+    /// 既定値は画面の全体です。画面の大きさを変えると、既定値に戻ります。
+    /// [`Dx::clear_draw_screen`]と[`Dx::clear_draw_screen_rect`]には影響しません。
+    pub fn set_draw_area(&self, rect: Rect) {
+        let (width, height) = self.enter().window.screen_size();
+        let (width, height) = (width as i32, height as i32);
+        let area = Rect::new(
+            rect.left.min(rect.right).clamp(0, width),
+            rect.top.min(rect.bottom).clamp(0, height),
+            rect.left.max(rect.right).clamp(0, width),
+            rect.top.max(rect.bottom).clamp(0, height),
+        );
+        self.update_draw_setting(|setting| setting.area = Some(area));
+    }
+
+    /// 描く範囲を、画面の全体に戻します。`SetDrawAreaFull`に当たります。
+    pub fn set_draw_area_full(&self) {
+        self.update_draw_setting(DrawSetting::reset_area);
+    }
+
+    /// 描く範囲を返します。`GetDrawArea`に当たります。
+    pub fn draw_area(&self) -> Rect {
+        let (width, height) = self.enter().window.screen_size();
+        self.draw_setting()
+            .area
+            .unwrap_or(Rect::new(0, 0, width as i32, height as i32))
+    }
+
+    /// まだ描いていないものを、描画先に描きます。`RenderVertex`に当たります。
+    ///
+    /// 描画の関数は、同じ設定で描くものをまとめて、後から描きます。描画の結果を使うdxrustの関数は、
+    /// 必要なときにこの処理をするため、通常は呼ぶ必要はありません。
+    ///
+    /// # Errors
+    ///
+    /// 描画を使わない設定のときと、描画の資源を作れないときは、[`Error::Graphics`]を返します。
+    pub fn render_vertex(&self) -> Result<(), Error> {
+        Ok(self.enter().graphics.get()?.render_vertex()?)
+    }
+
+    /// 最後の[`Dx::screen_flip`]と、その前の[`Dx::screen_flip`]の間に、GPUに描画を命令した回数を返します。
+    /// `GetDrawCallCount`に当たります。
+    ///
+    /// 同じ画像を同じ設定で続けて描くと、1回にまとまります。
+    pub fn draw_call_count(&self) -> u32 {
+        self.enter().graphics.frame.get().draw_call_count
+    }
+
+    /// 最後の2回の[`Dx::screen_flip`]の間隔から計算した、1秒あたりのフレーム数を返します。`GetFPS`に当たります。
+    ///
+    /// まだ2回呼んでいなければ`None`です。
+    pub fn fps(&self) -> Option<f32> {
+        self.enter().graphics.frame.get().fps()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 描画先を変えない方法でも透過色だけの画像は16より大きいアルファを通す() {
+        // 描画の結果からは分からないため、状態を調べる。
+        let setting = DrawSetting {
+            blend_mode: BlendMode::DestColor,
+            ..Default::default()
+        };
+        let alpha_test = |transparency| setting.graph_state(transparency, true).alpha_test;
+        let greater = [false, false, true];
+        assert_eq!(alpha_test(Some(Transparency::AlphaTest)), (greater, 16));
+        assert_eq!(alpha_test(Some(Transparency::AlphaChannel)), ([true; 3], 0));
+        assert_eq!(alpha_test(None), ([true; 3], 0));
+    }
+}

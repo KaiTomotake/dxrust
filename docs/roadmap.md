@@ -338,7 +338,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 
 - 対象機能: `MakeGraph`、`DeleteGraph`、`GetGraphNum`、`FillGraph`、`FillRectGraph`、`InitGraph`など。全体は割り当て表の`u19-draw2d`を参照
 - 原典: `DxGraphics.cpp`、`Windows/DxGraphicsD3D11.cpp`、`Shader/Windows/Direct3D11/`
-- 主なファイル: `crates/dxrust/src/graphics/{graph,batch,blend,state}.rs`、`crates/dxrust/shaders/base.hlsl`
+- 主なファイル: `crates/dxrust/src/graphics/{graph,batch,blend,state,frame}.rs`、`crates/dxrust/shaders/base.hlsl`
 - 完了条件: 画像の読み込み、描画、全ブレンドモード、輝度、描画範囲をWARPで画素比較する。期待値は原典のブレンド設定から計算する。
 
 ### u20-graph-settings
