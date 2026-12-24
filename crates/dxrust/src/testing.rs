@@ -46,6 +46,7 @@ use crate::{
     Dx,
     Error,
     FeatureLevel,
+    Font,
     Graph,
     GraphicsError,
     MultiSample,
@@ -483,4 +484,9 @@ impl Probe {
         unsafe { resource.buffer.GetDesc(&mut desc) };
         Ok(desc.ByteWidth)
     }
+}
+
+/// キャッシュにある文字の数と、`text`の文字ごとに、キャッシュにあるかを返します。
+pub fn font_cache(dx: &Dx, font: &Font, text: &str) -> Result<(usize, Vec<bool>), Error> {
+    font.cached(dx.enter(), text)
 }

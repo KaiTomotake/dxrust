@@ -18,6 +18,11 @@ pub enum HandleType {
     /// 画像([`Graph`](crate::Graph))。
     #[doc(alias = "DX_HANDLETYPE_GRAPH")]
     Graph,
+    /// フォント([`Font`](crate::Font))。
+    ///
+    /// 既定のフォントも、作られていれば数えます。
+    #[doc(alias = "DX_HANDLETYPE_FONT")]
+    Font,
     /// 音([`Sound`](crate::Sound))。
     #[doc(alias = "DX_HANDLETYPE_SOUND")]
     Sound,

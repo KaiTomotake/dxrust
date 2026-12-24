@@ -420,7 +420,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 - 対象機能: `SetLogDrawOutFlag`、`GetLogDrawFlag`、`SetLogFontSize`、`SetLogFontHandle`、`SetLogDrawArea`、`printfDx`など。全体は割り当て表の`u28-draw-string`を参照
 - 原典: `DxFont.cpp`、`DxLog.cpp`、`DxGraphics.cpp`、`DxSoftImage.cpp`
 - 主なファイル: `crates/dxrust/src/font/draw.rs`、`crates/dxrust/src/log_draw.rs`
-- 完了条件: 通常、拡大、回転、自由変形、縦書き、数値の描画を試験する。書式は`format_args!`で受ける。画面へのログ出力(`printfDx`に相当)、ソフトウェア画像とZバッファへの描画を含む。
+- 完了条件: 通常、拡大、回転、自由変形、縦書き、数値の描画を試験する。書式は`format_args!`で受ける。字形のテクスチャは、`FontResource::layout`が渡す`Glyph`の画像から作る。1回の描画で、キャッシュに入る数より多い文字を使う場合と、`font_max_width_to_handle`より大きい字形も試験する。画面へのログ出力(`printfDx`に相当)、ソフトウェア画像とZバッファへの描画を含む。
 
 ### u29-measure-string
 
