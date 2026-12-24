@@ -423,11 +423,14 @@ fn 間に合わない標本は無音にして先へ進む() {
         assert!(start.elapsed() < Duration::from_secs(10));
         play(mixer, id, false, true);
         drop(prepared);
-        let mut state = buffer.lock();
-        while !state.blocks.contains_key(&0) {
-            state = buffer.changed.wait(state).unwrap();
-        }
+        let (state, result) = buffer
+            .changed
+            .wait_timeout_while(buffer.lock(), TIMEOUT, |state| {
+                !state.blocks.contains_key(&0)
+            })
+            .unwrap();
         drop(state);
+        assert!(!result.timed_out());
         let mut output = vec![[9.0; 2]; BLOCK_SAMPLES as usize + 300];
         mixer.render(&mut output);
         let output: Vec<_> = output.into_iter().map(|[left, _]| left).collect();
