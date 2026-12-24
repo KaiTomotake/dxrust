@@ -566,6 +566,16 @@ fn スペキュラマップを使う() {
             reference.normal()
         };
         assert_bands(&render(&dx, &model), expected, "スペキュラマップ");
+        // 頂点の色を使うなら、材質の色が0でも使う。頂点の色は、読み込んだときの材質の色。
+        dx.set_model_use_vertex_specular_color(&model, true)
+            .unwrap();
+        dx.set_model_material_specular_color(&model, 0, color_f([0; 4]))
+            .unwrap();
+        assert_bands(&render(&dx, &model), expected, "頂点の色");
+        dx.set_model_material_specular_color(&model, 0, material.specular)
+            .unwrap();
+        dx.set_model_use_vertex_specular_color(&model, false)
+            .unwrap();
         // 倍率を掛けた後の色が0なら、使わない。
         dx.set_model_specular_color_scale(&model, ColorF::new(0.0, 0.0, 0.0, 0.0))
             .unwrap();
@@ -1087,6 +1097,52 @@ fn mmd互換のトゥーンレンダリングで描く() {
 }
 
 #[test]
+fn トゥーンレンダリングで複数のライトを足す() {
+    let _lock = common::lock();
+    let dx = init();
+    // 角度は、2つのライトの0.4ずつを足した0.8になる。
+    let direction = v(0.0, 21.0_f64.sqrt() / 5.0, 0.4);
+    let second = dx.create_dir_light_handle(direction).unwrap();
+    dx.set_light_direction(direction).unwrap();
+    let half = scaled(Lights::DEFAULT, 0.5);
+    let color = |[r, g, b]: [f64; 3]| ColorF::new(r as f32, g as f32, b as f32, 1.0);
+    dx.set_light_dif_color_handle(&second, color(half.diffuse))
+        .unwrap();
+    dx.set_light_amb_color_handle(&second, color(half.ambient))
+        .unwrap();
+    half.set(&dx);
+    for material_type in [MaterialType::Toon, MaterialType::Toon2] {
+        let mut material = with_type(overwrite(), material_type);
+        material.specular = color_f([0; 4]);
+        material.toon.diffuse_grad_texture = GradTexture::Texture(0);
+        let model = model(&dx, material.clone(), &[("a", ColorData::XRGB8, &GRAD)]);
+        let expected = |_| {
+            let reference = |angle| Reference {
+                material: &material,
+                lights: Lights {
+                    angle,
+                    global_ambient: half.global_ambient,
+                    ..Lights::DEFAULT
+                },
+                graph: [1.0; 4],
+                specular_map: None,
+            };
+            match material_type {
+                // 半分の明るさのライトが2つあるので、合わせて1つ分になる。
+                MaterialType::Toon => reference(0.4).toon(nearest(GRAD), white),
+                _ => reference(0.8).toon2(nearest(GRAD), None),
+            }
+        };
+        assert_bands(
+            &render(&dx, &model),
+            expected,
+            &format!("{material_type:?}"),
+        );
+    }
+    dx.end().unwrap();
+}
+
+#[test]
 fn トゥーンレンダリングの影と距離による減衰() {
     let _lock = common::lock();
     let dx = init();
@@ -1341,6 +1397,22 @@ fn 材質の値を描く() {
         dx.set_model_specular_color_scale(&model, ColorF::new(1.0, 1.0, 1.0, 1.0))
             .unwrap();
     }
+    // 色にアルファを掛ける設定では、アルファブレンドと同じ結果になる。
+    dx.set_model_material_type(&model, 0, MatSpecPowerCmpGreaterEqual { cmp: 0.0 })
+        .unwrap();
+    dx.set_model_material_draw_blend_mode(&model, 0, BlendMode::Alpha, 255)
+        .unwrap();
+    let plain = render(&dx, &model);
+    dx.set_model_use_draw_mul_alpha_color(&model, true).unwrap();
+    let multiplied = render(&dx, &model);
+    dx.set_model_use_draw_mul_alpha_color(&model, false)
+        .unwrap();
+    for x in (0..8).map(|band| band * 8 + 3) {
+        let (plain, multiplied) = (plain.pixel(x, 20), multiplied.pixel(x, 20));
+        for (plain, multiplied) in plain[..3].iter().zip(&multiplied[..3]) {
+            assert!(plain.abs_diff(*multiplied) <= 1, "{plain:?} {multiplied:?}");
+        }
+    }
     // アルファテストと合成の方法は、普通の材質と同じように働く。
     dx.set_model_material_draw_alpha_test(&model, 0, Some((CmpType::GreaterEqual, 128)))
         .unwrap();
@@ -1590,6 +1662,86 @@ fn アルファが掛かった画像に各種の画像を合成する() {
             }
         }
     }
+    dx.end().unwrap();
+}
+
+#[test]
+fn アルファが0で色のある画素を画像の有無によらず加える() {
+    let _lock = common::lock();
+    let dx = init();
+    Lights::DEFAULT.set(&dx);
+    // 乗算済みアルファの画像で、光を加える画素。
+    let light = [200, 100, 50, 0];
+    let plain = Material {
+        draw_blend_mode: DrawBlendMode::PmaAlpha,
+        diffuse_layers: vec![layer(0)],
+        ..overwrite()
+    };
+    let textures: [(&str, ColorData, &[Rgba]); 4] = [
+        ("a", ColorData::ARGB8, &[light; 8]),
+        ("b", ColorData::ARGB8, &[[60, 90, 120, 128]; 8]),
+        ("白", ColorData::ARGB8, &[WHITE; 8]),
+        (
+            "平ら",
+            ColorData::XRGB8,
+            &[normal_pixel([0.0, 0.0, 1.0]); 8],
+        ),
+    ];
+    let draw = |material: &Material| render(&dx, &model(&dx, material.clone(), &textures));
+    let sub = |blend_type| {
+        let mut material = plain.clone();
+        material.diffuse_layers.push(MaterialLayer {
+            texture: Some(1),
+            blend_type,
+        });
+        material
+    };
+    let expected = |_| {
+        let reference = Reference {
+            material: &plain,
+            lights: Lights {
+                // 鏡面反射光には、アルファの0を掛ける。
+                specular: [0.0; 3],
+                ..Lights::DEFAULT
+            },
+            graph: floats(light),
+            specular_map: None,
+        };
+        // 乗算済みアルファの描画では、色に材質の不透明度を掛ける。
+        let opacity = f64::from(plain.diffuse.a);
+        let color = rgb(reference.normal()).map(|value| value * opacity);
+        let [r, g, b] = add(color, rgb(floats(BACK)));
+        [r, g, b, 1.0]
+    };
+    let mut specular = plain.clone();
+    specular.specular_layers = vec![layer(2)];
+    let mut normal = plain.clone();
+    normal.normal_layers = vec![layer(3)];
+    for (label, material) in [
+        ("画像なし", &plain),
+        ("スペキュラマップ", &specular),
+        ("法線マップ", &normal),
+        // 重ねる色にも、アルファの0を掛ける。
+        ("2枚目を加算", &sub(LayerBlendType::Additive)),
+    ] {
+        assert_bands(&draw(material), expected, label);
+    }
+    // 半透明で重ねると、割合の分だけ残る。
+    dx.set_use_lighting(false);
+    let expected = |_| {
+        let [light, sub, back] = [light, [60, 90, 120, 128], BACK].map(floats);
+        let rate = sub[3];
+        // 1枚目のアルファの0と、2枚目のアルファを、割合`rate`で混ぜたもの。
+        let alpha = rate * rate;
+        let diffuse = floats([200, 150, 100, 230]);
+        let [r, g, b] = std::array::from_fn(|i| {
+            let color = light[i] * (1.0 - rate) + sub[i] * rate * alpha;
+            color * diffuse[i] * diffuse[3] + back[i] * (1.0 - alpha * diffuse[3])
+        });
+        [r, g, b, 1.0]
+    };
+    let image = draw(&sub(LayerBlendType::Translucent));
+    assert_bands(&image, expected, "2枚目を半透明");
     dx.end().unwrap();
 }
 

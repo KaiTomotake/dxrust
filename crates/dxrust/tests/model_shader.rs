@@ -949,8 +949,12 @@ fn 材質の種類ごとの値と足す色を渡す() {
     shiny.power = 7.0;
     let model = load(&dx, source(vec![full()], vec![shiny]));
     // `MaterialData`の4行目。6個のライトの後にある。
+    let colors = || pixel_constants(&dx, &target, &model, 0, 45)[42..].to_vec();
+    let normal_colors = colors();
     let check = |expected: [f64; 3], label: &str| {
         let [a, b, c] = expected;
+        // 色は、種類によって変わらない。
+        assert_eq!(colors(), normal_colors, "{label}");
         let rows = vertex_constants(&dx, &target, &model, 0, 46);
         assert_rows(&rows[45..], &[[7.0, a, b, c]], label);
         let rows = pixel_constants(&dx, &target, &model, 0, 46);
