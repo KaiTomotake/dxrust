@@ -232,6 +232,7 @@ pub use graphics::{
     RotaGraph3dStyle,
     ScreenOptions,
     ScreenState,
+    ShadowMap,
     ShapeStyle,
     SurfaceColor,
     SwapEffect,

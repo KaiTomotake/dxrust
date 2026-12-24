@@ -136,6 +136,9 @@ pub enum GraphicsError {
     /// 先に、[`Dx::set_draw_screen`](crate::Dx::set_draw_screen)で描画先を替えてください。
     #[error("描画先にしている画像は、描く画像や写す元の画像として使えません")]
     DrawScreenInUse,
+    /// シャドウマップに描いている間([`Dx::shadow_map_draw`](crate::Dx::shadow_map_draw))は使えない機能を使いました。
+    #[error("シャドウマップに描いている間は、この機能を使えません")]
+    ShadowMapDrawing,
     /// 使っているDirect3D 11の機能レベルでは、この機能を使えません。
     #[error("この機能には、Direct3D 11の機能レベル{required:?}以上が必要です")]
     UnsupportedFeatureLevel {

@@ -1,5 +1,6 @@
 // 描画の基本のシェーダー。`DRAW_3D`を定義すると、3D描画用になる。
 // さらに`VERTEX_LIGHTING`か`PIXEL_LIGHTING`を定義し、`lighting.hlsl`を前に置くと、頂点か画素ごとにライトを計算する。
+// `DRAW_3D`と`SHADOW_MAP`を定義すると、色の代わりに深度を出力する、シャドウマップへの描画用になる。
 // 原典の`Base_PS.hlsl`の`ps_normal`の種類を、定数で切り替える。計算の順序は原典と同じ。
 // ただし3D描画でも、アルファが掛かった色の計算は、2D描画と同じにする。
 
@@ -29,7 +30,11 @@ cbuffer Constants : register(b0)
     float MulBlend;
     // 0より大きければ、アルファが掛かった色として扱う。
     float PremulAlpha;
-    float3 Reserved0;
+    // シャドウマップへの描画で、アルファがこの値より小さい画素を描かない。
+    float ShadowAlpha;
+    // 0より大きければ、射影の結果の深度は、手前が1、奥が0になっている。シャドウマップへの描画だけに使う。
+    float ReversedZ;
+    float Reserved0;
 #ifdef DRAW_3D
     // 画像の座標のUとVを求める係数。U、V、1を順に掛けて足す。
     float3 TextureU;
@@ -81,7 +86,7 @@ struct Pixel
     float4 position : SV_Position;
     float2 uv : TEXCOORD0;
 #ifdef DRAW_3D
-    // ビュー座標のZ座標と、ワールド座標のY座標。
+    // ビュー座標のZ座標と、ワールド座標のY座標。シャドウマップへの描画では、クリップ座標のZとW。
     float2 distances : TEXCOORD1;
     // 機能レベル10.0未満で1より大きい値を渡せるように、`COLOR`を使わない。
     float4 diffuse : TEXCOORD2;
@@ -105,7 +110,11 @@ Pixel vs_main(Vertex input)
     output.position += input.position.z * PositionZ;
     float3 uv = float3(input.uv, 1.0f);
     output.uv = float2(dot(uv, TextureU), dot(uv, TextureV));
+#ifdef SHADOW_MAP
+    output.distances = output.position.zw;
+#else
     output.distances = input.position.zw;
+#endif
     output.diffuse = input.diffuse * UseVertexDiffuse + MaterialDiffuse;
 #else
     // 画面の位置を変えずに、画像の座標と色を、奥行きに合わせて補間させる。
@@ -160,6 +169,11 @@ float4 ps_main(Pixel input) : SV_Target
         : AlphaTest.y;
     clip(drawn - 0.5f);
 
+#ifdef SHADOW_MAP
+    clip(color.a - ShadowAlpha);
+    float depth = input.distances.x / input.distances.y;
+    return float4(ReversedZ > 0.0f ? 1.0f - depth : depth, 0.0f, 0.0f, 1.0f);
+#else
 #ifdef DRAW_3D
     float2 rest = (FogBase - input.distances) * FogScale;
     float2 exponent = max(rest, 0.0f);
@@ -172,4 +186,5 @@ float4 ps_main(Pixel input) : SV_Target
     color.rgb += PremulAlpha > 0.0f ? AddColor * graph.a : AddColor;
     color.rgb *= PremulAlpha > 0.0f ? input.diffuse.a : 1.0f;
     return color;
+#endif
 }

@@ -32,6 +32,7 @@ use windows::{
                     DXGI_FORMAT_D24_UNORM_S8_UINT,
                     DXGI_FORMAT_D32_FLOAT,
                     DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_FORMAT_R16_FLOAT,
                     DXGI_FORMAT_R16_TYPELESS,
                     DXGI_FORMAT_R24G8_TYPELESS,
                     DXGI_FORMAT_R32_TYPELESS,
@@ -47,6 +48,8 @@ use windows::{
 pub use self::sound::{ManualSoundOutput, player_count, sound_count, use_missing_sound_device};
 use crate::{
     BaseImage,
+    ChannelFormat,
+    ChannelType,
     Dx,
     Error,
     FeatureLevel,
@@ -56,6 +59,7 @@ use crate::{
     Model,
     MultiSample,
     Rect,
+    ShadowMap,
     TextureFormat,
     ZBufferBitDepth,
     app::Inner,
@@ -165,6 +169,24 @@ pub fn read_back_graph(dx: &Dx, graph: &Graph, mip_map: u32) -> Result<Image, Er
     let graphics = inner.graphics.get()?;
     graphics.resolve_target()?;
     Ok(read_back(&graphics, graph.texture(inner)?.0, mip_map)?)
+}
+
+/// シャドウマップの深度を、左上から右へ、上から下へ並べて返します。
+pub fn read_back_shadow_map(dx: &Dx, shadow_map: &ShadowMap) -> Result<Vec<f32>, Error> {
+    let inner = dx.enter();
+    let graphics = inner.graphics.get()?;
+    graphics.resolve_target()?;
+    let texture = shadow_map.texture(inner)?;
+    let desc = texture_desc(texture);
+    assert_eq!(desc.Format, DXGI_FORMAT_R16_FLOAT);
+    let (width, height) = (desc.Width as usize, desc.Height as usize);
+    let data = read_back_rows(&graphics, texture, 0, width * 2, height)?;
+    let format = ChannelFormat::new(1, ChannelType::F16)?;
+    let image = BaseImage::from_raw(desc.Width, desc.Height, format.into(), width * 2, data)?;
+    let pixels = (0..desc.Height).flat_map(|y| (0..desc.Width).map(move |x| (x, y)));
+    pixels
+        .map(|(x, y)| Ok(image.get_pixel_f(x as i32, y as i32)?.r))
+        .collect()
 }
 
 /// 画像の`surface`番目の面の、`mip_map`番目のミップマップを、テクスチャの形式のまま読み戻します。

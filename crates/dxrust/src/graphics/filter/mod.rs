@@ -606,6 +606,25 @@ impl Graphics {
         Ok(())
     }
 
+    /// `texture`の全体を、8画素の範囲でぼかす。`param`は、`GraphFilter::Gauss`のものと同じ。
+    ///
+    /// 先に`resolve_target`を呼ぶ。
+    pub(super) fn blur(&self, texture: &Rc<GraphTexture>, param: u32) -> Result<(), Error> {
+        let rect = texture.rect();
+        let source = spatial::Source {
+            texture,
+            area: rect,
+        };
+        self.draw_spatial(
+            &spatial::Filter::gauss(GaussPixelWidth::Pixel8, param),
+            &source,
+            Region::same_size(rect, (0, 0)),
+            &Dest::Graph(Rc::clone(texture)),
+            None,
+            GraphFilterBltBlendMode::NoBlend,
+        )
+    }
+
     /// 4つの成分が`channel_type`の、`work`のための描画先を返す。内容は決まっていない。
     ///
     /// 前に同じ`work`で返したテクスチャを、使い終わってから呼ぶ。

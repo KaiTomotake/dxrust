@@ -78,6 +78,20 @@ impl Transform {
         Ok(transform)
     }
 
+    /// ビュー行列と射影行列を指定した、ほかは既定の設定を作る。画面の全体が、射影後の座標の範囲の全体になる。
+    pub(super) fn with_matrices(
+        screen_size: (u32, u32),
+        view: MatrixD,
+        projection: MatrixD,
+    ) -> Result<Self, CoreError> {
+        let mut transform = Self::new(screen_size)?;
+        transform.camera = Camera::from_view(view)?;
+        let mut setting = transform.projection;
+        setting.set_matrix(projection);
+        transform.set_projection(setting)?;
+        Ok(transform)
+    }
+
     /// 遠くのものも同じ大きさで映る射影か。
     pub(super) fn is_parallel_projection(&self) -> bool {
         let m = &self.projection_matrix.m;
@@ -208,7 +222,7 @@ impl Transform {
     }
 
     /// 画面座標をワールド座標に変換する。対応する位置がなければ`None`を返す。
-    fn screen_to_world(&self, screen_pos: VectorD) -> Option<VectorD> {
+    pub(super) fn screen_to_world(&self, screen_pos: VectorD) -> Option<VectorD> {
         let view_pos = screen_pos
             .with_w(1.0)
             .transform(self.inverse_projection_viewport.as_ref()?);
@@ -353,11 +367,25 @@ impl GraphicsState {
         read(&self.transform.borrow())
     }
 
+    /// シャドウマップに描いている間は、カメラに当たる設定を変えずに`Error`を返す。
     pub(super) fn update_transform(
         &self,
         update: impl FnOnce(&mut Transform) -> Result<(), CoreError>,
     ) -> Result<(), Error> {
-        Ok(update(&mut self.transform.borrow_mut())?)
+        let result = (self.get()).map_or(Ok(()), |graphics| graphics.check_not_shadow_map());
+        let mut transform = self.transform.borrow_mut();
+        let Err(error) = result else {
+            return Ok(update(&mut transform)?);
+        };
+        let mut updated = transform.clone();
+        update(&mut updated)?;
+        if updated.camera.view != transform.camera.view
+            || updated.projection_viewport != transform.projection_viewport
+        {
+            return Err(error.into());
+        }
+        transform.world = updated.world;
+        Ok(())
     }
 }
 

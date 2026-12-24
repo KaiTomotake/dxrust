@@ -227,8 +227,10 @@ impl ScreenOptions {
 /// 現在の描画先。
 pub(super) struct Target {
     draw_screen: DrawScreen,
-    /// `draw_screen`の資源。
+    /// `draw_screen`の資源。シャドウマップに描いている間は、シャドウマップの資源。
     pub(super) screen: Screen,
+    /// シャドウマップに描いているか。
+    is_shadow_map: bool,
 }
 
 impl Target {
@@ -237,6 +239,16 @@ impl Target {
         Self {
             draw_screen: DrawScreen::Back,
             screen: main.clone(),
+            is_shadow_map: false,
+        }
+    }
+
+    /// 資源が`screen`のシャドウマップを描画先とする。`draw_screen`は、描き終えた後の描画先。
+    pub(super) fn shadow_map(draw_screen: DrawScreen, screen: &Screen) -> Self {
+        Self {
+            draw_screen,
+            screen: screen.clone(),
+            is_shadow_map: true,
         }
     }
 }
@@ -244,6 +256,19 @@ impl Target {
 impl Graphics {
     pub(super) fn draw_screen(&self) -> DrawScreen {
         self.target.borrow().draw_screen.clone()
+    }
+
+    /// シャドウマップに描いているか。
+    pub(super) fn draws_shadow_map(&self) -> bool {
+        self.target.borrow().is_shadow_map
+    }
+
+    /// シャドウマップに描いていれば`Error`を返す。
+    pub(super) fn check_not_shadow_map(&self) -> Result<(), GraphicsError> {
+        if self.draws_shadow_map() {
+            return Err(GraphicsError::ShadowMapDrawing);
+        }
+        Ok(())
     }
 
     /// 裏画面を`screen`に替える。
@@ -275,7 +300,8 @@ impl Graphics {
 
     /// まだ描いていないものを描き、現在の描画先の内容を、読み取るテクスチャに反映する。
     pub(crate) fn resolve_target(&self) -> Result<(), GraphicsError> {
-        self.screen()?.resolve(&self.device);
+        self.render_vertex()?;
+        self.target.borrow().screen.resolve(&self.device);
         Ok(())
     }
 
@@ -297,6 +323,9 @@ impl Graphics {
     /// 現在の描画先と一緒に使うZバッファ。原典の`Graphics_Hardware_D3D11_SetupUseZBuffer_PF`に当たる。
     pub(crate) fn z_buffer(&self) -> Option<ZBuffer> {
         let target = self.target.borrow();
+        if target.is_shadow_map {
+            return target.screen.z_buffer();
+        }
         let selected = self
             .z_buffer_graph
             .borrow()
@@ -382,7 +411,8 @@ impl Inner {
     fn needs_front_copy(&self) -> bool {
         self.window.is_active()
             && self.graphics.get().is_ok_and(|graphics| {
-                matches!(graphics.target.borrow().draw_screen, DrawScreen::Front)
+                !graphics.draws_shadow_map()
+                    && matches!(graphics.target.borrow().draw_screen, DrawScreen::Front)
                     && graphics.front_copied_at.get().elapsed() >= FRONT_COPY_INTERVAL
             })
     }
@@ -461,6 +491,7 @@ impl Dx {
     pub fn set_draw_screen(&self, draw_screen: impl Into<DrawScreen>) -> Result<(), Error> {
         let draw_screen = draw_screen.into();
         let graphics = self.enter().graphics.get()?;
+        graphics.check_not_shadow_map()?;
         let screen = match &draw_screen {
             DrawScreen::Graph(graph) => {
                 let screen = graph.screen(self.enter())?;
@@ -487,6 +518,7 @@ impl Dx {
         let old = graphics.target.replace(Target {
             draw_screen,
             screen,
+            is_shadow_map: false,
         });
         drop(old);
         self.update_draw_setting(|setting| {
@@ -499,7 +531,8 @@ impl Dx {
 
     /// 現在の描画先を返します。`GetDrawScreen`と`GetActiveGraph`に当たります。
     ///
-    /// 描画を使わない設定では、[`DrawScreen::Back`]を返します。
+    /// 描画を使わない設定では、[`DrawScreen::Back`]を返します。[`Dx::shadow_map_draw`]でシャドウマップに描いている間は、
+    /// 描き終えた後の描画先を返します。
     #[doc(alias = "GetActiveGraph")]
     pub fn draw_screen(&self) -> DrawScreen {
         let graphics = self.enter().graphics.get();
@@ -507,6 +540,8 @@ impl Dx {
     }
 
     /// 現在の描画先の幅と高さを返します。`GetDrawScreenSize`に当たります。
+    ///
+    /// [`Dx::shadow_map_draw`]でシャドウマップに描いている間は、シャドウマップの大きさを返します。
     pub fn draw_screen_size(&self) -> (u32, u32) {
         let inner = self.enter();
         match inner.graphics.get() {

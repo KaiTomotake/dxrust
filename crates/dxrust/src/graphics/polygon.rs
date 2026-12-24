@@ -16,7 +16,7 @@ use super::{
     SurfaceColor,
     batch::{Topology, Vertex},
     graph::{GraphArea, GraphTexture},
-    lighting::{NormalTransform, Surface},
+    lighting::{Lighting, NormalTransform, Surface},
     state::{DrawSetting, DrawState, Transparency, without_graph_color},
     transform::to_f64,
 };
@@ -320,7 +320,10 @@ impl Painter<'_> {
     /// 現在の設定での、面の色の決め方。原典の`VERTEX3D`を使う描画に当たる。
     fn surface(&self) -> Surface {
         let material = self.state.lights.material.get();
-        let lighting = material.lighting_mode(self.graphics.device.feature_level);
+        let lighting = material.lighting_mode(
+            self.graphics.device.feature_level,
+            self.graphics.uses_shadow_map(),
+        );
         let specular = if lighting.is_none() {
             None
         } else if !material.use_specular {
@@ -369,7 +372,10 @@ impl Painter<'_> {
             let light = surface.lighting.map(|_| {
                 (
                     NormalTransform::new(&transform.world, &transform.camera.view),
-                    (self.state.lights).constants(transform, self.setting.bright()),
+                    Lighting {
+                        constants: (self.state.lights).constants(transform, self.setting.bright()),
+                        shadow: self.graphics.shadow(&transform.camera.inverse_view),
+                    },
                 )
             });
             // 原点から遠くてもずれないように、ビュー座標までは`f64`で計算する。

@@ -40,6 +40,9 @@ pub enum HandleType {
     /// 初めからある既定のライトは数えません。
     #[doc(alias = "DX_HANDLETYPE_LIGHT")]
     Light,
+    /// シャドウマップ([`ShadowMap`](crate::ShadowMap))。
+    #[doc(alias = "DX_HANDLETYPE_SHADOWMAP")]
+    ShadowMap,
 }
 
 /// ハンドルが持つ資源。

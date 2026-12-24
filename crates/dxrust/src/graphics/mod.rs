@@ -29,6 +29,7 @@ mod presenter;
 mod render_target;
 mod screen;
 mod shader;
+mod shadow_map;
 mod shape2d;
 mod shape3d;
 mod state;
@@ -53,7 +54,7 @@ use self::{
     frame::FrameInfo,
     graph::GraphTexture,
     light::LightState,
-    lighting::LightingConstants,
+    lighting::Lighting,
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
@@ -94,6 +95,7 @@ pub use self::{
     material::MaterialParam,
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
+    shadow_map::ShadowMap,
     shape2d::{LineData, PointData, RectData, ShapeStyle},
     shape3d::{CubeData, SurfaceColor},
     state::{CmpType, DrawMode},
@@ -237,6 +239,7 @@ impl GraphicsState {
     ) -> Result<Option<Screen>, GraphicsError> {
         match self.get() {
             Ok(graphics) => {
+                graphics.check_not_shadow_map()?;
                 // 画像に描くものが、替える前の画面のZバッファを使うことがある。
                 graphics.render_vertex()?;
                 Screen::new(&graphics.device, width, height, &graphics.main_desc).map(Some)
@@ -297,6 +300,8 @@ pub(crate) struct Graphics {
     target: RefCell<Target>,
     /// Zバッファを使う画像。`None`なら、描画先に合わせて選ぶ。
     z_buffer_graph: RefCell<Option<Graph>>,
+    /// 影を付けるために使うシャドウマップ。
+    shadow_maps: shadow_map::Slots,
     /// 表画面に描いているときに、最後に表示した時刻。
     front_copied_at: Cell<Instant>,
     /// 描画画面の代わりに表示する、利用者の画像。最初に使うときに、画面と同じ大きさで作る。
@@ -314,7 +319,9 @@ impl Graphics {
     /// まだ描いていないものを描いた後の、現在の描画先を返す。
     ///
     /// マルチサンプルの描画先では、`texture`に最新の内容がない。内容を読むなら、先に`resolve_target`を呼ぶ。
+    /// シャドウマップに描いている間は、`Error`を返す。
     pub(crate) fn screen(&self) -> Result<Screen, GraphicsError> {
+        self.check_not_shadow_map()?;
         self.render_vertex()?;
         Ok(self.target.borrow().screen.clone())
     }
@@ -338,12 +345,23 @@ impl Graphics {
         texture: &ID3D11ShaderResourceView,
         vertices: &[Vertex],
     ) -> Result<(), GraphicsError> {
+        let shadow_state;
+        let state = if self.draws_shadow_map() {
+            // 2D描画には、光源から見た位置がない。
+            if state.three_d.is_none() {
+                return Err(GraphicsError::ShadowMapDrawing);
+            }
+            shadow_state = state.into_shadow_map();
+            &shadow_state
+        } else {
+            state
+        };
         self.with_destination(|destination| self.batch.push(destination, state, texture, vertices))
     }
 
     /// `Surface::lighting`を使う図形の、ライトの計算の値を設定する。
-    fn set_lighting(&self, constants: &LightingConstants) -> Result<(), GraphicsError> {
-        self.with_destination(|destination| self.batch.set_lighting(destination, constants))
+    fn set_lighting(&self, lighting: &Lighting) -> Result<(), GraphicsError> {
+        self.with_destination(|destination| self.batch.set_lighting(destination, lighting))
     }
 
     /// まだ描いていないものを描く。
@@ -428,6 +446,7 @@ impl Inner {
             main: RefCell::new(main),
             main_desc,
             z_buffer_graph: RefCell::default(),
+            shadow_maps: RefCell::default(),
             front_copied_at: Cell::new(Instant::now()),
             user_image: RefCell::new(None),
             filter_works: RefCell::default(),
@@ -441,6 +460,7 @@ impl Inner {
 
     fn screen_flip(&self) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
+        graphics.check_not_shadow_map()?;
         // ログを描けなくても、描画済みの画面は表示する。
         let log_result = self.draw_log(&graphics);
         self.present_screen(&graphics.main_screen()?)?;
