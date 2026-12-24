@@ -74,6 +74,7 @@ pub use sound::{
     SoundDataError,
     SoundFormat,
     SoundId,
+    StereoFrames,
     VolumeCurve,
     clamp_pan,
     clamp_volume,

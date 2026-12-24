@@ -9,12 +9,12 @@ pub(super) const SAMPLE_NUM: RangeInclusive<usize> = 16..=65536;
 ///
 /// 値は実部と虚部の組で、振幅が1の正弦波の成分の大きさが1になるように割ってある。`samples`の長さは
 /// 2のべき乗でなければならない。
-pub(super) fn spectrum(samples: &[f32]) -> Vec<[f64; 2]> {
+pub(super) fn spectrum(samples: &[f64]) -> Vec<[f64; 2]> {
     let len = samples.len();
     debug_assert!(len.is_power_of_two() && len >= 2);
     let shift = usize::BITS - len.trailing_zeros();
     let mut values: Vec<[f64; 2]> = (0..len)
-        .map(|index| [f64::from(samples[index.reverse_bits() >> shift]), 0.0])
+        .map(|index| [samples[index.reverse_bits() >> shift], 0.0])
         .collect();
     let twiddles: Vec<[f64; 2]> = (0..len / 2)
         .map(|index| {

@@ -15,6 +15,14 @@ pub(super) fn try_vec<T: Clone>(len: usize, value: T) -> Result<Vec<T>, SoundDat
     Ok(values)
 }
 
+/// `sample_num`組の標本のバイト数。`usize`に収まらなければ、メモリに置けないものとする。
+fn byte_len(format: &SoundFormat, sample_num: u64) -> Result<usize, SoundDataError> {
+    usize::try_from(sample_num)
+        .ok()
+        .and_then(|num| num.checked_mul(format.block_align()))
+        .ok_or(SoundDataError::OutOfMemory)
+}
+
 /// 標本を読み書きできる音です。DxLibのソフトウエアサウンドハンドルに当たります。
 ///
 /// メモリ上のデータなので、音を出力する機器や、ライブラリの初期化がなくても使えます。再生するときは、
@@ -72,10 +80,7 @@ impl SoftSound {
     #[doc(alias = "MakeSoftSound")]
     pub fn new(format: SoundFormat, sample_num: u64) -> Result<Self, SoundDataError> {
         format.validate()?;
-        let len = usize::try_from(sample_num)
-            .ok()
-            .and_then(|num| num.checked_mul(format.block_align()))
-            .ok_or(SoundDataError::OutOfMemory)?;
+        let len = byte_len(&format, sample_num)?;
         let silence = if format.sample == SampleFormat::U8 {
             128
         } else {
@@ -93,15 +98,29 @@ impl SoftSound {
     ///
     /// メモリが足りないときは[`SoundDataError::OutOfMemory`]。
     pub fn from_pcm(sound: &PcmSound) -> Result<Self, SoundDataError> {
+        let format = sound.format();
+        // 1つのデータを何度もつなげた音では、実際のメモリより長くなりうる。
+        let len = byte_len(&format, sound.total_samples())?;
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(sound.parts().map(<[u8]>::len).sum())
+            .try_reserve_exact(len)
             .map_err(|_| SoundDataError::OutOfMemory)?;
         sound.parts().for_each(|part| bytes.extend_from_slice(part));
-        Ok(Self {
-            format: sound.format(),
-            bytes,
-        })
+        Ok(Self { format, bytes })
+    }
+
+    /// 標本を複製して、再生できる音を作ります。
+    ///
+    /// # Errors
+    ///
+    /// メモリが足りないときは[`SoundDataError::OutOfMemory`]。
+    pub fn to_pcm(&self) -> Result<PcmSound, SoundDataError> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.bytes.len())
+            .map_err(|_| SoundDataError::OutOfMemory)?;
+        bytes.extend_from_slice(&self.bytes);
+        PcmSound::new(self.format, bytes)
     }
 
     /// WAVファイルの形式で書き込みます。
@@ -160,7 +179,8 @@ impl SoftSound {
     /// 標本を整数で読みます。`ReadSoftSoundData`に当たります。
     ///
     /// 整数の形式では、格納されている値をそのまま返します。範囲は、8ビットでは0から255まで(128が無音)、
-    /// 16ビットでは-32768から32767までです。浮動小数点数の形式では、32768を掛け、最も近い整数に丸めます。
+    /// 16ビットでは-32768から32767までです。浮動小数点数の形式では、32768を掛けて最も近い整数に丸め、
+    /// `i32`で表せる範囲に収めます。非数は0とします。
     ///
     /// # Errors
     ///
@@ -208,6 +228,7 @@ impl SoftSound {
     /// 標本を、-1から1までを基準とする値で書き込みます。`WriteSoftSoundDataF`に当たります。
     ///
     /// 整数の形式では、最も近い値に丸め、表せる範囲に収めます。非数は無音とします。
+    /// 浮動小数点数の形式では、非数や無限大もそのまま書き込みます。
     ///
     /// # Errors
     ///
@@ -245,6 +266,7 @@ impl SoftSound {
     ///
     /// 波形の周期を探し、5ミリ秒から20ミリ秒までの長さの波形を、加えるか取り除きます。長さを大きく変えると、
     /// 音質が下がります。終わりの20ミリ秒ほどは、無音になることがあります。
+    /// 2倍を超えて長くすると、その部分も長くなります。
     /// 計算は32ビットの浮動小数点数で行います。
     ///
     /// # Errors
@@ -262,6 +284,8 @@ impl SoftSound {
     ///
     /// 長さを半分にすると、音程は1オクターブ上がります。長さを変えずに音程だけを変えるときは、
     /// [`Self::write_time_stretch`]で長さを変えた波形を渡します。計算は32ビットの浮動小数点数で行います。
+    ///
+    /// 1つの標本の計算に100個以上の標本を使うため、数分の音では何秒もかかることがあります。
     ///
     /// # Errors
     ///
@@ -407,13 +431,13 @@ impl SoftSound {
         let start = position as usize * block_align;
         let mut frame = [0.0; super::MAX_CHANNELS];
         let frame = &mut frame[..channels];
-        let samples: Vec<f32> = self.bytes[start..start + sample_num * block_align]
+        let samples: Vec<f64> = self.bytes[start..start + sample_num * block_align]
             .chunks_exact(block_align)
             .map(|bytes| {
                 self.format.sample.decode(bytes, frame);
                 match channel {
-                    Some(channel) => frame[channel],
-                    None => frame.iter().sum::<f32>() / channels as f32,
+                    Some(channel) => frame[channel].into(),
+                    None => frame.iter().copied().map(f64::from).sum::<f64>() / channels as f64,
                 }
             })
             .collect();

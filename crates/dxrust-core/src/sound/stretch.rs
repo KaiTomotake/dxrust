@@ -163,6 +163,33 @@ fn step(
 mod tests {
     use super::*;
 
+    /// 2つ目のチャンネルの`at`と`at + period`だけに値がある波形から求めた周期。
+    fn period(rate: u32, at: usize, period: usize) -> usize {
+        let mut values = vec![0.0; at + period + 1];
+        values[at] = 1.0;
+        values[at + period] = 1.0;
+        Search::new(rate).period(&[vec![0.0; values.len()], values], 0)
+    }
+
+    #[test]
+    fn 決まった範囲から周期を探す() {
+        // 8000Hzでは、5ミリ秒は40、20ミリ秒は160サンプル。
+        for expected in [40, 41, 80, 159, 160] {
+            assert_eq!(period(8000, 0, expected), expected);
+        }
+        // 範囲になければ、最も短い周期とする。
+        assert_eq!(period(8000, 0, 39), 40);
+        assert_eq!(period(8000, 0, 161), 40);
+        // 10ミリ秒(80サンプル)の範囲を比べる。
+        assert_eq!(period(8000, 79, 100), 100);
+        assert_eq!(period(8000, 80, 100), 40);
+        // 周波数の上限は384000Hzで、20ミリ秒は7680サンプル。
+        for rate in [384_000, u32::MAX] {
+            assert_eq!(period(rate, 0, 7680), 7680);
+            assert_eq!(period(rate, 0, 7681), 1920);
+        }
+    }
+
     #[test]
     fn 短いほうの長さまでの内積を求める() {
         let a: Vec<f32> = (1..=20_u8).map(f32::from).collect();

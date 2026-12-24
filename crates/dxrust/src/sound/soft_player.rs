@@ -11,7 +11,7 @@ use dxrust_core::{
     SoundId,
 };
 
-use super::backend::{SAMPLES_PER_SEC, Shared};
+use super::backend::Shared;
 use crate::{CoreError, Dx, Error, app::Inner, handle::Handle};
 
 /// 標本を追加しながら再生するプレイヤーのハンドルです。DxLibのソフトサウンドプレイヤーハンドルに当たります。
@@ -66,7 +66,7 @@ impl SoftSoundPlayer {
         let format = self.0.get(inner)?.format;
         // 変換は、ミキサーのロックを取る前に済ませる。
         let frames = SamplePlayer::to_stereo(format, bytes)?;
-        Ok(self.with(inner, |player, _| player.add(&frames))??)
+        Ok(self.with(inner, |player, _| player.add(frames))??)
     }
 }
 
@@ -117,7 +117,9 @@ impl Dx {
     ///
     /// プレイヤーは、作った直後の状態に戻り、続けて使えます。[`SoftSoundPlayer`]を破棄したときに解放します。
     pub fn init_soft_sound_player(&self) {
-        self.enter().sound.shared.mixer().reset_players();
+        let removed = self.enter().sound.shared.mixer().reset_players();
+        // 標本は、ミキサーのロックを手放してから解放する。
+        drop(removed);
     }
 
     /// [`SoftSound`]の一部を、プレイヤーに追加します。`AddDataSoftSoundPlayer`に当たります。
@@ -265,7 +267,10 @@ impl Dx {
     ///
     /// 別の[`Dx`]で作ったプレイヤーを渡したときは[`Error::HandleOwnerMismatch`]。
     pub fn reset_soft_sound_player(&self, player: &SoftSoundPlayer) -> Result<(), Error> {
-        player.with(self.enter(), |player, _| player.reset())
+        let removed = player.with(self.enter(), |player, _| player.reset())?;
+        // 標本は、ミキサーのロックを手放してから解放する。
+        drop(removed);
+        Ok(())
     }
 
     /// 追加した標本のうち、まだ再生していない数を返します。`GetStockDataLengthSoftSoundPlayer`に当たります。
@@ -277,9 +282,7 @@ impl Dx {
         &self,
         player: &SoftSoundPlayer,
     ) -> Result<SoftSoundPlayerStock, Error> {
-        player.with(self.enter(), |player, played| {
-            player.stock(played, SAMPLES_PER_SEC)
-        })
+        player.with(self.enter(), |player, played| player.stock(played))
     }
 
     /// 追加した標本を、すべて再生し終えたかを返します。`CheckSoftSoundPlayerNoneData`に当たります。

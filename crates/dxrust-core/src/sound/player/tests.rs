@@ -8,8 +8,8 @@ fn format(samples_per_sec: u32, channels: u16) -> SoundFormat {
 }
 
 /// 左右に同じ値を並べる。
-fn frames(values: &[f32]) -> Vec<[f32; 2]> {
-    values.iter().map(|&value| [value; 2]).collect()
+fn frames(values: &[f32]) -> StereoFrames {
+    StereoFrames::new(values.iter().map(|&value| [value; 2])).unwrap()
 }
 
 /// `values`を追加し、再生を始めたプレイヤーを持つミキサーを作る。
@@ -17,7 +17,7 @@ fn playing(samples_per_sec: u32, values: &[f32]) -> (Mixer, SoundId) {
     let mut mixer = Mixer::new(RATE);
     let id = mixer.add_player(format(samples_per_sec, 1)).unwrap();
     let player = mixer.player_mut(id).unwrap();
-    player.add(&frames(values)).unwrap();
+    player.add(frames(values)).unwrap();
     player.start();
     (mixer, id)
 }
@@ -35,7 +35,7 @@ fn assert_next(mixer: &mut Mixer, expected: &[f32]) {
 
 /// 再生していない標本の数。
 fn stock(mixer: &mut Mixer, id: SoundId, played: u64) -> (u64, u64) {
-    let stock = mixer.player_mut(id).unwrap().stock(played, RATE);
+    let stock = mixer.player_mut(id).unwrap().stock(played);
     (stock.samples, stock.sound_buffer_samples)
 }
 
@@ -43,13 +43,13 @@ fn stock(mixer: &mut Mixer, id: SoundId, played: u64) -> (u64, u64) {
 fn 追加した順に再生し尽きたら無音になる() {
     let (mut mixer, id) = playing(RATE, &[1.0, 2.0]);
     let player = mixer.player_mut(id).unwrap();
-    player.add(&frames(&[3.0])).unwrap();
+    player.add(frames(&[3.0])).unwrap();
     assert_next(&mut mixer, &[1.0, 2.0]);
     assert_next(&mut mixer, &[3.0, 0.0, 0.0]);
     assert_next(&mut mixer, &[0.0]);
     let player = mixer.player_mut(id).unwrap();
     assert!(player.is_playing());
-    player.add(&frames(&[4.0, 5.0])).unwrap();
+    player.add(frames(&[4.0, 5.0])).unwrap();
     assert_next(&mut mixer, &[4.0, 5.0, 0.0]);
 }
 
@@ -58,7 +58,7 @@ fn 始めるまで鳴らさず止めたら続きから鳴らす() {
     let mut mixer = Mixer::new(RATE);
     let id = mixer.add_player(format(RATE, 1)).unwrap();
     let player = mixer.player_mut(id).unwrap();
-    player.add(&frames(&[1.0, 2.0, 3.0])).unwrap();
+    player.add(frames(&[1.0, 2.0, 3.0])).unwrap();
     assert!(!player.is_playing());
     assert_next(&mut mixer, &[0.0, 0.0]);
     mixer.player_mut(id).unwrap().start();
@@ -78,11 +78,14 @@ fn 始めるまで鳴らさず止めたら続きから鳴らす() {
 fn 作った直後の状態に戻す() {
     let (mut mixer, id) = playing(400, &[1.0, 2.0, 3.0, 4.0]);
     assert_next(&mut mixer, &[1.0, 1.4, 1.8, 2.2]);
-    mixer.player_mut(id).unwrap().reset();
+    // 戻り値は、戻す前の状態を持つ。
+    let before = mixer.player_mut(id).unwrap().reset();
+    assert!(before.is_playing());
+    assert_eq!(before.stock(4).samples, 3);
     assert_eq!(stock(&mut mixer, id, 0), (0, 0));
     assert!(!mixer.player_mut(id).unwrap().is_playing());
     let player = mixer.player_mut(id).unwrap();
-    player.add(&frames(&[5.0, 5.0])).unwrap();
+    player.add(frames(&[5.0, 5.0])).unwrap();
     assert_next(&mut mixer, &[0.0]);
     mixer.player_mut(id).unwrap().start();
     // 端数も残らない。
@@ -97,7 +100,9 @@ fn すべてのプレイヤーを戻す() {
     let second = mixer.add_player(format(RATE, 1)).unwrap();
     assert_ne!(first, second);
     mixer.player_mut(second).unwrap().start();
-    mixer.reset_players();
+    assert_eq!(mixer.player_count(), 2);
+    assert_eq!(mixer.reset_players().len(), 2);
+    assert_eq!(mixer.player_count(), 2);
     for id in [first, second] {
         assert!(!mixer.player_mut(id).unwrap().is_playing());
         assert_eq!(stock(&mut mixer, id, 0), (0, 0));
@@ -121,6 +126,24 @@ fn 出力の周波数に合わせて補間する() {
 }
 
 #[test]
+fn 左右を別々に補間する() {
+    let mut mixer = Mixer::new(RATE);
+    let id = mixer.add_player(format(500, 2)).unwrap();
+    let player = mixer.player_mut(id).unwrap();
+    let frames = [[1.0, 0.0], [0.0, 1.0]];
+    player
+        .add(StereoFrames::new(frames.into_iter()).unwrap())
+        .unwrap();
+    player.start();
+    let mut output = [[7.0; 2]; 5];
+    mixer.render(&mut output);
+    assert_eq!(
+        output,
+        [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0], [0.0, 0.5], [0.0, 0.0]]
+    );
+}
+
+#[test]
 fn 分けて追加し分けて混ぜても途切れない() {
     let values: Vec<f32> = (0..300).map(|i| (i as f32 * 0.37).sin()).collect();
     let (mut whole, _) = playing(700, &values);
@@ -129,7 +152,7 @@ fn 分けて追加し分けて混ぜても途切れない() {
     let (mut mixer, id) = playing(700, &values[..50]);
     let mut output = Vec::new();
     for (index, added) in values[50..].chunks(25).enumerate() {
-        mixer.player_mut(id).unwrap().add(&frames(added)).unwrap();
+        mixer.player_mut(id).unwrap().add(frames(added)).unwrap();
         let mut part = vec![[0.0; 2]; 30 + index % 3];
         mixer.render(&mut part);
         output.extend(part);
@@ -143,7 +166,7 @@ fn 尽きた後に追加した標本は先頭から鳴る() {
     let (mut mixer, id) = playing(400, &[1.0]);
     assert_next(&mut mixer, &[1.0, 0.6, 0.2, 0.0]);
     let player = mixer.player_mut(id).unwrap();
-    player.add(&frames(&[2.0, 4.0])).unwrap();
+    player.add(frames(&[2.0, 4.0])).unwrap();
     assert_next(&mut mixer, &[2.0, 2.8, 3.6]);
 }
 
@@ -152,7 +175,7 @@ fn 音と混ざり一緒に止まる() {
     let (mut mixer, id) = playing(RATE, &[0.25; 6]);
     let second = mixer.add_player(format(RATE, 1)).unwrap();
     let player = mixer.player_mut(second).unwrap();
-    player.add(&frames(&[0.125; 2])).unwrap();
+    player.add(frames(&[0.125; 2])).unwrap();
     player.start();
     let bytes = [0.5_f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
     let sound = mixer.add(PcmSound::new(format(RATE, 1), bytes).unwrap(), []);
@@ -200,9 +223,17 @@ fn 機器が再生し終えていない数を返す() {
     // 無音の間に進んだ分を、次に追加した標本から引かない。
     mixer.render(&mut output);
     let player = mixer.player_mut(id).unwrap();
-    player.add(&frames(&[1.0; 5])).unwrap();
+    player.add(frames(&[1.0; 5])).unwrap();
     mixer.render(&mut output);
-    for (played, expected) in [(24, 6), (25, 5), (40, 5), (42, 3), (45, 0)] {
+    for (played, expected) in [
+        (24, 6),
+        (25, 5),
+        (30, 5),
+        (39, 5),
+        (40, 5),
+        (42, 3),
+        (45, 0),
+    ] {
         assert_eq!(stock(&mut mixer, id, played), (0, expected), "{played}");
     }
 }
@@ -232,13 +263,22 @@ fn 古い記録を捨てても正しい数を返す() {
     assert_eq!(mixer.player_mut(id).unwrap().snapshots.len(), MAX_SNAPSHOTS);
 }
 
+/// 標本をまとめ、結果をすべて取り出す。
+fn to_stereo(format: SoundFormat, bytes: &[u8]) -> Vec<[f32; 2]> {
+    let mut frames = SamplePlayer::to_stereo(format, bytes).unwrap();
+    let mut values = Vec::new();
+    while let [Some(frame), _] = frames.first_two() {
+        values.push(frame);
+        frames.advance(1);
+    }
+    values
+}
+
 #[test]
 fn 標本を左右にまとめる() {
     let bytes =
         |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    let convert = |channels, values: &[f32]| {
-        SamplePlayer::to_stereo(format(RATE, channels), &bytes(values)).unwrap()
-    };
+    let convert = |channels, values: &[f32]| to_stereo(format(RATE, channels), &bytes(values));
     assert_eq!(convert(1, &[1.0, 2.0]), [[1.0; 2], [2.0; 2]]);
     assert_eq!(convert(2, &[1.0, 2.0, 3.0, 4.0]), [[1.0, 2.0], [3.0, 4.0]]);
     assert_eq!(convert(2, &[1.0, 2.0, 3.0]), [[1.0, 2.0]]);
@@ -253,16 +293,10 @@ fn 標本を左右にまとめる() {
         channel_mask: 0x4 | 0x8 | 0x100,
         ..format(RATE, 3)
     };
-    assert_eq!(
-        SamplePlayer::to_stereo(masked, &bytes(&[1.0, 2.0, 0.0])),
-        Ok(vec![[half; 2]])
-    );
+    assert_eq!(to_stereo(masked, &bytes(&[1.0, 2.0, 0.0])), [[half; 2]]);
     let bytes = [0, 128, 192];
     let format = SoundFormat::new(RATE, 1, SampleFormat::U8);
-    assert_eq!(
-        SamplePlayer::to_stereo(format, &bytes),
-        Ok(frames(&[-1.0, 0.0, 0.5]))
-    );
+    assert_eq!(to_stereo(format, &bytes), [[-1.0; 2], [0.0; 2], [0.5; 2]]);
 }
 
 #[test]
@@ -275,7 +309,10 @@ fn 扱えない形式を拒否する() {
         };
         let format = format(samples_per_sec, channels);
         assert_eq!(mixer.add_player(format), Err(error.clone()));
-        assert_eq!(SamplePlayer::to_stereo(format, &[0; 64]), Err(error));
+        assert_eq!(
+            SamplePlayer::to_stereo(format, &[0; 64]).unwrap_err(),
+            error
+        );
     }
 }
 

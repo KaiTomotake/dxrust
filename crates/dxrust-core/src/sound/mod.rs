@@ -7,6 +7,7 @@ mod clock;
 mod error;
 mod fft;
 mod format;
+mod frames;
 mod level;
 mod loop_area;
 mod mixer;
@@ -22,6 +23,7 @@ mod wav;
 pub use clock::OutputClock;
 pub use error::SoundDataError;
 pub use format::{SampleFormat, SoundFormat};
+pub use frames::StereoFrames;
 pub use level::{
     MIN_VOLUME,
     VolumeCurve,

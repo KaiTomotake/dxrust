@@ -19,7 +19,7 @@ use dxrust::{
     SoundDataError,
     SoundError,
     SoundFormat,
-    testing::{ManualSoundOutput, sound_count},
+    testing::{ManualSoundOutput, player_count},
     windows::Win32::Foundation::ERROR_PATH_NOT_FOUND,
 };
 
@@ -267,6 +267,48 @@ fn まだ再生していない数を調べる() {
 }
 
 #[test]
+fn 出力と異なる周波数の標本を再生する() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    let player = started(&dx, SoundFormat::new(22050, 1, SampleFormat::I16));
+    let count = 10 + BLOCK / 2;
+    let values: Vec<i16> = (0..count as i16).map(|value| value * 2).collect();
+    dx.add_direct_data_soft_sound_player(&player, &bytes(&values))
+        .unwrap();
+    // 1標本が2フレームになり、間は中央の値になる。
+    assert_eq!(next(&output), [[0.0; 2], [1.0; 2], [2.0; 2], [3.0; 2]]);
+    let length = dx.stock_data_length_soft_sound_player(&player).unwrap();
+    assert_eq!(length.samples, 10);
+    // 1ブロックは奇数のフレームなので、次は220番目と221番目の標本の中央から始まる。
+    assert_eq!(BLOCK, 441);
+    assert_eq!(next(&output), [[441.0; 2], [442.0; 2]]);
+}
+
+#[test]
+fn 配置に従って再生する() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    // 前の左、前の右、低音用。低音用は鳴らさない。
+    let format = SoundFormat {
+        channel_mask: 0x1 | 0x2 | 0x8,
+        ..SoundFormat::new(44100, 3, SampleFormat::I16)
+    };
+    let player = started(&dx, format);
+    dx.add_data_soft_sound_player(&player, &soft(format, &[1, 2, 100]), 0, 1)
+        .unwrap();
+    assert_eq!(next(&output), [[1.0, 2.0], [0.0, 0.0]]);
+    // 2チャンネルの音では、配置の指定の有無が違ってもよい。
+    let player = started(&dx, STEREO);
+    let masked = SoundFormat {
+        channel_mask: 3,
+        ..STEREO
+    };
+    dx.add_data_soft_sound_player(&player, &soft(masked, &[3, 4]), 0, 1)
+        .unwrap();
+    assert_eq!(next(&output), [[3.0, 4.0], [0.0, 0.0]]);
+}
+
+#[test]
 fn 八ビットの標本を追加する() {
     let _lock = common::lock();
     let (dx, output) = manual();
@@ -351,11 +393,12 @@ fn 最後の値を破棄すると止まる() {
     dx.add_direct_data_soft_sound_player(&player, &bytes(&[1; 3 * BLOCK]))
         .unwrap();
     let copy = player.clone();
+    assert_eq!(player_count(&dx), 1);
     drop(player);
     assert_eq!(next(&output), [[1.0; 2]]);
     drop(copy);
     assert_eq!(next(&output), [[0.0; 2]]);
-    assert_eq!(sound_count(&dx), 0);
+    assert_eq!(player_count(&dx), 0);
 }
 
 #[test]

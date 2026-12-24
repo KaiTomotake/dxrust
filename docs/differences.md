@@ -541,7 +541,7 @@ DxLibの「ソフトウエア制御サウンド」に当たる機能です。
 | `AddDataSoftSoundPlayer`は、0個の標本を追加すると失敗する | 何もせずに成功する | 数を計算で求めるときに、特別扱いをしなくて済むようにするため |
 | `AddDataSoftSoundPlayer`は、標本が整数か小数かを比べず、32ビットなら受け付ける | `SoundDataError::FormatMismatch`を返す | 大きな雑音が鳴るのを防ぐため |
 | `AddOneDataSoftSoundPlayer`は、8ビットと16ビット以外の形式では不定の値を追加する | どの形式でも追加する | 誤りと考えられるため |
-| `GetStockDataLengthSoftSoundPlayer`の`SoundBufferStockSamples`は、標本が尽きた後の無音も数える | 追加した標本だけを数える | 残りの時間を正しく計算できるようにするため |
+| `GetStockDataLengthSoftSoundPlayer`の`SoundBufferStockSamples`は、標本が尽きた後や、再生を始める前の無音も数える | 追加した標本だけを数える | 残りの時間を正しく計算できるようにするため |
 | `CheckSoftSoundPlayerNoneData`は、一度も再生していないプレイヤーでは、標本がなくても「有効データがある」と返す | 標本がなければ`true`を返す | ヘッダーの説明に合わせるため |
 
 ## Rustの標準機能に任せるもの

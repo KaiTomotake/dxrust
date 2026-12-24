@@ -28,7 +28,7 @@ use windows::{
     core::Interface as _,
 };
 
-pub use self::sound::{ManualSoundOutput, sound_count, use_missing_sound_device};
+pub use self::sound::{ManualSoundOutput, player_count, sound_count, use_missing_sound_device};
 use crate::{
     Dx,
     Error,

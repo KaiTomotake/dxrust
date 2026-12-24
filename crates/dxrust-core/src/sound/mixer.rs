@@ -96,7 +96,7 @@ impl Mixer {
     ///
     /// 形式を扱えないときは[`SoundDataError::UnsupportedFormat`]。
     pub fn add_player(&mut self, format: SoundFormat) -> Result<SoundId, SoundDataError> {
-        let player = SamplePlayer::new(format)?;
+        let player = SamplePlayer::new(format, self.samples_per_sec)?;
         let id = self.new_id();
         self.players.insert(id, player);
         Ok(id)
@@ -112,9 +112,15 @@ impl Mixer {
         self.players.get_mut(&id)
     }
 
-    /// すべてのプレイヤーを、作った直後の状態に戻します。
-    pub fn reset_players(&mut self) {
-        self.players.values_mut().for_each(SamplePlayer::reset);
+    /// 登録したプレイヤーの数を返します。
+    pub fn player_count(&self) -> usize {
+        self.players.len()
+    }
+
+    /// すべてのプレイヤーを、作った直後の状態に戻します。戻り値は[`SamplePlayer::reset`]と同じです。
+    #[must_use = "ミキサーのロックを手放してから破棄してください"]
+    pub fn reset_players(&mut self) -> Vec<SamplePlayer> {
+        self.players.values_mut().map(SamplePlayer::reset).collect()
     }
 
     /// 音の持ち主がいなくなったことを伝えます。
@@ -177,7 +183,7 @@ impl Mixer {
         }
         if !self.paused {
             for player in self.players.values_mut() {
-                player.mix(output, self.mixed, self.samples_per_sec);
+                player.mix(output, self.mixed);
             }
         }
         for value in output.as_flattened_mut() {

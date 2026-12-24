@@ -2,7 +2,7 @@
 
 use std::{fs::File, path::Path};
 
-use dxrust_core::{PcmSound, SoftSound};
+use dxrust_core::SoftSound;
 
 use super::{Sound, load::check_buffer_num};
 use crate::{Dx, Error, SoundError, error::OsError};
@@ -83,7 +83,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// [`Dx::load_sound_mem_by_mem_image_base`]と同じです。
+    /// - メモリが足りないときは[`SoundDataError::OutOfMemory`](crate::SoundDataError::OutOfMemory)。
+    /// - ほかは[`Dx::load_sound_mem_by_mem_image_base`]と同じです。
     pub fn load_sound_mem_from_soft_sound(
         &self,
         soft_sound: &SoftSound,
@@ -91,7 +92,6 @@ impl Dx {
     ) -> Result<Sound, Error> {
         self.enter();
         check_buffer_num(buffer_num)?;
-        let data = PcmSound::new(soft_sound.format(), soft_sound.data_image().to_vec())?;
-        self.create_sound(data, buffer_num, None)
+        self.create_sound(soft_sound.to_pcm()?, buffer_num, None)
     }
 }

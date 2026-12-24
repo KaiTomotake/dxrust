@@ -181,6 +181,62 @@ fn wavの形式で保存する() {
 }
 
 #[test]
+fn 配置のある小数の音を保存する() {
+    let format = SoundFormat {
+        channel_mask: 0x3F,
+        ..SoundFormat::new(48000, 6, F32)
+    };
+    let mut sound = SoftSound::new(format, 2).unwrap();
+    for (index, bytes) in sound.data_image_mut().chunks_mut(4).enumerate() {
+        bytes.copy_from_slice(&(index as f32 * 0.1).to_le_bytes());
+    }
+    let mut file = Vec::new();
+    sound.write_wav(&mut file).unwrap();
+    // `WAVEFORMATEXTENSIBLE`の定義どおりに並べたもの。
+    let expected = [
+        b"RIFF".as_slice(),
+        &(4 + 48 + 12 + 8 + 48_u32).to_le_bytes(),
+        b"WAVEfmt ",
+        &40_u32.to_le_bytes(),
+        &0xFFFE_u16.to_le_bytes(),
+        &6_u16.to_le_bytes(),
+        &48000_u32.to_le_bytes(),
+        &(48000 * 24_u32).to_le_bytes(),
+        &24_u16.to_le_bytes(),
+        &32_u16.to_le_bytes(),
+        &22_u16.to_le_bytes(),
+        &32_u16.to_le_bytes(),
+        &0x3F_u32.to_le_bytes(),
+        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+        &[
+            3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+        ],
+        b"fact",
+        &4_u32.to_le_bytes(),
+        &2_u32.to_le_bytes(),
+        b"data",
+        &48_u32.to_le_bytes(),
+        sound.data_image(),
+    ]
+    .concat();
+    assert_eq!(file, expected);
+    let loaded = SoftSound::from_pcm(&PcmSound::from_wav(file).unwrap()).unwrap();
+    assert_eq!(loaded, sound);
+}
+
+#[test]
+fn 再生できる音に変換する() {
+    let format = SoundFormat::new(8000, 2, SampleFormat::U8);
+    let mut sound = SoftSound::new(format, 2).unwrap();
+    sound.data_image_mut().copy_from_slice(&[1, 2, 3, 4]);
+    let pcm = sound.to_pcm().unwrap();
+    assert_eq!(pcm.format(), format);
+    assert_eq!(pcm.total_samples(), 2);
+    assert_eq!(pcm.loop_area(), None);
+    assert_eq!(SoftSound::from_pcm(&pcm).unwrap(), sound);
+}
+
+#[test]
 fn 書き込みの失敗を返す() {
     let sound = SoftSound::new(SoundFormat::new(8000, 1, SampleFormat::U8), 3).unwrap();
     // 先頭の部分、標本、最後の1バイトのそれぞれで、書き込む場所が足りなくなる。
@@ -529,6 +585,50 @@ fn どの形式でも長さと音程を変える() {
     }
 }
 
+#[test]
+fn 三チャンネル以上でもすべてのチャンネルを変える() {
+    // 最初のチャンネルは無音なので、ほかのチャンネルから周期を求める。
+    let wave = sine(73.0, 4000);
+    let values: Vec<f32> = wave.iter().flat_map(|&v| [0.0, v * 0.5, v]).collect();
+    let source = floats(8000, 3, &values);
+    let mono = floats(8000, 1, &wave);
+    for change in [stretch, shift] {
+        for len in [3000, 5500] {
+            let dest = change(&source, len);
+            let expected = channel(&change(&mono, len), 0);
+            assert_eq!(channel(&dest, 0), vec![0.0; len as usize]);
+            assert_close(
+                &channel(&dest, 1),
+                expected.iter().map(|&v| f64::from(v) * 0.5),
+                1e-7,
+            );
+            assert_eq!(channel(&dest, 2), expected);
+        }
+    }
+}
+
+#[test]
+fn 同じ長さの音にはそのまま複製する() {
+    for sample in FORMATS {
+        // 2チャンネルの音では、配置の指定の有無が違ってもよい。
+        let format = SoundFormat::new(8000, 2, sample);
+        let mut source = SoftSound::new(format, 50).unwrap();
+        for (index, byte) in source.data_image_mut().iter_mut().enumerate() {
+            *byte = (index * 37 % 251) as u8;
+        }
+        let masked = SoundFormat {
+            channel_mask: 3,
+            ..format
+        };
+        let mut stretched = SoftSound::new(masked, 50).unwrap();
+        let mut shifted = stretched.clone();
+        source.write_time_stretch(&mut stretched).unwrap();
+        source.write_pitch_shift(&mut shifted).unwrap();
+        assert_eq!(stretched.data_image(), source.data_image(), "{sample:?}");
+        assert_eq!(shifted.data_image(), source.data_image(), "{sample:?}");
+    }
+}
+
 /// 補間の係数。`x`は中心からの距離で、64以上では0。
 fn kernel(x: f64) -> f64 {
     if x == 0.0 {
@@ -710,6 +810,16 @@ fn 整数の形式の音を解析する() {
             );
         }
     }
+}
+
+#[test]
+fn 極端に大きい値の平均があふれない() {
+    let sound = floats(44100, 2, &[f32::MAX; 32]);
+    let mut buffer = [0.0; 8];
+    sound.fft_vibration(None, 0, 16, &mut buffer).unwrap();
+    // 直流は2倍の値になり、`f32`では表せない。
+    assert_eq!(buffer[0], f32::INFINITY);
+    assert_eq!(buffer[1..], [0.0; 7]);
 }
 
 #[test]
