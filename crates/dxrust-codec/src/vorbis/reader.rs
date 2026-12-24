@@ -448,7 +448,7 @@ struct LinkScan {
     setup: Option<(Vec<u8>, Modes)>,
     index: Vec<IndexEntry>,
     /// 書かれた位置から、そこまでの標本の数を引いた値と、その値になる標本の位置。値が、最後に加えたものより
-    /// `JITTER_DIVISOR`で決まる誤差を超えて増えたときだけ加える。
+    /// `JITTER_DIVISOR`で決まる誤差を超えて増えたときだけ加える。減ったときは、時刻が重ならないように、そのまま続ける。
     offsets: Vec<(u64, i128)>,
     /// ここまでの標本の数。
     len: u64,

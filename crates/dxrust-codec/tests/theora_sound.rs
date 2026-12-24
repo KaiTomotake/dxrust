@@ -182,9 +182,18 @@ fn 遅れて始まる音声の終わりを切り落とす() {
 fn 時刻の小さな揺れでは音を途切れさせない() {
     let whole = sound(39);
     let expected = samples(&whole);
-    // 毎秒8000標本では、5ミリ秒は40標本に当たる。
-    for (offsets, gap) in [([0, 8, -8, 40], None), ([0, 20, 40, 41], Some(41))] {
+    // 5ミリ秒は、毎秒8000標本では40標本、44100標本では220.5標本に当たる。時刻が戻るときは、そのまま続ける。
+    for (rate, offsets, gap) in [
+        (8000, [0, 8, -8, 40], None),
+        (8000, [0, 20, 40, 41], Some(41)),
+        (8000, [0, -500, -500, -500], None),
+        (44100, [0, 100, -100, 220], None),
+        (44100, [0, 100, 200, 221], Some(221)),
+    ] {
+        let mut config = sound_config();
+        config.rate = rate;
         let mut pages = whole.clone();
+        pages[0] = config.pages(2, &small_packets(&[1])).remove(0);
         // 最初のページの位置は、音声の始まりを決めるので変えない。最後のページは、終わりも決めるので変えない。
         for (page, offset) in pages[3..].iter_mut().zip(offsets) {
             page.granule += offset;

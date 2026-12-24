@@ -181,7 +181,7 @@ impl Dx {
 
     /// 動画ファイルの映像の幅と高さを返します。`GetMovieImageSize_File`に当たります。
     ///
-    /// [`Dx::open_movie_to_graph`]で開いたときの画像の大きさと同じです。
+    /// [`Dx::open_movie_to_graph`]で開いたときの画像の大きさと同じです。Ogg Theoraの動画では、ファイル全体を1度読みます。
     ///
     /// # Errors
     ///

@@ -886,7 +886,12 @@ fn 音声だけを読めなくなっても映像は続く() {
     dx.end().unwrap();
     let log = read_log();
     let mut lines = log.lines().filter(|line| line.contains(text));
-    assert!(lines.next().unwrap().contains("読み取れません"));
+    let source = FileIoError::from(io::Error::from(io::ErrorKind::PermissionDenied));
+    let line = lines.next().unwrap();
+    assert!(
+        line.ends_with(&format!("{text}動画ファイルを読み取れません: {source}")),
+        "{line}"
+    );
     assert_eq!(lines.next(), None);
 }
 

@@ -35,6 +35,7 @@ use crate::{
     OsError,
     app::Inner,
     handle::{Handle, HandleType, Resource, WeakHandle},
+    log::Chain,
     system::now_hi_performance_count,
 };
 
@@ -382,8 +383,9 @@ impl MovieResource {
         {
             // 記録に失敗しても、映像は再生できる。
             let _ = (inner.log).add_system(format_args!(
-                "動画{}の音声を途中から使えません: {error}",
-                file_name(self.path.as_deref())
+                "動画{}の音声を途中から使えません: {}",
+                file_name(self.path.as_deref()),
+                Chain(&error)
             ));
         }
         self.with_decoder(|decoder| {
