@@ -595,6 +595,9 @@ impl<'a> ModelPainter<'a> {
                 self.user_shader(draw, layout, rows, palette.as_deref()),
             )
         } else {
+            // CPUで動かした頂点は、もう広げてある。
+            let width = draw.outline_width.filter(|_| points.is_none());
+            let constants = draw.constants(&rows, normals, width.unwrap_or_default());
             let geometry = match points {
                 Some(points) => {
                     let moved = ListGeometry::library(device, list, points.into_iter())?;
@@ -604,7 +607,7 @@ impl<'a> ModelPainter<'a> {
             };
             let shader = Shader::Library {
                 lighting: draw.lighting.clone(),
-                constants: draw.constants(&rows, normals),
+                constants,
                 bones: palette,
             };
             (geometry, shader)
@@ -802,7 +805,12 @@ impl Command {
 
 impl MeshDraw {
     /// ライブラリのシェーダーに渡す値。
-    fn constants(&self, rows: &BoneRows, normals: [[f32; 4]; 3]) -> [[f32; 4]; 11] {
+    fn constants(
+        &self,
+        rows: &BoneRows,
+        normals: [[f32; 4]; 3],
+        outline_width: f32,
+    ) -> [[f32; 4]; 11] {
         let ColorF { r, g, b, a } = self.material.diffuse;
         let (diffuse_scale, diffuse_offset) = if self.use_vertex_diffuse {
             ([1.0, 1.0, 1.0, self.factor_alpha], [0.0; 4])
@@ -822,7 +830,7 @@ impl MeshDraw {
             row_y,
             row_z,
             origin,
-            [x, y, z, self.outline_width.unwrap_or_default()],
+            [x, y, z, outline_width],
             normal_y,
             normal_z,
             diffuse_scale,

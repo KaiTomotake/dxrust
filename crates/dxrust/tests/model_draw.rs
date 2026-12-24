@@ -15,8 +15,8 @@ use std::{
 use common::{
     assert_pixels,
     graph::{Rgba, clear, screen},
-    model::{bone, f, layer, load, polygon, set_weights, source},
-    scene::{FACING, HEIGHT, WIDTH, builder, in_polygon, ortho, set_ortho_camera, v},
+    model::{bone, f, load, polygon, set_weights, source},
+    scene::{FACING, HEIGHT, WIDTH, builder, in_polygon, set_ortho_camera, v},
 };
 use dxrust::{
     ColorF,
@@ -27,18 +27,20 @@ use dxrust::{
     MatrixD,
     MeshCategory,
     Model,
+    PrimitiveType,
     SemiTransDrawMode,
     Vector,
     VectorD,
+    Vertex3d,
+    get_color,
     testing::Image,
 };
-use dxrust_model::{Material, SourceFrame, SourceMesh, SourceModel};
+use dxrust_model::{DrawBlendMode, Material, SourceFrame, SourceModel};
 
 const BACK: Rgba = [9, 8, 7, 255];
 const RED: Rgba = [255, 0, 0, 255];
 const GREEN: Rgba = [0, 255, 0, 255];
 const BLUE: Rgba = [0, 0, 255, 255];
-const YELLOW: Rgba = [255, 255, 0, 255];
 
 fn init() -> Dx {
     let dx = builder().init().unwrap();
@@ -66,6 +68,11 @@ fn shape_source() -> SourceModel {
     let mut mesh = polygon(0, &SHAPE);
     mesh.back_culling = false;
     source(vec![mesh], vec![material(RED)])
+}
+
+#[track_caller]
+fn assert_same(actual: &Image, expected: &Image) {
+    assert_pixels(actual, |x, y| expected.pixel(x, y));
 }
 
 #[track_caller]
@@ -321,6 +328,373 @@ fn 原点から遠くてもカメラの近くのモデルはずれない() {
             let points = SHAPE.map(|p| p + v(-4.0, 3.0, 0.0));
             assert_polygons(&render(&dx, &model), &[(&points, RED)]);
         }
+    }
+    dx.end().unwrap();
+}
+
+/// モデルと同じ設定で、ワールド座標の多角形を、図形として描く。
+fn draw_polygon(dx: &Dx, points: &[VectorD], color: Rgba) -> Result<(), Error> {
+    let vertices: Vec<_> = points
+        .iter()
+        .map(|&position| Vertex3d {
+            position,
+            normal: FACING,
+            uv: (0.0, 0.0),
+            diffuse: common::graph::color(color),
+            specular: get_color(0, 0, 0),
+        })
+        .collect();
+    dx.set_use_z_buffer_3d(true);
+    dx.set_write_z_buffer_3d(true);
+    dx.draw_primitive_3d(&vertices, PrimitiveType::TriangleFan, None, true)
+}
+
+/// `polygons`を順に描いた画面。
+#[track_caller]
+fn render_polygons(dx: &Dx, polygons: &[([VectorD; 4], Rgba)]) -> Image {
+    render_with(dx, || {
+        polygons
+            .iter()
+            .try_for_each(|(points, color)| draw_polygon(dx, points, *color))
+    })
+}
+
+const GLASS_GREEN: Rgba = [0, 255, 0, 128];
+const GLASS_BLUE: Rgba = [0, 0, 255, 100];
+
+/// 手前から、半透明の青、半透明の緑、不透明な赤の順に重なるモデル。緑、赤、青の順に並び、
+/// 材質の番号は、赤、青、緑の順。
+fn layered_source() -> SourceModel {
+    let meshes = vec![
+        polygon(2, &square(20.0, 40.0)),
+        polygon(0, &square(30.0, 50.0)),
+        polygon(1, &square(10.0, 30.0)),
+    ];
+    source(
+        meshes,
+        [RED, GLASS_BLUE, GLASS_GREEN].map(material).to_vec(),
+    )
+}
+
+#[test]
+fn 半透明のメッシュを不透明なメッシュの後に描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let model = load(&dx, layered_source());
+    let red = (square(30.0, 50.0), RED);
+    let green = (square(20.0, 40.0), GLASS_GREEN);
+    let blue = (square(10.0, 30.0), GLASS_BLUE);
+    let [ordered, by_material, solid, glass] = [
+        &[red, green, blue][..],
+        &[red, blue, green],
+        &[red],
+        &[green, blue],
+    ]
+    .map(|polygons| render_polygons(&dx, polygons));
+    // 描く順序で、手前の青に隠れる緑が変わる。
+    assert!(ordered.pixels != by_material.pixels);
+    assert!(ordered.pixels != render_polygons(&dx, &[green, red, blue]).pixels);
+
+    let mut numbered = layered_source();
+    numbered.material_number_order_draw = true;
+    let numbered = load(&dx, numbered);
+    assert!(!dx.model_material_number_order_flag(&model).unwrap());
+    assert!(dx.model_material_number_order_flag(&numbered).unwrap());
+    let nothing = render_polygons(&dx, &[]);
+    let all = render_polygons(&dx, &[green]);
+    for (mode, by_order, by_number) in [
+        (SemiTransDrawMode::Always, &ordered, &by_material),
+        // 材質の番号の順に描くモデルは、すべてを不透明とみなす。
+        (SemiTransDrawMode::NotSemiTransOnly, &solid, &by_material),
+        (SemiTransDrawMode::SemiTransOnly, &glass, &nothing),
+    ] {
+        dx.set_model_semi_trans_draw_mode(mode);
+        for (model, whole) in [(&model, by_order), (&numbered, by_number)] {
+            assert_same(&render(&dx, model), whole);
+            let frame = render_with(&dx, || dx.draw_model_frame(model, 0));
+            assert_same(&frame, by_order);
+            // 1つのメッシュと三角形のリストは、いつも描く。
+            for draw in [Dx::draw_model_mesh, Dx::draw_model_triangle_list] {
+                let image = render_with(&dx, || draw(&dx, model, 0));
+                assert_same(&image, &all);
+            }
+        }
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 不透明度を下げても元から不透明なメッシュを先に描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let model = load(&dx, layered_source());
+    dx.set_model_opacity_rate(&model, 0.5).unwrap();
+    let image = render(&dx, &model);
+    // すべて半透明になる。赤が先でなければ、緑と青の奥に赤が残らない。
+    let expected = |[r, g, b, a]: Rgba, back: [f64; 3]| {
+        let alpha = f64::from(a) / 255.0 * 0.5;
+        let color = [r, g, b].map(f64::from);
+        [0, 1, 2].map(|i| back[i] + (color[i] - back[i]) * alpha)
+    };
+    let red = expected(RED, [9.0, 8.0, 7.0]);
+    let green = expected(GLASS_GREEN, red);
+    let blue = expected(GLASS_BLUE, green);
+    let center = |offset| image.pixel(WIDTH / 2 + offset, HEIGHT / 2);
+    for (offset, expected) in [(12, red), (7, green), (2, blue)] {
+        let actual = center(offset);
+        for i in 0..3 {
+            // 3回までの、8ビットへの丸めの誤差。
+            assert!(
+                (f64::from(actual[i]) - expected[i]).abs() <= 2.0,
+                "{actual:?} {expected:?}"
+            );
+        }
+    }
+    dx.set_model_semi_trans_draw_mode(SemiTransDrawMode::NotSemiTransOnly);
+    assert_pixels(&render(&dx, &model), |_, _| BACK);
+    dx.end().unwrap();
+}
+
+#[test]
+fn 表示しないメッシュは描かない() {
+    let _lock = common::lock();
+    let dx = init();
+    let mut hidden = SourceFrame {
+        visible: false,
+        parent: Some(0),
+        meshes: vec![polygon(1, &square(6.0, 30.0))],
+        ..Default::default()
+    };
+    let mut model = source(
+        vec![polygon(0, &square(10.0, 50.0))],
+        vec![material(RED), material(GREEN)],
+    );
+    model.frames.push(hidden.clone());
+    // 隠したフレームの子も隠れる。
+    (hidden.visible, hidden.parent) = (true, Some(1));
+    model.frames.push(hidden);
+    let model = load(&dx, model);
+    let red = square(10.0, 50.0);
+    let shown = |dx: &Dx| assert_polygons(&render(dx, &model), &[(&red, RED)]);
+    let nothing = |image: Image| assert_pixels(&image, |_, _| BACK);
+    shown(&dx);
+    for frame in [1, 2] {
+        nothing(render_with(&dx, || dx.draw_model_frame(&model, frame)));
+        nothing(render_with(&dx, || dx.draw_model_mesh(&model, frame)));
+        nothing(render_with(&dx, || {
+            dx.draw_model_triangle_list(&model, frame)
+        }));
+    }
+
+    dx.set_model_visible(&model, false).unwrap();
+    nothing(render(&dx, &model));
+    nothing(render_with(&dx, || dx.draw_model_mesh(&model, 0)));
+    dx.set_model_visible(&model, true).unwrap();
+    shown(&dx);
+    dx.set_model_mesh_category_visible(&model, MeshCategory::Normal, false)
+        .unwrap();
+    nothing(render(&dx, &model));
+    nothing(render_with(&dx, || dx.draw_model_triangle_list(&model, 0)));
+    dx.set_model_mesh_category_visible(&model, MeshCategory::Normal, true)
+        .unwrap();
+    shown(&dx);
+
+    // 材質と倍率のアルファの積が1e-7以下なら、合成しない方法でも、頂点の色を使っても描かない。
+    let mut faint = material(RED);
+    faint.draw_blend_mode = DrawBlendMode::NoBlend;
+    let mut mesh = polygon(0, &square(10.0, 50.0));
+    mesh.vertex_colors = vec![ColorF::new(1.0, 0.0, 0.0, 1.0)];
+    let faint = load(&dx, source(vec![mesh], vec![faint]));
+    let scale = |alpha| ColorF::new(1.0, 1.0, 1.0, alpha);
+    for use_vertex_color in [false, true] {
+        dx.set_model_use_vertex_diffuse_color(&faint, use_vertex_color)
+            .unwrap();
+        for (alpha, is_drawn) in [(2e-7, true), (1e-7, false), (0.0, false), (-1.0, false)] {
+            dx.set_model_diffuse_color_scale(&faint, scale(alpha))
+                .unwrap();
+            let image = render(&dx, &faint);
+            let center = image.pixel(WIDTH / 2, HEIGHT / 2);
+            assert_eq!(center != BACK, is_drawn, "{alpha} {use_vertex_color}");
+        }
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 面の表だけを描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let front = square(10.0, 50.0);
+    let mut back = front;
+    back.reverse();
+    for (points, back_culling, is_drawn) in [
+        (front, true, true),
+        (back, true, false),
+        (front, false, true),
+        (back, false, true),
+    ] {
+        let mut mesh = polygon(0, &points);
+        mesh.back_culling = back_culling;
+        let model = load(&dx, source(vec![mesh], vec![material(RED)]));
+        let image = render(&dx, &model);
+        if is_drawn {
+            assert_polygons(&image, &[(&front, RED)]);
+        } else {
+            assert_pixels(&image, |_, _| BACK);
+        }
+        // 裏返す拡大率では、表も裏返る。
+        if back_culling {
+            dx.set_model_scale(&model, Vector::new(-1.0, 1.0, 1.0))
+                .unwrap();
+            let image = render(&dx, &model);
+            assert_eq!(image.pixel(WIDTH / 2, HEIGHT / 2) == BACK, is_drawn);
+        }
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 法線と三角形の辺を線で描く() {
+    let _lock = common::lock();
+    let dx = init();
+    // 法線は、左上を向く。MV1には、長さを1にした値を記録する。
+    let slope = v(-0.6, 0.8, 0.0);
+    let mut rigid = polygon(0, &SHAPE);
+    rigid.normals = vec![f(slope)];
+    let mut skinned = rigid.clone();
+    skinned.bones = (0..2)
+        .map(|i| {
+            bone(
+                0,
+                Matrix::translation(Vector::new(i as f32 * 4.0, 0.0, 0.0)),
+            )
+        })
+        .collect();
+    set_weights(&mut skinned, &[&[(0, 0.5), (1, 0.5)][..]; 3]);
+    let mut source = source(vec![rigid, skinned], vec![material(RED)]);
+    // 表示しないフレームも描く。
+    source.frames[0].visible = false;
+    let model = load(&dx, source);
+    dx.set_model_position(&model, v(-3.07, -6.03, 50.0))
+        .unwrap();
+    dx.set_model_scale(&model, Vector::new(1.0, 2.0, 1.0))
+        .unwrap();
+    let place = |p: VectorD, x: f64| v(p.x - 3.07 + x, p.y * 2.0 - 6.03, 50.0);
+    // 面に垂直な向きは、拡大率の逆数で伸び縮みする。長さは1にする。
+    let normal = v(-3.0, 2.0, 0.0).normalize().unwrap();
+    let triangles = [0.0, 2.0].map(|x| SHAPE.map(|point| place(point, x)));
+    let color = common::graph::color(BLUE);
+    let draw_normals = |length: f64| {
+        for start in triangles.as_flattened() {
+            dx.draw_line_3d(*start, *start + normal * length, color)
+                .unwrap();
+        }
+    };
+    let draw_sides = || {
+        for [a, b, c] in triangles {
+            for (start, end) in [(a, b), (b, c), (c, a)] {
+                dx.draw_line_3d(start, end, color).unwrap();
+            }
+        }
+    };
+    let world = MatrixD::translation(v(9.0, 0.0, 0.0));
+    let mut images = Vec::new();
+    for (normal_length, sides) in [
+        (None, false),
+        (Some(7.5), false),
+        (Some(-5.0), true),
+        (None, true),
+    ] {
+        let expected = render_with(&dx, || {
+            normal_length.map(draw_normals);
+            sides.then(draw_sides);
+            Ok(())
+        });
+        // 図形の描画に使う行列は影響せず、変わらない。色のアルファも影響しない。
+        dx.set_transform_to_world(world).unwrap();
+        let faint = common::graph::color([0, 0, 255, 0]);
+        let length = normal_length.map(|length| length as f32);
+        let actual = render_with(&dx, || dx.draw_model_debug(&model, faint, length, sides));
+        assert_eq!(dx.transform_to_world_matrix(), world);
+        dx.set_transform_to_world(MatrixD::IDENTITY).unwrap();
+        assert_same(&actual, &expected);
+        images.push(actual.pixels);
+    }
+    assert!(images[0].iter().all(|&pixel| pixel == BACK));
+    images.sort();
+    images.dedup();
+    assert_eq!(images.len(), 4);
+    for length in [f32::NAN, f32::INFINITY] {
+        assert!(matches!(
+            dx.draw_model_debug(&model, color, Some(length), true),
+            Err(Error::Core(CoreError::InvalidArgument { .. }))
+        ));
+    }
+    dx.end().unwrap();
+}
+
+#[test]
+fn 描けないときは何も描かずにエラーを返す() {
+    let _lock = common::lock();
+    let dx = init();
+    let model = load(&dx, layered_source());
+    let draws: [(&str, &dyn Fn(&Model) -> Result<(), Error>); 5] = [
+        ("draw_model", &|model| dx.draw_model(model)),
+        ("draw_model_frame", &|model| dx.draw_model_frame(model, 0)),
+        ("draw_model_mesh", &|model| dx.draw_model_mesh(model, 0)),
+        ("list", &|model| dx.draw_model_triangle_list(model, 0)),
+        ("debug", &|model| {
+            dx.draw_model_debug(model, get_color(1, 2, 3), Some(1.0), true)
+        }),
+    ];
+    let is_invalid = |result: Result<(), Error>| {
+        matches!(result, Err(Error::Core(CoreError::InvalidArgument { .. })))
+    };
+    // ない番号と、最後の番号。
+    for index in [1, 3, usize::MAX] {
+        assert!(is_invalid(dx.draw_model_frame(&model, index)));
+    }
+    for index in [3, 4, usize::MAX] {
+        assert!(is_invalid(dx.draw_model_mesh(&model, index)));
+        assert!(is_invalid(dx.draw_model_triangle_list(&model, index)));
+    }
+    dx.draw_model_mesh(&model, 2).unwrap();
+    dx.draw_model_triangle_list(&model, 2).unwrap();
+
+    // 2つ目のメッシュだけが、遠すぎて描けない。
+    let mut frames = layered_source();
+    frames.frames.push(SourceFrame {
+        translate: Vector::new(f32::MAX, 0.0, 0.0),
+        scale: Vector::new(2.0, 2.0, 2.0),
+        meshes: vec![polygon(0, &[v(f64::from(f32::MAX), 0.0, 0.0); 3])],
+        ..Default::default()
+    });
+    let far = load(&dx, frames);
+    let image = render_with(&dx, || {
+        assert!(is_invalid(dx.draw_model(&far)));
+        assert!(is_invalid(dx.draw_model_frame(&far, 1)));
+        Ok(())
+    });
+    assert_pixels(&image, |_, _| BACK);
+    dx.draw_model_frame(&far, 0).unwrap();
+    // `f64`の範囲も超える。
+    dx.set_model_matrix(&model, Some(MatrixD::scaling(v(1e308, 1e308, 1e308))))
+        .unwrap();
+    for (name, draw) in &draws {
+        assert!(is_invalid(draw(&model)), "{name}");
+    }
+    dx.set_model_matrix(&model, None).unwrap();
+
+    dx.end().unwrap();
+    let dx = init();
+    for draw in [
+        dx.draw_model(&model),
+        dx.draw_model_frame(&model, 0),
+        dx.draw_model_mesh(&model, 0),
+        dx.draw_model_triangle_list(&model, 0),
+        dx.draw_model_debug(&model, get_color(1, 2, 3), None, true),
+    ] {
+        assert_eq!(draw, Err(Error::HandleOwnerMismatch));
     }
     dx.end().unwrap();
 }

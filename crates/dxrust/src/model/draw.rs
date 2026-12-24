@@ -62,7 +62,7 @@ fn check_index(name: &'static str, index: usize, len: usize) -> Result<(), CoreE
 /// - 終了した[`Dx`]か別の[`Dx`]で作ったモデルのとき: [`Error::HandleOwnerMismatch`]
 /// - 描画を使わない設定のとき: [`GraphicsError::Disabled`](crate::GraphicsError::Disabled)
 /// - カメラから見た位置が、`f32`で表せる範囲を超えることがあるとき: [`CoreError::InvalidArgument`]
-/// - モデルの画像が、現在の描画先のとき: [`GraphicsError::GraphIsDrawScreen`](crate::GraphicsError::GraphIsDrawScreen)
+/// - モデルの画像が、現在の描画先のとき: [`GraphicsError::DrawScreenInUse`](crate::GraphicsError::DrawScreenInUse)
 /// - [`ModelDrawMode::NormalDepth`](crate::ModelDrawMode::NormalDepth)に設定していて、デバイスの機能レベルが10.0より低いとき:
 ///   [`GraphicsError::UnsupportedFeatureLevel`](crate::GraphicsError::UnsupportedFeatureLevel)
 /// - 利用者のシェーダーで描く設定のとき: [`Dx::draw_primitive_3d_to_shader_use_vertex_buffer`]と同じエラー
