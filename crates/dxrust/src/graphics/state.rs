@@ -29,6 +29,7 @@ pub enum DrawMode {
     #[doc(alias = "DX_DRAWMODE_BILINEAR")]
     Bilinear,
     /// 傾きに応じて、多くの画素から補間します。品質は[`Dx::set_max_anisotropy`]で変えます。
+    /// 文字列の描画では、[`DrawMode::Bilinear`]と同じです。
     #[doc(alias = "DX_DRAWMODE_ANISOTROPIC")]
     Anisotropic,
 }

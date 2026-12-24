@@ -23,6 +23,9 @@ pub enum HandleType {
     /// 既定のフォントも、作られていれば数えます。
     #[doc(alias = "DX_HANDLETYPE_FONT")]
     Font,
+    /// 3Dモデル([`Model`](crate::Model))。
+    #[doc(alias = "DX_HANDLETYPE_MODEL")]
+    Model,
     /// 音([`Sound`](crate::Sound))。
     #[doc(alias = "DX_HANDLETYPE_SOUND")]
     Sound,
