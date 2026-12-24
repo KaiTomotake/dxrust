@@ -13,6 +13,7 @@ use super::{
         List,
         to_color,
         to_floats,
+        to_key_matrix,
         to_matrix,
         to_u16s,
         to_usize,
@@ -1514,7 +1515,7 @@ fn make_keys(key_type: u8, values: &[f32]) -> AnimKeys {
         key_type::QUATERNION_VMD => AnimKeys::QuaternionVmd(quaternions()),
         key_type::MATRIX4X4C => {
             let (keys, _) = values.as_chunks();
-            AnimKeys::Matrix4x4(keys.iter().copied().map(to_matrix).collect())
+            AnimKeys::Matrix4x4(keys.iter().copied().map(to_key_matrix).collect())
         }
         _ => AnimKeys::Linear(values.to_vec()),
     }

@@ -148,6 +148,13 @@ impl Writer {
         }
     }
 
+    /// アニメーションのキーの行列を、最後の列を除いて書く。
+    pub fn key_matrix(&mut self, value: &Matrix) {
+        for index in 0..12 {
+            self.f32(value.m[index / 3][index % 3]);
+        }
+    }
+
     pub fn color_f(&mut self, value: ColorF) {
         self.f32s(&[value.r, value.g, value.b, value.a]);
     }

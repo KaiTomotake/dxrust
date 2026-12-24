@@ -151,7 +151,7 @@ fn write_keys(w: &mut Writer, key_set: &AnimKeySet, is_16bit: bool) -> u16 {
         AnimKeys::Vector(keys) => (true, keys.iter().flat_map(|v| [v.x, v.y, v.z]).collect()),
         AnimKeys::QuaternionX(keys) | AnimKeys::QuaternionVmd(keys) => (false, quaternions(keys)),
         AnimKeys::Matrix4x4(keys) => {
-            keys.iter().for_each(|matrix| w.matrix(matrix));
+            keys.iter().for_each(|matrix| w.key_matrix(matrix));
             return 0;
         }
     };
