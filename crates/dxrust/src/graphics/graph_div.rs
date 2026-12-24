@@ -113,7 +113,7 @@ impl GraphDivision {
     }
 
     /// `width`×`height`の画像の、分割した範囲。先に`check`で確かめておく。
-    /// `reverse`なら、画像の左右を反転した後の範囲にする。
+    /// `reverse`なら、画像の左右を反転した後の範囲にする。`width`と`height`は、`i32`の範囲でなければならない。
     fn areas(&self, width: u32, height: u32, reverse: bool) -> Result<Vec<GraphArea>, ImageError> {
         let size = (f64::from(self.size.0), f64::from(self.size.1));
         let or_size = |stride: f32, size: f64| {
@@ -124,13 +124,14 @@ impl GraphDivision {
             or_size(self.stride.1, size.1),
         );
         let parent = (f64::from(width), f64::from(height));
+        let parent_pixels = Rect::new(0, 0, width as i32, height as i32);
         let mut areas = Vec::new();
         for index in 0..self.all_num {
             let position = (
                 f64::from(index % self.x_num) * stride.0,
                 f64::from(index / self.x_num) * stride.1,
             );
-            let mut area = area_in(parent, position, size)
+            let mut area = area_in(parent, parent_pixels, position, size)
                 .ok_or_else(|| ImageError::InvalidRect(outer_rect(position, size)))?;
             if reverse {
                 area.x = (parent.0 - f64::from(area.x) - f64::from(area.width)).max(0.0) as f32;
@@ -154,26 +155,47 @@ impl GraphDivision {
     }
 }
 
-/// 大きさが`parent`の画像の、`position`から`size`の範囲。はみ出していれば`None`を返す。
-fn area_in(parent: (f64, f64), position: (f64, f64), size: (f64, f64)) -> Option<GraphArea> {
+/// 大きさが`parent`で、画素の範囲が`pixels`の画像の、`position`から`size`の範囲。はみ出していれば`None`を返す。
+///
+/// 小数の範囲の位置は`parent`の左上から数え、画素の範囲の位置は`pixels`と同じ座標で表す。
+fn area_in(
+    parent: (f64, f64),
+    pixels: Rect,
+    position: (f64, f64),
+    size: (f64, f64),
+) -> Option<GraphArea> {
     let clip = |parent: f64, position: f64, size: f64| {
         let inside = position >= 0.0 && size >= 1.0 && position + size <= parent + EPSILON;
         inside.then(|| size.min(parent - position) as f32)
     };
-    let (width, height) = (
-        clip(parent.0, position.0, size.0)?,
-        clip(parent.1, position.1, size.1)?,
-    );
-    let (x, y) = (position.0 as f32, position.1 as f32);
-    // はみ出す長さは1より小さいので、切り捨てた範囲は、整数の大きさの画像からはみ出さない。
-    let (left, top) = (x as i32, y as i32);
+    let width = clip(parent.0, position.0, size.0)?;
+    let height = clip(parent.1, position.1, size.1)?;
+    let (left, right) = pixel_range(pixels.left, pixels.right, position.0, size.0);
+    let (top, bottom) = pixel_range(pixels.top, pixels.bottom, position.1, size.1);
     Some(GraphArea {
-        x,
-        y,
+        x: position.0 as f32,
+        y: position.1 as f32,
         width,
         height,
-        pixels: Rect::new(left, top, left + size.0 as i32, top + size.1 as i32),
+        pixels: Rect::new(left, top, right, bottom),
     })
+}
+
+/// `start`から`end`までの画素のうち、`start`から数えて`position`から`size`の範囲。
+/// `start`は0以上で、`start`と`end`の間と、`size`は、1以上でなければならない。
+///
+/// 位置と大きさの小数を切り捨てる。端の誤差や丸めの誤差があっても、`end`を超えないようにする。
+fn pixel_range(start: i32, end: i32, position: f64, size: f64) -> (i32, i32) {
+    let limit = end - start;
+    let size = (size as i32).min(limit);
+    // `f32`の間隔を何倍かした位置が、整数よりわずかに小さくなったときは、`f32`に丸めて整数に戻す。
+    let position = if position.fract() == 0.0 {
+        position as i32
+    } else {
+        position as f32 as i32
+    };
+    let start = start + position.clamp(0, limit - size);
+    (start, start + size)
 }
 
 /// 小数の範囲を含む、最も小さい矩形。エラーの説明に使う。
@@ -226,6 +248,7 @@ impl Dx {
     /// 位置と大きさを小数で指定して、画像の一部だけを使う画像を作ります。`DerivationGraphF`に当たります。
     ///
     /// 描くときは、小数の範囲をそのまま使います。画素を読み書きする関数では、位置と大きさの小数を切り捨てます。
+    /// 切り捨てた位置は、`graph`の画素を読み書きする範囲の左上から数えます。
     /// 計算の誤差のため、右端か下端を超えても、0.01画素までは端に合わせます。
     ///
     /// # Errors
@@ -264,19 +287,11 @@ impl Dx {
             return Err(CoreError::invalid_argument("graph", reason).into());
         }
         let parent = resource.area;
-        let area = area_in((parent.width.into(), parent.height.into()), position, size)
-            .ok_or_else(error)?;
-        let (x, y) = (parent.x + area.x, parent.y + area.y);
-        let (left, top) = (x as i32, y as i32);
+        let parent_size = (parent.width.into(), parent.height.into());
+        let area = area_in(parent_size, parent.pixels, position, size).ok_or_else(error)?;
         let area = GraphArea {
-            x,
-            y,
-            pixels: Rect::new(
-                left,
-                top,
-                left + area.pixels.width() as i32,
-                top + area.pixels.height() as i32,
-            ),
+            x: parent.x + area.x,
+            y: parent.y + area.y,
             ..area
         };
         let file_path = resource.file_path.borrow().clone();
@@ -533,4 +548,48 @@ fn sheet_texture<'a>(
         .zip(areas)
         .all(|(resource, area)| Rc::ptr_eq(&resource.texture, texture) && resource.area == *area);
     (same && (texture.width, texture.height) == size).then_some(texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GraphDivision, pixel_range};
+
+    #[test]
+    fn 画素の範囲は外側の範囲から出ない() {
+        for (start, end, position, size, expected) in [
+            (0, 8, 0.0, 8.0, (0, 8)),
+            (0, 8, 2.9, 3.9, (2, 5)),
+            (3, 8, 1.5, 2.0, (4, 6)),
+            // 端の誤差。
+            (0, 8, 7.009, 1.0, (7, 8)),
+            (0, 2, 0.0, 3.0, (0, 2)),
+            // 左にも右にもはみ出さない。
+            (5, 8, 9.0, 2.0, (6, 8)),
+            (5, 8, 0.0, 9.0, (5, 8)),
+            // 5.6を`f32`に丸めてから5倍した値は、28よりわずかに小さい。
+            (0, 40, f64::from(5.6_f32) * 5.0, 4.0, (28, 32)),
+            // `f32`では表せない整数。
+            (0, 16_777_228, 16_777_227.0, 1.0, (16_777_227, 16_777_228)),
+            (0, i32::MAX, 2_147_483_646.0, 1.0, (i32::MAX - 1, i32::MAX)),
+        ] {
+            let actual = pixel_range(start, end, position, size);
+            assert_eq!(actual, expected, "{start}..{end}, {position}, {size}");
+        }
+    }
+
+    #[test]
+    fn 最も大きい画像を分割する() {
+        let width = i32::MAX as u32;
+        let division = GraphDivision::new(663, 663, 1, 1, 1).stride(3_243_933, 0);
+        for reverse in [false, true] {
+            let areas = division.areas(width, 1, reverse).unwrap();
+            for (i, area) in (0..).zip(&areas) {
+                let left = i * 3_243_933;
+                let left = if reverse { i32::MAX - 1 - left } else { left };
+                assert_eq!((area.pixels.left, area.pixels.right), (left, left + 1));
+            }
+        }
+        // 1画素だけはみ出す。
+        assert!(division.areas(width - 1, 1, false).is_err());
+    }
 }

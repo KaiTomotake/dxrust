@@ -132,14 +132,15 @@ pub(super) struct GraphTexture {
     pub(super) cube_map: bool,
 }
 
-/// テクスチャの一部。必ずテクスチャの内側にある。
+/// テクスチャの一部。小数の範囲は、計算の誤差の分だけ、テクスチャの端を超えることがある。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct GraphArea {
     pub(super) x: f32,
     pub(super) y: f32,
     pub(super) width: f32,
     pub(super) height: f32,
-    /// 画素を読み書きする範囲。原典と同じく、位置と、端に合わせて縮める前の大きさの、小数を切り捨てたもの。
+    /// 画素を読み書きする範囲。位置と、端に合わせて縮める前の大きさの、小数を切り捨てたもの。
+    /// 空でなく、必ずテクスチャの内側にある。
     pub(super) pixels: Rect,
 }
 

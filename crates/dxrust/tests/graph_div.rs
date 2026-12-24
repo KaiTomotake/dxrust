@@ -306,6 +306,16 @@ fn 小数の範囲を使う() {
         }
     });
     assert_eq!(texture(&dx, &wide), expected);
+    // 画素の範囲の位置は、親の画素の範囲からの位置になる。1.5の中の1.5は、1 + 1で2。
+    let half = dx.derivation_graph_f(&wide, 1.5, 0.0, 4.0, 1.0).unwrap();
+    let nested = dx.derivation_graph_f(&half, 1.5, 0.0, 1.0, 1.0).unwrap();
+    let rect = Rect::new(2, 0, 3, 1);
+    assert_eq!(dx.graph_use_base_graph_area(&nested), Ok(rect));
+    // 親より少しだけ大きくても、親の画素の範囲から出ない。
+    let short = dx.derivation_graph_f(&wide, 1.0, 0.0, 2.995, 1.0).unwrap();
+    let nested = dx.derivation_graph_f(&short, 0.0, 0.0, 3.0, 1.0).unwrap();
+    let rect = Rect::new(1, 0, 3, 1);
+    assert_eq!(dx.graph_use_base_graph_area(&nested), Ok(rect));
     // さらに分けても同じ。
     let nested = dx
         .derivation_graph_f(&part, 2.00001, 1.00001, 2.0, 2.0)
@@ -602,6 +612,61 @@ fn 反転して分割しても番号と絵柄の対応は変わらない() {
         Ok(Rect::new(6, 0, 8, 1))
     );
     assert_eq!(dx.graph_size_f(&graphs[1]), Ok((2.5, 1.0)));
+    // 全体を派生した画像は、元の画像と同じ画素を使う。
+    for graph in &graphs {
+        let whole = dx.derivation_graph(graph, Rect::new(0, 0, 2, 1)).unwrap();
+        assert_eq!(
+            dx.graph_use_base_graph_area(&whole),
+            dx.graph_use_base_graph_area(graph)
+        );
+    }
+}
+
+#[test]
+fn 派生を重ねても画像からはみ出さない() {
+    let _lock = common::lock();
+    let dx = init(12, 9);
+    let atlas = dx.make_graph(16384, 1).unwrap();
+    // 左端を少しずつ削ると、位置の丸めの誤差がたまる。
+    let step = f32::from_bits((1.0_f32 / 2048.0).to_bits() + 1);
+    let mut part = dx
+        .derivation_graph_f(&atlas, 8193.0, 0.0, 8191.0, 1.0)
+        .unwrap();
+    for _ in 0..2100 {
+        let (width, _) = dx.graph_size_f(&part).unwrap();
+        part = dx
+            .derivation_graph_f(&part, step, 0.0, width - step, 1.0)
+            .unwrap();
+        let rect = dx.graph_use_base_graph_area(&part).unwrap();
+        assert!(rect.left >= 8193 && rect.right <= 16384 && !rect.is_empty());
+    }
+    dx.fill_graph(&part, color(KEY)).unwrap();
+    let pixels = texture(&dx, &atlas);
+    assert_eq!(pixels[8192], [0; 4]);
+    assert_eq!(pixels[8200], KEY);
+}
+
+#[test]
+fn 非常に大きい作成元を分割する() {
+    let _lock = common::lock();
+    let dx = init(12, 9);
+    let one = ChannelFormat::new(1, ChannelType::U8).unwrap().into();
+    // 位置が2^24を超えると、`f32`では表せないことがある。
+    let mut image = BaseImage::new(16_777_228, 1, one).unwrap();
+    image.data_mut()[16_777_227] = 200;
+    image.data_mut()[5_592_409] = 100;
+    let division = GraphDivision::new(4, 4, 1, 1, 1).stride(5_592_409, 0);
+    let cell = BaseImage::new(1, 1, one).unwrap();
+    let graphs: Vec<_> = (0..4)
+        .map(|_| dx.create_graph(&cell, &options()).unwrap())
+        .collect();
+    dx.re_create_div_graph(&graphs, &image, &division, &options())
+        .unwrap();
+    let values: Vec<_> = graphs
+        .iter()
+        .map(|graph| read_back_graph_surface(&dx, graph, 0, 0).unwrap().data()[0])
+        .collect();
+    assert_eq!(values, [0, 100, 0, 200]);
 }
 
 #[test]
