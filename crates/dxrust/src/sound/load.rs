@@ -25,7 +25,7 @@ pub enum ReadSoundFunction {
     Pcm,
 }
 
-fn check_buffer_num(buffer_num: usize) -> Result<(), Error> {
+pub(super) fn check_buffer_num(buffer_num: usize) -> Result<(), Error> {
     if (1..=MAX_BUFFER_NUM).contains(&buffer_num) {
         Ok(())
     } else {
@@ -237,7 +237,7 @@ impl Dx {
         self.register_sound(data, buffer_num, area)
     }
 
-    fn read_sound(&self, bytes: Vec<u8>) -> Result<PcmSound, Error> {
+    pub(super) fn read_sound(&self, bytes: Vec<u8>) -> Result<PcmSound, Error> {
         let disabled = &self.enter().sound.create.disabled_functions;
         if disabled.borrow().contains(&ReadSoundFunction::Pcm) {
             return Err(SoundDataError::UnknownFileFormat.into());
@@ -259,7 +259,7 @@ impl Dx {
     }
 
     /// 読み込みのときの設定を適用して、音を登録する。`area`は、音声ファイルなどで指定された範囲。
-    fn create_sound(
+    pub(super) fn create_sound(
         &self,
         data: PcmSound,
         buffer_num: usize,

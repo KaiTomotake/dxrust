@@ -71,6 +71,83 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Wav, SoundDataError> {
     })
 }
 
+/// 標本のデータの前に置く、WAVファイルの先頭の部分を作る。`data_bytes`は、標本のデータの大きさ。
+///
+/// 4ギガバイトに収まらなければRF64とする。データの大きさが奇数なら、後ろに1バイトの0を置く。
+pub(super) fn header(format: &SoundFormat, data_bytes: u64) -> Vec<u8> {
+    let is_float = matches!(format.sample, SampleFormat::F32 | SampleFormat::F64);
+    let is_extensible = format.channels > 2 && format.channel_mask != 0;
+    let samples = data_bytes / format.block_align() as u64;
+    // 1つのブロックは最大でも64バイト。
+    let block_align = format.block_align() as u16;
+    let bits_per_sample = format.sample.bytes() as u16 * 8;
+    let format_tag = if is_float {
+        FORMAT_IEEE_FLOAT
+    } else {
+        FORMAT_PCM
+    };
+
+    let mut chunks = Vec::new();
+    let mut put = |bytes: &[u8]| chunks.extend_from_slice(bytes);
+    let format_bytes: u32 = if is_extensible { 40 } else { 16 };
+    put(b"fmt ");
+    put(&format_bytes.to_le_bytes());
+    put(&if is_extensible {
+        FORMAT_EXTENSIBLE
+    } else {
+        format_tag
+    }
+    .to_le_bytes());
+    put(&format.channels.to_le_bytes());
+    put(&format.samples_per_sec.to_le_bytes());
+    put(&format
+        .samples_per_sec
+        .saturating_mul(block_align.into())
+        .to_le_bytes());
+    put(&block_align.to_le_bytes());
+    put(&bits_per_sample.to_le_bytes());
+    if is_extensible {
+        put(&22_u16.to_le_bytes());
+        put(&bits_per_sample.to_le_bytes());
+        put(&format.channel_mask.to_le_bytes());
+        put(&format_tag.to_le_bytes());
+        put(&SUBFORMAT_BASE);
+    }
+    if is_float {
+        // 整数でない形式では、標本の数を書くことになっている。
+        put(b"fact");
+        put(&4_u32.to_le_bytes());
+        put(&u32::try_from(samples).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    put(b"data");
+    put(&u32::try_from(data_bytes).unwrap_or(u32::MAX).to_le_bytes());
+
+    // `RIFF`と大きさを除いた、ファイル全体の大きさ。
+    let riff_bytes = 4 + chunks.len() as u64 + data_bytes + data_bytes % 2;
+    let mut header = Vec::with_capacity(12 + 36 + chunks.len());
+    if let Ok(riff_bytes) = u32::try_from(riff_bytes) {
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&riff_bytes.to_le_bytes());
+        header.extend_from_slice(b"WAVE");
+    } else {
+        const DS64_BYTES: u32 = 28;
+        header.extend_from_slice(b"RF64");
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        header.extend_from_slice(b"WAVEds64");
+        header.extend_from_slice(&DS64_BYTES.to_le_bytes());
+        let riff_bytes = riff_bytes + 8 + u64::from(DS64_BYTES);
+        for value in [riff_bytes, data_bytes, samples] {
+            header.extend_from_slice(&value.to_le_bytes());
+        }
+        header.extend_from_slice(&0_u32.to_le_bytes());
+        // 大きさは`ds64`に書いたものを使う。
+        let size = chunks.len() - 4;
+        chunks[size..].copy_from_slice(&u32::MAX.to_le_bytes());
+    }
+    header.extend_from_slice(&chunks);
+    header
+}
+
 fn parse_format(body: &[u8]) -> Result<SoundFormat, SoundDataError> {
     let short = SoundDataError::InvalidWav {
         reason: "fmtチャンクが短すぎます",
@@ -206,6 +283,110 @@ mod tests {
         body[44..48].copy_from_slice(&start.to_le_bytes());
         body[48..52].copy_from_slice(&end.to_le_bytes());
         body
+    }
+
+    #[test]
+    fn 整数の音の先頭の部分を作る() {
+        // 標本の形式、チャンネルの数、1秒と1組のバイト数、ビット数
+        for (sample, channels, block, bits) in [
+            (SampleFormat::U8, 1, 1, 8),
+            (SampleFormat::I16, 2, 4, 16),
+            (SampleFormat::I24, 2, 6, 24),
+            (SampleFormat::I32, 8, 32, 32),
+        ] {
+            let format = SoundFormat::new(8000, channels, sample);
+            let data = vec![0; usize::from(block) * 2];
+            let expected = riff(
+                b"RIFF",
+                &[
+                    chunk(b"fmt ", &fmt(1, channels, 8000, block, bits)),
+                    chunk(b"data", &data),
+                ],
+            );
+            let header = header(&format, data.len() as u64);
+            assert_eq!([header, data].concat(), expected, "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn 浮動小数点数の音に標本の数を書く() {
+        for (sample, block, bits) in [(SampleFormat::F32, 8, 32), (SampleFormat::F64, 16, 64)] {
+            let format = SoundFormat::new(8000, 2, sample);
+            let data = vec![0; usize::from(block) * 5];
+            let expected = riff(
+                b"RIFF",
+                &[
+                    chunk(b"fmt ", &fmt(3, 2, 8000, block, bits)),
+                    chunk(b"fact", &5_u32.to_le_bytes()),
+                    chunk(b"data", &data),
+                ],
+            );
+            let header = header(&format, data.len() as u64);
+            assert_eq!([header, data].concat(), expected, "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn 三チャンネル以上の配置を残す() {
+        let with_mask = |channels, channel_mask| SoundFormat {
+            channel_mask,
+            ..SoundFormat::new(48000, channels, SampleFormat::I16)
+        };
+        let mut body = fmt(0xFFFE, 3, 48000, 6, 16);
+        body.extend(22_u16.to_le_bytes());
+        body.extend(16_u16.to_le_bytes());
+        body.extend(7_u32.to_le_bytes());
+        body.extend(1_u16.to_le_bytes());
+        body.extend(SUBFORMAT_BASE);
+        let expected = riff(b"RIFF", &[chunk(b"fmt ", &body), chunk(b"data", &[])]);
+        assert_eq!(header(&with_mask(3, 7), 0), expected);
+        // 標準の配置と、配置に意味がない2チャンネルでは、基本の形式にする。
+        for (format, expected) in [
+            (with_mask(3, 0), fmt(1, 3, 48000, 6, 16)),
+            (with_mask(2, 3), fmt(1, 2, 48000, 4, 16)),
+        ] {
+            let expected = riff(b"RIFF", &[chunk(b"fmt ", &expected), chunk(b"data", &[])]);
+            assert_eq!(header(&format, 0), expected);
+        }
+    }
+
+    #[test]
+    fn 四ギガバイトを超える音をrf64にする() {
+        let format = SoundFormat::new(44100, 1, SampleFormat::U8);
+        // 全体の大きさから8を引いた値(標本のほかに36バイト)が、32ビットに収まる最大の長さ
+        let largest = u64::from(u32::MAX) - 36 - 1;
+        let small = header(&format, largest);
+        assert_eq!(small.len(), 44);
+        assert_eq!(&small[..4], b"RIFF");
+        assert_eq!(small[4..8], (u32::MAX - 1).to_le_bytes());
+        assert_eq!(small[40..], (largest as u32).to_le_bytes());
+
+        // 奇数の長さでは、後ろに置く1バイトを加えて超える。
+        for data in [largest + 1, largest + 2, 5_000_000_000] {
+            let format_body = fmt(1, 1, 44100, 1, 8);
+            let expected = [
+                b"RF64".as_slice(),
+                &u32::MAX.to_le_bytes(),
+                b"WAVEds64",
+                &28_u32.to_le_bytes(),
+                &(data.next_multiple_of(2) + 72).to_le_bytes(),
+                &data.to_le_bytes(),
+                &data.to_le_bytes(),
+                &0_u32.to_le_bytes(),
+                &chunk(b"fmt ", &format_body),
+                b"data",
+                &u32::MAX.to_le_bytes(),
+            ]
+            .concat();
+            assert_eq!(header(&format, data), expected, "{data}");
+        }
+        // 標本の数と、1秒のバイト数が32ビットに収まらない音
+        let format = SoundFormat::new(u32::MAX, 1, SampleFormat::F32);
+        let bytes = header(&format, 20_000_000_000);
+        assert_eq!(bytes[36..44], 5_000_000_000_u64.to_le_bytes());
+        assert_eq!(bytes[64..68], u32::MAX.to_le_bytes());
+        assert_eq!(&bytes[72..76], b"fact");
+        assert_eq!(bytes[80..84], u32::MAX.to_le_bytes());
     }
 
     fn simple() -> Vec<u8> {

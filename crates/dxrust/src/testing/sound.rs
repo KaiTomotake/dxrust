@@ -184,6 +184,11 @@ pub fn use_missing_sound_device(mut builder: DxBuilder) -> DxBuilder {
     builder
 }
 
+/// 登録されている[`SoftSoundPlayer`](crate::SoftSoundPlayer)の数を返します。
+pub fn player_count(dx: &Dx) -> usize {
+    dx.enter().sound.shared.mixer().player_count()
+}
+
 /// ミキサーに登録されている音の数を返します。
 pub fn sound_count(dx: &Dx) -> usize {
     dx.enter().sound.shared.mixer().sound_count()

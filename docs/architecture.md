@@ -9,7 +9,7 @@
 | `crates/dxrust-core` | OSに依存しない型と処理。`Rect`、文字コードの変換、乱数、iniファイルの解析、ファイルの読み取り、共通の`Error` |
 | `crates/dxrust-core/src/color/` | 画素の形式`ColorData`、色、パレット。成分の変換は`component.rs`にまとめる |
 | `crates/dxrust-core/src/image/` | 画素を操作できる`BaseImage`と、圧縮形式などの`TextureImage` |
-| `crates/dxrust-core/src/sound/` | 音のデータの読み取りと、音を混ぜる`Mixer` |
+| `crates/dxrust-core/src/sound/` | 音のデータの読み取り、音を混ぜる`Mixer`、標本を操作できる`SoftSound`と波形の計算 |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
 | `crates/dxrust-core/src/archive/` | DXアーカイブの解析と展開。`stream_function.rs`の`ArchiveStreamFunction`が、書庫をフォルダーに見立てる |
 | `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
@@ -155,12 +155,14 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 音は、すべて`Mixer`が44100Hzのステレオの`f32`に混ぜます。`Shared`が`Mixer`を持ち、`Dx`のスレッドと、
 音を出力するスレッドの両方から使います。`Shared::mixer`のロックを持ったまま、待つ処理、ファイルの読み込み、
-利用者のコールバックの呼び出しをしません。出力が途切れるためです。
+利用者のコールバックの呼び出し、長い標本の複製と解放をしません。出力が途切れるためです。
 
 - 新しい音声形式: 標本をすべて展開するなら、`PcmSound`を作る関数を`Dx::read_sound`に加え、`ReadSoundFunction`に
   列挙子を加えます。少しずつ展開するなら、`SampleSource`を実装した型を`Mixer::add`に渡します。
   `SampleSource`は、音を出力するスレッドから、`Mixer`のロックを持ったまま呼ばれます。時間のかかる処理は
   別のスレッドで済ませておきます。
+- 標本を追加しながら鳴らす音: `Mixer::add_player`で作る`SamplePlayer`を使います。位置の移動やループがある音には、
+  `SampleSource`を使います。
 - 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundConfig::backend`に設定します。
   機器の探し直しと、機器がない間の再生位置の更新は、`Shared::run`が共通に行います。
 
