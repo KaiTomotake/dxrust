@@ -354,7 +354,7 @@ dxrustでは、縁の幅はどこも1画素で、線の太さは指定したと�
 | `DrawCircleAA`と`DrawOvalAA`は、半径が負でも何かを描くことがある | 描かない | `DrawCircle`と`DrawOval`に合わせるため |
 | 角の丸い四角形を塗りつぶすときの角の円弧の半径は、指定した値になる | 指定した値より半画素だけ大きくする | 縁を滑らかにしない版と、形をそろえるため |
 | `DX_BLENDMODE_INVSRC`と`DX_BLENDMODE_PMA_INVSRC`では、色を反転せずに描く | 反転して描く | 縁を滑らかにしない版と、色をそろえるため |
-| 描画する色にアルファを掛けないブレンドモード(`DX_BLENDMODE_HALF_ADD`など)では、縁の外側にも色が足される | 縁の不透明度を、色と`set_draw_add_color`の色にも掛ける | 縁を滑らかにするため |
+| 描画する色にアルファを掛けないブレンドモード(`DX_BLENDMODE_HALF_ADD`など)では、縁の外側にも色が足される | 縁の不透明度を、色と`set_draw_add_color`の色にも掛ける。`BlendMode::MulAlpha`では、`param`も`set_draw_add_color`の色に掛かる | 縁を滑らかにするため |
 | `DrawCircleAA`の角度は、最後の引数 | 点の数の次に渡す | 図形の形を決める引数を、色より前にまとめるため |
 | 無限大や非数を渡せる | `CoreError::InvalidArgument`を返す | 計算の誤りに気付けるようにするため |
 

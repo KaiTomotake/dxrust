@@ -204,6 +204,11 @@ impl Outline {
         }
     }
 
+    /// 直角の角をずれ`inside`まで動かした点から、`normal`の向きにずれ`value`まで進んだ点。
+    fn beside_corner(&self, index: usize, inside: f64, value: f64, normal: Point) -> Point {
+        add(self.at(index, inside), scale(normal, value - inside))
+    }
+
     /// 縁を`offset`だけ動かしても、辺の向きが変わらないか。
     fn is_valid(&self, offset: f64) -> bool {
         match self {
@@ -263,10 +268,11 @@ impl Outline {
         let [a, b, c, d] = [0, 1, 2, 3].map(|i| corners[i].point);
         let center = scale(add(add(a, c), add(b, d)), 0.25);
         // 長い方の辺の向きに合わせる。
+        let unit = |vector: Point| scale(vector, 1.0 / vector[0].hypot(vector[1]));
         let along = if size[0] > size[1] {
-            scale(sub(b, a), 1.0 / size[0])
+            unit(sub(b, a))
         } else {
-            let [x, y] = scale(sub(c, b), 1.0 / size[1]);
+            let [x, y] = unit(sub(c, b));
             [y, -x]
         };
         let across = [-along[1], along[0]];
@@ -315,10 +321,43 @@ impl Mesh {
         self.0.extend([a, b, c, c, b, d]);
     }
 
+    /// 4つの頂点の帯を加える。`c`と`d`の間の辺には、`joints`の頂点を順に置く。
+    ///
+    /// 隣の帯と辺の途中の頂点を共有しないと、頂点の座標の丸めで、描かれない画素や重なる画素ができる。
+    fn strip(&mut self, [a, b, c, d]: [MeshVertex; 4], joints: &[Point]) {
+        let mut from = c;
+        for &position in joints {
+            let to = MeshVertex { position, ..c };
+            self.0.extend([a, to, from]);
+            from = to;
+        }
+        self.0.extend([a, d, from]);
+        self.0.extend([a, b, d]);
+    }
+
+    /// 枠の穴の縁の帯が、ずれが`inner + EDGE`の線の上に持つ頂点。`index`番目の角から次の角までの順に並べる。
+    ///
+    /// 直角の角では、帯を角の手前までにするため、辺の途中に頂点ができる。
+    fn joints(outline: &Outline, index: usize, inner: Option<f64>) -> Vec<Point> {
+        let Some(inner) = inner else {
+            return Vec::new();
+        };
+        let next = (index + 1) % outline.len();
+        [
+            (index, outline.right_angle(index).map(|(_, normal)| normal)),
+            (next, outline.right_angle(next).map(|(normal, _)| normal)),
+        ]
+        .into_iter()
+        .filter_map(|(index, normal)| {
+            Some(outline.beside_corner(index, inner - EDGE, inner + EDGE, normal?))
+        })
+        .collect()
+    }
+
     /// ずれが`offset`の縁を、滑らかに描く部分を加える。
     ///
-    /// `inverse`なら、縁の外側を不透明に、内側を透明にする。
-    fn push_edge(&mut self, outline: &Outline, offset: f64, inverse: bool) {
+    /// `inverse`なら、縁の外側を不透明に、内側を透明にする。`hole`は、内側の辺で接する、枠の穴の縁のずれ。
+    fn push_edge(&mut self, outline: &Outline, offset: f64, inverse: bool, hole: Option<f64>) {
         let (inside, outside) = (offset - EDGE, offset + EDGE);
         let coverage = |value| if value == inside { 1.0 } else { 0.0 };
         let vertex = |position, coverage| MeshVertex {
@@ -329,22 +368,20 @@ impl Mesh {
         // 直角の角では、2つの辺の割合の積にするため、辺の帯を角の手前までにする。
         let end = |index: usize, value: f64, pick: fn((Point, Point)) -> Point| {
             let position = match outline.right_angle(index) {
-                Some(normals) => add(
-                    outline.at(index, inside),
-                    scale(pick(normals), value - inside),
-                ),
+                Some(normals) => outline.beside_corner(index, inside, value, pick(normals)),
                 None => outline.at(index, value),
             };
             vertex(position, [1.0, coverage(value)])
         };
         for i in 0..outline.len() {
             let next = (i + 1) % outline.len();
-            self.quad([
+            let band = [
                 end(i, outside, |(_, normal)| normal),
                 end(next, outside, |(normal, _)| normal),
                 end(i, inside, |(_, normal)| normal),
                 end(next, inside, |(normal, _)| normal),
-            ]);
+            ];
+            self.strip(band, &Self::joints(outline, i, hole));
             if let Some((previous_normal, next_normal)) = outline.right_angle(i) {
                 let base = outline.at(i, inside);
                 self.quad(
@@ -388,11 +425,14 @@ impl Mesh {
         };
         if outline.is_valid(inner.unwrap_or(outer) - EDGE) && outline.is_valid(outer + EDGE) {
             let mut mesh = Self::default();
-            mesh.push_edge(outline, outer, false);
+            // 太さが1なら、外側の縁と内側の縁が接する。
+            let touching = inner.filter(|inner| outer - EDGE <= inner + EDGE);
+            mesh.push_edge(outline, outer, false, touching);
             match inner {
                 Some(inner) => {
-                    mesh.push_edge(outline, inner, true);
-                    mesh.push_ring(outline, (outer - EDGE, 0.0), (inner + EDGE, 0.0));
+                    mesh.push_edge(outline, inner, true, None);
+                    let (from, to) = ((outer - EDGE, 0.0), (inner + EDGE, 0.0));
+                    mesh.push_ring(outline, from, to, Some(inner));
                 }
                 None => mesh.push_inside(outline, outer - EDGE, 0.0),
             }
@@ -409,17 +449,23 @@ impl Mesh {
         }
     }
 
-    /// ずれが`from`から`to`までの帯を塗る。ずれと組にするのは、枠の穴としての割合。
-    fn push_ring(&mut self, outline: &Outline, from: (f64, f64), to: (f64, f64)) {
+    /// ずれが`from`から`to`までの帯を塗る。ずれと組にするのは、枠の穴としての割合。`hole`は、`to`の側で
+    /// 接する、枠の穴の縁のずれ。
+    fn push_ring(
+        &mut self,
+        outline: &Outline,
+        from: (f64, f64),
+        to: (f64, f64),
+        hole: Option<f64>,
+    ) {
         if from.0 <= to.0 {
             return;
         }
         for i in 0..outline.len() {
             let next = (i + 1) % outline.len();
-            self.quad(
-                [(i, from), (next, from), (i, to), (next, to)]
-                    .map(|(index, (offset, hole))| pierced(outline.at(index, offset), hole)),
-            );
+            let band = [(i, from), (next, from), (i, to), (next, to)]
+                .map(|(index, (offset, hole))| pierced(outline.at(index, offset), hole));
+            self.strip(band, &Self::joints(outline, i, hole));
         }
     }
 
@@ -430,13 +476,13 @@ impl Mesh {
         }
         let hole = hole_opacity(2.0 * (size + inner));
         let mut mesh = Self::default();
-        mesh.push_edge(outline, outer, false);
+        mesh.push_edge(outline, outer, false, None);
         if hole == 0.0 {
             mesh.push_inside(outline, outer - EDGE, 0.0);
         } else {
             let (edge, bottom) = (inner + EDGE, inner + EDGE - hole);
-            mesh.push_ring(outline, (outer - EDGE, 0.0), (edge, 0.0));
-            mesh.push_ring(outline, (edge, 0.0), (bottom, hole));
+            mesh.push_ring(outline, (outer - EDGE, 0.0), (edge, 0.0), None);
+            mesh.push_ring(outline, (edge, 0.0), (bottom, hole), None);
             mesh.push_inside(outline, bottom, hole);
         }
         Some(mesh)
@@ -1090,7 +1136,11 @@ mod tests {
         for (width, height) in [
             (120.0, 1.0),
             (120.0, 0.6),
+            (120.0, 1.02),
             (120.0, 0.05),
+            (120.0, 0.01),
+            (0.05, 120.0),
+            (0.3, 0.6),
             (0.9, 40.0),
             (30.0, 9.0),
         ] {
@@ -1118,6 +1168,169 @@ mod tests {
                         assert!(
                             (actual - expected).abs() < error,
                             "{width}x{height}、{i}、{point:?}: {actual} != {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 長方形に近い平行四辺形と台形は辺からの距離で決まる() {
+        let lean = |angle: f64| {
+            let (x, y) = (10.0 * angle.sin(), 10.0 * angle.cos());
+            let points = [
+                [10.0, 10.0],
+                [210.0, 10.0],
+                [210.0 + x, 10.0 + y],
+                [10.0 + x, 10.0 + y],
+            ];
+            (
+                points,
+                y / 2.0,
+                vec![[0.0, 0.0, 30.0, 30.0], [190.0, 0.0, 220.0, 30.0]],
+            )
+        };
+        let trapezoid = [[10.0, 10.0], [1010.0, 10.0], [1010.0, 20.4], [10.0, 20.0]];
+        // 右、上、下の3つの辺に接する円。下の辺は、0.4 / 1000だけ傾いている。
+        let cosine = 1000.0 / 1000.0_f64.hypot(0.4);
+        let radius = 10.4 * cosine / (1.0 + cosine * (1.0 + 0.0004));
+        for (points, radius, areas) in [
+            lean(0.08),
+            lean(0.005),
+            (trapezoid, radius, vec![[400.0, 5.0, 600.0, 26.0]]),
+        ] {
+            let style = Style::Line(4.4);
+            for shift in 0..4 {
+                let rotated: [Point; 4] = std::array::from_fn(|i| points[(i + shift) % 4]);
+                let (mesh, _) = Mesh::polygon(&rotated, style).unwrap();
+                for &area in &areas {
+                    assert_opacity(&mesh, area, |p| convex_opacity(points, radius, style, p));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 一直線に近くても画素に影響する角は残す() {
+        // 2番目の角は、直線から0.05画素だけ外側にある。
+        let points = [[1.0, 1.0], [6.0, 0.95], [21.0, 1.0], [6.0, 17.0]];
+        let style = Style::Line(9.0);
+        for shift in 0..4 {
+            let rotated: [Point; 4] = std::array::from_fn(|i| points[(i + shift) % 4]);
+            let (mesh, _) = Mesh::polygon(&rotated, style).unwrap();
+            // 線が太いので、穴はない。
+            assert_opacity(&mesh, [-12.0, -12.0, 34.4, 30.0], |p| {
+                convex_opacity(points, 0.0, style, p)
+            });
+        }
+    }
+
+    #[test]
+    fn 極小の四角形は線の太さより大きくならない() {
+        // 向かい合う辺の長さの比が大きい。
+        let tiny = [
+            [0.0, 0.0],
+            [0.001, 0.0],
+            [0.000_002, 0.000_001],
+            [0.0, 0.000_001],
+        ];
+        for shift in 0..4 {
+            let points: [Point; 4] = std::array::from_fn(|i| tiny[(i + shift) % 4]);
+            for style in [Style::Fill, Style::Line(0.5), Style::Line(2.0)] {
+                let half = match style {
+                    Style::Fill => 0.0,
+                    Style::Line(half) => half,
+                };
+                let Some((mesh, _)) = Mesh::polygon(&points, style) else {
+                    continue;
+                };
+                for vertex in mesh.0 {
+                    let [x, y] = vertex.position;
+                    assert!(
+                        x.hypot(y) < (half + 1.0) * 2.0_f64.sqrt() + 0.01,
+                        "{vertex:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Direct3Dの規則で、画素ごとに、中心を覆う三角形を数える。
+    ///
+    /// 頂点を1/256画素に丸め、辺の上の画素は、左か上の辺だけに含める。
+    fn cover_nums(mesh: &Mesh, [width, height]: [usize; 2]) -> Vec<u8> {
+        let mut nums = vec![0; width * height];
+        for triangle in mesh.0.chunks(3) {
+            let mut points = [0, 1, 2].map(|i: usize| {
+                let snap = |value: f64| (f64::from(value as f32) * 256.0).round_ties_even() as i64;
+                triangle[i].position.map(snap)
+            });
+            let area = |[a, b, c]: [[i64; 2]; 3]| {
+                (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            };
+            if area(points) == 0 {
+                continue;
+            }
+            if area(points) < 0 {
+                points.swap(1, 2);
+            }
+            let range = |axis: usize, end: usize| {
+                let values = points.map(|point| point[axis]);
+                let limit = |value: i64| (value / 256).clamp(0, end as i64) as usize;
+                let (min, max) = (values.into_iter().min(), values.into_iter().max());
+                limit(min.unwrap() - 256)..limit(max.unwrap() + 256)
+            };
+            for y in range(1, height) {
+                for x in range(0, width) {
+                    let center = [x, y].map(|value| value as i64 * 256 + 128);
+                    let covered = (0..3).all(|i| {
+                        let (from, to) = (points[i], points[(i + 1) % 3]);
+                        let is_top_left = to[1] < from[1] || (to[1] == from[1] && to[0] > from[0]);
+                        let side = area([from, to, center]);
+                        side > 0 || (side == 0 && is_top_left)
+                    });
+                    nums[y * width + x] += u8::from(covered);
+                }
+            }
+        }
+        nums
+    }
+
+    #[test]
+    fn 回した図形の枠の画素を1回ずつ描く() {
+        let size = [100, 100];
+        let rect = [[-35.0, -15.0], [35.0, -15.0], [35.0, 15.0], [-35.0, 15.0]];
+        let triangle = [[-30.0, -20.0], [30.0, -20.0], [-30.0, 20.0]];
+        // 直角の角が2つある四角形。
+        let trapezoid = [[-30.0, -20.0], [30.0, -20.0], [12.0, 20.0], [-30.0, 20.0]];
+        for points in [&rect[..], &triangle, &trapezoid] {
+            for degree in 0..90 {
+                let (sin, cos) = f64::from(degree).to_radians().sin_cos();
+                let points: Vec<_> = points
+                    .iter()
+                    .map(|&[x, y]| {
+                        [50.3 + x * cos - y * sin, 49.6 + x * sin + y * cos]
+                            .map(|value| f64::from(value as f32))
+                    })
+                    .collect();
+                for half in [0.5, 0.75, 1.5, 2.5] {
+                    let (mesh, _) = Mesh::polygon(&points, Style::Line(half)).unwrap();
+                    let nums = cover_nums(&mesh, size);
+                    for (i, &num) in nums.iter().enumerate() {
+                        let point = [i % size[0], i / size[0]].map(|value| value as f64 + 0.5);
+                        // へこみがないので、最も遠い辺からの距離で決まる。
+                        let distance = (0..points.len())
+                            .map(|i| {
+                                Edge::new(points[i], points[(i + 1) % points.len()]).distance(point)
+                            })
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let context = || format!("{points:?}, {half}, {point:?}");
+                        assert!(num <= 1, "重なる: {}", context());
+                        assert!(
+                            num == 1 || (distance + 0.5).abs() > half,
+                            "抜ける: {}",
+                            context()
                         );
                     }
                 }

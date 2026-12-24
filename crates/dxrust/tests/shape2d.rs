@@ -1270,6 +1270,56 @@ fn 細い長方形は四角形でも幅の分だけ薄くなる() {
 }
 
 #[test]
+fn 回した長方形と直角三角形の枠は途切れない() {
+    let _lock = common::lock();
+    let dx = common::builder().graph_mode(320, 240).init().unwrap();
+    let rectangle = [
+        (85.62744, 55.434357),
+        (257.7623, 108.061264),
+        (234.37256, 184.56564),
+        (62.237705, 131.93874),
+    ];
+    let [a, b, c, _] = rectangle;
+    let half_ink = ColorU8::new(INK[0], INK[1], INK[2], 128);
+    for thickness in [1.0, 3.0] {
+        assert_smooth_line(
+            &drawn(&dx, || {
+                dx.draw_quadrangle_aa(rectangle, half_ink, Line(thickness))
+            }),
+            |x, y| convex_distance(rectangle, x, y),
+            thickness.into(),
+        );
+        assert_smooth_line(
+            &drawn(&dx, || {
+                dx.draw_triangle_aa([a, b, c], half_ink, Line(thickness))
+            }),
+            |x, y| convex_distance([a, b, c], x, y),
+            thickness.into(),
+        );
+    }
+}
+
+/// 不透明度が128 / 255の枠の画素を、1回ずつ描いたことを確かめる。`distance`は、縁から外側への距離。
+#[track_caller]
+fn assert_smooth_line(image: &Image, distance: impl Fn(f64, f64) -> f64, thickness: f64) {
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let distance = distance(f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let line = (thickness / 2.0 - (distance + 0.5).abs() + 0.5).clamp(0.0, 1.0);
+            let opacity = f64::from((image.pixel(x, y)[0]).saturating_sub(BACK[0]))
+                / f64::from(INK[0] - BACK[0]);
+            let full = 128.0 / 255.0;
+            // 許容誤差の根拠は`assert_smooth`と同じ。
+            let error = 0.01 + 0.6 / 191.0;
+            assert!(opacity <= full + error, "重なる: 画素({x}, {y})");
+            if line == 1.0 {
+                assert!((opacity - full).abs() <= error, "抜ける: 画素({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
 fn 辺の途中に角がある四角形の枠は三角形の枠と同じになる() {
     let _lock = common::lock();
     let dx = common::builder().graph_mode(1280, 720).init().unwrap();
@@ -1749,6 +1799,15 @@ fn どの方法でも縁を滑らかにする() {
                     .unwrap();
                 let image = screen(&dx);
                 let full = image.pixel(6, 6);
+                // 縁のかからない画素は、縁を滑らかにしない図形と同じになる。`MulAlpha`だけは、足す色にも
+                // `param`が掛かる。
+                if mode != BlendMode::MulAlpha || param == 255 {
+                    clear(&dx, BLEND_BACK);
+                    dx.draw_box(rect(3, 3, 9, 9), color(BLEND_INK), Fill)
+                        .unwrap();
+                    let solid = screen(&dx).pixel(6, 6);
+                    assert_eq!(full[..3], solid[..3], "{mode:?}({param})、{add_color:?}");
+                }
                 let context = format!("{mode:?}({param})、{add_color:?}");
                 // 画像の色を無視する設定は、図形の縁に影響しない。
                 dx.set_ignore_draw_graph_color(true);
