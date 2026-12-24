@@ -52,7 +52,7 @@ pub struct Sound {
     pub channels: u16,
     /// 標本1つのビット数。16、24、32なら整数、64なら浮動小数点数で記録する。圧縮した動画では16だけを使える。
     pub bits: u16,
-    /// チャンネルの配置。指定すると、`WAVEFORMATEXTENSIBLE`で記録する。
+    /// チャンネルの配置。指定すると、`WAVEFORMATEXTENSIBLE`で、整数の標本として記録する。
     pub channel_mask: Option<u32>,
     /// 長さ(標本の組の数)。`None`なら、映像の長さに合わせる。
     pub len: Option<u32>,
