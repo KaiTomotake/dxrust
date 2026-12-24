@@ -88,7 +88,7 @@ impl From<TextureImage> for GraphData {
 ///
 /// ```no_run
 /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
-/// use dxrust::{BaseImage, ColorData, GraphOptions, Rect, ResourceGraph};
+/// use dxrust::{BaseImage, ChannelFormat, ChannelType, GraphOptions, Rect, ResourceGraph};
 ///
 /// let options = GraphOptions::default();
 /// let file = dx.create_graph("player.png", &options)?;
@@ -96,7 +96,8 @@ impl From<TextureImage> for GraphData {
 ///
 /// // 赤、緑、青の順に1バイトずつ並ぶ画素から、2×1の画像を作る。
 /// let pixels = [255, 0, 0, 0, 0, 255];
-/// let image = BaseImage::from_raw(2, 1, ColorData::RGB_U8, 6, &pixels[..])?;
+/// let format = ChannelFormat::new(3, ChannelType::U8)?;
+/// let image = BaseImage::from_raw(2, 1, format.into(), 6, &pixels[..])?;
 /// let graph = dx.create_graph(&image, &options)?;
 /// let left = dx.create_graph(&image.derivation(Rect::new(0, 0, 1, 1))?, &options)?;
 /// # Ok(())

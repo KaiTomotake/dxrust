@@ -70,7 +70,7 @@ impl Dx {
     /// 先に描いた内容は変わりません。
     ///
     /// テクスチャの形式と、アルファの使い方は、`graph`を作ったときのままです。
-    /// そのため、`options`のうち、`alpha_channel`、`color_bit_depth`、`cube_map`は使いません。
+    /// そのため、`options`のうち、`alpha_channel`、`color_bit_depth`、`cube_map`、`draw_valid`は使いません。
     /// ほかの設定は、[`Dx::create_graph`]と同じように、`source`の画素に適用します。
     /// `graph`がアルファを持たない形式なら、アルファは捨てます。
     ///
@@ -195,6 +195,7 @@ impl Dx {
         let texture = &resource.texture;
         let options = GraphOptions {
             cube_map: texture.cube_map,
+            draw_valid: None,
             ..options.clone()
         };
         let surfaces = Surfaces::for_texture(data.image, data.alpha_mask, &options, texture.format)
@@ -210,7 +211,7 @@ impl Dx {
         // このテクスチャを使う、先に呼ばれた描画を済ませる。
         graphics.render_vertex()?;
         if texture.transfer(&graphics, &surfaces, (src_x, src_y), rect)? {
-            texture.generate_mips(&graphics);
+            texture.finish(&graphics);
         }
         Ok(())
     }

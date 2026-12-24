@@ -138,6 +138,7 @@ fn 設定の既定値() {
             cube_map: false,
             reverse: false,
             alpha_image_load: true,
+            draw_valid: None,
         }
     );
 }
@@ -773,6 +774,7 @@ const CUBE_MAP: GraphOptions = GraphOptions {
     cube_map: true,
     reverse: false,
     alpha_image_load: true,
+    draw_valid: None,
 };
 
 fn surface_pixels(dx: &Dx, graph: &Graph, surface: u32, mip_map: u32) -> Vec<Rgba> {

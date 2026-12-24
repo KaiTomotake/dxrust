@@ -2,7 +2,7 @@
 
 use dxrust_core::{ColorU8, get_color};
 
-use super::surfaces::CUBE_MAP_SURFACE_NUM;
+use super::{render_target::ScreenOptions, surfaces::CUBE_MAP_SURFACE_NUM};
 
 /// アルファを持たない画像で、透明にする色です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -152,6 +152,16 @@ pub struct GraphOptions {
     #[doc(alias = "ReloadReverseDivGraphF")]
     #[doc(alias = "ReloadReverseDivGraphFWithStrLen")]
     pub reverse: bool,
+    /// `Some`なら、[`Dx::set_draw_screen`](crate::Dx::set_draw_screen)で描画先にできる画像を作ります。
+    /// `SetDrawValidGraphCreateFlag`に当たります。
+    ///
+    /// 透過の扱いは[`ScreenOptions::alpha_channel`]で、形式は[`ScreenOptions::channel_format`]で決まります。
+    /// [`alpha_channel`](Self::alpha_channel)と、[`GraphColorBitDepth::Bit16`]によるアルファを持つ形式は使いません。
+    /// 画像ファイルを読み込むときは、圧縮形式の画像を展開し、ファイルのミップマップは使いません。
+    #[doc(alias = "SetDrawValidGraphCreateFlag")]
+    #[doc(alias = "GetDrawValidGraphCreateFlag")]
+    #[doc(alias = "SetDrawValidFlagOf3DGraph")]
+    pub draw_valid: Option<ScreenOptions>,
 }
 
 impl Default for GraphOptions {
@@ -166,6 +176,7 @@ impl Default for GraphOptions {
             cube_map: false,
             alpha_image_load: true,
             reverse: false,
+            draw_valid: None,
         }
     }
 }

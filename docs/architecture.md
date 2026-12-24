@@ -152,7 +152,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 `Inner::graphics`から、`Graphics`を共有の値で得ます。`Graphics::device`がデバイスとコンテキストです。
 
-画像や図形は、`Graphics::draw_triangles`に三角形の頂点を渡して描きます。頂点の座標は画面の画素で、色は`DrawSetting::diffuse_color`、
+画像や図形は、`Graphics::draw_triangles`に三角形の頂点を渡して描きます。頂点の座標は描画先の画素で、色は`DrawSetting::diffuse_color`、
 状態は`DrawSetting::graph_state`から得ます。同じ状態とテクスチャで続けて呼ぶと、1回の命令にまとまります。
 新しい設定が必要なら、`DrawSetting`に項目を追加し、シェーダーの結果が変わるなら`DrawState`にも反映します。
 
@@ -160,7 +160,20 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 
 - 画像の内容を変えるとき
 - コンテキストを直接使って描くとき
-- 描画先を読み書きするとき。`Graphics::screen`は、この処理をしてから現在の裏画面を返します。
+- 描画先を読み書きするとき。`Graphics::screen`は、この処理をしてから現在の描画先を返します。
+
+描画先は、裏画面か、描画先にできる画像です。`Graphics::screen`は現在の描画先を、`Graphics::main_screen`は裏画面を返します。
+`screen_flip`が表示するのは、必ず裏画面です。描画先の`Screen`は、描くためのビューと、読むためのテクスチャを持ちます。
+マルチサンプルの描画先と、ミップマップを持つ描画先では、`Screen::resolve`を呼ぶまで、読むためのテクスチャに
+描いた内容が反映されません。`set_draw_screen`が、描画先を替えるときに呼びます。
+
+- 現在の描画先を読むときは、先に`Graphics::resolve_target`を呼びます。
+- `GraphTexture::read`は、描いた内容を反映してから読みます。`GraphTexture::write`は、マルチサンプルの描画先にも書き込みます。
+- `Batch::copy`と`Batch::fill`で画像に描いたら、`Screen::resolve`を呼びます。描く前には`render_vertex`が必要です。
+
+画像を入力に使う処理は、先に`Graphics::check_not_draw_screen`を呼び、現在の描画先なら`Error`にします。
+Zバッファを使う処理は、`Graphics::z_buffer`で、現在の描画先と一緒に使えるものを得ます。
+画素をそのまま写すときは`Batch::copy`、矩形を塗るときは`Batch::fill`を使います。描画の設定に影響されません。
 
 `Graph`は、1つ以上の画像で共有する`GraphTexture`と、その中で使う範囲`GraphArea`を持ちます。描くときは小数の範囲から
 テクスチャの座標を求め、画素を読み書きするときは`GraphArea::pixels`の整数の範囲だけに触れます。
@@ -172,7 +185,7 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 ### 座標変換
 
 3D描画に使う行列は、`GraphicsState::transform`で読める`Transform`にすべて集めています。行列を変えるときは
-`GraphicsState::update_transform`を使います。失敗したときに何も変えないように、値を確かめてから書き換えます。
+`GraphicsState::update_transform`を使います。射影とビューポートは、現在の描画先の大きさに合わせます。失敗したときに何も変えないように、値を確かめてから書き換えます。
 
 行列は`f64`で持ちます。3Dの頂点は、CPUで`f64`のままビュー座標まで変換するか、ワールド行列とビュー行列を`f64`で
 掛けてから`f32`にしてシェーダーに渡します。原点から遠い座標を`f32`のワールド座標にすると、位置がずれるためです。

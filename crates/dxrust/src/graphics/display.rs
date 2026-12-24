@@ -461,7 +461,8 @@ fn convert_pixels<D: ImageData>(image: &BaseImage<D>) -> Result<Vec<[u8; 4]>, Co
 impl Graphics {
     /// `image`の画素を入れた、描画画面と同じ大きさのテクスチャを返す。
     pub(super) fn user_screen<D: ImageData>(&self, image: &BaseImage<D>) -> Result<Screen, Error> {
-        let (width, height) = self.screen()?.size();
+        self.render_vertex()?;
+        let (width, height) = self.main.borrow().size();
         if (image.width(), image.height()) != (width, height) {
             return Err(
                 CoreError::invalid_argument("image", "描画画面と同じ大きさにしてください").into(),
@@ -472,7 +473,7 @@ impl Graphics {
         let texture = match cached {
             Some(texture) => texture,
             None => {
-                let texture = Screen::new(&self.device, width, height)?;
+                let texture = Screen::plain(&self.device, width, height)?;
                 self.user_image.replace(Some(texture.clone()));
                 texture
             }

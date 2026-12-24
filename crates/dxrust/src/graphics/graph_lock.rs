@@ -113,8 +113,6 @@ impl Dx {
             let (width, height) = resource.size();
             BaseImage::new(width, height, color_data).map_err(image_error)?
         } else {
-            // この画像に書き込む、先に呼ばれた描画を済ませる。
-            graphics.render_vertex()?;
             resource.texture.read(&graphics, resource.area.pixels)?
         };
         Ok(GraphLock {

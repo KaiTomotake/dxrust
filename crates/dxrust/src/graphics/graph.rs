@@ -73,10 +73,11 @@ use windows::Win32::Graphics::{
 
 use super::{
     Graphics,
-    batch::Vertex,
+    batch::rectangle,
     device::FeatureLevel,
     graph_options::GraphOptions,
     graph_source::GraphData,
+    screen::{Screen, ScreenDesc},
     state::Transparency,
     surfaces::{self, CUBE_MAP_SURFACE_NUM, Surfaces},
 };
@@ -97,6 +98,7 @@ use crate::{
 ///
 /// 同じテクスチャを使うすべての画像を破棄すると、テクスチャを解放します。
 /// `DeleteGraph`と`DeleteSharingGraph`に当たる関数はありません。
+/// [`Dx::set_draw_screen`]か[`Dx::set_draw_z_buffer`]で設定した画像は、設定を変えるまで残ります。
 /// 描いた直後に破棄しても、描画の結果は変わりません。
 #[derive(Clone)]
 #[doc(alias = "DeleteGraph")]
@@ -121,7 +123,7 @@ pub(super) struct GraphResource {
 
 /// 1つ以上の画像が使うテクスチャ。
 pub(super) struct GraphTexture {
-    texture: ID3D11Texture2D,
+    pub(super) texture: ID3D11Texture2D,
     pub(super) view: ID3D11ShaderResourceView,
     pub(super) format: TextureFormat,
     pub(super) width: u32,
@@ -130,6 +132,8 @@ pub(super) struct GraphTexture {
     /// アルファを使わない画像では`None`。
     pub(super) transparency: Option<Transparency>,
     pub(super) cube_map: bool,
+    /// 描画先にできる画像では、描画先としての資源。
+    pub(super) screen: Option<Screen>,
 }
 
 /// テクスチャの一部。小数の範囲は、計算の誤差の分だけ、テクスチャの端を超えることがある。
@@ -213,6 +217,7 @@ fn max_cube_map_size(level: FeatureLevel) -> u32 {
     }
 }
 
+/// 画像の大きさと、描画先にできる画像のミップマップの数を調べる。
 fn check_size(
     graphics: &Graphics,
     width: u32,
@@ -227,28 +232,38 @@ fn check_size(
     };
     let valid = 1..=max;
     // キューブマップの面は、正方形でなければならない。
-    if valid.contains(&width) && valid.contains(&height) && (!options.cube_map || width == height) {
-        Ok(())
-    } else {
-        Err(ImageError::InvalidSize { width, height })
+    if !(valid.contains(&width)
+        && valid.contains(&height)
+        && (!options.cube_map || width == height))
+    {
+        return Err(ImageError::InvalidSize { width, height });
     }
+    if let Some(screen) = &options.draw_valid
+        && !(1..=width.max(height).ilog2() + 1).contains(&screen.mip_levels)
+    {
+        return Err(ImageError::InvalidMipMapCount(screen.mip_levels));
+    }
+    Ok(())
 }
 
-/// `color_data`の形式の画像を作れるか。`cube_map`はキューブマップにするか、`mip_map`はミップマップを持つか。
+/// `color_data`の形式の画像を作れるか。`mip_map`は、ミップマップを持つか。
 ///
 /// 16ビットの形式と、アルファを持たない形式を扱えないデバイスがある。
 fn supports_format(
     graphics: &Graphics,
     color_data: ColorData,
-    cube_map: bool,
+    options: &GraphOptions,
     mip_map: bool,
 ) -> bool {
     let Some(format) = dxgi_format(color_data.into()) else {
         return false;
     };
     let mut required = D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0;
-    if cube_map {
+    if options.cube_map {
         required |= D3D11_FORMAT_SUPPORT_TEXTURECUBE.0;
+    }
+    if options.draw_valid.is_some() {
+        required |= D3D11_FORMAT_SUPPORT_RENDER_TARGET.0;
     }
     if mip_map {
         // 塗りつぶした後に、ミップマップを作り直すために使う。
@@ -264,8 +279,25 @@ pub(super) fn image_error(error: ImageError) -> Error {
     CoreError::from(error).into()
 }
 
+impl Graphics {
+    /// `options`で作る、描画先にできる画像の形式。
+    pub(super) fn screen_format(&self, options: &GraphOptions) -> Result<DXGI_FORMAT, Error> {
+        // `draw_valid`があるため、元の画像の形式は結果に影響しない。
+        surfaces::tex_color_data(ColorData::ARGB8, options, |color_data, mip_map| {
+            supports_format(self, color_data, options, mip_map)
+        })
+        .ok()
+        .and_then(|color_data| dxgi_format(color_data.into()))
+        .ok_or(image_error(ImageError::UnsupportedFormat))
+    }
+}
+
 impl GraphTexture {
-    fn new(graphics: &Graphics, surfaces: &Surfaces) -> Result<Self, Error> {
+    fn new(
+        graphics: &Graphics,
+        surfaces: &Surfaces,
+        options: &GraphOptions,
+    ) -> Result<Self, Error> {
         let format =
             dxgi_format(surfaces.format).ok_or(image_error(ImageError::UnsupportedFormat))?;
         let mip_map_count = surfaces.mip_map_count;
@@ -298,8 +330,23 @@ impl GraphTexture {
             CPUAccessFlags: 0,
             MiscFlags: misc as u32,
         };
-        let (texture, view) =
-            create_texture(graphics, &desc, surfaces).map_err(GraphicsError::from)?;
+        let (texture, view, screen) = if let Some(screen) = &options.draw_valid {
+            let desc = ScreenDesc {
+                format,
+                mip_map_count,
+                cube_map: surfaces.cube_map,
+                multi_sample: screen.multi_sample,
+                z_buffer: screen.z_buffer,
+            };
+            let screen = create_screen(graphics, &desc, surfaces)?;
+            let view = required(screen.shader_view.clone(), "CreateShaderResourceView")
+                .map_err(GraphicsError::from)?;
+            (screen.texture.clone(), view, Some(screen))
+        } else {
+            let (texture, view) =
+                create_texture(graphics, &desc, surfaces).map_err(GraphicsError::from)?;
+            (texture, view, None)
+        };
         Ok(Self {
             texture,
             view,
@@ -309,6 +356,7 @@ impl GraphTexture {
             mip_map_count,
             transparency: surfaces.transparency,
             cube_map: surfaces.cube_map,
+            screen,
         })
     }
 
@@ -324,14 +372,25 @@ impl GraphTexture {
         } = data;
         check_size(graphics, image.width(), image.height(), options).map_err(image_error)?;
         let surfaces = Surfaces::new(image, alpha_mask, options, |color_data, mip_map| {
-            supports_format(graphics, color_data, options.cube_map, mip_map)
+            supports_format(graphics, color_data, options, mip_map)
         })
         .map_err(image_error)?;
-        Self::new(graphics, &surfaces)
+        Self::new(graphics, &surfaces, options)
     }
 
     pub(super) fn rect(&self) -> Rect {
         Rect::new(0, 0, self.width as i32, self.height as i32)
+    }
+
+    /// テクスチャの全体。
+    fn area(&self) -> GraphArea {
+        GraphArea {
+            x: 0.0,
+            y: 0.0,
+            width: self.width as f32,
+            height: self.height as f32,
+            pixels: self.rect(),
+        }
     }
 
     fn surface_num(&self) -> u32 {
@@ -343,7 +402,7 @@ impl GraphTexture {
     }
 
     /// `surfaces`の`src`からの範囲の画素を、すべての面の`rect`に書き込む。
-    /// 残りのミップマップを`generate_mips`で作り直す必要があるかを返す。
+    /// すべて書き込んだ後に、`finish`を呼ぶ必要があるかを返す。
     ///
     /// `surfaces`は、`Surfaces::for_texture`でこのテクスチャの形式にしたもので、面の数が等しくなければならない。
     /// 先に`Graphics::render_vertex`を呼ぶ。
@@ -356,19 +415,22 @@ impl GraphTexture {
     ) -> Result<bool, Error> {
         let src_rect = Rect::new(0, 0, surfaces.width as i32, surfaces.height as i32);
         let whole = src == (0, 0) && rect == self.rect() && rect == src_rect;
-        let all_mip_maps = whole && surfaces.mip_map_count >= self.mip_map_count;
+        // 描画先にできる画像の小さいミップマップは、いつも最も大きい画像から作る。
+        let has_mip_maps = self.mip_map_count == 1
+            || self.screen.is_none() && surfaces.mip_map_count >= self.mip_map_count;
         let level = |surface: u32, mip_map: u32| {
             let (data, pitch) =
                 &surfaces.levels[(surface * surfaces.mip_map_count + mip_map) as usize];
             (data.as_slice(), *pitch)
         };
-        if all_mip_maps {
+        if whole && has_mip_maps {
             for surface in 0..self.surface_num() {
                 for mip_map in 0..self.mip_map_count {
                     self.update(graphics, (surface, mip_map), None, level(surface, mip_map));
                 }
             }
-            return Ok(false);
+            self.copy_to_screen(graphics, rect)?;
+            return Ok(self.screen.is_some());
         }
         // 圧縮形式では、残りのミップマップを作り直せない。
         let TextureFormat::Normal(color_data) = self.format else {
@@ -379,13 +441,34 @@ impl GraphTexture {
             let start = src.1 as usize * pitch + src.0 as usize * color_data.pixel_byte();
             self.update(graphics, (surface, 0), Some(rect), (&data[start..], pitch));
         }
-        Ok(self.mip_map_count > 1)
+        self.copy_to_screen(graphics, rect)?;
+        Ok(self.screen.is_some() || self.mip_map_count > 1)
     }
 
-    /// 最も大きい画像から、残りのミップマップを作り直す。圧縮していない、ミップマップを持つテクスチャで呼ぶ。
-    pub(super) fn generate_mips(&self, graphics: &Graphics) {
-        // SAFETY: ミップマップを持つ圧縮していないテクスチャは、`GenerateMips`を使える設定で作った。
-        unsafe { graphics.context().GenerateMips(&self.view) };
+    /// 読むためのテクスチャの`rect`の内容を、マルチサンプルで描くテクスチャに写す。
+    fn copy_to_screen(&self, graphics: &Graphics, rect: Rect) -> Result<(), GraphicsError> {
+        let Some(screen) = self
+            .screen
+            .as_ref()
+            .filter(|screen| screen.is_multi_sample())
+        else {
+            return Ok(());
+        };
+        let size = (self.width, self.height);
+        let position = (rect.left, rect.top);
+        graphics
+            .batch
+            .copy(&graphics.device, screen, position, &self.view, size, rect)
+    }
+
+    /// 最も大きい画像への書き込みを、残りのミップマップに反映する。圧縮形式では、ミップマップを持たないテクスチャで呼ぶ。
+    pub(super) fn finish(&self, graphics: &Graphics) {
+        if let Some(screen) = &self.screen {
+            screen.resolve(&graphics.device);
+        } else if self.mip_map_count > 1 {
+            // SAFETY: ミップマップを持つ圧縮していないテクスチャは、`GenerateMips`を使える設定で作った。
+            unsafe { graphics.context().GenerateMips(&self.view) };
+        }
     }
 
     /// 1つの面の1つのミップマップに、`data`を書き込む。`rect`が`None`なら、全体に書き込む。
@@ -431,13 +514,18 @@ impl GraphTexture {
         }
     }
 
-    /// 最初の面の`rect`の画素を読み込む。`rect`は空でなく、テクスチャの内側になければならない。
-    /// 先に`Graphics::render_vertex`を呼ぶ。
+    /// 先に呼ばれた描画を済ませ、最初の面の`rect`の画素を読み込む。
+    /// `rect`は空でなく、テクスチャの内側になければならない。
     pub(super) fn read(&self, graphics: &Graphics, rect: Rect) -> Result<BaseImage, Error> {
         let TextureFormat::Normal(color_data) = self.format else {
             return Err(image_error(ImageError::UnsupportedFormat));
         };
         assert!(self.rect().contains_rect(rect));
+        graphics.render_vertex()?;
+        if let Some(screen) = &self.screen {
+            // 現在の描画先なら、まだ反映していない内容がある。
+            screen.resolve(&graphics.device);
+        }
         let mut image =
             BaseImage::new(rect.width(), rect.height(), color_data).map_err(image_error)?;
         self.read_to(graphics, rect, &mut image)
@@ -513,15 +601,15 @@ impl GraphTexture {
         rect: Rect,
         image: &BaseImage,
     ) -> Result<(), Error> {
+        assert_eq!(self.format, TextureFormat::Normal(image.color_data()));
         // このテクスチャを使う、先に呼ばれた描画を済ませる。
         graphics.render_vertex()?;
         for surface in 0..surface_num {
             let data = (image.data(), image.pitch());
             self.update(graphics, (surface, 0), Some(rect), data);
         }
-        if self.mip_map_count > 1 {
-            self.generate_mips(graphics);
-        }
+        self.copy_to_screen(graphics, rect)?;
+        self.finish(graphics);
         Ok(())
     }
 }
@@ -542,6 +630,10 @@ impl GraphResource {
     pub(super) fn size(&self) -> (u32, u32) {
         let rect = self.area.pixels;
         (rect.width(), rect.height())
+    }
+
+    fn uses_whole_texture(&self) -> bool {
+        self.area == self.texture.area()
     }
 }
 
@@ -569,18 +661,24 @@ impl Graph {
         texture: GraphTexture,
         file_path: Option<Rc<Path>>,
     ) -> Self {
-        let area = GraphArea {
-            x: 0.0,
-            y: 0.0,
-            width: texture.width as f32,
-            height: texture.height as f32,
-            pixels: texture.rect(),
-        };
+        let area = texture.area();
         Self::new(inner, Rc::new(texture), area, file_path)
     }
 
     pub(super) fn get(&self, inner: &Inner) -> Result<&GraphResource, Error> {
         self.0.get(inner)
+    }
+
+    /// 所有者を確かめた画像の資源を返す。
+    pub(super) fn resource(&self) -> &GraphResource {
+        self.0.resource()
+    }
+
+    /// 描画先にできる画像なら、描画先としての資源を返す。テクスチャの一部だけを使う画像は、描画先にできない。
+    pub(super) fn screen(&self, inner: &Inner) -> Result<Option<&Screen>, Error> {
+        let resource = self.get(inner)?;
+        let whole = resource.uses_whole_texture();
+        Ok(resource.texture.screen.as_ref().filter(|_| whole))
     }
 
     #[cfg(feature = "testing")]
@@ -644,6 +742,42 @@ fn create_texture(
     }
 }
 
+/// `surfaces`の画素を入れた描画先を作る。小さいミップマップは、最も大きいものから作る。
+fn create_screen(
+    graphics: &Graphics,
+    desc: &ScreenDesc,
+    surfaces: &Surfaces,
+) -> Result<Screen, GraphicsError> {
+    let device = &graphics.device;
+    let screen = Screen::new(device, surfaces.width, surfaces.height, desc)?;
+    // 描画先にできる画像の`levels`には、面ごとに、最も大きいミップマップだけがある。
+    for (surface, (data, pitch)) in surfaces.levels.iter().enumerate() {
+        // SAFETY: `surface`は、テクスチャの面の数より小さい。`data`は、`Surfaces`がテクスチャの大きさと形式で用意した。
+        unsafe {
+            device.context.UpdateSubresource(
+                &screen.texture,
+                surface as u32 * desc.mip_map_count,
+                None,
+                data.as_ptr().cast(),
+                *pitch as u32,
+                0,
+            );
+        }
+    }
+    graphics.render_vertex()?;
+    if screen.is_multi_sample()
+        && let Some(view) = &screen.shader_view
+    {
+        let size = screen.size();
+        let all = Rect::new(0, 0, size.0 as i32, size.1 as i32);
+        graphics
+            .batch
+            .copy(device, &screen, (0, 0), view, size, all)?;
+    }
+    screen.resolve(device);
+    Ok(screen)
+}
+
 /// 画像ハンドルの関数です。
 ///
 /// 描画を使わない設定では、[`GraphicsError::Disabled`]を返します。
@@ -673,6 +807,8 @@ impl Dx {
     /// # Errors
     ///
     /// - キューブマップで、幅と高さが違うとき: [`ImageError::InvalidSize`]
+    /// - 描画先にできる画像で、ミップマップの数が0か、大きさに対して多すぎるとき: [`ImageError::InvalidMipMapCount`]
+    /// - 描画先にできる画像で、使える形式がないとき: [`ImageError::UnsupportedFormat`]
     /// - ほかは、[`Dx::make_graph`]と同じです。
     #[doc(alias = "CreateDXGraph")]
     pub fn make_graph_with_options(
@@ -685,10 +821,10 @@ impl Dx {
         let graphics = inner.graphics.get()?;
         check_size(&graphics, width, height, options).map_err(image_error)?;
         let surfaces = Surfaces::empty(width, height, options, |color_data, mip_map| {
-            supports_format(&graphics, color_data, options.cube_map, mip_map)
+            supports_format(&graphics, color_data, options, mip_map)
         })
         .map_err(image_error)?;
-        let texture = GraphTexture::new(&graphics, &surfaces)?;
+        let texture = GraphTexture::new(&graphics, &surfaces, options)?;
         Ok(Graph::from_texture(inner, texture, None))
     }
 
@@ -737,8 +873,9 @@ impl Dx {
     ///
     /// - キューブマップを作る設定で、画像がキューブマップでないとき: [`ImageError::SurfaceNotFound`]
     /// - キューブマップを作る設定で、面が正方形でないとき: [`ImageError::InvalidSize`]
-    /// - BC7の画像で、`blend_graph`、`premul_alpha`、`trans_color_graph`、`reverse`のために展開が必要なとき:
+    /// - BC7の画像で、`blend_graph`、`premul_alpha`、`trans_color_graph`、`reverse`、`draw_valid`のために展開が必要なとき:
     ///   [`ImageError::UnsupportedFormat`]
+    /// - `draw_valid`の設定で画像を作れないとき: [`Dx::make_graph_with_options`]と同じエラー
     /// - ほかは、[`Dx::load_graph`]と同じです。
     pub fn load_graph_with_options(
         &self,
@@ -866,7 +1003,7 @@ impl Dx {
     ) -> Result<ColorData, Error> {
         let graphics = self.enter().graphics.get()?;
         surfaces::tex_color_data(source, options, |color_data, mip_map| {
-            supports_format(&graphics, color_data, options.cube_map, mip_map)
+            supports_format(&graphics, color_data, options, mip_map)
         })
         .map_err(image_error)
     }
@@ -973,6 +1110,7 @@ impl Dx {
             )
             .into());
         }
+        graphics.check_not_draw_screen(texture)?;
         let setting = inner.graphics.draw_setting.get();
         let transparency = texture.transparency.filter(|_| trans);
         let state = setting.graph_state(transparency, integer);
@@ -982,21 +1120,7 @@ impl Dx {
         let (u1, v1) = (area.x / width, area.y / height);
         let u2 = (area.x + area.width) / width;
         let v2 = (area.y + area.height) / height;
-        let [left_top, right_top, left_bottom, right_bottom] = [
-            ([x, y], [u1, v1]),
-            ([right, y], [u2, v1]),
-            ([x, bottom], [u1, v2]),
-            ([right, bottom], [u2, v2]),
-        ]
-        .map(|(position, uv)| Vertex::new(position, uv, diffuse));
-        let vertices = [
-            left_top,
-            right_top,
-            left_bottom,
-            right_bottom,
-            left_bottom,
-            right_top,
-        ];
+        let vertices = rectangle([x, y, right, bottom], [u1, v1, u2, v2], diffuse);
         Ok(graphics.draw_triangles(&state, &texture.view, &vertices)?)
     }
 }

@@ -453,6 +453,7 @@ impl Dx {
         }
         let options = GraphOptions {
             cube_map: false,
+            draw_valid: None,
             ..options.clone()
         };
         let file_path: Option<Rc<Path>> = data.file_path.take().map(Rc::from);
@@ -479,7 +480,7 @@ impl Dx {
         // このテクスチャを使う、先に呼ばれた描画を済ませる。
         graphics.render_vertex()?;
         if texture.transfer(&graphics, &surfaces, (0, 0), texture.rect())? {
-            texture.generate_mips(&graphics);
+            texture.finish(&graphics);
         }
         Ok(())
     }
@@ -517,20 +518,20 @@ impl Dx {
         let graphics = self.enter().graphics.get()?;
         // これらのテクスチャを使う、先に呼ばれた描画を済ませる。
         graphics.render_vertex()?;
-        let mut old_mips: Vec<&Rc<GraphTexture>> = vec![];
+        let mut unfinished: Vec<&Rc<GraphTexture>> = vec![];
         for ((resource, area), index) in resources.iter().zip(areas).zip(indices) {
             let texture = &resource.texture;
             let (_, surfaces) = &converted[index];
             let src = area.pixels;
             let src = (src.left as u32, src.top as u32);
             if texture.transfer(&graphics, surfaces, src, resource.area.pixels)?
-                && !old_mips.iter().any(|other| Rc::ptr_eq(other, texture))
+                && !unfinished.iter().any(|other| Rc::ptr_eq(other, texture))
             {
-                old_mips.push(texture);
+                unfinished.push(texture);
             }
         }
-        for texture in old_mips {
-            texture.generate_mips(&graphics);
+        for texture in unfinished {
+            texture.finish(&graphics);
         }
         Ok(())
     }

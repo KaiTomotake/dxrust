@@ -170,6 +170,7 @@ pub use graphics::{
     DisplayInfo,
     DisplayMode,
     DrawMode,
+    DrawScreen,
     FeatureLevel,
     FullScreenResolutionMode,
     FullScreenScalingMode,
@@ -180,12 +181,15 @@ pub use graphics::{
     GraphLock,
     GraphOptions,
     GraphSource,
+    MultiSample,
     ResourceGraph,
+    ScreenOptions,
     ScreenState,
     SwapEffect,
     TransColor,
     UseDisplay,
     VideoMemorySize,
+    ZBufferBitDepth,
 };
 pub use handle::HandleType;
 pub use input::{

@@ -1106,6 +1106,7 @@ impl Dx {
     ///
     /// - メッセージを待てないときと、フルスクリーンの画面モードを変えられないときは[`Error::Window`]。
     /// - キーやマウスの状態を取得できないときは[`Error::Input`]。
+    /// - [`DrawScreen::Front`](crate::DrawScreen::Front)を描画先にしているときは、[`Dx::screen_flip`]と同じエラー。
     pub fn process_message(&self) -> Result<bool, Error> {
         let running = self.enter().process_message();
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。
@@ -1114,6 +1115,7 @@ impl Dx {
             return Ok(false);
         }
         inner.update_input()?;
+        self.copy_front_screen()?;
         Ok(true)
     }
 
@@ -1159,7 +1161,8 @@ impl Dx {
     ///
     /// 今と同じ大きさなら何もしません。異なる大きさにすると、画面の内容は消え、透明な黒になります。
     /// ウィンドウは画面の中央に移ります。DxLibと異なり、作成済みの画像などのハンドルはそのまま使えます。
-    /// カメラとワールド行列は、[`Dx::set_def_transform_matrix`]と同じ状態に戻ります。
+    /// 描く範囲、カメラ、ワールド行列は、既定の状態に戻ります([`Dx::set_def_transform_matrix`])。
+    /// ただし、画像を描画先にしているときは、どれも変わりません。
     ///
     /// # Errors
     ///
