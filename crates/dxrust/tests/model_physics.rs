@@ -33,6 +33,7 @@ use dxrust::{
 };
 use dxrust_model::{
     AnimKeys,
+    Joint,
     Material,
     Physics,
     RigidBody,
@@ -479,6 +480,37 @@ fn 一つのフレームに付く剛体のうち最後の結果を使う() {
         };
         assert_fallen(position(&dx, &model), START, gravity, 1.0);
     }
+    dx.end().unwrap();
+}
+
+#[test]
+fn ジョイントは初期状態の姿勢でつなぐ() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    let mut source = source(true);
+    let physics = source.physics.as_mut().unwrap();
+    physics.rigid_bodies.push(RigidBody {
+        body_type: RigidBodyType::Bone,
+        ..falling_body(0)
+    });
+    // どの向きにも動けないジョイント。
+    physics.joints = vec![Joint {
+        name: "joint".to_owned(),
+        rigid_body_a: Some(1),
+        rigid_body_b: Some(0),
+        position: vector(3.0, 5.0, 40.0),
+        rotation: Vector::default(),
+        constrain_position: [Vector::default(); 2],
+        constrain_rotation: [Vector::default(); 2],
+        spring_position: Vector::default(),
+        spring_rotation: Vector::default(),
+    }];
+    let model = load(&dx, source);
+    // 最初の計算の前に動かしても、初期状態のとおりにつながる。
+    let offset = v(100.0, 20.0, 0.0);
+    dx.set_model_position(&model, offset).unwrap();
+    dx.model_physics_calculation(&model, 1000.0).unwrap();
+    assert_near(position(&dx, &model), START + offset, GRAVITY * H * H);
     dx.end().unwrap();
 }
 

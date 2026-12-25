@@ -89,3 +89,56 @@ impl Shape {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::FRAC_PI_2;
+
+    use super::*;
+    use crate::rigid::rotation_vector;
+
+    fn shape(shape: RigidBodyShape, x: f32, y: f32, z: f32) -> Shape {
+        Shape::new(shape, Vector::new(x, y, z))
+    }
+
+    #[test]
+    fn 形を囲む箱と厚みは寸法から決まる() {
+        // Z軸の周りに90度回すと、X軸とY軸が入れ替わる。
+        let turned = Basis::new(rotation_vector(VectorD::new(0.0, 0.0, FRAC_PI_2)));
+        let cases = [
+            (RigidBodyShape::Sphere, [3.0, 3.0, 3.0], 3.0),
+            (RigidBodyShape::Capsule, [3.0, 3.5, 3.0], 3.0),
+            (RigidBodyShape::Box, [3.0, 1.0, 2.0], 1.0),
+        ];
+        for (kind, [x, y, z], thickness) in cases {
+            let shape = shape(kind, 3.0, 1.0, 2.0);
+            assert_eq!(shape.thickness(), thickness, "{kind:?}");
+            for (basis, expected) in [
+                (
+                    Basis::new(rotation_vector(VectorD::default())),
+                    VectorD::new(x, y, z),
+                ),
+                (turned, VectorD::new(y, x, z)),
+            ] {
+                let difference = shape.extent(&basis) - expected;
+                assert!(difference.size() < 1e-12, "{kind:?} {difference:?}");
+            }
+        }
+        assert_eq!(shape(RigidBodyShape::Box, 1.0, 3.0, 2.0).thickness(), 1.0);
+        assert_eq!(shape(RigidBodyShape::Box, 2.0, 3.0, 1.0).thickness(), 1.0);
+    }
+
+    #[test]
+    fn 負の大きさと有限でない大きさは0になる() {
+        for value in [-1.0, f32::NAN, f32::INFINITY] {
+            for kind in [
+                RigidBodyShape::Sphere,
+                RigidBodyShape::Box,
+                RigidBodyShape::Capsule,
+            ] {
+                let expected = shape(kind, 0.0, 0.0, 0.0);
+                assert_eq!(shape(kind, value, value, value), expected);
+            }
+        }
+    }
+}

@@ -1305,3 +1305,233 @@ fn 同じ入力からは同じ結果になる() {
     };
     assert_eq!(run(), run());
 }
+
+#[test]
+fn 積んだ箱はずれずに止まる() {
+    let count = 5;
+    let mut bodies = vec![floor()];
+    for index in 0..count {
+        let cube = RigidBody {
+            group_target: ALL,
+            friction: 1.0,
+            // 止まっている剛体は、反発力があっても跳ねない。
+            recoil: 1.0,
+            ..body(
+                RigidBodyShape::Box,
+                f(0.5, 0.5, 0.5),
+                RigidBodyType::Physics,
+            )
+        };
+        // 互い違いに、少しずらして積む。
+        let offset = if index % 2 == 0 { 0.05 } else { -0.05 };
+        bodies.push((cube, at(offset, 0.5 + f64::from(index), -offset)));
+    }
+    let mut scene = Scene::new(bodies, vec![], f(0.0, -G as f32, 0.0));
+    scene.run(120);
+    let before = scene.poses.clone();
+    scene.run(1200);
+    for index in 1..=count as usize {
+        assert_near(scene.position(index), position(&scene.frames[index]), 0.01);
+        // 20秒待っても、1回の計算で重力で動く長さより動かない。
+        assert_near(scene.position(index), position(&before[index]), G * H * H);
+    }
+}
+
+#[test]
+fn 止まった剛体は反発力があっても跳ねない() {
+    let resting = |shape| RigidBody {
+        group_target: ALL,
+        recoil: 1.0,
+        ..body(shape, f(0.5, 0.5, 0.5), RigidBodyType::Physics)
+    };
+    for shape in [RigidBodyShape::Sphere, RigidBodyShape::Box] {
+        let bodies = vec![floor(), (resting(shape), at(0.0, 0.5, 0.0))];
+        let mut scene = Scene::new(bodies, vec![], f(0.0, -G as f32, 0.0));
+        for _ in 0..240 {
+            let before = scene.position(1);
+            scene.run(1);
+            assert_near(scene.position(1), before, 1e-4);
+        }
+    }
+}
+
+#[test]
+fn 滑り出す直前の斜面でも止まる() {
+    // 2つの箱を積み、斜面の傾きをわずかに上回る摩擦で支える。
+    let angle = 0.3_f64;
+    let slope = turn(2, angle);
+    let friction = (angle.tan() * 1.02) as f32;
+    let (floor, _) = floor();
+    let cube = |friction| RigidBody {
+        friction,
+        group_target: ALL,
+        ..body(
+            RigidBodyShape::Box,
+            f(0.5, 0.25, 0.5),
+            RigidBodyType::Physics,
+        )
+    };
+    let bodies = vec![
+        (floor, at(0.0, -1.0, 0.0) * slope),
+        (cube(friction), at(0.0, 0.25, 0.0) * slope),
+        (cube(1.0), at(0.0, 0.75, 0.0) * slope),
+    ];
+    let mut scene = Scene::new(bodies, vec![], f(0.0, -G as f32, 0.0));
+    scene.run(300);
+    for index in 1..3 {
+        assert_near(
+            scene.position(index),
+            position(&scene.frames[index]),
+            2.0 * G * H * H,
+        );
+    }
+}
+
+#[test]
+fn 半周を超える範囲の中で止まる() {
+    // 200度から220度まで。初めの角度の0度から遠い範囲へ動く。
+    let [min, max] = [200.0_f32, 220.0].map(f32::to_radians);
+    for index in [0, 2] {
+        let limits = |value: f32| single(axis(index) * f64::from(value));
+        let hinge = Joint {
+            constrain_rotation: [limits(min), limits(max)],
+            ..joint(0, 1, Vector::default())
+        };
+        let turned = RigidBody {
+            rotation_damping: 0.9,
+            ..ball(0.5)
+        };
+        let bodies = vec![
+            (fixed_ball(), MatrixD::IDENTITY),
+            (turned, MatrixD::IDENTITY),
+        ];
+        let mut scene = Scene::new(bodies, vec![hinge], Vector::default());
+        scene.run(600);
+        let axis = row(&scene.poses[1], (index + 1) % 3);
+        let values = [axis.x, axis.y, axis.z];
+        let angle = -(values[(index + 2) % 3].atan2(values[(index + 1) % 3]));
+        let angle = angle.rem_euclid(TAU);
+        assert!(
+            angle > f64::from(min) - 1e-3 && angle < f64::from(max) + 1e-3,
+            "軸{index} {angle}"
+        );
+        let before = scene.poses[1];
+        scene.run(1);
+        assert_near(row(&scene.poses[1], 0), row(&before, 0), 1e-3);
+    }
+}
+
+#[test]
+fn ほかの軸が傾いていても範囲の端で止まる() {
+    let arm = 2.0;
+    let (min, max) = (-0.7_f32, 0.4_f32);
+    for tilt in [1.0_f32, -1.0, 1.3] {
+        for pull in [1.0, -1.0] {
+            let hinge = Joint {
+                constrain_rotation: [f(min, tilt, 0.0), f(max, tilt, 0.0)],
+                ..joint(0, 1, Vector::default())
+            };
+            let bodies = vec![
+                (fixed_ball(), MatrixD::IDENTITY),
+                (ball(0.1), at(0.0, arm, 0.0)),
+            ];
+            let gravity = f(0.0, 0.0, (pull * G) as f32);
+            let mut scene = Scene::new(bodies, vec![hinge], gravity);
+            scene.frames[0] = turn(1, tilt.into());
+            // 2つ目の剛体は、自分のX軸の周りに、範囲のとおりに回る。
+            let end = f64::from(if pull > 0.0 { -min } else { -max });
+            let tolerance = 2.0 * G / arm * H * H;
+            for step in 0..300 {
+                scene.advance(H);
+                let position = scene.position(1);
+                let angle = position.z.atan2(position.y);
+                assert!(
+                    angle * pull <= end * pull + tolerance,
+                    "{tilt} {step} {angle} {end}"
+                );
+                if step == 299 {
+                    assert!((angle - end).abs() <= tolerance, "{tilt} {angle} {end}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn 一周の範囲は制限にならない() {
+    use std::f32::consts::PI;
+    let hinge = Joint {
+        constrain_rotation: [f(-PI, 0.0, 0.0), f(PI, 0.0, 0.0)],
+        ..joint(0, 1, Vector::default())
+    };
+    let bodies = vec![
+        (fixed_ball(), MatrixD::IDENTITY),
+        (ball(0.5), MatrixD::IDENTITY),
+    ];
+    let mut scene = Scene::new(bodies, vec![hinge], Vector::default());
+    for step in 0..180 {
+        // 1秒に1回転する。
+        scene.frames[0] = turn(0, TAU * f64::from(step) * H);
+        scene.advance(H);
+        assert_near(row(&scene.poses[1], 1), axis(1), 1e-6);
+    }
+}
+
+#[test]
+fn フレームのない剛体はモデルに付いて動く() {
+    let pusher = RigidBody {
+        group_target: ALL,
+        ..body(RigidBodyShape::Box, f(0.5, 0.5, 0.5), RigidBodyType::Bone)
+    };
+    let pushed = RigidBody {
+        group_target: ALL,
+        target_frame: Some(0),
+        position_damping: 0.99,
+        ..ball(0.5)
+    };
+    let physics = Physics {
+        world_gravity: 0.0,
+        rigid_bodies: vec![pusher, pushed],
+        joints: vec![],
+    };
+    let mut physics = ModelPhysics::new(&physics, &[at(1.5, 0.0, 0.0)]).unwrap();
+    let mut x = 0.0;
+    for step in 0..=60 {
+        let model = at(3.0 * f64::from(step) * H, 0.0, 0.0);
+        let results = physics.calculate(&[at(1.5, 0.0, 0.0) * model], &model, H);
+        x = position(&results[0].1).x;
+    }
+    // 押す剛体の面は、3 + 0.5まで進む。
+    assert!((x - 4.0).abs() < 3.0 * H, "{x}");
+}
+
+#[test]
+fn 初期化した後は初めて計算するときと同じ結果になる() {
+    let scene = || {
+        let held = RigidBody {
+            group_target: ALL,
+            friction: 0.5,
+            ..ball(0.5)
+        };
+        let spring = Joint {
+            constrain_rotation: [f(-1.0, 0.0, -1.0), f(1.0, 0.0, 1.0)],
+            spring_rotation: f(1e4, 0.0, 50.0),
+            ..joint(1, 2, f(0.0, 3.0, 0.0))
+        };
+        let bodies = vec![
+            floor(),
+            (fixed_ball(), at(0.0, 3.0, 0.0)),
+            (held, at(2.0, 1.5, 0.5)),
+        ];
+        Scene::new(bodies, vec![spring], f(3.0, -G as f32, 1.0))
+    };
+    let mut used = scene();
+    used.run(100);
+    used.physics.reset_state();
+    let mut fresh = scene();
+    for _ in 0..30 {
+        used.run(1);
+        fresh.run(1);
+        assert_eq!(used.poses, fresh.poses);
+    }
+}

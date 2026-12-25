@@ -11,7 +11,7 @@
 //!
 //! ばねは、固いばねでも発散しないように、固さと時間の刻みに応じて、動いた後の位置で力を決める割合を増やす。
 
-use std::f64::consts::{FRAC_PI_4, PI, TAU};
+use std::f64::consts::{PI, TAU};
 
 use dxrust_core::math::{QuaternionD, VectorD};
 
@@ -43,14 +43,11 @@ const CORRECTION_RATE: f64 = 0.2;
 /// 重なりを戻す速さの上限。1秒に、剛体の厚みの何倍動くか。深く重なった剛体が飛び出すのを防ぐ。
 const MAX_SEPARATION_RATE: f64 = 1.0;
 
-/// 戻さない重なり。剛体の厚みに対する割合。触れたり離れたりを繰り返して、積んだ剛体が少しずつずれるのを防ぐ。
+/// 戻さない重なり。剛体の厚みに対する割合。触れたり離れたりを繰り返して、積んだ剛体が少しずつずれるのを抑える。
 const CONTACT_SLOP: f64 = 0.002;
 
 /// ばねの、角振動数と時間の刻みの積の2乗がこの値を超えると、動いた後の位置で力を決める割合を増やす。
 const STIFF_SPRING: f64 = 0.5;
-
-/// 1回の計算で回る角度の上限。
-const MAX_TURN: f64 = FRAC_PI_4;
 
 /// 1回の計算で調べる、触れ得る剛体の組の個数の上限。
 const MAX_PAIR_NUM: usize = 1 << 15;
@@ -435,12 +432,7 @@ impl World {
                 continue;
             }
             body.pose.translation += body.linear * step;
-            let mut turn = body.angular * step;
-            let angle = turn.size();
-            if angle > MAX_TURN {
-                turn *= MAX_TURN / angle;
-            }
-            let rotation = rotation_vector(turn) * body.pose.rotation;
+            let rotation = rotation_vector(body.angular * step) * body.pose.rotation;
             // 長さを1に保つ。表せない値は、呼び出し元が調べる。
             body.pose.rotation = normalize(rotation).unwrap_or(rotation);
         }
@@ -548,7 +540,6 @@ impl World {
             let memories = &self.contacts[start..];
             let num = memories.partition_point(|memory| memory.bodies == pair);
             let memories = &memories[..num];
-            let mut is_used = [false; super::contact::MAX_POINT_NUM];
             let [setting_a, setting_b] = [a.setting, b.setting];
             let thickness = (setting_a.shape.thickness()).min(setting_b.shape.thickness());
             for point in &found.points {
@@ -579,13 +570,11 @@ impl World {
                         .map(|(a, b)| (a - b).powi(2))
                         .sum()
                 };
-                let nearest = (memories.iter().enumerate())
-                    .filter(|&(index, _)| !is_used[index])
-                    .map(|(index, memory)| (index, memory, square_distance(memory)))
-                    .min_by(|a, b| a.2.total_cmp(&b.2))
-                    .filter(|&(.., square)| square <= thickness * thickness);
-                if let Some((index, memory, _)) = nearest {
-                    is_used[index] = true;
+                let nearest = (memories.iter())
+                    .map(|memory| (memory, square_distance(memory)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .filter(|&(_, square)| square <= thickness * thickness);
+                if let Some((memory, _)) = nearest {
                     contact.normal.impulse = memory.normal;
                     for row in &mut contact.tangents {
                         row.impulse = row.linear.dot(memory.tangent);
@@ -735,4 +724,308 @@ fn angle_vector(rotation: QuaternionD) -> VectorD {
         return ZERO;
     }
     axis * (2.0 * sin.atan2(rotation.w * sign) / sin)
+}
+
+#[cfg(test)]
+mod tests {
+    use dxrust_core::math::Vector;
+
+    use super::*;
+    use crate::RigidBodyShape;
+
+    const STEP: f64 = 1.0 / 240.0;
+    const INVERSE_STEP: f64 = 240.0;
+
+    /// 試験に使う、決まった順の数。`-1.0`から`1.0`まで。
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn next(&mut self) -> f64 {
+            self.0 = (self.0.wrapping_mul(6_364_136_223_846_793_005)).wrapping_add(1_442_695_041);
+            (self.0 >> 40) as f64 / f64::from(1 << 23) - 1.0
+        }
+
+        fn vector(&mut self) -> VectorD {
+            VectorD::new(self.next(), self.next(), self.next())
+        }
+    }
+
+    fn setting(shape: RigidBodyShape, size: [f32; 3]) -> BodySetting {
+        BodySetting {
+            shape: Shape::new(shape, Vector::new(size[0], size[1], size[2])),
+            mass: 1.0,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            restitution: 0.0,
+            friction: 0.0,
+            group: 1,
+            mask: 1,
+        }
+    }
+
+    fn at(x: f64, y: f64, z: f64) -> Rigid {
+        Rigid {
+            translation: VectorD::new(x, y, z),
+            ..Rigid::IDENTITY
+        }
+    }
+
+    #[test]
+    fn 角度と回転の軸は四元数の符号によらない() {
+        let vector = VectorD::new(0.3, -0.5, 0.7);
+        let QuaternionD { x, y, z, w } = rotation_vector(vector);
+        for rotation in [
+            QuaternionD::new(x, y, z, w),
+            QuaternionD::new(-x, -y, -z, -w),
+        ] {
+            assert!((angle_vector(rotation) - vector).size() < 1e-12);
+        }
+        assert_eq!(angle_vector(QuaternionD::IDENTITY), ZERO);
+    }
+
+    /// 姿勢と速度のばらばらな2つの剛体と、6つの向き。
+    fn random_rows(numbers: &mut Numbers) -> (Vec<Body>, [Row; 6]) {
+        let bodies = [(); 2].map(|()| {
+            let size = [(); 3].map(|()| (1.0 + 0.5 * numbers.next()) as f32);
+            let mut setting = setting(RigidBodyShape::Box, size);
+            setting.mass = 2.0 + numbers.next();
+            let pose = Rigid {
+                rotation: rotation_vector(numbers.vector()),
+                translation: numbers.vector(),
+            };
+            (setting, pose)
+        });
+        let mut bodies = World::new(bodies.to_vec(), Vec::new()).bodies;
+        for body in &mut bodies {
+            body.linear = numbers.vector() * 5.0;
+            body.angular = numbers.vector() * 5.0;
+        }
+        let rows = std::array::from_fn(|_| {
+            let (linear, arms) = (numbers.vector(), [numbers.vector(), numbers.vector()]);
+            Row::new(&bodies, [0, 1], linear, arms)
+        });
+        (bodies, rows)
+    }
+
+    /// 解いた結果が、制限とばねの条件をすべて満たすかを調べる。
+    #[test]
+    fn ジョイントの力積は制限とばねの条件を同時に満たす() {
+        let mut numbers = Numbers(1);
+        // 下限、上限、制限のない所にある軸の個数。
+        let mut counts = [0; 3];
+        for _ in 0..300 {
+            let (mut bodies, rows) = random_rows(&mut numbers);
+            let limits: [_; 6] = std::array::from_fn(|axis| {
+                (axis != 5).then(|| Limit {
+                    room: [0.0, 1.0].map(|start| 0.01 * (start + numbers.next())),
+                    rate: 1.0 + 0.5 * numbers.next(),
+                    is_fixed: false,
+                })
+            });
+            let springs: [_; 6] = std::array::from_fn(|axis| {
+                (axis % 2 == 1).then(|| Spring {
+                    softness: 1.0 + 0.9 * numbers.next(),
+                    bias: 5.0 * numbers.next(),
+                })
+            });
+            // 下限が上限より大きくならないようにする。
+            let limits = limits.map(|limit| {
+                limit.map(|limit| Limit {
+                    room: [limit.room[0], limit.room[1].max(0.001 - limit.room[0])],
+                    ..limit
+                })
+            });
+            let start = std::array::from_fn(|_| numbers.next());
+            let mut joint = JointRows::new(0, rows, limits, springs, start);
+            joint.push(&mut bodies, start);
+            for correction in [0.2, 0.0] {
+                joint.solve(&mut bodies, INVERSE_STEP, correction);
+                for axis in 0..6 {
+                    let velocity = rows[axis].velocity(&bodies);
+                    let spring = springs[axis]
+                        .map_or(0.0, |spring| -(velocity + spring.bias) / spring.softness);
+                    // 制限が加えた力積。
+                    let push = joint.impulses[axis] - spring;
+                    let Some(limit) = limits[axis] else {
+                        assert!(push.abs() < 1e-6, "{push}");
+                        counts[2] += 1;
+                        continue;
+                    };
+                    let speed = |room: f64| {
+                        let rate = if room < 0.0 { correction } else { 1.0 };
+                        room * rate * INVERSE_STEP * limit.rate
+                    };
+                    let [min, max] = [-speed(limit.room[0]), speed(limit.room[1])];
+                    assert!(velocity > min - 1e-6, "{velocity} {min}");
+                    assert!(velocity < max + 1e-6, "{velocity} {max}");
+                    if push > 1e-6 {
+                        assert!((velocity - min).abs() < 1e-6, "{velocity} {min} {push}");
+                        counts[0] += 1;
+                    } else if push < -1e-6 {
+                        assert!((velocity - max).abs() < 1e-6, "{velocity} {max} {push}");
+                        counts[1] += 1;
+                    } else {
+                        counts[2] += 1;
+                    }
+                }
+            }
+        }
+        assert!(counts.iter().all(|&count| count > 100), "{counts:?}");
+    }
+
+    #[test]
+    fn 向きのそろった軸があっても力積が大きくならない() {
+        let mut numbers = Numbers(1);
+        for _ in 0..50 {
+            let (mut bodies, mut rows) = random_rows(&mut numbers);
+            rows[3] = rows[1];
+            // 同時には満たせない条件。
+            let limits = std::array::from_fn(|axis| {
+                Some(Limit {
+                    room: [axis as f64 * -0.001, axis as f64 * 0.001],
+                    rate: 1.0,
+                    is_fixed: true,
+                })
+            });
+            let mut joint = JointRows::new(0, rows, limits, [None; 6], [0.0; 6]);
+            joint.solve(&mut bodies, INVERSE_STEP, 0.2);
+            assert!(joint.impulses.iter().all(|impulse| impulse.abs() < 1e4));
+        }
+    }
+
+    #[test]
+    fn 固定した軸は両側から同じように戻す() {
+        let mut numbers = Numbers(1);
+        let (bodies, rows) = random_rows(&mut numbers);
+        for error in [0.01, -0.01] {
+            let mut limits = [None; 6];
+            limits[2] = Some(Limit {
+                room: [error, -error],
+                rate: 1.0,
+                is_fixed: true,
+            });
+            let mut bodies = bodies.clone();
+            let mut joint = JointRows::new(0, rows, limits, [None; 6], [0.0; 6]);
+            for (correction, expected) in [(0.2, -0.2 * error * INVERSE_STEP), (0.0, 0.0)] {
+                joint.solve(&mut bodies, INVERSE_STEP, correction);
+                let velocity = rows[2].velocity(&bodies);
+                assert!((velocity - expected).abs() < 1e-9, "{velocity} {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn 動いた長さの分だけ制限までの長さが変わる() {
+        let mut numbers = Numbers(1);
+        let (bodies, rows) = random_rows(&mut numbers);
+        let limit = Limit {
+            room: [1.0, 2.0],
+            rate: 0.5,
+            is_fixed: false,
+        };
+        let limits = [Some(limit); 6];
+        let mut joint = JointRows::new(0, rows, limits, [None; 6], [0.0; 6]);
+        joint.update_positions(&bodies, STEP);
+        // 動いた後は、下限と上限の位置で止まる速さが、残りの長さから決まる。
+        for (axis, row) in rows.iter().enumerate() {
+            let motion = row.velocity(&bodies) * STEP / 0.5;
+            let expected = [1.0 + motion, 2.0 - motion];
+            let actual = joint.room(axis);
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    fn world(bodies: Vec<(BodySetting, Rigid)>, gravity: VectorD) -> World {
+        let mut world = World::new(bodies, Vec::new());
+        world.gravity = gravity;
+        world
+    }
+
+    #[test]
+    fn 調べる剛体の組の個数には上限がある() {
+        let ball = setting(RigidBodyShape::Sphere, [1.0, 0.0, 0.0]);
+        // 組の個数は、n * (n - 1) / 2。
+        for (num, expected) in [(100, 4950), (257, MAX_PAIR_NUM)] {
+            let bodies = vec![(ball, Rigid::IDENTITY); num];
+            assert_eq!(world(bodies, ZERO).pairs(STEP).len(), expected);
+        }
+    }
+
+    #[test]
+    fn 計算の量は剛体とジョイントと接点の個数で増える() {
+        let ball = setting(RigidBodyShape::Sphere, [1.0, 0.0, 0.0]);
+        let work = |distance: f64, joints: Vec<JointSetting>| {
+            let bodies = vec![(ball, Rigid::IDENTITY), (ball, at(distance, 0.0, 0.0))];
+            let mut world = World::new(bodies, joints);
+            let min_work = world.min_work(10);
+            world.advance(&[Rigid::IDENTITY; 2], 10.0 / 60.0, 10);
+            (min_work, world.work())
+        };
+        let joint = JointSetting {
+            bodies: [0, 1],
+            frames: [Rigid::IDENTITY; 2],
+            limits: [None; 6],
+            springs: [0.0; 6],
+        };
+        // 40回の計算で、2つの剛体を動かす。
+        assert_eq!(work(9.0, vec![]), (80, 80));
+        // ジョイントは12、接点は3の力積の計算を、4回繰り返す。
+        assert_eq!(work(9.0, vec![joint]), (40 * 50, 40 * 50));
+        // 組を探すのに1、接点を探すのに10かかる。
+        assert_eq!(work(2.0, vec![]), (80, 40 * (2 + 1 + 10 + 12)));
+    }
+
+    #[test]
+    fn 表せない姿勢になったら渡した姿勢に戻す() {
+        let ball = setting(RigidBodyShape::Sphere, [1.0, 0.0, 0.0]);
+        for (linear, angular) in [
+            (VectorD::new(f64::MAX, 0.0, 0.0), ZERO),
+            (ZERO, VectorD::new(0.0, f64::NAN, 0.0)),
+        ] {
+            let mut world = world(vec![(ball, Rigid::IDENTITY)], ZERO);
+            world.bodies[0].linear = linear * 1e3;
+            world.bodies[0].angular = angular;
+            let pose = at(1.0, 2.0, 3.0);
+            world.advance(&[pose], 1.0 / 60.0, 1);
+            assert_eq!(*world.pose(0), pose);
+        }
+    }
+
+    /// 1回の計算で相手を越えて進む速い剛体が、触れずに横を通る。
+    #[test]
+    fn 触れずに通り過ぎる速い剛体は止めない() {
+        let ball = setting(RigidBodyShape::Sphere, [0.5, 0.0, 0.0]);
+        let bodies = vec![(ball, Rigid::IDENTITY), (ball, at(5.0, 1.2, 0.0))];
+        let mut world = world(bodies, ZERO);
+        let speed = 10.0 * INVERSE_STEP;
+        world.bodies[0].linear = VectorD::new(speed, 0.0, 0.0);
+        world.advance(&[Rigid::IDENTITY; 2], 1.0 / 60.0, 1);
+        let position = world.pose(0).translation;
+        assert!((position - VectorD::new(40.0, 0.0, 0.0)).size() < 1e-9);
+        assert_eq!(world.pose(1).translation, VectorD::new(5.0, 1.2, 0.0));
+    }
+
+    #[test]
+    fn 回転の軸がそろう姿勢でも軸が決まる() {
+        let ball = setting(RigidBodyShape::Sphere, [1.0, 0.0, 0.0]);
+        // X軸を、-Z軸に回す。誤差のない値にして、軸を正確にそろえる。
+        let quarter = Rigid {
+            rotation: QuaternionD::new(0.5, 0.5, -0.5, 0.5),
+            ..Rigid::IDENTITY
+        };
+        let world = World::new(vec![(ball, Rigid::IDENTITY), (ball, quarter)], Vec::new());
+        let setting = JointSetting {
+            bodies: [0, 1],
+            frames: [Rigid::IDENTITY; 2],
+            limits: [None; 6],
+            springs: [0.0; 6],
+        };
+        for axis in &joint_axes(&world.bodies, &setting)[3..] {
+            assert!(axis.position.is_finite());
+            assert!((axis.angular[0].size() - 1.0).abs() < 1e-9);
+            assert!(axis.rate > 0.0);
+        }
+    }
 }

@@ -396,3 +396,54 @@ impl ModelPhysics {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RigidBodyShape;
+
+    #[test]
+    fn 時間を60分の1秒ずつの回数に分ける() {
+        let physics = Physics {
+            world_gravity: 0.0,
+            rigid_bodies: vec![RigidBody {
+                name: String::new(),
+                target_frame: Some(0),
+                group_index: 0,
+                group_target: 0,
+                shape: RigidBodyShape::Sphere,
+                size: Vector::new(1.0, 0.0, 0.0),
+                position: Vector::default(),
+                rotation: Vector::default(),
+                weight: 1.0,
+                position_damping: 0.0,
+                rotation_damping: 0.0,
+                recoil: 0.0,
+                friction: 0.0,
+                body_type: RigidBodyType::Physics,
+                no_copy_to_bone: false,
+            }],
+            joints: Vec::new(),
+        };
+        let frames = [MatrixD::IDENTITY];
+        let work = |time: f64| {
+            let mut physics = ModelPhysics::new(&physics, &frames).expect("作れること");
+            physics.calculate(&frames, &MatrixD::IDENTITY, time);
+            physics.rig.world.work()
+        };
+        let once = work(1.0 / 60.0);
+        for (time, num) in [
+            (0.0, 0),
+            (1e-6, 1),
+            // ミリ秒を小数点以下2桁に丸めた時間は、余計に分けない。
+            (0.01667, 1),
+            (0.0168, 1),
+            (0.017, 2),
+            (0.1, 6),
+            (1.0, 60),
+            (2.0, 60),
+        ] {
+            assert_eq!(work(time), once * num, "{time}");
+        }
+    }
+}

@@ -80,9 +80,7 @@ impl JointRows {
             factor: None,
         };
         for axis in 0..6 {
-            if limits[axis].is_none() && springs[axis].is_none() {
-                joint.impulses[axis] = 0.0;
-            } else if limits[axis].is_some_and(|limit| limit.is_fixed) {
+            if limits[axis].is_some_and(|limit| limit.is_fixed) {
                 joint.states[axis] = State::Min;
             }
         }
@@ -107,6 +105,12 @@ impl JointRows {
                 limit.room[1] -= motion;
             }
         }
+    }
+
+    /// `axis`番目の軸の、下限からの長さと、上限までの長さ。
+    #[cfg(test)]
+    pub fn room(&self, axis: usize) -> [f64; 2] {
+        self.limits[axis].map_or([f64::INFINITY; 2], |limit| limit.room)
     }
 
     /// 6つの軸の条件を満たすように、力積を加える。

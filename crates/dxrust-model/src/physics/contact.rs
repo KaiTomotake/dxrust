@@ -5,7 +5,7 @@ use dxrust_core::math::VectorD;
 use super::{math::Basis, shape::Shape};
 
 /// 2つの剛体の間に置く接点の個数の上限。
-pub const MAX_POINT_NUM: usize = 4;
+const MAX_POINT_NUM: usize = 4;
 
 /// 2つの向きが平行とみなす、間の角度の正弦の2乗。約3度。
 const PARALLEL_SQUARE_SIN: f64 = 3e-3;
@@ -803,5 +803,26 @@ mod tests {
         );
         collide(&below, &lying, 0.0, &mut points);
         assert_eq!(sorted(&points), [[3.0, 0.5], [3.0, 2.5]]);
+    }
+
+    #[test]
+    fn 交わる辺どうしは一つの接点で支える() {
+        use std::f64::consts::{FRAC_PI_4, SQRT_2};
+        let turned = |y: f64, turn: VectorD| Collider {
+            shape: Shape::new(RigidBodyShape::Box, Vector::new(1.0, 1.0, 1.0)),
+            position: VectorD::new(3.0, y, 5.0),
+            basis: Basis::new(rotation_vector(turn)),
+        };
+        // 下の箱はZ軸に沿う辺、上の箱はX軸に沿う辺が、向かい合う。
+        let lower = turned(0.0, VectorD::new(0.0, 0.0, FRAC_PI_4));
+        let upper = turned(2.0 * SQRT_2 - 0.1, VectorD::new(FRAC_PI_4, 0.0, 0.0));
+        let mut points = Points::default();
+        collide(&lower, &upper, 0.0, &mut points);
+        let [point] = points.points[..] else {
+            panic!("{points:?}");
+        };
+        assert!((point.normal - VectorD::new(0.0, 1.0, 0.0)).size() < 1e-9);
+        assert!((point.distance + 0.1).abs() < 1e-9);
+        assert!((point.position - VectorD::new(3.0, SQRT_2 - 0.05, 5.0)).size() < 1e-9);
     }
 }

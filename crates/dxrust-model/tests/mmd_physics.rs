@@ -1027,3 +1027,90 @@ fn 設定の値の範囲を調べる() {
         assert_eq!(reason(options), None);
     }
 }
+
+#[test]
+fn 剛体のないボーンを挟んでも剛体の位置になる() {
+    let mut pmd = falling();
+    pmd.bones.push(pmd_bone("端", 2, f(3.0, 7.0, 3.0)));
+    pmd.bodies.push(PmdBody {
+        bone: 3,
+        // 減衰が1の剛体は、落ちない。
+        rates: [1.0, 0.0, 0.0, 0.0],
+        ..Default::default()
+    });
+    let model = bake(&pmd, still(10), &LoadModelOptions::default());
+    for time in [0.0, 5.0, 10.0] {
+        assert!(fall(&model, time).y < -500.0);
+        // `f32`のキーで、落ちた長さを打ち消す誤差。
+        assert_near(position(&model, "端", time), d(3.0, 7.0, 3.0), 1e-2);
+    }
+}
+
+#[test]
+fn 物理演算の前の付与に剛体が付いて動く() {
+    let copy = PmxBone {
+        append: Some(PmxAppend {
+            source: 0,
+            ratio: 1.0,
+            rotates: false,
+            translates: true,
+        }),
+        flags: 0x001e,
+        ..pmx_bone("写し", -1, f(3.0, 0.0, 0.0))
+    };
+    let pmx = Pmx {
+        bones: vec![
+            pmx_bone("元", -1, Vector::default()),
+            copy,
+            pmx_bone("揺れ", -1, f(1.0, 7.0, 3.0)),
+        ],
+        bodies: vec![
+            PmxBody {
+                bone: 1,
+                body_type: 0,
+                position: f(3.0, 0.0, 0.0),
+                ..Default::default()
+            },
+            PmxBody {
+                bone: 2,
+                position: f(1.0, 7.0, 3.0),
+                ..Default::default()
+            },
+        ],
+        joints: vec![PmxJoint {
+            bodies: [0, 1],
+            position: f(3.0, 0.0, 0.0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let moved = f(5.0, 0.0, 0.0);
+    let motion = motion(vec![vmd_key("元", 0, moved), vmd_key("元", 3, moved)]);
+    let options = LoadModelOptions::default();
+    let model = load_pmx(&pmx.bytes(), "", &[motion], &options).unwrap();
+    let tolerance = GRAVITY / 3600.0;
+    assert_near(fall(&model, 3.0), moved.into(), tolerance);
+}
+
+#[test]
+fn 細かく計算するときは計算の量の上限が増える() {
+    // ボーンの姿勢の計算が大半になる動き。上限を超えなければ、続くキーの個数の検査でエラーになる。
+    let mut pmd = falling();
+    for index in 0..20 {
+        let bone = pmd_bone("間", index + 2, f(1.0, 7.0, 3.0));
+        pmd.bones.push(bone);
+    }
+    pmd.bodies[0].bone = 22;
+    let reason = |physics_calc_precision| {
+        let options = LoadModelOptions {
+            physics_calc_precision,
+            ..Default::default()
+        };
+        match load_pmd(&pmd.bytes(), "", &[still(1 << 24)], &options) {
+            Err(ModelError::TooLarge { reason }) => reason,
+            result => panic!("{result:?}"),
+        }
+    };
+    assert_eq!(reason(PhysicsCalcPrecision::Fps60), "物理演算の計算の量");
+    assert_ne!(reason(PhysicsCalcPrecision::Fps1920), "物理演算の計算の量");
+}

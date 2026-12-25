@@ -92,3 +92,23 @@ pub fn slerp(from: QuaternionD, to: QuaternionD, rate: f64) -> QuaternionD {
     let rotation = rotation_vector(axis * (angle * rate / sin)) * from;
     normalize(rotation).unwrap_or(from)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 補間は四元数の符号によらず近い向きに回る() {
+        let turn = |angle: f64| rotation_vector(VectorD::new(0.0, angle, 0.0));
+        let negate = |QuaternionD { x, y, z, w }| QuaternionD::new(-x, -y, -z, -w);
+        let point = VectorD::new(0.0, 0.0, 1.0);
+        // 0.5ラジアンから、逆向きに-0.7ラジアンまで。
+        for to in [turn(-0.7), negate(turn(-0.7))] {
+            for (rate, angle) in [(0.0, 0.5), (0.25, 0.2), (0.5, -0.1), (1.0, -0.7)] {
+                let actual = rotate(slerp(turn(0.5), to, rate), point);
+                let expected = rotate(turn(angle), point);
+                assert!((actual - expected).size() < 1e-12, "{rate} {actual:?}");
+            }
+        }
+    }
+}
