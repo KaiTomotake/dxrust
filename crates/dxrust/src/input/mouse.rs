@@ -326,7 +326,8 @@ impl Inner {
             }
             id => {
                 if let Some((button, log_type)) = button_operation(id) {
-                    let client = signed_words(message.lparam.0 as usize);
+                    let (x, y) = signed_words(message.lparam.0 as usize);
+                    let client = (x, y - self.window.tool_bar_height() as i32);
                     let position = match self.window.image_view() {
                         Ok(Some(view)) => view.client_to_screen(client),
                         // 最小化などで表示していない間は、クリックできない。
