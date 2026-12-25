@@ -218,6 +218,13 @@ fn 三角形と全体の範囲を求める() {
     assert_eq!(mesh.min_position(), Some(f(-1.0, -8.0, -6.0)));
     assert_eq!(mesh.max_position(), Some(f(3.0, 1.0, 2.0)));
 
+    // 最小値と最大値を持つ三角形が、軸ごとに違う場合。
+    let mesh = model
+        .reference_mesh(ModelPart::All, POSITION_ONLY, None)
+        .unwrap();
+    assert_eq!(mesh.min_position(), Some(f(-1.0, -8.0, -6.0)));
+    assert_eq!(mesh.max_position(), Some(f(4.0, 7.0, 5.0)));
+
     let empty = model
         .reference_mesh(ModelPart::Frame(1), ALL_VALUES, None)
         .unwrap();
@@ -503,6 +510,9 @@ fn 使える影響がなければ指定したボーンだけで動かす() {
         assert_eq!(blend(&frame, max_num), expected);
     }
     assert_eq!(blend(&frame, 0), [(7, 1.0)]);
+    // 使えない影響も、`max_num`個に数える。
+    frame.bone_weights[0].weight = 0.0;
+    assert_eq!(blend(&frame, 1), [(7, 1.0)]);
     for unusable in [0.0, -1.0, f32::NAN, f32::INFINITY] {
         for weight in &mut frame.bone_weights {
             weight.weight = unusable;
@@ -555,4 +565,111 @@ fn シェイプで変形する頂点は同じ位置でも別に動かす() {
         .collect();
     moved.sort_by(f32::total_cmp);
     assert_eq!(moved, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+}
+
+#[test]
+fn 三角形のリストに分かれたメッシュを動かす() {
+    // 影響の数が1個、5個、9個の三角形は、別々のリストになる。
+    let positions = [A, A, A];
+    let mut source = mesh(
+        positions.as_flattened(),
+        &[(0, [0, 1, 2]), (0, [4, 5, 3]), (0, [8, 6, 7])],
+    );
+    let five = [(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0), (7, 1.0)];
+    let nine: Vec<_> = (0..9)
+        .map(|bone| (bone, if bone == 8 { 8.0 } else { 1.0 }))
+        .collect();
+    let list_weights: [&[(usize, f32)]; 9] = [
+        &[(2, 1.0)],
+        &[(1, 1.0)],
+        &[(2, 1.0)],
+        &five,
+        &[(0, 1.0)],
+        &[(3, 1.0)],
+        &nine,
+        &[(1, 1.0)],
+        &[(2, 1.0)],
+    ];
+    weights(&mut source, &list_weights);
+    let model = skinned(source, 9);
+    assert_eq!(model.meshes().len(), 1);
+    assert_eq!(model.triangle_lists().len(), 3);
+    // 5個の平均は(8 + 16 + 32 + 64 + 64) / 5、9個は(8 * 2 + 16 * 2 + 32 * 2 + 64 * 2 + 8 * 8) / 16。
+    let expected = [
+        [(0, 32.0, 2), (1, 16.0, 1), (2, 32.0, 2)],
+        [(1, 8.0, 0), (2, 64.0, 3), (0, 36.8, 0)],
+        [(2, 32.0, 2), (0, 19.0, 0), (1, 16.0, 1)],
+    ];
+    for position_only in [ALL_VALUES, POSITION_ONLY] {
+        let mesh = moved(
+            &model,
+            ModelPart::All,
+            position_only,
+            MatrixD::IDENTITY,
+            &[],
+        );
+        assert_eq!(mesh.polygons().len(), 3);
+        for (list, expected) in expected.iter().enumerate() {
+            let polygon = &mesh.polygons()[list];
+            let positions = mesh.polygon_positions(polygon);
+            for ((index, position), &(corner, x, frame)) in
+                polygon.vertices.iter().zip(positions).zip(expected)
+            {
+                let difference = (position - (A[corner] + f(x, 0.0, 0.0))).size();
+                assert!(difference < 1e-4, "{list} {position:?}");
+                assert_eq!(mesh.vertices()[*index].max_weight_frame, frame);
+            }
+        }
+    }
+}
+
+#[test]
+fn 動かす方法が違うリストとは頂点を共有しない() {
+    let mut source = mesh(&B, &[(0, [0, 1, 2]), (0, [2, 1, 3])]);
+    let five: Vec<_> = (0..5).map(|bone| (bone, 0.2)).collect();
+    let one: &[(usize, f32)] = &[(1, 1.0)];
+    weights(&mut source, &[one, one, one, &five]);
+    let model = skinned(source, 5);
+    assert_eq!(model.triangle_lists().len(), 2);
+    let mesh = model
+        .reference_mesh(ModelPart::All, POSITION_ONLY, None)
+        .unwrap();
+    assert_eq!(mesh.vertices().len(), 6);
+}
+
+#[test]
+fn リストの種類から影響の数と既定のボーンを決める() {
+    let mut source = mesh(&A, &[(0, [0, 1, 2])]);
+    weights(&mut source, &[&[(1, 1.0)][..]; 3]);
+    let mut frame = skinned(source, 2).frames()[4].clone();
+    let list = |vertex_type| TriangleList {
+        mesh: 0,
+        vertex_type,
+        mesh_vertices: Vec::new(),
+        indices: Vec::new(),
+    };
+    let bones = vec![5, 3];
+    let cases = [
+        (VertexType::Normal, None),
+        (
+            VertexType::Skin4Bone {
+                bones: bones.clone(),
+            },
+            Some((4, 5)),
+        ),
+        (VertexType::Skin4Bone { bones: Vec::new() }, None),
+        (VertexType::Skin8Bone { bones }, Some((8, 5))),
+        (
+            VertexType::SkinFreeBone { max_bone_num: 9 },
+            Some((usize::MAX, 0)),
+        ),
+    ];
+    for (kind, expected) in cases.clone() {
+        assert_eq!(list(kind).skinning(&frame), expected);
+    }
+    // フレームがボーンを使わなければ、どの種類でもスキニングをしない。
+    frame.use_skin_bones.clear();
+    for (kind, _) in cases {
+        assert_eq!(list(kind).skinning(&frame), None);
+    }
 }

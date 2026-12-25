@@ -358,6 +358,16 @@ fn 当たった三角形の情報を返す() {
     assert_eq!(hit[0].position, f(0.0, 0.0, 5.0));
     assert_eq!(hit[0].weights, [0.5, 0.25, 0.25]);
 
+    // 面に平行で、最も近い点が複数ある場合は、始点に近いもの。
+    for (start, end) in [(-0.5, 0.5), (0.5, -0.5)] {
+        let capsule = Capsule {
+            segment: Segment::new(f(start, 0.0, 4.0), f(end, 0.0, 4.0)),
+            radius: 1.5,
+        };
+        let hit = collision.check_capsule(capsule);
+        assert_eq!(hit[0].position, f(start, 0.0, 5.0));
+    }
+
     let triangle = Triangle {
         positions: [f(0.0, 0.0, 8.0), f(0.0, 0.0, 10.0), f(0.5, 0.5, 9.5)],
     };
@@ -491,6 +501,10 @@ fn 三角形の数が違うメッシュには更新しない() {
         collision.refresh(reference(&[one])),
         Err(ModelError::InvalidSource { .. })
     ));
+    assert!(matches!(
+        collision.refresh(reference(&[one; 3])),
+        Err(ModelError::InvalidSource { .. })
+    ));
     assert_eq!(collision.mesh(), &mesh);
     let sphere = Sphere::new(f(0.0, 0.0, 0.0), 1.0);
     assert_eq!(indices(&collision.check_sphere(sphere)), [0, 1]);
@@ -609,4 +623,14 @@ fn 直方体はすべての三角形を囲む() {
         boxes,
         [[VectorD::new(1.0, 2.0, -3.0), VectorD::new(4.0, 5.0, 6.0)]]
     );
+
+    // 離れて並ぶ8個は、4個ずつの2つに分かれる。分ける前の直方体は返さない。
+    let triangles: Vec<_> = (0..8)
+        .map(|index| one.map(|position| position + f(index as f32 * 10.0, 0.0, 0.0)))
+        .collect();
+    let mut ranges: Vec<_> = (self::collision(&triangles).boxes())
+        .map(|[min, max]| (min.x, max.x))
+        .collect();
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(ranges, [(1.0, 34.0), (41.0, 74.0)]);
 }

@@ -442,7 +442,8 @@ fn 参照用メッシュを設定ごとに作る() {
 fn list_source() -> SourceModel {
     let mut meshes = vec![wall(1, 0.0, 10.0)];
     // 最初のメッシュには三角形が2つある。
-    let extra = meshes[0].faces[0].clone();
+    let mut extra = meshes[0].faces[0].clone();
+    extra.corners.rotate_left(1);
     meshes[0].faces.push(extra);
     for (num, z) in [(3, 20.0), (7, 30.0), (12, 40.0)] {
         let mut mesh = wall(0, 0.0, z);
@@ -508,13 +509,9 @@ fn 三角形のリストの情報を返す() {
         let actual_num = dx
             .model_triangle_list_local_world_matrix_num(&model, list)
             .unwrap();
-        if list < 3 {
-            assert_eq!(actual_num, matrix_num, "{list}");
-        } else {
-            // 上限のないリストは、フレームのすべてのボーンを使う。
-            assert!(actual_num >= matrix_num, "{actual_num}");
-        }
+        assert_eq!(actual_num, matrix_num, "{list}");
         let matrix = |index| dx.model_triangle_list_local_world_matrix(&model, list, index);
+        matrix(actual_num - 1).unwrap();
         assert!(is_invalid(matrix(actual_num)));
         assert!(is_invalid(matrix(usize::MAX)));
         for polygon in 0..polygon_num {
@@ -522,10 +519,10 @@ fn 三角形のリストの情報を返す() {
                 .model_triangle_list_polygon_vertex_position(&model, list, polygon)
                 .unwrap();
             let z = 10.0 * (list + 1) as f32;
-            assert_eq!(
-                vertices.each_ref().map(|vertex| vertex.position),
-                [(-1.0, -1.0), (-1.0, 3.0), (3.0, -1.0)].map(|(x, y)| Vector::new(x, y, z))
-            );
+            let mut corners =
+                [(-1.0, -1.0), (-1.0, 3.0), (3.0, -1.0)].map(|(x, y)| Vector::new(x, y, z));
+            corners.rotate_left(polygon);
+            assert_eq!(vertices.each_ref().map(|vertex| vertex.position), corners);
             assert_eq!(
                 vertices
                     .each_ref()
@@ -578,6 +575,98 @@ fn 三角形のリストの情報を返す() {
         dx.model_triangle_list_local_world_matrix(&model, 0, 0),
         Err(Error::Core(CoreError::NotRepresentable { .. }))
     ));
+    dx.end().unwrap();
+}
+
+#[test]
+fn 複数のリストに分かれるメッシュでも頂点とボーンが対応する() {
+    let _lock = common::lock();
+    let dx = init();
+    let mut first = wall(0, 0.0, 10.0);
+    first.bones = vec![bone(0, Matrix::IDENTITY)];
+    set_weights(&mut first, &[&[(0, 1.0)][..]; 3]);
+    // 2つ目のメッシュは、0番のフレームを使わない。影響の数が違う三角形は、別のリストになる。
+    let mut second = wall(0, 0.0, 20.0);
+    second.positions.extend(wall(0, 0.0, 30.0).positions);
+    let mut face = second.faces[0].clone();
+    for corner in &mut face.corners {
+        corner.position += 3;
+    }
+    second.faces.push(face);
+    second.bones = [2, 1, 2, 1, 2]
+        .into_iter()
+        .enumerate()
+        .map(|(index, frame)| {
+            let offset = Vector::new(0.0, index as f32, 0.0);
+            bone(frame, Matrix::translation(offset))
+        })
+        .collect();
+    let five: Vec<_> = (0..5).map(|bone| (bone, 0.2)).collect();
+    let weights: [&[(usize, f32)]; 6] = [
+        &[(0, 1.0)],
+        &[(0, 0.2), (1, 0.8)],
+        &[(1, 1.0)],
+        &five,
+        &[(4, 1.0)],
+        &[(3, 1.0)],
+    ];
+    set_weights(&mut second, &weights);
+    let mut frames: Vec<_> = [10.0, 20.0, 40.0]
+        .map(|x| frame(v(x, 0.0, 0.0), None, vec![]))
+        .to_vec();
+    frames.push(frame(v(0.0, 0.0, 0.0), None, vec![first, second]));
+    let model = load(
+        &dx,
+        SourceModel {
+            frames,
+            materials: vec![Material::default()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(dx.model_triangle_list_num(&model).unwrap(), 3);
+    let options = ModelReferenceMeshOptions::default();
+    let mesh = dx.model_reference_mesh(&model, ALL, options).unwrap();
+    // 頂点ごとの、動いた距離。
+    let moves = [
+        [(10.0, 0.0), (10.0, 0.0), (10.0, 0.0)],
+        [(40.0, 0.0), (24.0, 0.8), (20.0, 1.0)],
+        [(32.0, 2.0), (40.0, 4.0), (20.0, 3.0)],
+    ];
+    for (list, moves) in moves.into_iter().enumerate() {
+        let vertices = dx
+            .model_triangle_list_polygon_vertex_position(&model, list, 0)
+            .unwrap();
+        let reference = mesh.polygon_positions(&mesh.polygons()[list]);
+        for ((vertex, reference), (x, y)) in vertices.iter().zip(reference).zip(moves) {
+            assert_eq!(vertex.position.z, 10.0 * (list + 1) as f32);
+            let start = VectorD::from(vertex.position);
+            let mut position = v(0.0, 0.0, 0.0);
+            for &(index, weight) in &vertex.matrix_weights {
+                let matrix = dx
+                    .model_triangle_list_local_world_matrix(&model, list, index)
+                    .unwrap();
+                position += start.transform(&matrix) * weight;
+            }
+            let expected = start + v(x, y, 0.0);
+            assert!((position - expected).size() < 1e-5, "{list} {position:?}");
+            let difference = VectorD::from(reference) - expected;
+            assert!(difference.size() < 1e-5, "{list} {reference:?}");
+        }
+    }
+    // 頂点ごとに、最も強く影響するフレームが違う。
+    let hits = dx
+        .coll_check_model_sphere(&model, ALL, Sphere::new(Vector::new(30.0, 0.0, 20.0), 1.0))
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].poly.max_weight_frames, [2, 1, 1]);
+    // メッシュは2つで、三角形のリストより少ない。
+    assert_eq!(hits[0].poly.mesh, 1);
+    let line = ray(0.0);
+    assert!(is_invalid(dx.coll_check_model_line(
+        &model,
+        ModelPart::Mesh(2),
+        line
+    )));
     dx.end().unwrap();
 }
 
@@ -699,6 +788,19 @@ fn 誤った引数はエラーにして状態を変えない() {
     dx.set_model_matrix(&model, Some(far)).unwrap();
     dx.refresh_model_coll_info(&model, ALL).unwrap();
     assert_eq!(dx.coll_check_model_line(&model, ALL, line).unwrap(), None);
+    // 行列に非数があっても、変わらなければ作り直さない。
+    dx.set_model_matrix(&model, Some(MatrixD::scaling(v(1e308, 1e308, 1e308))))
+        .unwrap();
+    let scale = Matrix::scaling(Vector::new(1e30, -1e30, 1.0));
+    dx.set_model_frame_user_local_matrix(&model, 0, scale)
+        .unwrap();
+    let mesh = dx.model_reference_mesh(&model, ALL, mesh_options).unwrap();
+    dx.refresh_model_reference_mesh(&model, ALL, mesh_options)
+        .unwrap();
+    let same = dx.model_reference_mesh(&model, ALL, mesh_options).unwrap();
+    assert!(Rc::ptr_eq(&mesh, &same));
+    dx.set_model_frame_user_local_matrix(&model, 0, Matrix::IDENTITY)
+        .unwrap();
     dx.set_model_matrix(&model, None).unwrap();
     dx.refresh_model_coll_info(&model, ALL).unwrap();
     assert_eq!(hits(&dx, &model, ALL, 0.0).len(), 3);
@@ -820,6 +922,8 @@ fn 当たり判定の直方体の辺を描く() {
         "{painted}"
     );
     assert_eq!(render(&boxes).pixels, expected.pixels);
+    let no_boxes = || dx.draw_model_debug(&model, red, None, false, false);
+    assert_eq!(render(&no_boxes).pixels, nothing.pixels);
     // 更新するまで、前の位置に描く。作ったすべての範囲を描く。
     dx.set_model_position(&model, v(-5.0, 3.0, 0.0)).unwrap();
     dx.setup_model_coll_info(&model, ModelPart::Mesh(1))

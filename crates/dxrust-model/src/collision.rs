@@ -164,6 +164,8 @@ struct Node {
     polygons: Range<usize>,
     /// 2つ目の子の番号。1つ目の子は、この節の直後にある。末端なら`None`。
     second: Option<usize>,
+    /// 最後の子孫の次の番号。
+    end: usize,
 }
 
 /// 参照用メッシュの三角形との当たり判定をするための情報です。
@@ -252,11 +254,13 @@ impl Collision {
         let mut found = Vec::new();
         let mut index = 0;
         while let Some(node) = self.nodes.get(index) {
+            if !is_near(&node.bounds) {
+                index = node.end;
+                continue;
+            }
             // 節の子孫は直後に続くので、2つ目の子は、1つ目の子の子孫の次に調べることになる。
             index += 1;
-            if !is_near(&node.bounds) {
-                index += descendant_num(node.polygons.len());
-            } else if node.second.is_none() {
+            if node.second.is_none() {
                 let polygons = self.order[node.polygons.clone()].iter().copied();
                 found.extend(polygons.filter(|&polygon| is_near(&self.polygon_bounds(polygon))));
             }
@@ -373,15 +377,6 @@ impl ModelCollPoly {
     }
 }
 
-/// `polygon_num`個の三角形を持つ節の、子孫の数。
-fn descendant_num(polygon_num: usize) -> usize {
-    if polygon_num <= LEAF_POLYGON_NUM {
-        return 0;
-    }
-    let half = polygon_num / 2;
-    2 + descendant_num(half) + descendant_num(polygon_num - half)
-}
-
 /// `polygons`の範囲の節を、子孫と一緒に`nodes`に加える。半分に分けていくので、再帰の深さは範囲の長さの対数になる。
 fn build(nodes: &mut Vec<Node>, order: &mut [usize], bounds: &[Bounds], polygons: Range<usize>) {
     let index = nodes.len();
@@ -390,6 +385,7 @@ fn build(nodes: &mut Vec<Node>, order: &mut [usize], bounds: &[Bounds], polygons
         bounds: (part.iter()).fold(Bounds::EMPTY, |a, &polygon| a.union(&bounds[polygon])),
         polygons: polygons.clone(),
         second: None,
+        end: index + 1,
     });
     if part.len() <= LEAF_POLYGON_NUM {
         return;
@@ -421,4 +417,5 @@ fn build(nodes: &mut Vec<Node>, order: &mut [usize], bounds: &[Bounds], polygons
     build(nodes, order, bounds, polygons.start..middle);
     nodes[index].second = Some(nodes.len());
     build(nodes, order, bounds, middle..polygons.end);
+    nodes[index].end = nodes.len();
 }

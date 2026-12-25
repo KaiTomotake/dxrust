@@ -182,20 +182,14 @@ impl ModelData {
         if !position_only {
             builder.vertices = reserve(vertex_num)?;
         }
-        let mut frame = None;
+        let mut frame: Option<FrameWork> = None;
         for mesh in meshes {
-            let mesh_frame = self.meshes()[mesh].frame;
-            if position_only && frame.as_ref().is_none_or(|&(index, _)| index != mesh_frame) {
-                let positions = &self.frames()[mesh_frame].positions;
-                let mut shared = reserve(positions.len())?;
-                shared.resize(positions.len(), None);
-                frame = Some((mesh_frame, shared));
-            }
-            let is_shared = !self.meshes()[mesh].shape;
-            let shared = (frame.as_mut())
-                .filter(|_| is_shared)
-                .map(|(_, shared)| &mut shared[..]);
-            builder.add_mesh(mesh, shared)?;
+            let index = self.meshes()[mesh].frame;
+            let work = match &mut frame {
+                Some(work) if work.index == index => work,
+                _ => frame.insert(builder.frame_work(index)?),
+            };
+            builder.add_mesh(mesh, work)?;
         }
         Ok(builder.finish())
     }
@@ -209,6 +203,19 @@ fn reserve<T>(num: usize) -> Result<Vec<T>, ModelError> {
     Ok(values)
 }
 
+/// 位置から加えた頂点の番号と、そのときの`TriangleList::skinning`の結果。
+type SharedVertex = (usize, Option<(usize, usize)>);
+
+/// 1つのフレームのメッシュを加える間、使い回すもの。
+struct FrameWork {
+    /// フレームの番号。
+    index: usize,
+    /// 頂点を動かすときの、`Frame::use_skin_bones`の順に並ぶボーンの行列。
+    bones: Option<Vec<MatrixD>>,
+    /// 座標だけの参照用メッシュでの、フレームの位置ごとの、共有できる頂点。
+    shared: Vec<Option<SharedVertex>>,
+}
+
 /// 参照用メッシュを、メッシュごとに加えて作る。
 struct Builder<'a> {
     data: &'a ModelData,
@@ -219,40 +226,57 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// `mesh`番目のメッシュを加える。
-    ///
-    /// `shared`は、フレームの位置ごとの、加えた頂点の番号。頂点を共有しなければ`None`。
-    fn add_mesh(
-        &mut self,
-        mesh: usize,
-        mut shared: Option<&mut [Option<usize>]>,
-    ) -> Result<(), ModelError> {
+    fn frame_work(&self, index: usize) -> Result<FrameWork, ModelError> {
+        let frame = &self.data.frames()[index];
+        let mut bones = None;
+        if let Some(pose) = self.pose {
+            let bones = bones.insert(reserve(frame.use_skin_bones.len())?);
+            let skin_bones = self.data.skin_bones();
+            let used = frame.use_skin_bones.iter();
+            bones.extend(used.map(|&bone| skin_bones[bone].matrix(pose.frames)));
+        }
+        let mut shared = Vec::new();
+        if self.position_only {
+            shared = reserve(frame.positions.len())?;
+            shared.resize(frame.positions.len(), None);
+        }
+        Ok(FrameWork {
+            index,
+            bones,
+            shared,
+        })
+    }
+
+    /// `mesh`番目のメッシュを加える。`work`は、メッシュが属するフレームのもの。
+    fn add_mesh(&mut self, mesh: usize, work: &mut FrameWork) -> Result<(), ModelError> {
         let data = self.data;
         let source = &data.meshes()[mesh];
         let frame = &data.frames()[source.frame];
-        let bones: Option<Vec<_>> = self.pose.map(|pose| {
-            (frame.use_skin_bones.iter())
-                .map(|&bone| data.skin_bones()[bone].matrix(pose.frames))
-                .collect()
-        });
-        // このメッシュの頂点の、加えた番号。
+        let is_shared = self.position_only && !source.shape;
+        // リストの頂点の、加えた番号。
         let mut indices = Vec::new();
         for list in &data.triangle_lists()[source.triangle_lists.clone()] {
+            // 同じ位置でも、動かす方法が違うリストとは、頂点を共有しない。
+            let skinning = list.skinning(frame);
             indices.clear();
             for &vertex in &list.mesh_vertices {
                 let vertex = vertex as usize;
                 let position = source.vertices[vertex].position as usize;
-                let known = shared.as_deref().and_then(|shared| shared[position]);
-                let index = known.unwrap_or(self.vertices.len());
-                if known.is_none() {
-                    (self.vertices.try_reserve(1)).map_err(|_| ModelError::OutOfMemory)?;
-                    let vertex = self.vertex(mesh, list, vertex, bones.as_deref());
-                    self.vertices.push(vertex);
+                if is_shared
+                    && let Some((index, _)) =
+                        work.shared[position].filter(|&(_, other)| other == skinning)
+                {
+                    indices.push(index);
+                    continue;
                 }
-                if let Some(shared) = shared.as_deref_mut() {
-                    shared[position] = Some(index);
-                }
+                let index = self.vertices.len();
+                (self.vertices.try_reserve(1)).map_err(|_| ModelError::OutOfMemory)?;
+                let vertex = self.vertex(mesh, list, vertex, work.bones.as_deref());
+                self.vertices.push(vertex);
                 indices.push(index);
+                if is_shared {
+                    work.shared[position] = Some((index, skinning));
+                }
             }
             for triangle in list.indices.as_chunks::<3>().0 {
                 let vertices = triangle.map(|index| indices[usize::from(index)]);

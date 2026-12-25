@@ -78,12 +78,19 @@ pub(super) struct MeshSource {
     pose: Option<(Vec<MatrixD>, Weak<DeformedMeshes>)>,
 }
 
+/// 行列の成分のビット。
+fn bits(frames: &[MatrixD]) -> impl Iterator<Item = u64> {
+    let values = frames.iter().flat_map(|frame| frame.m.as_flattened());
+    values.map(|value| value.to_bits())
+}
+
 impl MeshSource {
     fn is_same(&self, other: &Self) -> bool {
         self.generation == other.generation
             && match (&self.pose, &other.pose) {
                 (Some((frames, shapes)), Some((other_frames, other_shapes))) => {
-                    frames == other_frames && shapes.ptr_eq(other_shapes)
+                    // 非数でも、毎回作り直さないように、ビットで比べる。
+                    bits(frames).eq(bits(other_frames)) && shapes.ptr_eq(other_shapes)
                 }
                 (None, None) => true,
                 _ => false,
