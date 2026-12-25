@@ -4,7 +4,6 @@ use std::collections::HashMap;
 
 use dxrust_core::math::{MatrixD, VectorD};
 use dxrust_model::{
-    BoneWeight,
     Frame,
     Mesh,
     MeshVertex,
@@ -12,6 +11,7 @@ use dxrust_model::{
     ShapeOffset,
     TriangleList,
     VertexType,
+    blend_bones,
 };
 
 use super::{
@@ -70,19 +70,16 @@ impl<'a> ListData<'a> {
     }
 
     pub(super) fn movement(&self) -> Movement<'a> {
-        if self.frame.use_skin_bones.is_empty() {
+        let Some((max_num, _)) = self.triangles.skinning(self.frame) else {
             return Movement::Rigid;
-        }
-        let skin = |bones: &'a [usize], max_num| match bones.len() {
-            0 => Movement::Rigid,
-            1..=BONE_NUM => Movement::Skin { bones, max_num },
-            _ => Movement::FreeSkin,
         };
         match &self.triangles.vertex_type {
-            VertexType::Normal => Movement::Rigid,
-            VertexType::Skin4Bone { bones } => skin(bones, 4),
-            VertexType::Skin8Bone { bones } => skin(bones, 8),
-            VertexType::SkinFreeBone { .. } => Movement::FreeSkin,
+            VertexType::Skin4Bone { bones } | VertexType::Skin8Bone { bones }
+                if bones.len() <= BONE_NUM =>
+            {
+                Movement::Skin { bones, max_num }
+            }
+            _ => Movement::FreeSkin,
         }
     }
 
@@ -188,36 +185,14 @@ impl<'a> ListVertex<'a> {
     pub(super) fn weights(&self) -> Vec<(usize, f64)> {
         let frame = self.list.frame;
         let position = &frame.positions[self.vertex.position as usize];
-        let (max_num, default) = match self.list.movement() {
-            Movement::Skin { bones, max_num } => (max_num, bones[0]),
-            Movement::Rigid | Movement::FreeSkin => (usize::MAX, 0),
-        };
-        let weights: Vec<_> = frame
-            .weights(position)
-            .iter()
-            .take(max_num)
-            .filter(|weight| weight.weight.is_finite() && weight.weight > 0.0)
-            .map(|&BoneWeight { bone, weight }| (bone, f64::from(weight)))
-            .collect();
-        let total: f64 = weights.iter().map(|(_, weight)| weight).sum();
-        if weights.is_empty() {
-            return vec![(default, 1.0)];
-        }
-        (weights.into_iter())
-            .map(|(bone, weight)| (bone, weight / total))
-            .collect()
+        let skinning = self.list.triangles.skinning(frame);
+        let (max_num, default) = skinning.unwrap_or((usize::MAX, 0));
+        frame.blend_weights(position, max_num, default).collect()
     }
 
     /// 影響するボーンの行列を混ぜる。`bones`は、`Frame::use_skin_bones`と同じ順に並ぶ。
     pub(super) fn blend_bones(&self, bones: &[MatrixD]) -> MatrixD {
-        let mut matrix = MatrixD::new([[0.0; 4]; 4]);
-        for (bone, weight) in self.weights() {
-            let rows = matrix.m.iter_mut().zip(&bones[bone].m);
-            for (value, bone) in rows.flat_map(|(row, bone)| row.iter_mut().zip(bone)) {
-                *value += bone * weight;
-            }
-        }
-        matrix
+        blend_bones(self.weights().into_iter(), bones)
     }
 
     /// GPUで混ぜるときの、`Movement::Skin`の`bones`での番号と、影響の強さ。

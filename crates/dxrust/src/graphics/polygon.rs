@@ -7,6 +7,7 @@ use dxrust_core::{
     Error as CoreError,
     math::{MatrixD, Real, Vector, Vector3, VectorD},
 };
+use dxrust_model::NormalTransform;
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 
 use super::{
@@ -16,7 +17,7 @@ use super::{
     SurfaceColor,
     batch::{BufferDraw, Geometry, Topology, Vertex},
     graph::{GraphArea, GraphTexture},
-    lighting::{Lighting, NormalTransform, Surface},
+    lighting::{Lighting, Surface},
     state::{DrawSetting, DrawState, Transparency, without_graph_color},
     transform::{Transform, rows_fit, to_f64, view_rows},
 };

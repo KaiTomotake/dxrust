@@ -705,7 +705,9 @@ fn 法線と三角形の辺を線で描く() {
         dx.set_transform_to_world(world).unwrap();
         let faint = common::graph::color([0, 0, 255, 0]);
         let length = normal_length.map(|length| length as f32);
-        let actual = render_with(&dx, || dx.draw_model_debug(&model, faint, length, sides));
+        let actual = render_with(&dx, || {
+            dx.draw_model_debug(&model, faint, length, sides, false)
+        });
         assert_eq!(dx.transform_to_world_matrix(), world);
         dx.set_transform_to_world(MatrixD::IDENTITY).unwrap();
         assert_same(&actual, &expected);
@@ -717,7 +719,7 @@ fn 法線と三角形の辺を線で描く() {
     assert_eq!(images.len(), 4);
     for length in [f32::NAN, f32::INFINITY] {
         assert!(matches!(
-            dx.draw_model_debug(&model, color, Some(length), true),
+            dx.draw_model_debug(&model, color, Some(length), true, false),
             Err(Error::Core(CoreError::InvalidArgument { .. }))
         ));
     }
@@ -736,7 +738,7 @@ fn 描けないときは何も描かずにエラーを返す() {
         ("draw_model_mesh", &|model| dx.draw_model_mesh(model, 0)),
         ("list", &|model| dx.draw_model_triangle_list(model, 0)),
         ("debug", &|model| {
-            dx.draw_model_debug(model, get_color(1, 2, 3), Some(1.0), true)
+            dx.draw_model_debug(model, get_color(1, 2, 3), Some(1.0), true, false)
         }),
     ];
     let is_invalid = |result: Result<(), Error>| {
@@ -801,7 +803,7 @@ fn 描けないときは何も描かずにエラーを返す() {
         dx.draw_model_frame(&model, 0),
         dx.draw_model_mesh(&model, 0),
         dx.draw_model_triangle_list(&model, 0),
-        dx.draw_model_debug(&model, get_color(1, 2, 3), None, true),
+        dx.draw_model_debug(&model, get_color(1, 2, 3), None, true, false),
     ] {
         assert_eq!(draw, Err(Error::HandleOwnerMismatch));
     }

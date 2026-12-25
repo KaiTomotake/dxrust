@@ -4,14 +4,17 @@
 //! テクスチャの作成、ハンドルを扱う。モデルの機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
 
 mod animation;
+mod collision;
 mod control;
 mod draw;
 mod frame;
 mod material;
 mod mesh;
 mod motion;
+mod reference_mesh;
 mod shape;
 mod texture;
+mod triangle_list;
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -46,7 +49,9 @@ pub use self::{
     animation::AttachedAnim,
     control::MeshCategory,
     material::ModelMaterialType,
+    reference_mesh::ModelReferenceMeshOptions,
     texture::ModelTextureOptions,
+    triangle_list::{ModelTriangleListVertex, ModelVertexType},
 };
 use self::{
     animation::ModelAnimation,
@@ -54,6 +59,7 @@ use self::{
     frame::FrameState,
     material::MaterialStates,
     motion::{load_model_data, read_motions},
+    reference_mesh::ModelReferences,
     shape::ModelShapes,
     texture::{ImageFiles, ModelTexture, ReadFile, TextureLoader, TextureState, new_texture},
 };
@@ -102,6 +108,8 @@ struct ModelResource {
     materials: RefCell<MaterialStates>,
     /// テクスチャの現在の値。`base`のテクスチャの後に、このモデルに加えたテクスチャが並ぶ。
     textures: RefCell<Vec<TextureState>>,
+    /// 参照用メッシュと、当たり判定の情報。
+    references: RefCell<ModelReferences>,
 }
 
 impl ModelResource {
@@ -254,6 +262,7 @@ impl Model {
                 shapes: RefCell::new(shapes),
                 materials: RefCell::new(materials),
                 textures: RefCell::new(textures),
+                references: RefCell::default(),
             },
         ))
     }
