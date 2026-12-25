@@ -173,6 +173,65 @@ pub struct PmxMorph {
 }
 
 #[derive(Debug, Clone)]
+pub struct PmxBody {
+    pub names: [&'static str; 2],
+    /// ボーンの番号。負なら、ない。
+    pub bone: i32,
+    pub group_index: u8,
+    pub group_target: u16,
+    pub shape: u8,
+    pub size: Vector,
+    /// モデルの座標での位置。
+    pub position: Vector,
+    pub rotation: Vector,
+    pub weight: f32,
+    /// 移動の減衰、回転の減衰、反発力、摩擦力。
+    pub rates: [f32; 4],
+    pub body_type: u8,
+}
+
+impl Default for PmxBody {
+    /// 半径が0.5で、質量が1の、物理演算で動く球。
+    fn default() -> Self {
+        Self {
+            names: ["剛体", "body"],
+            bone: 0,
+            group_index: 0,
+            group_target: 0,
+            shape: 0,
+            size: Vector::new(0.5, 0.0, 0.0),
+            position: Vector::default(),
+            rotation: Vector::default(),
+            weight: 1.0,
+            rates: [0.0; 4],
+            body_type: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PmxJoint {
+    pub names: [&'static str; 2],
+    pub joint_type: u8,
+    pub bodies: [i32; 2],
+    pub position: Vector,
+    pub rotation: Vector,
+    /// 移動の下限と上限、回転の下限と上限。
+    pub limits: [Vector; 4],
+    /// 移動と回転のばねの強さ。
+    pub springs: [Vector; 2],
+}
+
+/// 表示枠の要素。
+#[derive(Debug, Clone, Copy)]
+pub enum PmxDisplay {
+    Bone(i32),
+    Morph(i32),
+    /// 仕様にない種類。
+    Other(u8),
+}
+
+#[derive(Debug, Clone)]
 pub struct Pmx {
     pub is_utf8: bool,
     pub extra_uv_num: u8,
@@ -183,6 +242,10 @@ pub struct Pmx {
     pub materials: Vec<PmxMaterial>,
     pub bones: Vec<PmxBone>,
     pub morphs: Vec<PmxMorph>,
+    /// 表示枠の「Root」に入れる要素。
+    pub displays: Vec<PmxDisplay>,
+    pub bodies: Vec<PmxBody>,
+    pub joints: Vec<PmxJoint>,
 }
 
 impl Default for Pmx {
@@ -197,6 +260,9 @@ impl Default for Pmx {
             materials: Vec::new(),
             bones: Vec::new(),
             morphs: Vec::new(),
+            displays: Vec::new(),
+            bodies: Vec::new(),
+            joints: Vec::new(),
         }
     }
 }
@@ -256,14 +322,61 @@ impl Pmx {
     pub fn bytes(&self) -> Vec<u8> {
         let mut data = self.bytes_without_tail();
         // 表示枠。
-        put_count(&mut data, 1);
+        put_count(&mut data, 2);
         self.put_texts(&mut data, ["Root", "Root"]);
         data.push(1);
+        put_count(&mut data, self.displays.len());
+        for display in &self.displays {
+            match *display {
+                PmxDisplay::Bone(index) => {
+                    data.push(0);
+                    put_index(&mut data, index, self.sizes.bone);
+                }
+                PmxDisplay::Morph(index) => {
+                    data.push(1);
+                    put_index(&mut data, index, self.sizes.morph);
+                }
+                PmxDisplay::Other(display_type) => data.extend([display_type, 0, 0, 0, 0]),
+            }
+        }
+        self.put_texts(&mut data, ["表情", ""]);
+        data.push(0);
         put_count(&mut data, 0);
-        // 剛体とジョイント。
-        put_count(&mut data, 0);
-        put_count(&mut data, 0);
+        put_count(&mut data, self.bodies.len());
+        for body in &self.bodies {
+            self.put_body(&mut data, body);
+        }
+        put_count(&mut data, self.joints.len());
+        for joint in &self.joints {
+            self.put_joint(&mut data, joint);
+        }
         data
+    }
+
+    fn put_body(&self, data: &mut Vec<u8>, body: &PmxBody) {
+        self.put_texts(data, body.names);
+        put_index(data, body.bone, self.sizes.bone);
+        data.push(body.group_index);
+        data.extend(body.group_target.to_le_bytes());
+        data.push(body.shape);
+        for vector in [body.size, body.position, body.rotation] {
+            put_vector(data, vector);
+        }
+        put_floats(data, &[body.weight]);
+        put_floats(data, &body.rates);
+        data.push(body.body_type);
+    }
+
+    fn put_joint(&self, data: &mut Vec<u8>, joint: &PmxJoint) {
+        self.put_texts(data, joint.names);
+        data.push(joint.joint_type);
+        for body in joint.bodies {
+            put_index(data, body, self.sizes.rigid_body);
+        }
+        let vectors = [joint.position, joint.rotation].into_iter();
+        for vector in vectors.chain(joint.limits).chain(joint.springs) {
+            put_vector(data, vector);
+        }
     }
 
     /// モーフまでの内容。

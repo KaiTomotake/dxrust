@@ -80,6 +80,7 @@ fn try_load(
         .map(|&(vmd, is_loop)| VmdMotion {
             file_image: vmd.bytes(),
             is_loop,
+            ..Default::default()
         })
         .collect();
     load_pmd(&pmd.bytes(), "", &motions, options)

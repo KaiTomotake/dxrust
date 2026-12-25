@@ -167,15 +167,18 @@ pub use dxrust_model::{
     AnimKeyTimeType,
     AnimKeyType,
     AnimTarget,
+    DisablePhysicsNameWordMode,
     GradTexture,
     LoadModelOptions,
     MaterialBlendType,
     ModelError,
+    PhysicsCalcPrecision,
     PmdPmxAnimationFpsMode,
     SaveMv1Options,
     SaveMv1Type,
     SemiTransDrawMode,
     ShapeRateType,
+    UsePhysicsMode,
 };
 pub use error::{
     Error,
