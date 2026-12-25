@@ -66,14 +66,27 @@ impl WideId {
 }
 
 impl Inner {
+    /// 設定したモジュールと、Win32に渡す形にした`name`で、`read`を呼ぶ。
+    pub(crate) fn with_resource<T>(
+        &self,
+        name: ResourceId<'_>,
+        read: impl FnOnce(HMODULE, PCWSTR) -> T,
+    ) -> Result<T, Error> {
+        let name = WideId::new("name", name)?;
+        Ok(read(self.resource_module()?, name.as_pcwstr()))
+    }
+
+    fn resource_module(&self) -> Result<HMODULE, Error> {
+        Ok(match self.system.resource_module.get() {
+            Some(module) => module,
+            None => instance()?.into(),
+        })
+    }
+
     fn resource_info(&self, name: ResourceId<'_>, kind: ResourceId<'_>) -> Result<&[u8], Error> {
         let name = WideId::new("name", name)?;
         let kind = WideId::new("kind", kind)?;
-        let module = match self.system.resource_module.get() {
-            Some(module) => module,
-            None => instance()?.into(),
-        };
-        Ok(find(module, &name, &kind).map_err(SystemError::from)?)
+        Ok(find(self.resource_module()?, &name, &kind).map_err(SystemError::from)?)
     }
 }
 

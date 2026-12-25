@@ -422,6 +422,13 @@ pub use text_input::{
 };
 pub use window::{
     DefaultState,
+    KeyAccelModifiers,
+    MenuItemId,
+    MenuItemMark,
+    MenuParent,
+    ToolBarButtonState,
+    ToolBarButtonType,
+    ToolBarImage,
     WindowMaximizeButtonBehavior,
     WindowRgn,
     WindowStyleMode,

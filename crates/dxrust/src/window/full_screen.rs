@@ -203,6 +203,11 @@ impl FullScreen {
         }
     }
 
+    /// 画面モードを、設定に合わせて変えている途中か。
+    pub(super) fn is_settling(&self) -> bool {
+        self.settling.get()
+    }
+
     /// 借用を残さずに、変えている画面モードを取り出す。
     fn take_change(&self) -> Option<ModeChange> {
         self.change.borrow_mut().take()

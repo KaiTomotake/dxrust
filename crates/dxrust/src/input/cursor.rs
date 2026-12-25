@@ -40,7 +40,7 @@ pub(super) struct Clip {
 ///
 /// ロック画面や、管理者の許可を求める画面を表示している間は、カーソルに触れられない。その間もゲームを
 /// 続けられるように、失敗ではなく`None`にする。
-fn cursor_position() -> Result<Option<(i32, i32)>, InputError> {
+pub(crate) fn cursor_position() -> Result<Option<(i32, i32)>, InputError> {
     let mut point = POINT::default();
     // SAFETY: `point`は書き込み可能である。
     let result = unsafe { GetCursorPos(&mut point) };
@@ -109,7 +109,8 @@ impl Inner {
         let in_client = message.id == WM_SETCURSOR
             && message.wparam.0 == message.hwnd.0 as usize
             && message.lparam.0 as u32 & 0xFFFF == HTCLIENT;
-        if !in_client || self.is_mouse_visible() {
+        let shows_menu = !self.input.ignores_menu.get() && self.window.shows_menu();
+        if !in_client || self.is_mouse_visible() || shows_menu {
             return None;
         }
         // SAFETY: カーソルを消すだけで、前提条件はない。
@@ -118,8 +119,20 @@ impl Inner {
     }
 
     fn set_mouse_visible(&self, visible: bool) -> Result<(), Error> {
-        let hwnd = self.window.hwnd()?;
+        self.window.hwnd()?;
         self.input.mouse_visible.set(Some(visible));
+        self.refresh_cursor()
+    }
+
+    fn set_mouse_ignores_menu(&self, ignores: bool) -> Result<(), Error> {
+        self.window.hwnd()?;
+        self.input.ignores_menu.set(ignores);
+        self.refresh_cursor()
+    }
+
+    /// カーソルを表示するかを決め直す。
+    fn refresh_cursor(&self) -> Result<(), Error> {
+        let hwnd = self.window.hwnd()?;
         // カーソルが動かなくても反映されるように、カーソルを選び直す。
         let Some((x, y)) = cursor_position()? else {
             return Ok(());
@@ -153,9 +166,9 @@ impl Inner {
             return None;
         }
         self.window
-            .client_rect()
+            .mouse_area()
             .ok()
-            .filter(|client| !client.is_empty())
+            .filter(|area| !area.is_empty())
     }
 
     /// カーソルの移動の制限を、今の設定とウィンドウの状態に合わせる。
@@ -240,7 +253,25 @@ impl Dx {
         result
     }
 
+    /// メニューを表示していても、[`Dx::set_mouse_disp_flag`]の設定のとおりにカーソルを隠すかを設定します。
+    /// `SetMouseDispIgnoreMenuFlag`に当たります。
+    ///
+    /// 既定値は`false`で、メニュー([`Dx::add_menu_item`])をウィンドウに表示している間は、設定によらず、
+    /// カーソルを表示します。
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::set_mouse_disp_flag`]と同じです。
+    #[doc(alias = "SetMouseDispIgnoreMenuFlag")]
+    pub fn set_mouse_disp_ignore_menu_flag(&self, ignore: bool) -> Result<(), Error> {
+        let result = self.enter().set_mouse_ignores_menu(ignore);
+        self.enter();
+        result
+    }
+
     /// マウスカーソルを表示する設定かを返します。`GetMouseDispFlag`に当たります。
+    ///
+    /// メニューを表示しているためにカーソルを表示していても、設定した値を返します。
     pub fn mouse_disp_flag(&self) -> bool {
         self.enter().is_mouse_visible()
     }
@@ -249,7 +280,7 @@ impl Dx {
     /// `SetValidMousePointerWindowOutClientAreaMoveFlag`に当たります。
     ///
     /// 既定値は`true`です。`false`にすると、ウィンドウが前面にある間、カーソルがクライアント領域に入ると、
-    /// 外へ出られなくなります。ほかのウィンドウに切り替えるか、最小化すると、出られるようになります。
+    /// 外へ出られなくなります。ツールバーと、フルスクリーンで表示しているメニューの上には動かせます。ほかのウィンドウに切り替えるか、最小化すると、出られるようになります。
     ///
     /// # Errors
     ///

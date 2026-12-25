@@ -12,7 +12,7 @@ use std::{cell::Cell, rc::Rc};
 use dxrust_model::ModelData;
 use windows::{
     Win32::{
-        Foundation::LRESULT,
+        Foundation::{E_FAIL, LRESULT},
         Graphics::{
             Direct3D11::{
                 D3D11_BIND_VERTEX_BUFFER,
@@ -352,6 +352,20 @@ pub fn compose(dx: &Dx, width: u32, height: u32, window_mode: bool) -> Result<Im
 thread_local! {
     static DISPLAY_MODE_FAILURES: Cell<u32> = const { Cell::new(0) };
     static DISPLAY_RESTORE_FAILURES: Cell<u32> = const { Cell::new(0) };
+    static PLACEMENT_FAILURES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// このスレッドで次にウィンドウの大きさと位置を変えるときから、`count`回だけ失敗させます。
+pub fn fail_placements(count: u32) {
+    PLACEMENT_FAILURES.set(count);
+}
+
+/// [`fail_placements`]で決めた回数だけ`Error`を返す。
+pub(crate) fn check_placement() -> Result<(), crate::OsError> {
+    if PLACEMENT_FAILURES.replace(PLACEMENT_FAILURES.get().saturating_sub(1)) > 0 {
+        return Err(crate::OsError::new("SetWindowPos", E_FAIL));
+    }
+    Ok(())
 }
 
 /// このスレッドで次に画面モードを変えるときから、`count`回だけ失敗させます。元に戻す処理は失敗させません。

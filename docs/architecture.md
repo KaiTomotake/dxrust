@@ -152,6 +152,9 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 利用者のコールバックを保持する状態は、`Inner::shut_down`の中で、`panics.catch`で囲んで手放します。
 `Inner`の最後の解放は、ウィンドウプロシージャの中で起きることがあるためです。
 
+メニューの項目に割り当てたキーは、`Inner::pump_messages`が、`TranslateMessage`の前に
+`Inner::translate_accelerator`(`window/accelerator.rs`)で処理します。選ばれた項目は、メニューを押したときと同じ`WM_COMMAND`で届きます。
+
 `Dx::set_hook_win_proc`の関数は、`HANDLERS`の中で最初に呼びます。利用者の関数が`Dx`のどの関数も呼べるため、
 Win32の関数を呼んだ後は、設定、ウィンドウの状態、`Graphics`が変わっていることがあります。
 
@@ -183,6 +186,12 @@ GDIのデバイスコンテキストは、`gdi.rs`の`WindowDc`と`MemoryDc`を�
 マウスやタッチの座標を描画画面の座標に直すときは、`WindowState::image_view`が返す`ImageView`を使います。表示と
 同じ計算(`graphics/layout.rs`)で変換します。最小化などで表示していない間は`None`です。
 描画画面のうち表示する範囲は`Layout::visible_area`、比率が1のときの大きさは`Layout::base_size`が返します。
+
+メニュー(`window/menu.rs`)とツールバー(`window/toolbar.rs`)の表示は、`Layout`の`shows_menu`と`shown_tool_bar_height`が
+決め、`apply_placement`がウィンドウに反映します。
+ツールバーは、クライアント領域の上端に置いた子ウィンドウです。`WindowState::client_size`と`client_rect`は、
+ツールバーを除いた部分を返します。スワップチェインの大きさのように、全体が必要なときは`whole_client_size`を使います。
+ウィンドウメッセージの座標はツールバーを含むので、`tool_bar_height`を引きます。
 
 ディスプレイの画面モードは、`Inner::settle_display_mode`が、設定、アクティブ状態、表示の状態に合わせて変えます。
 これらに関わる設定を変えたら、`settle_display_mode`、`apply_placement`の順に呼びます。メッセージで変わった
