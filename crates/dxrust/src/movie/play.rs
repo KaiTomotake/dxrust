@@ -51,7 +51,7 @@ impl Dx {
     /// - `ex_rate`が0か、表示する範囲を`i32`で表せないときは[`CoreError::InvalidArgument`]。
     /// - 動画を開けないときは、[`Dx::open_movie_to_graph`]と同じエラー。
     /// - 途中で失敗したときは、その原因。[`MoviePlayType::BCancel`]では、入力を使わない設定のときと、
-    ///   状態を取得できないジョイパッドがあるときも失敗します。
+    ///   状態を取得できないジョイパッドがあり、ほかに何も入力されていないときも失敗します。
     ///   この場合も、描画先を元に戻します。
     #[doc(alias = "PlayMovieWithStrLen")]
     pub fn play_movie(

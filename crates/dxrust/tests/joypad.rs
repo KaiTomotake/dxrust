@@ -1206,13 +1206,21 @@ fn 標準の機能の装置を検出し直しても状態は変わらない() {
         };
         let device = (multimedia(0, 4), Some(state));
         joypads.lock().multimedia.insert(2, device);
+        // 番号で装置を見分けることも確かめる。
+        let other = (multimedia(0, 4), Some(centered()));
+        joypads.lock().multimedia.insert(3, other);
     };
     set(1);
     let dx = start(common::builder().joypad_not_direct_input_flag(true));
     set(2);
+    let first = (multimedia(0, 4), Some(centered()));
+    joypads.lock().multimedia.insert(0, first);
     dx.re_setup_joypad().unwrap();
-    let pad = Joypad::Pad1;
+    let pad = Joypad::Pad2;
     assert_eq!(dx.joypad_input_state(pad), Ok(JoypadInput::BUTTON_1));
+    for other in [Joypad::Pad1, Joypad::Pad3] {
+        assert_eq!(dx.joypad_input_state(other), Ok(JoypadInput::default()));
+    }
     process(&dx);
     assert_eq!(dx.joypad_input_state(pad), Ok(JoypadInput::BUTTON_2));
 }
@@ -1438,6 +1446,18 @@ fn 状態を取得できない装置があってもほかの入力を調べる()
     drop(keyboard);
     process(&dx);
     assert_eq!(os_code(check(CheckInput::ALL)), E_FAIL.0);
+    // 待つ関数は、待つのをやめる。やめなければ、ウィンドウを閉じて終わらせる。
+    let close = common::poster(&dx, WM_CLOSE, 0);
+    let (done, finished) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        if finished.recv_timeout(Duration::from_secs(20)).is_err() {
+            close();
+        }
+    });
+    let result = dx.wait_key();
+    done.send(()).unwrap();
+    thread.join().unwrap();
+    assert_eq!(os_code(result), E_FAIL.0);
     other.lock().state.rgbButtons[0] = 0x80;
     process(&dx);
     let hit = Some(HitInput::Pad(Joypad::Pad2, JoypadInput::BUTTON_1));

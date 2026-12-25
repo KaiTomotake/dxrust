@@ -308,7 +308,7 @@ struct Sent<T> {
     value: T,
     /// 設定したか、その値のままだと確かめた時刻。一度も設定していなければ`None`。
     time: Option<Instant>,
-    /// 設定に失敗したか。
+    /// 設定に失敗したか、装置の実際の値が分からないか。
     is_failed: bool,
 }
 
