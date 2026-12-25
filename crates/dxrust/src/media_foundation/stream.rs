@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use dxrust_core::FileRead;
+use dxrust_core::{FileIoError, FileRead};
 use windows::{
     Win32::{
         Foundation::{
@@ -69,23 +69,23 @@ impl CaughtPanic {
 ///
 /// どちらも、OSの関数からは正しく伝わらない。読み込みの失敗を、OSがファイルの終わりとして扱うことがある。
 #[derive(Clone)]
-pub(super) struct StreamFailure {
+pub(crate) struct StreamFailure {
     /// 同じファイルのすべてのストリームが共有する。
     panic: CaughtPanic,
     /// 読み込みの、最初の失敗。
     first: Arc<Mutex<Option<ReadFailure>>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ReadFailure {
-    Error(HRESULT),
+    Error(HRESULT, FileIoError),
     Panic,
 }
 
 impl ReadFailure {
-    fn code(self) -> HRESULT {
+    fn code(&self) -> HRESULT {
         match self {
-            Self::Error(code) => code,
+            Self::Error(code, _) => *code,
             Self::Panic => E_FAIL,
         }
     }
@@ -101,7 +101,7 @@ impl StreamFailure {
     /// Windowsは、読めない部分があると、ほかの部分を読み直しながら限りなく繰り返し、`ReadSample`から戻らないことがある。
     /// どこも読めなくなれば、失敗として戻る。
     fn read(&self, action: impl FnOnce() -> Result<io::Result<usize>>) -> Result<usize> {
-        if let Some(failure) = *self.first() {
+        if let Some(failure) = &*self.first() {
             return Err(failure.code().into());
         }
         let failure = match action() {
@@ -109,9 +109,8 @@ impl StreamFailure {
             Ok(Err(error)) => {
                 // 0は、OSに成功として伝わってしまう。
                 let code = error.raw_os_error().filter(|code| *code != 0);
-                ReadFailure::Error(
-                    code.map_or(E_FAIL, |code| WIN32_ERROR(code as u32).to_hresult()),
-                )
+                let code = code.map_or(E_FAIL, |code| WIN32_ERROR(code as u32).to_hresult());
+                ReadFailure::Error(code, error.into())
             }
             Err(_) => ReadFailure::Panic,
         };
@@ -119,7 +118,7 @@ impl StreamFailure {
     }
 
     /// 捕捉したpanicがあれば再開する。
-    pub(super) fn resume_panic(&self) {
+    pub(crate) fn resume_panic(&self) {
         let payload = self.panic.lock().take();
         if let Some(payload) = payload {
             resume_unwind(payload);
@@ -127,20 +126,28 @@ impl StreamFailure {
     }
 
     /// 読み込みに失敗していれば、その原因を返す。
-    pub(super) fn error(&self) -> Option<OsError> {
-        match *self.first() {
-            Some(ReadFailure::Error(code)) => Some(OsError::new("動画ファイルの読み込み", code)),
+    pub(crate) fn error(&self) -> Option<OsError> {
+        match &*self.first() {
+            Some(ReadFailure::Error(code, _)) => Some(OsError::new("ファイルの読み込み", *code)),
+            Some(ReadFailure::Panic) | None => None,
+        }
+    }
+
+    /// 読み込みに失敗していれば、その内容を返す。
+    pub(super) fn read_error(&self) -> Option<FileIoError> {
+        match &*self.first() {
+            Some(ReadFailure::Error(_, error)) => Some(error.clone()),
             Some(ReadFailure::Panic) | None => None,
         }
     }
 
     /// 読み込みに失敗したか、panicしたか。新しいストリームを開くまで、読めない。
-    pub(super) fn is_failed(&self) -> bool {
+    pub(crate) fn is_failed(&self) -> bool {
         self.first().is_some()
     }
 
     /// OSの関数から戻った後に呼ぶ。panicを再開し、失敗していれば、読み込みの失敗のほうを原因として返す。
-    pub(super) fn check<T>(
+    pub(crate) fn check<T>(
         &self,
         result: std::result::Result<T, OsError>,
     ) -> std::result::Result<T, OsError> {
@@ -151,7 +158,7 @@ impl StreamFailure {
 
 /// OSに渡すストリームの元になるファイル。
 #[derive(Clone)]
-pub(super) struct SharedFile(Arc<OpenFile>);
+pub(crate) struct SharedFile(Arc<OpenFile>);
 
 struct OpenFile {
     /// `Drop`で取り出すまで、必ず`Some`である。
@@ -160,7 +167,7 @@ struct OpenFile {
 }
 
 impl SharedFile {
-    pub(super) fn new(file: FileRead) -> Self {
+    pub(crate) fn new(file: FileRead) -> Self {
         Self(Arc::new(OpenFile {
             file: Mutex::new(Some(file)),
             panic: CaughtPanic::default(),
@@ -168,7 +175,7 @@ impl SharedFile {
     }
 
     /// 先頭から読むストリームを作る。前に作ったストリームの失敗は、影響しない。
-    pub(super) fn open_stream(&self) -> (IStream, StreamFailure) {
+    pub(crate) fn open_stream(&self) -> (IStream, StreamFailure) {
         let failure = StreamFailure {
             panic: self.0.panic.clone(),
             first: Arc::default(),
@@ -185,7 +192,7 @@ impl SharedFile {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         // OSが`Release`を呼んだときに破棄されることがあるので、利用者の`Stream`の破棄で起きたpanicも、
-        // FFI境界を越えないように捕捉する。開く途中ならその後に再開し、動画を閉じるときは捨てる。
+        // FFI境界を越えないように捕捉する。開く途中ならその後に再開し、ファイルを閉じるときは捨てる。
         let file = (self.file.get_mut().unwrap_or_else(PoisonError::into_inner)).take();
         let _ = self.panic.catch(|| {
             drop(file);
@@ -472,7 +479,7 @@ mod tests {
         assert_eq!(failure.check::<()>(Err(other.clone())), Err(other.clone()));
         let error = io::Error::from_raw_os_error(ERROR_DISK_FULL.0 as i32);
         failure.read(|| Ok(Err(error))).unwrap_err();
-        let cause = OsError::new("動画ファイルの読み込み", ERROR_DISK_FULL.to_hresult());
+        let cause = OsError::new("ファイルの読み込み", ERROR_DISK_FULL.to_hresult());
         assert_eq!(failure.check::<()>(Err(other)), Err(cause));
         assert_eq!(failure.check(Ok(1)), Ok(1));
     }
@@ -512,6 +519,11 @@ mod tests {
                 Some(disk_full),
             ),
         ] {
+            let read_error = (error.as_ref()).map(|error| match error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => error.kind().into(),
+            });
+            let read_error = read_error.map(|error: io::Error| error.into());
             let file = SharedFile::new(FileRead::new(Failing(error)).unwrap());
             let (stream, failure) = file.open_stream();
             assert!(!failure.is_failed());
@@ -529,8 +541,9 @@ mod tests {
             assert_eq!(read(&stream, 4), actual);
             assert_eq!(read(&clone, 4), actual);
             assert!(!resume(&failure));
-            let error = |code| OsError::new("動画ファイルの読み込み", code);
+            let error = |code| OsError::new("ファイルの読み込み", code);
             assert_eq!(failure.error(), code.map(error));
+            assert_eq!(failure.read_error(), read_error);
             assert!(failure.is_failed());
             // 新しく作ったストリームは、再び読む。失敗は、互いに影響しない。
             let (stream2, failure2) = file.open_stream();

@@ -12,6 +12,7 @@ mod frames;
 mod level;
 mod loop_area;
 mod mixer;
+mod packet;
 mod pcm;
 mod pitch;
 mod player;
@@ -40,6 +41,7 @@ pub use level::{
 };
 pub use loop_area::LoopArea;
 pub use mixer::{Mixer, MixerSound, PlanChange, SoundId};
+pub use packet::{PacketDecoder, PacketSound, read_packets};
 pub use pcm::PcmSound;
 pub use pitch::{change_pitch, pitch_ratio};
 pub use player::{SamplePlayer, SoftSoundPlayerStock};
@@ -57,4 +59,4 @@ pub use stream::{
     StreamSource,
 };
 pub use voice::{PlayType, SoundCurrentTimeType};
-pub use wav::WavReader;
+pub use wav::{WavInfo, WavReader};

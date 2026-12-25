@@ -17,6 +17,7 @@
 | `crates/dxrust-codec/src/image/` | 画像ファイルの形式ごとの読み書き。`mod.rs`の`FORMATS`に、判定する順に並べる |
 | `crates/dxrust-codec/src/ogg/` | Oggコンテナのページとパケットの読み取り。つながれたストリームから目的の形式を選ぶ処理は`chain.rs`にある。中身の形式には依存しない |
 | `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
+| `crates/dxrust-codec/src/id3.rs` | MP3ファイルのタグ(ID3v1とID3v2)の読み取り |
 | `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す。RGBへの変換は`rgb.rs`、映像の時刻に合わせた音声の読み取りは`sound.rs` |
 | `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、フレームの検索と、フレームとメッシュの範囲などは`frame.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
 | `crates/dxrust-model/src/animation/` | アニメーションとシェイプの計算。取り付けたアニメーションの状態は`attach.rs`、キーの補間は`key.rs`、フレームの姿勢と合成は`pose.rs`、シェイプの強さと頂点の変化は`shape.rs` |
@@ -105,9 +106,11 @@
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
 | `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、メッシュの情報と設定は`mesh.rs`、アニメーションは`animation.rs`、シェイプは`shape.rs`、実行中の物理演算は`physics.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、形式ごとの読み込みとVMDファイルの検索は`motion.rs`、描画する関数は`draw.rs`、当たり判定は`collision.rs`、参照用メッシュは`reference_mesh.rs`、三角形のリストの情報は`triangle_list.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
-| `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。ストリーム再生のスレッドと、音をつなぐ関数は`stream.rs`、機器への出力は`backend/` |
+| `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。ストリーム再生のスレッドと、音をつなぐ関数は`stream.rs`、OSのコーデックは`codec.rs`、`acm.rs`、`media_foundation.rs`、機器への出力は`backend/` |
 | `crates/dxrust/src/music/` | 曲のハンドル`Music`と、MIDIの演奏。演奏するスレッドは`player.rs`、OSの音源への出力は`midi_out.rs` |
 | `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`と`theora.rs`、音声は`sound.rs` |
+| `crates/dxrust/src/media_foundation/` | Media Foundationでファイルを読む処理のうち、動画と音で共通の部分。`FileRead`を包んだ`IStream`は`stream.rs` |
+| `crates/dxrust/src/dll.rs` | 使うときに読み込む、OSのDLLの関数を探す処理 |
 | `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
@@ -570,6 +573,13 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 - 新しい音声形式: 標本をすべて展開する処理と、任意の位置から少しずつ読む`SampleDecoder`の実装を作り、
   `Dx::read_sound`と`Dx::open_sound`に加えます。`ReadSoundFunction`にも列挙子を加えます。
   `SampleDecoder`は、ストリーム再生の音ごとのスレッドから呼ばれるので、時間がかかってもかまいません。
+- OSのコーデック: 内容を、dxrustの処理、ACM(`acm.rs`)、Media Foundation(`media_foundation.rs`)の順に試します。
+  どちらも、先頭から順に復号する`PacketDecoder`を実装します。メモリに置く音は`read_packets`で、少しずつ読む音は
+  `PacketSound`で扱います。`PacketSound`は、開くときに全体を1度復号して、正確な長さを調べます。前の位置に戻るときは、
+  `PacketDecoder::seek`が返す位置から復号し直します。どの位置から始めても同じ標本になる形式のほかは、必ず先頭に戻ります。
+  OSのオブジェクトは、作ったスレッドだけで使います。`PacketSound::new`が、ストリーム再生のスレッドに渡す前に
+  `PacketDecoder::close`で解放し、そのスレッドで開き直します。`ThreadBound`は、この約束が破られても、別の
+  スレッドから触らないようにします。
 - 新しい供給元: 標本を自分で用意する音は、`SampleSource`を実装した型を`Mixer::add`に渡します。
   `SampleSource`は、音を出力するスレッドから、`Mixer`のロックを持ったまま呼ばれます。時間のかかる処理は
   別のスレッドで済ませておきます。
@@ -627,7 +637,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
   ので、そのまま受け取り、ここで変換します。
   Windowsは、AVIの音声では、読み始めの約2ミリ秒の音を返しません。位置を変えるときは少し前から読むので、
   失われるのは、ファイルの先頭の分だけです。
-  ファイルは、`FileRead`を包んだ`IStream`(`movie/stream.rs`)を通して読みます。OSのスレッドから呼ばれるので、
+  ファイルは、`FileRead`を包んだ`IStream`(`media_foundation/stream.rs`)を通して読みます。OSのスレッドから呼ばれるので、
   利用者の`Stream`で起きたpanicと読み込みの失敗は記録しておき、OSの関数から戻った後に伝えます。
   1度失敗したら、開き直すまで、その後の読み込みもすべて失敗させます。一部だけが読めないままだと、Windowsが
   読み直しを繰り返し、戻らないことがあるためです。
@@ -661,6 +671,17 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 
 音の試験では、`dxrust::testing::ManualSoundOutput`を機器の代わりに使い、出力された標本を比べます。
 ストリーム再生の音では、`wait_stream_sound`で標本がそろうのを待ってから、次の音を受け取ります。
+
+圧縮した音の試験データは、`common/sound_codec.rs`で、試験の実行時に作ります。ファイルとしては保存しません。
+
+- G.711とADPCMは、仕様のとおりにビット列を並べ、仕様から書いた復号器の結果と、値の一致を確かめます。
+- MP3、AAC、WMA、FLACは、`Wave::sweep`で計算した、高さの変わる音を、`Wave::encode_file`で、OSの符号化器
+  (Media FoundationのSink Writer)を使って変換します。同じ周波数とチャンネルの数の設定のうち、最も高い
+  ビットレートを使います。Wineでは動きません。
+  WindowsのMP3の符号化器は、終わりの数フレームを書かないことがあるので、MP3では後ろに無音を足します。
+- WAVファイルの中の圧縮形式は、同じ波形を、`Wave::encode_acm`で、ACMの符号化器を使って変換したものも試します。
+- 元の波形と照合するときは、`assert_similar`で、遅れを決めた範囲から探し、誤差の電力が元の波形の1/1000(30デシベル。ADPCMとG.711は1/100、GSM 6.10は約1/4)
+  以下であることを確かめます。遅れの上限は、形式ごとのフレームの大きさから決めています。
 
 MIDIの試験では、`dxrust::testing::ManualMidiOutput`を音源の代わりに使い、`advance`で時刻を進めて、送られたメッセージを
 比べます。

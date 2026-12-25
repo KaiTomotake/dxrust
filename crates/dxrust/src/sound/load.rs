@@ -2,6 +2,7 @@
 
 use std::{
     ffi::OsString,
+    io::Cursor,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,6 +20,7 @@ use dxrust_core::{
     SoundId,
     StreamLoop,
     StreamParts,
+    WavReader,
 };
 
 use super::{
@@ -28,6 +30,7 @@ use super::{
     SoundDataType,
     SoundResource,
     backend::Shared,
+    codec::CodecFile,
     stream::{OpenedSound, StreamThread},
 };
 use crate::{CoreError, Dx, Error, ResourceId, SoundError, handle::Handle};
@@ -43,9 +46,15 @@ const MAX_BUFFER_NUM: usize = 10;
 #[non_exhaustive]
 pub enum ReadSoundFunction {
     /// 圧縮していない音を、dxrustが読む処理。WAVファイルを扱います。
+    ///
+    /// 使わない設定にしても、[`Self::Acm`]か[`Self::MediaFoundation`]が、同じファイルを読むことがあります。
     Pcm,
     /// Ogg Vorbisファイルを、dxrustが読む処理。
     Ogg,
+    /// WAVファイルの中の圧縮した音を、WindowsのACM(Audio Compression Manager)で読む処理。
+    Acm,
+    /// MP3、WMA、AACなどを、WindowsのMedia Foundationで読む処理。
+    MediaFoundation,
 }
 
 /// 登録する音のデータ。
@@ -105,6 +114,14 @@ fn loop_text_path(path: &Path) -> PathBuf {
 ///
 /// - WAVファイル(RIFFとRF64)の、整数と浮動小数点数の圧縮していない音
 /// - Ogg Vorbisファイル。16ビットの整数に変換します
+/// - WAVファイルの中の、ADPCMなどの圧縮した音。WindowsのACMにコーデックがあるもの
+/// - MP3、WMA、AAC(拡張子が`m4a`や`aac`のファイル)、FLACなど、WindowsのMedia Foundationが対応するもの。
+///   音声の入った動画ファイルでは、最初の音声を読みます。AVIでは、Windowsが先頭の約2ミリ秒を返しません
+///
+/// 最後の2つは、Windowsの版や構成によって、読めるものが異なります。コーデックがないときは、
+/// [`SoundDataError::CodecUnavailable`]か[`SoundDataError::UnknownFileFormat`]、WAVファイルでは
+/// [`SoundDataError::UnsupportedSampleFormat`]を返します。MP3などでは、圧縮の仕組みにより、始めと終わりに短い
+/// 無音が付くことがあります。隙間なく繰り返す音には、WAVかOgg Vorbisを使ってください。
 ///
 /// 音声ファイルの内容を読む関数では、[`Dx::set_create_sound_data_type`]で、すべてメモリに置くか、再生しながら少しずつ
 /// 読むかを選べます。
@@ -337,14 +354,25 @@ impl Dx {
     }
 
     pub(super) fn read_sound(&self, bytes: Vec<u8>) -> Result<PcmSound, Error> {
-        let disabled = self.enter().sound.create.disabled_functions.borrow();
+        // OSのコーデックを使う間に設定が変わってもよいように、借用を手放す。
+        let disabled = self.disable_read_sound_function_mask();
+        let mut unsupported = None;
         if !disabled.contains(&ReadSoundFunction::Pcm) && PcmSound::is_wav(&bytes) {
-            return Ok(PcmSound::from_wav(bytes)?);
+            // 読めなければ、元の内容をOSのコーデックに渡す。
+            match WavReader::new(Cursor::new(&bytes)) {
+                Err(error @ SoundDataError::UnsupportedSampleFormat { .. }) => {
+                    unsupported = Some(error);
+                }
+                _ => return Ok(PcmSound::from_wav(bytes)?),
+            }
+        } else if !disabled.contains(&ReadSoundFunction::Ogg) {
+            match vorbis::read_sound(&bytes) {
+                Err(SoundDataError::UnknownFileFormat) => {}
+                result => return Ok(result?),
+            }
         }
-        if !disabled.contains(&ReadSoundFunction::Ogg) {
-            return Ok(vorbis::read_sound(&bytes)?);
-        }
-        Err(SoundDataError::UnknownFileFormat.into())
+        let file = FileRead::open_mem(bytes);
+        Ok(CodecFile::open(file, &disabled, unsupported)?.read()?)
     }
 
     /// ループ範囲を書いたファイルを読む。ファイルがなければ`None`を返す。

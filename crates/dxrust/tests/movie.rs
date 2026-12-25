@@ -541,7 +541,7 @@ fn 途中で音声だけを読めなくなると原因をログに出力し再�
     let mut lines = log.lines().filter(|line| line.contains(text));
     // OSの一般的なエラーではなく、読み込みの失敗を出力する。
     let line = lines.next().unwrap();
-    assert!(line.contains("動画ファイルの読み込み"), "{line}");
+    assert!(line.contains("ファイルの読み込み"), "{line}");
     assert!(line.contains("0x80070070"), "{line}");
     assert_eq!(lines.next(), None);
 }
@@ -1026,7 +1026,7 @@ fn assert_decode_error<T: std::fmt::Debug>(result: Result<T, Error>, expected: &
         panic!("{result:?}");
     };
     assert_eq!(path.as_deref(), Some(Path::new(expected)));
-    assert_eq!(source.operation(), "動画ファイルの読み込み");
+    assert_eq!(source.operation(), "ファイルの読み込み");
     assert_eq!(source.code(), ERROR_DISK_FULL.to_hresult().0);
 }
 
