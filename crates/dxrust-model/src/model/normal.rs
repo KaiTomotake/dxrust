@@ -49,21 +49,14 @@ pub(crate) fn make_tangents(frame: &mut Frame, meshes: &[Mesh]) {
     for mesh in meshes.iter().filter(|mesh| mesh.uv_set_num > 0) {
         for face in &mesh.faces {
             let corners = face.vertices.map(|vertex| mesh.vertices[vertex as usize]);
-            let [a, b, c] = corners
-                .map(|corner| frame.positions[corner.position as usize].position)
-                .map(VectorD::from);
-            let [uv_a, uv_b, uv_c] = face
+            let positions =
+                corners.map(|corner| frame.positions[corner.position as usize].position);
+            let uvs = face
                 .vertices
-                .map(|vertex| mesh.vertex_uvs(vertex as usize)[0].map(f64::from));
-            let [u1, v1] = [uv_b[0] - uv_a[0], uv_b[1] - uv_a[1]];
-            let [u2, v2] = [uv_c[0] - uv_a[0], uv_c[1] - uv_a[1]];
-            let area = u1 * v2 - v1 * u2;
-            // テクスチャ座標の面積が0の面からは、向きが決まらない。
-            if area == 0.0 || !area.is_finite() {
+                .map(|vertex| mesh.vertex_uvs(vertex as usize)[0]);
+            let Some([tangent, binormal]) = face_tangents(positions, uvs) else {
                 continue;
-            }
-            let tangent = ((b - a) * v2 - (c - a) * v1) * area.recip();
-            let binormal = ((c - a) * u1 - (b - a) * u2) * area.recip();
+            };
             for corner in corners {
                 let sum = &mut sums[corner.normal as usize];
                 sum[0] += tangent;
@@ -71,16 +64,41 @@ pub(crate) fn make_tangents(frame: &mut Frame, meshes: &[Mesh]) {
             }
         }
     }
-    for (normal, [tangent, binormal]) in frame.normals.iter_mut().zip(sums) {
-        let axis = tangent.normalize().and_then(|tangent| {
-            let front = tangent.cross(binormal).normalize()?;
-            Some([tangent, front.cross(tangent)])
-        });
-        let [tangent, binormal] = axis.unwrap_or_else(|| any_tangents(normal.normal.into()));
-        normal.tangent = tangent.to_f32();
-        normal.binormal = binormal.to_f32();
+    for (normal, sum) in frame.normals.iter_mut().zip(sums) {
+        [normal.tangent, normal.binormal] = orthonormal_tangents(sum, normal.normal);
     }
     frame.has_tangent_binormal = true;
+}
+
+/// 三角形の、テクスチャの座標のUとVが増える向きを返します。長さは、座標が1だけ増える間に進む距離です。
+///
+/// `uvs`は、頂点ごとのテクスチャの座標です。テクスチャの座標の面積が0なら、向きが決まらないので`None`を返します。
+/// 有限でない値があるときも`None`です。
+pub fn face_tangents(positions: [Vector; 3], uvs: [[f32; 2]; 3]) -> Option<[VectorD; 2]> {
+    let [a, b, c] = positions.map(VectorD::from);
+    let [uv_a, uv_b, uv_c] = uvs.map(|uv| uv.map(f64::from));
+    let [u1, v1] = [uv_b[0] - uv_a[0], uv_b[1] - uv_a[1]];
+    let [u2, v2] = [uv_c[0] - uv_a[0], uv_c[1] - uv_a[1]];
+    let area = u1 * v2 - v1 * u2;
+    if area == 0.0 {
+        return None;
+    }
+    let tangent = ((b - a) * v2 - (c - a) * v1) * area.recip();
+    let binormal = ((c - a) * u1 - (b - a) * u2) * area.recip();
+    let is_finite = |VectorD { x, y, z }: VectorD| x.is_finite() && y.is_finite() && z.is_finite();
+    (is_finite(tangent) && is_finite(binormal)).then_some([tangent, binormal])
+}
+
+/// [`face_tangents`]の結果を足した`sum`から、長さが1で、互いに垂直な、接線と従法線を作ります。
+///
+/// 向きが決まらなければ、`normal`に垂直な2つの向きを返します。
+pub fn orthonormal_tangents([tangent, binormal]: [VectorD; 2], normal: Vector) -> [Vector; 2] {
+    let axis = tangent.normalize().and_then(|tangent| {
+        let front = tangent.cross(binormal).normalize()?;
+        Some([tangent, front.cross(tangent)])
+    });
+    axis.unwrap_or_else(|| any_tangents(normal.into()))
+        .map(VectorD::to_f32)
 }
 
 /// 向きが決まらない頂点のために、法線に垂直な2つの軸を選ぶ。

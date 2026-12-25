@@ -9,7 +9,7 @@ use dxrust_core::math::MatrixD;
 use dxrust_model::AlphaTest;
 use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_CONSTANT_BUFFER, ID3D11Buffer};
 
-use super::super::{
+use super::{
     MaterialParam,
     batch::{BONE_NUM, BoneRows, ConstantBuffers, create_buffer, to_clip},
     depth_fog::{FogMode, ShaderFog, TextureTransform},
@@ -77,13 +77,15 @@ pub(super) struct ShaderConstants([Vec<Row>; Slot::ALL.len()]);
 
 /// `ShaderConstants`を入れるバッファ。最初に使うときに作る。
 #[derive(Default)]
-pub(in crate::graphics) struct ShaderConstantBuffers(OnceCell<[ID3D11Buffer; Slot::ALL.len()]>);
+pub(super) struct ShaderConstantBuffers(OnceCell<[ID3D11Buffer; Slot::ALL.len()]>);
 
 /// `ShaderConstants`を求めるもの。
 pub(super) struct ShaderInput<'a> {
     pub(super) setting: &'a DrawSetting,
     pub(super) lights: &'a LightState,
     pub(super) transform: &'a Transform,
+    /// ビュー座標を、描画先の画素の座標にする行列。
+    pub(super) projection: &'a MatrixD,
     pub(super) shadow: Option<&'a Shadow>,
     pub(super) target_size: (u32, u32),
     pub(super) reversed_z: bool,
@@ -251,7 +253,7 @@ impl ShaderInput<'_> {
             |matrix: &MatrixD| transpose(&to_clip(&matrix.m, self.target_size, self.reversed_z));
         let mut rows = Vec::new();
         rows.extend(to_clip(&MatrixD::IDENTITY));
-        rows.extend(to_clip(&self.transform.projection_viewport));
+        rows.extend(to_clip(self.projection));
         // `LocalWorldMatrix`でビュー座標まで変換するので、ビュー行列は何もしない。
         rows.extend(&IDENTITY[..3]);
         rows.extend(columns(&self.local_view));

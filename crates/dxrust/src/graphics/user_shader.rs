@@ -1,8 +1,9 @@
 //! 利用者のシェーダーの読み込みと、シェーダーを使う描画の設定。
 
-use std::{cell::RefCell, collections::HashMap, fmt, path::Path};
+use std::{cell::RefCell, collections::HashMap, fmt, path::Path, rc::Rc};
 
-use dxrust_core::Error as CoreError;
+use dxrust_core::{Error as CoreError, math::MatrixD};
+use dxrust_model::AlphaTest;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT,
     ID3D11GeometryShader,
@@ -21,8 +22,14 @@ use super::{
     device::{Device, FeatureLevel},
     graph::Graph,
     lighting::Surface,
+    model::LINEAR_CLAMP,
+    shader::{Stage, compile},
     shader_code::ShaderCode,
+    shader_constants::{ShaderConstants, ShaderInput},
+    shadow_map::SLOT_NUM,
     state::{DrawSetting, DrawState, SamplerKey},
+    to_compare_function,
+    transform::{from_matrix_2d, rows_fit, view_rows},
     vertex_buffer::VertexLayout,
 };
 use crate::{
@@ -33,6 +40,9 @@ use crate::{
     error::{OsResultExt as _, required},
     handle::{Handle, HandleType, Resource},
 };
+
+/// 利用者のシェーダーに渡すシャドウマップの、最初の番号。原典と同じ番号。
+const SHADOW_MAP_TEXTURE_SLOT: usize = 8;
 
 /// 1つのシェーダーで同時に使える定数バッファの数。
 pub(super) const CONSTANT_BUFFER_SLOT_NUM: usize =
@@ -109,6 +119,23 @@ pub(super) struct VertexShaderCode {
 }
 
 impl VertexShaderCode {
+    /// コンパイルした頂点シェーダーのデータから作る。
+    fn new(device: &Device, code: &[u8]) -> Result<Self, GraphicsError> {
+        let mut shader = None;
+        // SAFETY: `code`は、呼び出しの間有効である。内容は、Direct3D 11が検査する。`shader`は書き込み可能である。
+        unsafe {
+            device
+                .device
+                .CreateVertexShader(code, None, Some(&mut shader))
+        }
+        .os("CreateVertexShader")?;
+        Ok(Self {
+            shader: required(shader, "CreateVertexShader")?,
+            code: code.into(),
+            layouts: RefCell::default(),
+        })
+    }
+
     /// `layout`の頂点を、このシェーダーに渡すための入力レイアウトを返す。
     fn input_layout(
         &self,
@@ -121,6 +148,52 @@ impl VertexShaderCode {
         let created = layout.create(device, &self.code)?;
         self.layouts.borrow_mut().insert(layout, created.clone());
         Ok(created)
+    }
+}
+
+/// ライブラリの頂点シェーダー。`user_vertex.hlsl`で定義する名前で区別する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum DefaultVertexShader {
+    /// [`Vertex2d`](super::Vertex2d)を受け取る。
+    Vertex2d,
+    /// [`Vertex2dShader`](super::Vertex2dShader)を受け取る。
+    Vertex2dShader,
+    /// [`Vertex3d`](super::Vertex3d)か[`Vertex3dShader`](super::Vertex3dShader)を受け取る。
+    Vertex3d,
+}
+
+impl DefaultVertexShader {
+    #[cfg(feature = "testing")]
+    pub(super) const ALL: [Self; 3] = [Self::Vertex2d, Self::Vertex2dShader, Self::Vertex3d];
+
+    pub(super) fn compile(self, level: FeatureLevel) -> Result<Vec<u8>, GraphicsError> {
+        let define = match self {
+            Self::Vertex2d => "",
+            Self::Vertex2dShader => "#define SPECULAR\n",
+            Self::Vertex3d => "#define DRAW_3D\n",
+        };
+        let source = [define, include_str!("../../shaders/user_vertex.hlsl")].concat();
+        compile(&source, Stage::Vertex, level)
+    }
+}
+
+/// 作ったライブラリの頂点シェーダー。
+#[derive(Default)]
+pub(super) struct DefaultVertexShaders(RefCell<HashMap<DefaultVertexShader, Rc<VertexShaderCode>>>);
+
+impl DefaultVertexShaders {
+    fn get(
+        &self,
+        device: &Device,
+        key: DefaultVertexShader,
+    ) -> Result<Rc<VertexShaderCode>, GraphicsError> {
+        if let Some(shader) = self.0.borrow().get(&key) {
+            return Ok(Rc::clone(shader));
+        }
+        let code = key.compile(device.feature_level)?;
+        let shader = Rc::new(VertexShaderCode::new(device, &code)?);
+        self.0.borrow_mut().insert(key, Rc::clone(&shader));
+        Ok(shader)
     }
 }
 
@@ -223,22 +296,73 @@ pub(super) struct ShaderDefaults {
     pub(super) constant_buffers: [ConstantBuffers; ShaderType::ALL.len()],
 }
 
+impl ShaderDefaults {
+    /// シャドウマップを、ライブラリの定数と対応する番号に入れる。
+    pub(super) fn set_shadow_maps(&mut self, maps: &[Option<ID3D11ShaderResourceView>; SLOT_NUM]) {
+        for (slot, map) in self.textures[SHADOW_MAP_TEXTURE_SLOT..]
+            .iter_mut()
+            .zip(maps)
+        {
+            *slot = map.clone().map(|map| (map, LINEAR_CLAMP));
+        }
+    }
+}
+
+/// 描くのに使うシェーダー。
+struct UsedShaders<'a> {
+    vertex: ID3D11VertexShader,
+    input_layout: Option<ID3D11InputLayout>,
+    pixel: &'a PixelShader,
+    /// `vertex`がライブラリのものか。
+    is_default_vertex: bool,
+}
+
 impl UserShaderSetting {
     /// 描くのに必要なシェーダーと、`layout`の並びの入力レイアウトを返す。
     fn shaders(
         &self,
-        device: &Device,
+        graphics: &Graphics,
         layout: Option<VertexLayout>,
-    ) -> Result<(&VertexShaderCode, &PixelShader, Option<ID3D11InputLayout>), Error> {
-        let (Some(vertex), Some(pixel)) = (&self.vertex, &self.pixel) else {
-            let reason = "頂点シェーダーとピクセルシェーダーを、両方とも設定してください";
+    ) -> Result<UsedShaders<'_>, Error> {
+        let device = &graphics.device;
+        let default_vertex = self.default_vertex(layout);
+        let library;
+        let vertex = match (default_vertex, &self.vertex) {
+            (Some(shader), _) => {
+                library = graphics.default_vertex_shaders.get(device, shader)?;
+                &*library
+            }
+            (None, Some(vertex)) => &vertex.0.resource().shader,
+            (None, None) => {
+                let reason = "頂点シェーダーを設定してください";
+                return Err(CoreError::invalid_argument("shader", reason).into());
+            }
+        };
+        let Some(pixel) = &self.pixel else {
+            let reason = "ピクセルシェーダーを設定してください";
             return Err(CoreError::invalid_argument("shader", reason).into());
         };
-        let vertex = &vertex.0.resource().shader;
-        let input_layout = layout
-            .map(|layout| vertex.input_layout(device, layout))
-            .transpose()?;
-        Ok((vertex, pixel, input_layout))
+        Ok(UsedShaders {
+            vertex: vertex.shader.clone(),
+            input_layout: layout
+                .map(|layout| vertex.input_layout(device, layout))
+                .transpose()?,
+            pixel,
+            is_default_vertex: default_vertex.is_some(),
+        })
+    }
+
+    /// `layout`の頂点を描くのに使う、ライブラリの頂点シェーダー。利用者のものを使うか、使えるものがなければ`None`。
+    fn default_vertex(&self, layout: Option<VertexLayout>) -> Option<DefaultVertexShader> {
+        match layout? {
+            // 2Dの頂点は変換済みなので、利用者の頂点シェーダーを使わない。
+            VertexLayout::Vertex2d => Some(DefaultVertexShader::Vertex2d),
+            VertexLayout::Vertex2dShader => Some(DefaultVertexShader::Vertex2dShader),
+            VertexLayout::Vertex3d | VertexLayout::Vertex3dShader => {
+                (self.vertex.is_none()).then_some(DefaultVertexShader::Vertex3d)
+            }
+            VertexLayout::Model(_) => None,
+        }
     }
 }
 
@@ -246,7 +370,7 @@ impl Graphics {
     /// 設定したシェーダーで、`layout`の並びの頂点を、現在の描画先に描けるかを確かめる。
     pub(super) fn check_user_shader(&self, layout: VertexLayout) -> Result<(), Error> {
         let user = self.user_shader.borrow();
-        user.shaders(&self.device, Some(layout))?;
+        user.shaders(self, Some(layout))?;
         for graph in user.textures.iter().flatten() {
             self.check_not_draw_screen(&graph.resource().texture)?;
         }
@@ -254,7 +378,7 @@ impl Graphics {
         Ok(())
     }
 
-    /// 利用者のシェーダーで、`geometry`の頂点を描く。`layout`は、頂点バッファの並び。頂点バッファがなければ`None`。
+    /// 利用者のシェーダーで、`draw`の図形を描く。
     ///
     /// `state`の`sampler`は使わない。利用者が設定した画像は、`setting`のテクスチャアドレスモードと、拡大の方法で読む。
     /// `masked_view`は、`with_mask`の中で呼ぶときの、渡されたビュー。先に`render_vertex`を呼んでおく。
@@ -262,21 +386,22 @@ impl Graphics {
         &self,
         setting: &DrawSetting,
         state: &DrawState,
-        geometry: &Geometry,
-        layout: Option<VertexLayout>,
+        draw: &ShaderDraw<'_>,
         defaults: &ShaderDefaults,
         masked_view: Option<&ID3D11RenderTargetView>,
     ) -> Result<(), Error> {
         let user = self.user_shader.borrow();
-        let (vertex, pixel, input_layout) = user.shaders(&self.device, layout)?;
+        let used = user.shaders(self, draw.layout)?;
         let sampler = setting.graph_state(None, true).sampler;
         let mut textures = [const { None }; STAGE_NUM];
         let mut samplers =
             (setting.depth_fog.texture_address).map(|address| SamplerKey { address, ..sampler });
         let slots = textures.iter_mut().zip(&mut samplers);
-        for ((view, sampler), (graph, default)) in
-            slots.zip(user.textures.iter().zip(&defaults.textures))
+        for (index, ((view, sampler), (graph, default))) in slots
+            .zip(user.textures.iter().zip(&defaults.textures))
+            .enumerate()
         {
+            let graph = (draw.texture.filter(|_| index == 0)).or(graph.as_ref());
             if let Some(graph) = graph {
                 let texture = &graph.resource().texture;
                 self.check_not_draw_screen(texture)?;
@@ -288,9 +413,11 @@ impl Graphics {
         }
         let buffers = |shader_type: ShaderType| -> ConstantBuffers {
             let index = shader_type.index();
+            // ライブラリの頂点シェーダーは、ライブラリの定数だけを読む。
+            let is_library = used.is_default_vertex && shader_type == ShaderType::Vertex;
             std::array::from_fn(|slot| match &user.constant_buffers[index][slot] {
-                Some(buffer) => Some(buffer.resource().buffer.clone()),
-                None => defaults.constant_buffers[index][slot].clone(),
+                Some(buffer) if !is_library => Some(buffer.resource().buffer.clone()),
+                _ => defaults.constant_buffers[index][slot].clone(),
             })
         };
 
@@ -302,16 +429,16 @@ impl Graphics {
         let z_buffer = state.depth.and_then(|_| self.z_buffer());
         let size = screen.size();
         let shaders = ShaderSet {
-            vertex: &vertex.shader,
-            input_layout,
+            vertex: &used.vertex,
+            input_layout: used.input_layout,
             geometry: (user.geometry.as_ref()).map(|shader| &shader.0.resource().shader),
-            pixel: &pixel.0.resource().shader,
+            pixel: &used.pixel.0.resource().shader,
             constant_buffers: ShaderType::ALL.map(buffers),
             textures,
             samplers,
         };
         // 2つ目以降の描画先には、マスクを使わない。
-        let draw = |target_view: &ID3D11RenderTargetView| {
+        let draw_to = |target_view: &ID3D11RenderTargetView| {
             let mut target_views = target_views.clone();
             target_views[0] = Some(target_view.clone());
             let output = ShaderOutput {
@@ -320,27 +447,37 @@ impl Graphics {
                 size,
             };
             self.batch
-                .draw_with_shaders(&self.device, &output, state, &shaders, geometry)
+                .draw_with_shaders(&self.device, &output, state, &shaders, draw.geometry)
         };
         Ok(match masked_view {
-            Some(view) => draw(view),
-            None => self.with_mask(&|| state.area_in(size), &draw),
+            Some(view) => draw_to(view),
+            None => self.with_mask(&|| state.area_in(size), &draw_to),
         }?)
     }
 }
 
+/// 利用者のシェーダーで描く図形。
+pub(crate) struct ShaderDraw<'a> {
+    pub(crate) geometry: &'a Geometry,
+    /// 頂点バッファの並び。頂点バッファがなければ`None`。
+    pub(crate) layout: Option<VertexLayout>,
+    /// 利用者の設定の代わりに、0番で読む画像。
+    pub(crate) texture: Option<&'a Graph>,
+}
+
 impl Inner {
-    /// 利用者のシェーダーで、`geometry`の頂点を描く。`layout`は、頂点バッファの並び。頂点バッファがなければ`None`。
+    /// 利用者のシェーダーで、`draw`の図形を描く。
     ///
     /// ブレンドモード、カリング、描く範囲、テクスチャアドレスモード、画像の拡大の方法、Zバッファの設定に従う。
     /// `three_d`なら、3D描画用のZバッファの設定を使う。
+    /// `extent`は、頂点の座標を渡した引数の名前と、座標の絶対値の最大。ライブラリの頂点シェーダーで3Dの頂点を描くときに使う。
     ///
     /// 原典の`Graphics_D3D11_DrawPreparationToShader`に当たる。
     pub(crate) fn draw_with_user_shader(
         &self,
-        geometry: &Geometry,
-        layout: Option<VertexLayout>,
+        draw: &ShaderDraw<'_>,
         three_d: bool,
+        extent: (&'static str, &dyn Fn() -> f32),
     ) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
         let setting = self.graphics.draw_setting.get();
@@ -350,9 +487,56 @@ impl Inner {
             let surface = Surface::default();
             state = state.into_3d(&setting, &self.graphics.transform.borrow(), surface);
         }
-        state.topology = geometry.topology;
-        let defaults = ShaderDefaults::default();
-        graphics.draw_with_user_shader(&setting, &state, geometry, layout, &defaults, None)
+        state.topology = draw.geometry.topology;
+
+        let transform = self.graphics.transform.borrow().clone();
+        let (local_view, projection) = if three_d {
+            let rows = view_rows(&transform.world, &transform.camera.view, false);
+            let shader = graphics.user_shader.borrow().default_vertex(draw.layout);
+            let (name, extent) = extent;
+            if shader.is_some() && !rows_fit(&rows, extent()) {
+                let reason = "カメラから見た位置が、f32で表せる範囲を超えています";
+                return Err(CoreError::invalid_argument(name, reason).into());
+            }
+            (rows, transform.projection_viewport)
+        } else {
+            (MatrixD::IDENTITY.m, from_matrix_2d(&setting.transform_2d))
+        };
+        let material = self.graphics.lights.material.get();
+        let shadow = graphics.shadow(&transform.camera.inverse_view);
+        let constants = ShaderConstants::new(&ShaderInput {
+            setting: &setting,
+            lights: &self.graphics.lights,
+            transform: &transform,
+            projection: &projection,
+            shadow: shadow.as_ref(),
+            target_size: graphics.target.borrow().screen.size(),
+            reversed_z: graphics.device.reversed_z,
+            material: material.param,
+            use_vertex_diffuse: material.use_vertex_diffuse,
+            use_vertex_specular: material.use_vertex_specular,
+            uses_specular: material.use_specular,
+            factor_alpha: 1.0,
+            mul_alpha: false,
+            alpha_test: setting.alpha_test().map(|(cmp_type, reference)| AlphaTest {
+                function: to_compare_function(cmp_type),
+                reference: reference.into(),
+            }),
+            type_params: [0.0; 3],
+            add_color: state.add_color,
+            outline_width: 0.0,
+            texture_transform: setting.depth_fog.texture_transform,
+            local_view: local_view.map(|row| row.map(|value| value as f32)),
+            bones: None,
+        });
+        let mut defaults = ShaderDefaults {
+            constant_buffers: (graphics.shader_constants).update(&graphics.device, &constants)?,
+            ..Default::default()
+        };
+        if let Some(shadow) = &shadow {
+            defaults.set_shadow_maps(&shadow.maps);
+        }
+        graphics.draw_with_user_shader(&setting, &state, draw, &defaults, None)
     }
 }
 
@@ -441,29 +625,11 @@ impl Dx {
             ShaderCode::parse(code)?,
             ShaderType::Vertex,
         )?;
-        let mut shader = None;
-        // SAFETY: `code`は、呼び出しの間有効である。内容は、Direct3D 11が検査する。`shader`は書き込み可能である。
-        unsafe {
-            device
-                .device
-                .CreateVertexShader(code, None, Some(&mut shader))
-        }
-        .os("CreateVertexShader")
-        .and_then(|()| required(shader, "CreateVertexShader"))
-        .map(|shader| {
-            VertexShader(Handle::new(
-                inner,
-                ShaderResource {
-                    shader: VertexShaderCode {
-                        shader,
-                        code: code.into(),
-                        layouts: RefCell::default(),
-                    },
-                    shader_type: ShaderType::Vertex,
-                },
-            ))
-        })
-        .map_err(|error| GraphicsError::from(error).into())
+        let resource = ShaderResource {
+            shader: VertexShaderCode::new(device, code)?,
+            shader_type: ShaderType::Vertex,
+        };
+        Ok(VertexShader(Handle::new(inner, resource)))
     }
 
     /// コンパイルしたジオメトリシェーダーのデータから、シェーダーを作ります。`LoadGeometryShaderFromMem`に当たります。
@@ -532,6 +698,9 @@ impl Dx {
 impl Dx {
     /// 使う頂点シェーダーを設定します。`None`(既定値)なら外します。`SetUseVertexShader`に当たります。
     ///
+    /// 外している間の3D描画と、2D描画([`Dx::draw_primitive_2d_to_shader`]など)では、ライブラリの頂点シェーダーを使います。
+    /// モデルの描画([`Dx::set_use_model_orig_shader`])では、必ず設定してください。
+    ///
     /// # Errors
     ///
     /// 終了した[`Dx`]か別の[`Dx`]で読み込んだシェーダーのとき、[`Error::HandleOwnerMismatch`]を返します。
@@ -585,6 +754,8 @@ impl Dx {
     ///
     /// `stage`は、HLSLの`t0`から`t15`の番号です。同じ番号のサンプラー(`s0`から`s15`)は、[`Dx::set_draw_mode`]と
     /// [`Dx::set_texture_address_mode_uv`]の設定に従います。`None`(既定値)なら外します。画像のない番号を読むと、0になります。
+    /// ただし、[`Dx::set_use_shadow_map`]で設定したシャドウマップは、設定していない8番から10番で読めます。
+    /// モデルを描くときは、材質の画像も読めます([`Dx::set_use_model_orig_shader`])。
     ///
     /// 画像は、テクスチャの全体を渡します。[`Dx::derivation_graph`]などで作った、テクスチャの一部を使う画像でも同じです。
     /// キューブマップは、HLSLの`TextureCube`で読みます。
@@ -620,8 +791,9 @@ impl Dx {
     /// `shader_type`のシェーダーが、HLSLの`b0`から`b13`のうち`slot`番目として読む定数バッファを設定します。
     /// `SetShaderConstantBuffer`に当たります。
     ///
-    /// `None`(既定値)なら外します。定数バッファのない番号を読むと、0になります。ただし、
-    /// [`Dx::set_use_model_orig_shader`]でモデルを描くときは、0から3の番号で、ライブラリの行列などを読めます。
+    /// `None`(既定値)なら外します。設定していない番号では、頂点シェーダーの0から3と、ピクセルシェーダーの0から2で、
+    /// ライブラリの行列などを読めます。内容は、[`Dx::draw_primitive_3d_to_shader`]などの説明にあります。
+    /// ほかの番号を読むと、0になります。
     /// 同じバッファを、複数の種類のシェーダーと番号に設定できます。
     ///
     /// # Errors
