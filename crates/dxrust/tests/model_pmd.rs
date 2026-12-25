@@ -132,6 +132,23 @@ fn 番号の付いたvmdを順に読む() {
 }
 
 #[test]
+fn 名前にピリオドを含むモデルと多くのvmdを読む() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let dir = TempDir::new();
+    let path = dir.write("人形.v2.pmd", pmd());
+    for number in 0..12 {
+        dir.write(&format!("人形.v2{number:03}.vmd"), vmd(number + 1));
+    }
+    // 最後の拡張子だけを除いた名前で探す。
+    dir.write("人形000.vmd", vmd(50));
+    let model = dx.load_model(&path).unwrap();
+    assert_eq!(model_data(&dx, &model).unwrap().name(), "人形.v2");
+    let expected: Vec<_> = (1..=12).map(|frame| (frame, false)).collect();
+    assert_eq!(motions(&dx, &model), expected);
+}
+
+#[test]
 fn 読み込んだ動きを再生する() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
@@ -185,6 +202,12 @@ fn 指定したvmdをモデルの名前のものより先に読む() {
     );
     let expected = [(21, true), (22, false), (30, false)];
     assert_eq!(motions(&dx, &model.unwrap()), expected);
+    let options = LoadModelOptions {
+        anim_file_path: Some(other.0.join("ない.vmd")),
+        ..defaults()
+    };
+    let result = dx.load_model_from_mem(&pmd(), |_| None, &options);
+    assert_eq!(not_found_path(result), other.0.join("ない.vmd"));
 }
 
 #[test]

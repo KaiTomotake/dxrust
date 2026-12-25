@@ -7,7 +7,7 @@ mod mmd;
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use dxrust_core::math::{MatrixD, Quaternion, Vector, VectorD};
+use dxrust_core::math::{MatrixD, Quaternion, RotationOrder, Vector, VectorD};
 use dxrust_model::*;
 use mmd::{
     Curve,
@@ -1028,33 +1028,25 @@ fn ikの計算が多すぎる動きはエラーにする() {
         bones: vec![key("目標", frame)],
         ..Default::default()
     };
-    let load = |frame| {
+    let load = |frame, num| {
+        let vmd = vmd(frame);
         try_load(
-            &chain("関節", 1.0, u16::MAX),
-            &[(&vmd(frame), false)],
+            &chain("関節", 1.0, 2038),
+            &vec![(&vmd, false); num],
             &LoadModelOptions::default(),
         )
     };
     let error = ModelError::TooLarge {
         reason: "IKの計算の量",
     };
-    // 1コマ当たりの手順は、鎖の2つのボーンの計算が65535回ずつと、位置を求めるボーンの4個と、最上位からターゲットまでの3個と、
-    // 目標までの1個の、131078回。上限は2の28乗回なので、0コマ目から2046コマ目までの2047個が収まる。
-    assert_eq!(load(2046).unwrap().anim_sets()[0].max_time, 2046.0);
-    assert_eq!(load(2047).unwrap_err(), error);
-    assert_eq!(load(u32::MAX).unwrap_err(), error);
-    // 上限は、すべての動きのファイルの合計で決まる。
-    let half = vmd(1023);
-    let load = |num| {
-        let motions = vec![(&half, false); num];
-        try_load(
-            &chain("関節", 1.0, u16::MAX),
-            &motions,
-            &LoadModelOptions::default(),
-        )
-    };
-    assert_eq!(load(1).unwrap().anim_sets().len(), 1);
-    assert_eq!(load(2).unwrap_err(), error);
+    // 1コマ当たりの手順は、鎖の2つのボーンの計算が2038回ずつと、位置を求める4個のボーンが4回ずつと、
+    // 最上位からターゲットまでの3個と、目標までの1個の、4096回。上限は2の26乗回なので、ちょうど16384個のコマが収まる。
+    // 手順が1回違えば、収まる個数が変わる。
+    assert_eq!(load(16383, 1).unwrap().anim_sets()[0].max_time, 16383.0);
+    assert_eq!(load(16384, 1).unwrap_err(), error);
+    assert_eq!(load(u32::MAX, 1).unwrap_err(), error);
+    // 上限は、動きのファイルごとに決まる。
+    assert_eq!(load(16383, 2).unwrap().anim_sets().len(), 2);
 }
 
 #[test]
@@ -1075,4 +1067,329 @@ fn 符号が逆の回転も近い向きに補間する() {
     let model = load(&one_bone(), &vmd);
     let rotate = key_set(&model.anim_sets()[0].anims[0], AnimTarget::Rotate);
     assert_rotation(quaternions(rotate)[16], turn([0.0, 0.0, 1.0], PI / 6.0));
+}
+
+/// `frame`番のフレームの、回転のキー。
+fn rotations(model: &ModelData, frame: usize) -> &[Quaternion] {
+    let anim = (model.anim_sets()[0].anims.iter())
+        .find(|anim| anim.frame == frame)
+        .unwrap();
+    quaternions(key_set(anim, AnimTarget::Rotate))
+}
+
+/// 0コマ目のキーで、`name`のボーンを`angle`だけ回す。
+fn rotated(name: &'static str, axis: [f64; 3], angle: f64) -> VmdBone {
+    VmdBone {
+        rotation: turn(axis, angle),
+        ..key(name, 0)
+    }
+}
+
+/// 0コマ目のキーで、`name`のボーンを`position`だけ動かす。
+fn moved(name: &'static str, position: Vector) -> VmdBone {
+    VmdBone {
+        position,
+        ..key(name, 0)
+    }
+}
+
+fn motion(bones: Vec<VmdBone>) -> Vmd {
+    Vmd {
+        bones,
+        ..Default::default()
+    }
+}
+
+const X: [f64; 3] = [1.0, 0.0, 0.0];
+const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// 根元を除き、関節だけを回す鎖。
+fn joint_only(joint: &'static str, limit_angle: f32) -> Pmd {
+    let mut pmd = chain(joint, limit_angle, 1);
+    pmd.iks[0].chain = vec![1];
+    pmd
+}
+
+#[test]
+fn ikの回転を記録された回転の後に加える() {
+    // 先端は、記録された回転で(0, 2, -2)にある。目標は(9, 2, 0)なので、Y軸で-90度回す。
+    let vmd = motion(vec![
+        rotated("関節", X, FRAC_PI_2),
+        moved("目標", f(9.0, 2.0, 0.0)),
+    ]);
+    let model = load(&joint_only("関節", 1.0), &vmd);
+    // Y軸の-90度の回転とX軸の90度の回転の積。
+    assert_rotation(rotations(&model, 2)[0], [0.5, -0.5, 0.5, 0.5]);
+}
+
+#[test]
+fn 前のコマの結果をikに使わない() {
+    let position = f(1000.0, 0.0, 0.0);
+    let vmd = motion(vec![
+        moved("目標", position),
+        VmdBone {
+            position,
+            ..key("目標", 3)
+        },
+    ]);
+    let model = load(&chain("関節", 0.05, 1), &vmd);
+    let rotations = rotations(&model, 1);
+    assert_eq!(rotations.len(), 4);
+    // どのコマでも、記録された姿勢から、2番目のボーンの上限の0.05 * 2 * 4だけ回す。
+    for &rotation in rotations {
+        assert_rotation(rotation, turn(Z, 0.4));
+    }
+}
+
+#[test]
+fn 間に2つのボーンがある鎖で目標に近付ける() {
+    let pmd = Pmd {
+        bones: vec![
+            bone("全体", NO_PARENT, f(1.0, 0.0, 0.0)),
+            bone("根元", 0, f(1.0, 5.0, 0.0)),
+            bone("間1", 1, f(1.0, 4.0, 0.0)),
+            bone("間2", 2, f(1.0, 3.0, 0.0)),
+            bone("関節", 3, f(1.0, 2.0, 0.0)),
+            bone("先端", 4, f(1.0, 0.0, 0.0)),
+            bone("目標", NO_PARENT, f(0.0, 0.0, 0.0)),
+        ],
+        iks: vec![PmdIk {
+            goal: 6,
+            target: 5,
+            iterations: 100,
+            limit_angle: 1.0,
+            chain: vec![4, 1],
+        }],
+        ..Default::default()
+    };
+    let offset = f(0.5, 2.5, 1.5);
+    let vmd = motion(vec![
+        key("全体", 0),
+        VmdBone {
+            rotation: turn([0.0, 0.6, 0.8], 1.0),
+            ..key("全体", 2)
+        },
+        rotated("間1", X, 0.5),
+        rotated("間2", Z, 0.7),
+        moved("目標", offset),
+    ]);
+    let model = load(&pmd, &vmd);
+    for time in [0.0, 1.0, 2.0] {
+        let distance = (position(&model, "先端", time) - VectorD::from(offset)).size();
+        assert!(distance < REACH, "{time} {distance}");
+    }
+}
+
+#[test]
+fn ひざは左右のどちらでも逆に曲げない() {
+    for name in ["左ひざ", "右ひざ", "右ひざD"] {
+        // 記録された-1の角度から、目標のある真下に向けて、上限の0.1 * 4だけ戻す。
+        let vmd = motion(vec![
+            rotated(name, X, -1.0),
+            moved("目標", f(0.0, -7.0, 0.0)),
+        ]);
+        let model = load(&joint_only(name, 0.1), &vmd);
+        assert_rotation(rotations(&model, 2)[0], turn(X, -0.6));
+        // 横にある目標でも、向きの成す角だけ、X軸で回す。関節から目標は(2, -2, 1)、先端は(0, -2, 0)。
+        let model = load(&joint_only(name, 1.0), &goal(f(2.0, 0.0, 1.0)));
+        assert_rotation(rotations(&model, 2)[0], turn(X, -(2.0_f64 / 3.0).acos()));
+    }
+}
+
+#[test]
+fn 向きがそろったボーンがあっても残りのボーンを回す() {
+    // 先端は(2, 2, 0)、目標は(4, 2, 0)なので、関節からの向きはそろっている。根元は、高さ3だけ上にある。
+    let vmd = motion(vec![
+        rotated("関節", Z, FRAC_PI_2),
+        moved("目標", f(4.0, 2.0, 0.0)),
+    ]);
+    let model = load(&chain("関節", 1.0, 1), &vmd);
+    let angle = 4_f64.atan2(3.0) - 2_f64.atan2(3.0);
+    assert_rotation(rotations(&model, 1)[0], turn(Z, angle));
+}
+
+#[test]
+fn ターゲットより前にある無関係なボーンを鎖から除く() {
+    let mut pmd = chain("関節", 1.0, 1);
+    pmd.bones.insert(0, bone("横", NO_PARENT, f(5.0, 5.0, 5.0)));
+    for bone in &mut pmd.bones[1..] {
+        if bone.parent != NO_PARENT {
+            bone.parent += 1;
+        }
+    }
+    pmd.iks[0] = PmdIk {
+        goal: 4,
+        target: 3,
+        chain: vec![2, 0, 1],
+        ..pmd.iks[0].clone()
+    };
+    let model = load(&pmd, &goal(f(2.0, 2.0, 1.0)));
+    let frames: Vec<_> = (model.anim_sets()[0].anims.iter())
+        .map(|anim| anim.frame)
+        .collect();
+    // 目標、根元、関節。
+    assert_eq!(frames, [6, 2, 3]);
+}
+
+#[test]
+fn ターゲットより前に別の子があるボーンも回す() {
+    let pmd = Pmd {
+        bones: vec![
+            bone("根元", NO_PARENT, f(0.0, 5.0, 0.0)),
+            bone("飾り", 0, f(1.0, 5.0, 0.0)),
+            bone("先端", 0, f(0.0, 0.0, 0.0)),
+            bone("目標", NO_PARENT, f(0.0, 0.0, 0.0)),
+        ],
+        iks: vec![PmdIk {
+            goal: 3,
+            target: 2,
+            iterations: 1,
+            limit_angle: 1.0,
+            chain: vec![0],
+        }],
+        ..Default::default()
+    };
+    let model = load(&pmd, &goal(f(5.0, 5.0, 0.0)));
+    assert_rotation(rotations(&model, 1)[0], turn(Z, FRAC_PI_2));
+}
+
+#[test]
+fn 除いたボーンも角度の上限の番号に数える() {
+    let mut pmd = chain("関節", 0.05, 1);
+    // 1番目の目標のボーンは、先端の祖先でない。
+    pmd.iks[0].chain = vec![3, 1];
+    let model = load(&pmd, &goal(f(1000.0, 0.0, 0.0)));
+    assert_rotation(rotations(&model, 2)[0], turn(Z, 0.4));
+}
+
+#[test]
+fn 角度の上限が半周以上なら目標まで回す() {
+    // 反対向きの目標までの半周を、1回で回す。上限は、0.79 * 4 = 3.16と、1 * 4と、1.5 * 4。
+    for limit_angle in [0.79, 1.0, 1.5] {
+        let model = load(&joint_only("関節", limit_angle), &goal(f(0.0, 9.0, 0.0)));
+        assert_vector(position(&model, "先端", 0.0), f(0.0, 4.0, 0.0));
+    }
+    // 半周より少し小さい上限。0.7 * 4だけ回す。
+    let model = load(&joint_only("関節", 0.7), &goal(f(0.0, 9.0, 0.0)));
+    let y = position(&model, "先端", 0.0).y;
+    assert_near(y, 2.0 - 2.0 * 2.8_f64.cos());
+}
+
+#[test]
+fn 曲線の両端に近い値も正しく計算する() {
+    let moving = |curve, frame| {
+        let vmd = motion(vec![
+            key("腕", 0),
+            VmdBone {
+                position: f(1.0, 0.0, 0.0),
+                curves: [curve; 4],
+                ..key("腕", frame)
+            },
+        ]);
+        let model = load(&one_bone(), &vmd);
+        let set = key_set(&model.anim_sets()[0].anims[0], AnimTarget::Translate);
+        vectors(set)
+            .iter()
+            .map(|key| f64::from(key.x) - 1.0)
+            .collect::<Vec<_>>()
+    };
+    // tが1/3のとき(1/27, 19/27)、2/3のとき(8/27, 26/27)を通る。
+    let values = moving(CURVE_C, 27);
+    assert!((values[1] - 19.0 / 27.0).abs() < 1e-6, "{}", values[1]);
+    assert!((values[8] - 26.0 / 27.0).abs() < 1e-6, "{}", values[8]);
+    // 中央で横に進む速さが0になる曲線。tが1/4、1/2、3/4のとき、横は7/16、1/2、9/16。
+    let values = moving(CURVE_B, 16);
+    for (index, expected) in [(7, 5.0 / 32.0), (8, 0.5), (9, 27.0 / 32.0)] {
+        assert!((values[index] - expected).abs() < 1e-6, "{values:?}");
+    }
+    // 片方の制御点だけが直線の上にあっても、曲線として扱う。
+    assert_eq!(moving([20, 20, 0, 127], 27).len(), 28);
+}
+
+#[test]
+fn カメラの最後のキーもアニメーションの長さに含める() {
+    let vmd = Vmd {
+        bones: vec![key("腕", 3)],
+        cameras: vec![VmdCamera {
+            frame: 40,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let model = load_vmd(&vmd.bytes(), "", &LoadModelOptions::default()).unwrap();
+    let set = &model.anim_sets()[0];
+    assert_eq!(set.max_time, 40.0);
+    assert_eq!(set.anims[0].rotate_order, RotationOrder::Xyz);
+}
+
+#[test]
+fn 同じ名前のボーンはフレームの順で最初のものを動かす() {
+    let pmd = Pmd {
+        bones: vec![
+            bone("腕", 1, f(0.0, 0.0, 0.0)),
+            bone("親", NO_PARENT, f(0.0, 0.0, 0.0)),
+            bone("腕", 1, f(0.0, 0.0, 0.0)),
+        ],
+        ..Default::default()
+    };
+    let model = load(&pmd, &motion(vec![key("腕", 0)]));
+    let frames: Vec<_> = (model.anim_sets()[0].anims.iter())
+        .map(|anim| anim.frame)
+        .collect();
+    assert_eq!(frames, [2]);
+}
+
+#[test]
+fn 鎖の先端のボーンの番号が小さいikから計算する() {
+    // 番号の順と、親子の順が違うボーン。
+    let pmd = Pmd {
+        bones: vec![
+            bone("関節", 3, f(0.0, 2.0, 0.0)),
+            bone("先端", 0, f(0.0, 0.0, 0.0)),
+            bone("目標", NO_PARENT, f(0.0, 0.0, 0.0)),
+            bone("根元", NO_PARENT, f(0.0, 5.0, 0.0)),
+            bone("目標2", NO_PARENT, f(0.0, 0.0, 0.0)),
+        ],
+        iks: [(2, vec![0, 3]), (4, vec![3])]
+            .into_iter()
+            .map(|(goal, chain)| PmdIk {
+                goal,
+                target: 1,
+                iterations: 200,
+                limit_angle: 1.0,
+                chain,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let vmd = motion(vec![
+        moved("目標", f(2.0, 2.0, 1.0)),
+        moved("目標2", f(9.0, 5.0, 0.0)),
+    ]);
+    let mut reversed = pmd.clone();
+    reversed.iks.reverse();
+    for pmd in [pmd, reversed] {
+        // 後に計算する、根元だけを回すIKで、先端は、根元から目標2へのX軸に平行な線の上に来る。
+        // 向きの差が1e-7の平方根より小さければ回さないので、距離5までの誤差は2e-3より小さい。
+        let tip = position(&load(&pmd, &vmd), "先端", 0.0);
+        let distance = VectorD::new(0.0, tip.y - 5.0, tip.z).size();
+        assert!(tip.x > 0.0 && distance < 2e-3, "{tip:?}");
+    }
+}
+
+#[test]
+fn 頂点のない表情の動きは使わない() {
+    let skin = |name| PmdSkin {
+        name,
+        vertices: Vec::new(),
+    };
+    let pmd = Pmd {
+        skins: vec![skin("base"), skin("笑い")],
+        ..one_bone()
+    };
+    let vmd = Vmd {
+        shapes: vec![("笑い", 0, 1.0)],
+        ..Default::default()
+    };
+    assert_eq!(load(&pmd, &vmd).anim_sets()[0].anims.len(), 0);
 }

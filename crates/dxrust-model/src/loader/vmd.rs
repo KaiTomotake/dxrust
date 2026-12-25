@@ -31,13 +31,12 @@ pub const NAME_SIZE: usize = 15;
 /// 作るキーの個数の上限。モデル全体で数える。
 const MAX_KEY_NUM: u64 = 1 << 24;
 
-/// 作ったキーの個数と、計算の量。
+/// 作ったキーの個数。
 ///
 /// 記録されたキーの間を細かく分けるので、小さなファイルでも、フレーム番号が大きいと多くのキーを作る。
 #[derive(Debug, Default)]
 pub struct KeyBudget {
     key_num: u64,
-    pub ik_step_num: u64,
 }
 
 impl KeyBudget {
@@ -86,17 +85,36 @@ impl Curve {
             let s = 1.0 - t;
             3.0 * s * s * t * p1 + 3.0 * s * t * t * p2 + t * t * t
         };
-        // 制御点が0から1までにあるので、横の座標は減らない。
+        let [x1, x2] = self.x;
+        let slope = |t: f64| {
+            let s = 1.0 - t;
+            3.0 * (s * s * x1 + 2.0 * s * t * (x2 - x1) + t * t * (1.0 - x2))
+        };
+        // 横の座標が`rate`になる位置を、ニュートン法で求める。
+        // 制御点が0から1までにあるので、横の座標は減らない。答えのある範囲から出るときは、範囲を半分にする。
         let (mut low, mut high) = (0.0, 1.0);
-        for _ in 0..40 {
-            let middle = (low + high) / 2.0;
-            if bezier(self.x, middle) < rate {
-                low = middle;
+        let mut t = rate;
+        for _ in 0..60 {
+            let difference = bezier(self.x, t) - rate;
+            if difference < 0.0 {
+                low = t;
+            } else if difference > 0.0 {
+                high = t;
             } else {
-                high = middle;
+                break;
+            }
+            let mut next = t - difference / slope(t);
+            // 傾きが0で、`next`が非数のときも含む。
+            if !(low..=high).contains(&next) {
+                next = (low + high) / 2.0;
+            }
+            let step = (next - t).abs();
+            t = next;
+            if step < 1e-12 {
+                break;
             }
         }
-        bezier(self.y, high)
+        bezier(self.y, t)
     }
 }
 
@@ -169,11 +187,13 @@ fn to_array(Vector { x, y, z }: Vector) -> [f32; 3] {
 fn blend(now: Vector, next: Vector, curves: &[Curve; 3], rate: f64) -> VectorD {
     let (now, next) = (to_array(now), to_array(next));
     let [x, y, z] = std::array::from_fn(|axis| {
-        lerp(
-            now[axis].into(),
-            next[axis].into(),
-            curves[axis].value(rate),
-        )
+        let (now, next) = (now[axis], next[axis]);
+        if now == next {
+            // 曲線を計算しなくても、値が決まる。
+            now.into()
+        } else {
+            lerp(now.into(), next.into(), curves[axis].value(rate))
+        }
     });
     VectorD::new(x, y, z)
 }
@@ -247,6 +267,9 @@ impl BoneKey {
     }
 
     fn rotation_to(&self, next: &Self, rate: f64) -> QuaternionD {
+        if self.rotation == next.rotation {
+            return self.rotation.into();
+        }
         slerp(
             self.rotation,
             next.rotation,

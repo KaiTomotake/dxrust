@@ -720,3 +720,56 @@ fn 動きのファイルの問題はエラーにする() {
         }
     );
 }
+
+#[test]
+fn 材質が使う面の合計が足りなければエラーにする() {
+    // 1つ目の材質の面はあるが、2つ目の材質の面がない。
+    let mut pmd = with_materials(vec![PmdMaterial::default(); 2]);
+    pmd.indices.truncate(3);
+    assert_eq!(
+        load_bytes(&pmd.bytes()).unwrap_err(),
+        ModelError::Corrupted {
+            reason: "材質が使う面がありません"
+        }
+    );
+}
+
+#[test]
+fn スフィアマップだけの名前を大文字と小文字によらず見分ける() {
+    use MaterialBlendType::{Additive, Modulate};
+
+    for (texture, name, blend_type) in [
+        ("a.SPH", "a.SPH", Modulate),
+        ("a.Spa", "a.Spa", Additive),
+        // 両方がスフィアマップなら、最初のものを使う。
+        ("a.sph*b.spa", "a.sph", Modulate),
+    ] {
+        let model = load(&with_materials(vec![PmdMaterial {
+            texture,
+            ..Default::default()
+        }]));
+        let material = &model.materials()[0];
+        assert!(material.diffuse_layers.is_empty(), "{texture}");
+        let sphere = material.toon.sphere_map_texture.unwrap();
+        assert_eq!(model.textures()[sphere].name, name);
+        assert_eq!(material.toon.sphere_map_blend_type, blend_type);
+    }
+}
+
+#[test]
+fn 面がすべて表情で動く材質にも動かないメッシュを作る() {
+    let skin = |name, vertex| PmdSkin {
+        name,
+        vertices: vec![(vertex, f(1.0, 0.0, 0.0))],
+    };
+    let model = load(&Pmd {
+        vertices: vertices(6),
+        indices: (0..6).collect(),
+        skins: vec![skin("base", 3), skin("笑い", 0)],
+        ..with_materials(vec![PmdMaterial::default(); 2])
+    });
+    let meshes: Vec<_> = (model.meshes().iter())
+        .map(|mesh| (mesh.material, mesh.faces.len()))
+        .collect();
+    assert_eq!(meshes, [(0, 1), (1, 0), (1, 1)]);
+}

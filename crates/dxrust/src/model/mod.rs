@@ -308,6 +308,7 @@ impl Dx {
     /// - ファイルを読めないとき: [`FileError`]
     /// - 対応する形式でないとき: [`ModelError::UnknownFormat`]
     /// - 内容が壊れているか、対応していない内容があるとき: [`ModelError::Corrupted`]、[`ModelError::Unsupported`]
+    /// - PMDの表情で動く頂点か、VMDの動きの長さや、IKの計算が多すぎるとき: [`ModelError::TooLarge`]
     /// - テクスチャの画像のファイルを開いた後で読めないとき: [`FileError`]
     /// - テクスチャの画像の内容が不正なときと、大きすぎるとき: [`Dx::load_graph`]と同じエラー
     /// - BC7の画像を、アルファの画像、反転、高さから法線への変換と組み合わせたとき:

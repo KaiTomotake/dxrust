@@ -1,12 +1,17 @@
 //! MMDの形式のIK。ボーンの先端を目標に近付ける回転を、コマごとに計算する。
 
+use std::f64::consts::FRAC_PI_2;
+
 use dxrust_core::math::{Quaternion, QuaternionD, VectorD};
 
 use super::{Result, vmd::KeyBudget};
 use crate::{ModelError, SourceFrame};
 
-/// 計算の手順の回数の上限。モデル全体で数える。
-const MAX_STEP_NUM: u64 = 1 << 28;
+/// 計算の手順の回数の上限。動きのファイルごとに数える。
+const MAX_STEP_NUM: u64 = 1 << 26;
+
+/// 1つのフレームの、IKを計算する前の姿勢を求める手間。ボーンを1回回転する手間を1とする。
+const POSE_STEP_NUM: u64 = 4;
 
 /// 目標とボーンの先端の向きの差が、これより小さければ回転しない。向きの差の2乗で、原典と同じ値。
 const ALIGNED_SQUARE_DISTANCE: f64 = 1e-7;
@@ -65,8 +70,8 @@ pub struct Ik {
 /// 回転するボーン。
 struct Link {
     frame: usize,
-    /// 1回に回転する角度の上限。
-    max_angle: f64,
+    /// 1回に回転する角度の上限の、半分の正弦と余弦。上限が1周の半分以上なら、制限しない。
+    max_half_turn: Option<(f64, f64)>,
 }
 
 struct Solver {
@@ -121,10 +126,14 @@ impl IkRig {
                 .zip(&ik.chain)
                 // ターゲットを動かさないボーンは、回転しても意味がない。
                 .filter(|&(_, &frame)| frame < ik.target && ik.target < ends[frame])
-                .map(|(number, &frame)| Link {
-                    frame,
-                    // 原典は、角度の半分を、limit_angle * number * 2までにする。
-                    max_angle: limit_angle * f64::from(number) * 4.0,
+                .map(|(number, &frame)| {
+                    // 角度の半分の上限。
+                    let max_half_angle = limit_angle * f64::from(number) * 2.0;
+                    Link {
+                        frame,
+                        max_half_turn: (max_half_angle < FRAC_PI_2)
+                            .then(|| max_half_angle.sin_cos()),
+                    }
                 })
                 .collect();
             // 祖先どうしでは、先端に近いほど番号が大きい。
@@ -163,7 +172,7 @@ impl IkRig {
                 .map(|frame| frame.name.contains("ひざ"))
                 .collect(),
             solvers,
-            step_num: step_num + used.len() as u64,
+            step_num: step_num + used.len() as u64 * POSE_STEP_NUM,
             used,
             moved: numbers(is_moved),
         }
@@ -188,7 +197,11 @@ impl IkRig {
             return Ok(Vec::new());
         }
         let num = u64::from(end_frame) * u64::from(steps) + 1;
-        budget.take_steps(num.saturating_mul(self.step_num))?;
+        if num.saturating_mul(self.step_num) > MAX_STEP_NUM {
+            return Err(ModelError::TooLarge {
+                reason: "IKの計算の量",
+            });
+        }
         let mut results = Vec::with_capacity(self.moved.len());
         for &frame in &self.moved {
             results.push((frame, budget.keys(num)?));
@@ -286,11 +299,17 @@ fn turn(
 ) -> Option<QuaternionD> {
     let from = from.normalize()?;
     let to = to.normalize()?;
-    if (from - to).square_size() < ALIGNED_SQUARE_DISTANCE {
+    let square_distance = (from - to).square_size();
+    if square_distance < ALIGNED_SQUARE_DISTANCE {
         return None;
     }
+    // 長さが1の2つのベクトルの差と和の長さは、成す角の半分の正弦と余弦の2倍。
+    let half_turn = (square_distance.sqrt() / 2.0, (from + to).size() / 2.0);
+    let (sin, cos) = match link.max_half_turn {
+        Some(max) if max.0 < half_turn.0 => max,
+        _ => half_turn,
+    };
     let cross = from.cross(to);
-    let angle = cross.size().atan2(from.dot(to)).min(link.max_angle);
     let axis = if is_knee {
         VectorD::new(if cross.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
     } else if cross.square_size() > 0.0 {
@@ -304,7 +323,8 @@ fn turn(
         };
         from.cross(base)
     };
-    let QuaternionD { mut x, y, z, w } = QuaternionD::rotation(axis, angle)? * rotation;
+    let axis = axis.normalize()? * sin;
+    let QuaternionD { mut x, y, z, w } = QuaternionD::new(axis.x, axis.y, axis.z, cos) * rotation;
     // ひざは、逆に曲げない。
     if is_knee && y * z - x * w < 0.0 {
         x = -x;
@@ -318,17 +338,4 @@ pub fn normalize(QuaternionD { x, y, z, w }: QuaternionD) -> Option<QuaternionD>
     let size = (x * x + y * y + z * z + w * w).sqrt();
     size.is_normal()
         .then(|| QuaternionD::new(x / size, y / size, z / size, w / size))
-}
-
-impl KeyBudget {
-    /// IKの計算の手順を、上限まで数える。
-    fn take_steps(&mut self, num: u64) -> Result<()> {
-        self.ik_step_num = self.ik_step_num.saturating_add(num);
-        if self.ik_step_num > MAX_STEP_NUM {
-            return Err(ModelError::TooLarge {
-                reason: "IKの計算の量",
-            });
-        }
-        Ok(())
-    }
 }
