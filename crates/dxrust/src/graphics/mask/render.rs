@@ -170,9 +170,9 @@ impl MaskWorks {
 }
 
 /// マスクとして使う画像。
-struct MaskImage<'a> {
+struct MaskImage {
     shader: EffectShader,
-    view: &'a ID3D11ShaderResourceView,
+    view: ID3D11ShaderResourceView,
     /// `view`のテクスチャの大きさ。
     size: (u32, u32),
     /// テクスチャのうち、マスクとして使う範囲。
@@ -191,13 +191,13 @@ impl MaskState {
         &mut self,
         device: &Device,
         size: (u32, u32),
-    ) -> Result<Option<MaskImage<'_>>, GraphicsError> {
+    ) -> Result<Option<MaskImage>, GraphicsError> {
         if let Some(graph) = &self.graph {
             let resource = graph.resource();
             let texture = &resource.texture;
             return Ok(Some(MaskImage {
                 shader: GRAPH_SHADER,
-                view: &texture.view,
+                view: texture.gpu()?.view.clone(),
                 size: (texture.width, texture.height),
                 area: resource.area.pixels,
                 channel: self.channel,
@@ -217,7 +217,7 @@ impl MaskState {
         };
         Ok(Some(MaskImage {
             shader: SCREEN_SHADER,
-            view: &texture.view,
+            view: texture.view.clone(),
             size: (width, height),
             area: Rect::new(0, 0, width as i32, height as i32),
             channel: MaskChannel::Red,
@@ -303,7 +303,7 @@ impl Graphics {
         let effect = Effect {
             shader: image.shader,
             constants,
-            sub_textures: [Some(image.view), Some(before.readable_view()?)],
+            sub_textures: [Some(&image.view), Some(before.readable_view()?)],
             sub_sampler: None,
             draw_mode: DrawMode::Nearest,
             blend: BlendMode::NoBlend.preset().blend,

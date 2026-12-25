@@ -18,6 +18,7 @@ use crate::{
     FontOptions,
     StringColor,
     app::Inner,
+    callback::PanicStore,
     font::to_text,
     graphics::Graphics,
     text_input::letter::letters,
@@ -167,9 +168,10 @@ impl LogDrawState {
     }
 
     /// 持っているフォントを手放す。
-    pub(crate) fn release(&self) {
-        self.font.take();
-        self.user_font.take();
+    pub(crate) fn release(&self, panics: &PanicStore) {
+        // フォントの画像の破棄は、利用者の作成元を破棄することがある。
+        panics.catch(|| drop(self.font.take()));
+        panics.catch(|| drop(self.user_font.take()));
     }
 }
 

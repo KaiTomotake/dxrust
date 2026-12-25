@@ -13,10 +13,15 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer,
 };
 
-use super::{batch::create_buffer, device::Device};
+use super::{
+    Graphics,
+    batch::create_buffer,
+    device::{Device, DeviceCell},
+};
 use crate::{
     Dx,
     Error,
+    GraphicsError,
     app::Inner,
     handle::{Handle, HandleType, Resource},
 };
@@ -46,7 +51,7 @@ impl fmt::Debug for ShaderConstantBuffer {
 
 /// 定数バッファの資源。
 pub(super) struct ConstantBufferResource {
-    pub(super) buffer: ID3D11Buffer,
+    pub(super) buffer: DeviceCell<ID3D11Buffer>,
     /// 次に`buffer`へ送る内容。長さは`buffer`の大きさと等しい。
     data: RefCell<Box<[u8]>>,
 }
@@ -57,18 +62,36 @@ impl Resource for ConstantBufferResource {
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "大きさ {}バイト", self.data.borrow().len())
     }
+
+    fn release_device(&self) {
+        self.buffer.clear();
+    }
+
+    fn restore_device(&self, graphics: &Graphics) -> Result<(), Error> {
+        let device = &graphics.device;
+        let size = self.data.borrow().len();
+        (self.buffer).set(create_buffer(
+            device,
+            size,
+            D3D11_BIND_CONSTANT_BUFFER,
+            false,
+        )?);
+        Ok(self.update(device)?)
+    }
 }
 
 impl ConstantBufferResource {
-    fn update(&self, device: &Device) {
+    fn update(&self, device: &Device) -> Result<(), GraphicsError> {
+        let buffer = self.buffer.get()?;
         let data = self.data.borrow();
         // SAFETY: バッファは、同じデバイスで`USAGE_DEFAULT`として作った。`data`は、バッファと同じ大きさで、
         // 呼び出しの間有効である。
         unsafe {
             device
                 .context
-                .UpdateSubresource(&self.buffer, 0, None, data.as_ptr().cast(), 0, 0);
+                .UpdateSubresource(&buffer, 0, None, data.as_ptr().cast(), 0, 0);
         }
+        Ok(())
     }
 }
 
@@ -187,11 +210,11 @@ impl Dx {
         }
         let device = &graphics.device;
         let resource = ConstantBufferResource {
-            buffer: create_buffer(device, size, D3D11_BIND_CONSTANT_BUFFER, false)?,
+            buffer: create_buffer(device, size, D3D11_BIND_CONSTANT_BUFFER, false)?.into(),
             data: RefCell::new(vec![0; size].into()),
         };
         // 作った直後のバッファの内容は、決まっていない。
-        resource.update(device);
+        resource.update(device)?;
         Ok(ShaderConstantBuffer(Handle::new(inner, resource)))
     }
 
@@ -253,7 +276,6 @@ impl Dx {
     ) -> Result<(), Error> {
         let inner = self.enter();
         let resource = buffer.get(inner)?;
-        resource.update(&inner.graphics.get()?.device);
-        Ok(())
+        Ok(resource.update(&inner.graphics.get()?.device)?)
     }
 }

@@ -245,6 +245,40 @@ impl Surfaces {
         Ok(())
     }
 
+    /// すべてのバイトが0の、`format`の画像。
+    pub(super) fn zero(
+        format: TextureFormat,
+        (width, height): (u32, u32),
+        mip_map_count: u32,
+        cube_map: bool,
+    ) -> Result<Self, ImageError> {
+        let surface_num = if cube_map { CUBE_MAP_SURFACE_NUM } else { 1 };
+        let levels = surfaces(surface_num, mip_map_count)
+            .map(|(_, mip_map)| {
+                let (width, height) = ((width >> mip_map).max(1), (height >> mip_map).max(1));
+                let (pitch, row_num) = match format {
+                    TextureFormat::Normal(color_data) => {
+                        (width as usize * color_data.pixel_byte(), height)
+                    }
+                    TextureFormat::Compressed(format) => (
+                        width.div_ceil(4) as usize * format.block_byte(),
+                        height.div_ceil(4),
+                    ),
+                };
+                Ok((zeros(pitch * row_num as usize)?, pitch))
+            })
+            .collect::<Result<_, ImageError>>()?;
+        Ok(Self {
+            format,
+            transparency: None,
+            width,
+            height,
+            mip_map_count,
+            cube_map,
+            levels,
+        })
+    }
+
     /// すべての画素が0の画像。
     pub(super) fn empty(
         width: u32,
@@ -280,6 +314,15 @@ impl Surfaces {
             levels,
         })
     }
+}
+
+/// `bytes`個の0を並べる。
+pub(super) fn zeros(bytes: usize) -> Result<Vec<u8>, ImageError> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(bytes)
+        .map_err(|_| ImageError::OutOfMemory { bytes })?;
+    data.resize(bytes, 0);
+    Ok(data)
 }
 
 /// 面とミップマップの番号の組を、Direct3D 11のサブリソースの順に返す。

@@ -1523,6 +1523,7 @@ impl Batch {
         } else {
             (0, D3D11_MAP_WRITE_DISCARD)
         };
+        device.check("Map")?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: バッファは書き込める設定で、`VERTEX_NUM`個の頂点が入り、書き込む範囲はその中に収まる。
         // `NO_OVERWRITE`では、以前に書き込んだ範囲に触れない。
@@ -1716,6 +1717,7 @@ pub(super) fn create_buffer(
         CPUAccessFlags: access,
         ..Default::default()
     };
+    device.check("CreateBuffer")?;
     let mut buffer = None;
     // SAFETY: `desc`は有効で、`buffer`は書き込み可能である。
     unsafe { device.device.CreateBuffer(&desc, None, Some(&mut buffer)) }.os("CreateBuffer")?;

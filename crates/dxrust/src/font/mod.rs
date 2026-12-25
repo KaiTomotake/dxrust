@@ -180,6 +180,10 @@ impl Resource for FontResource {
             self.options.size
         )
     }
+
+    fn release_device(&self) {
+        self.atlas.borrow_mut().release_device();
+    }
 }
 
 /// `i32`に収まらない位置を、端に寄せる。

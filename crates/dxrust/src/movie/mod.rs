@@ -32,8 +32,10 @@ use self::{
 use crate::{
     Error,
     Graph,
+    GraphicsError,
     OsError,
     app::Inner,
+    graphics::{Restoring, ignore_device_lost},
     handle::{Handle, HandleType, Resource, WeakHandle},
     log::Chain,
     system::now_hi_performance_count,
@@ -187,6 +189,18 @@ impl Resource for MovieResource {
             None => Ok(()),
         }
     }
+
+    /// 今のフレームを、作り直した画像に書き込む。
+    fn restore_contents(&self, restoring: &Restoring<'_>) -> Result<(), Error> {
+        if self.graph.is_deleted() {
+            // 画像を捨てる設定なら、更新する先がないため、再生を止める。
+            self.stop();
+            return Ok(());
+        }
+        let image = Rc::clone(&self.player.borrow().image);
+        let image = self.graph_image(&image)?;
+        self.graph.write_whole(restoring.dx.enter(), &image)
+    }
 }
 
 impl fmt::Debug for Movie {
@@ -332,13 +346,18 @@ impl MovieResource {
             player.image = image;
             player.image_updated = true;
         }
-        self.graph.write_whole(inner, &graph_image)?;
+        // デバイスが失われていても、再生を続ける。画像は、デバイスを作り直すときに書き込む。
+        ignore_device_lost(self.graph.write_whole(inner, &graph_image))?;
         self.needs_seek.set(false);
         Ok(true)
     }
 
     /// 止まっていれば、今のフレームから再生を始める。
     fn play(&self, inner: &Inner, looping: bool) -> Result<(), Error> {
+        if self.graph.is_deleted() {
+            // 表示できないので、音声も鳴らさない。
+            return Err(GraphicsError::GraphDeleted.into());
+        }
         self.with_decoder(|decoder| {
             let (playing, frame, time) = self.timeline(|timeline| {
                 (
@@ -378,6 +397,11 @@ impl MovieResource {
 
     /// 再生中なら、今の時刻のフレームまで進める。
     fn update(&self, inner: &Inner) -> Result<(), Error> {
+        if self.graph.is_deleted() {
+            // デバイスが失われたときに画像を捨てたので、表示できない。
+            self.stop();
+            return Ok(());
+        }
         if let Some(sound) = &self.sound
             && let Some(error) = sound.take_error()
         {

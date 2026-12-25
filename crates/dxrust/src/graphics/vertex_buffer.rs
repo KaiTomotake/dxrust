@@ -51,8 +51,9 @@ use windows::{
 
 use super::{
     Graph,
+    Graphics,
     batch::{Geometry, Vertex, create_buffer},
-    device::{Device, FeatureLevel},
+    device::{Device, DeviceCell, FeatureLevel},
     model::ModelVertexLayout,
     polygon::{PrimitiveType, Vertex3d, check_finite},
     transform::to_f64,
@@ -448,7 +449,7 @@ impl_handle!(IndexBuffer, BufferIndex);
 
 /// 頂点バッファと索引バッファの資源。
 struct BufferResource<T> {
-    buffer: ID3D11Buffer,
+    buffer: DeviceCell<ID3D11Buffer>,
     /// `buffer`と同じ内容。長さは変わらない。
     data: RefCell<Vec<T>>,
     /// `data`の頂点の座標の、絶対値の最大。調べていなければ`None`。
@@ -462,6 +463,19 @@ impl<T: Element> Resource for BufferResource<T> {
 
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}個", T::NAME, self.len())
+    }
+
+    fn release_device(&self) {
+        self.buffer.clear();
+    }
+
+    fn restore_device(&self, graphics: &Graphics) -> Result<(), Error> {
+        let device = &graphics.device;
+        let data = self.data.borrow();
+        let buffer = create_buffer(device, data.len() * T::BYTE, T::BIND, false)?;
+        upload(device, &buffer, 0, &data);
+        self.buffer.set(buffer);
+        Ok(())
     }
 }
 
@@ -482,7 +496,7 @@ impl<T: Element> BufferResource<T> {
         data.resize(num, T::ZERO);
         upload(device, &buffer, 0, &data);
         Ok(Self {
-            buffer,
+            buffer: buffer.into(),
             data: RefCell::new(data),
             extent: Cell::new(None),
             scans: RefCell::default(),
@@ -495,11 +509,13 @@ impl<T: Element> BufferResource<T> {
     }
 
     /// `start`番目から、`values`に替える。範囲は、呼び出し側が確かめる。
-    fn set(&self, device: &Device, start: usize, values: &[T]) {
+    fn set(&self, device: &Device, start: usize, values: &[T]) -> Result<(), GraphicsError> {
+        let buffer = self.buffer.get()?;
         self.data.borrow_mut()[start..][..values.len()].copy_from_slice(values);
         self.extent.take();
         self.scans.borrow_mut().clear();
-        upload(device, &self.buffer, start, values);
+        upload(device, &buffer, start, values);
+        Ok(())
     }
 }
 
@@ -577,8 +593,7 @@ impl Dx {
             .into());
         }
         values.iter().try_for_each(Element::check)?;
-        resource.set(&graphics.device, start, values);
-        Ok(())
+        Ok(resource.set(&graphics.device, start, values)?)
     }
 
     /// `resource`の`range`を`f`で書き換える。
@@ -822,7 +837,7 @@ fn vertex_geometry<V: BufferVertex>(
     }
     let mut geometry = Geometry {
         skin: None,
-        vertices: Some((vertices.buffer.clone(), V::BYTE as u32)),
+        vertices: Some((vertices.buffer.get()?, V::BYTE as u32)),
         indices: None,
         primitive_topology: D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         topology: primitive_type.topology(),
@@ -874,8 +889,8 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
     };
     let mut geometry = Geometry {
         skin: None,
-        vertices: Some((vertices.buffer.clone(), V::BYTE as u32)),
-        indices: Some((indices.buffer.clone(), I::FORMAT)),
+        vertices: Some((vertices.buffer.get()?, V::BYTE as u32)),
+        indices: Some((indices.buffer.get()?, I::FORMAT)),
         primitive_topology: D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         topology: primitive_type.topology(),
         num: num as u32,

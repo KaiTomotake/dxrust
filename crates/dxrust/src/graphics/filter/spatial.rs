@@ -315,8 +315,7 @@ fn depth_graph<'a>(
     }
     let z_buffer = graph
         .texture
-        .screen
-        .as_ref()
+        .screen()?
         .and_then(|screen| screen.z_buffer())
         .ok_or_else(|| invalid_depth("Zバッファを持つ画像ではありません"))?;
     Ok((graph, z_buffer))
@@ -584,10 +583,7 @@ impl Graphics {
         region: Region,
         pass: &Pass,
     ) -> Result<(), Error> {
-        let screen = work
-            .screen
-            .as_ref()
-            .ok_or(image_error(ImageError::UnsupportedFormat))?;
+        let screen = &(work.screen()?).ok_or(image_error(ImageError::UnsupportedFormat))?;
         let region = Region {
             dest: work.rect(),
             ..region

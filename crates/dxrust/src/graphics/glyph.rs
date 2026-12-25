@@ -23,14 +23,19 @@ impl GlyphTexture {
     /// 左上が`(x, y)`になる範囲に、[`ColorData::ARGB8`]の`image`を書き込む。
     ///
     /// 範囲は、テクスチャの内側にあり、まだ描いていない描画に使われていてはならない。
-    pub(crate) fn write(&self, graphics: &Graphics, (x, y): (u32, u32), image: &BaseImage) {
+    pub(crate) fn write(
+        &self,
+        graphics: &Graphics,
+        (x, y): (u32, u32),
+        image: &BaseImage,
+    ) -> Result<(), GraphicsError> {
         let rect = Rect::new(
             x as i32,
             y as i32,
             (x + image.width()) as i32,
             (y + image.height()) as i32,
         );
-        self.0.write_unused(graphics, rect, image);
+        self.0.write_unused(graphics, rect, image)
     }
 }
 
@@ -64,6 +69,6 @@ impl Graphics {
             left_bottom,
             right_top,
         ];
-        self.draw_vertices(state, &texture.0.view, &vertices)
+        self.draw_vertices(state, &texture.0.gpu()?.view, &vertices)
     }
 }

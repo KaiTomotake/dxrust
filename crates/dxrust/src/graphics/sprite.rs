@@ -17,7 +17,7 @@ use super::{
     state::{DrawSetting, DrawState},
     transform::IDENTITY_2D,
 };
-use crate::{Dx, Error, Rect, RectF};
+use crate::{Dx, Error, GraphicsError, Rect, RectF};
 
 /// [`Dx::draw_rota_graph`]などでの、画像の置き方です。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,10 +170,11 @@ impl Sprite<'_> {
     }
 
     /// `origin`は、描く範囲の左上の、画像の中の座標。
-    fn blend_texture(&self, origin: [f64; 2]) -> Option<BlendTexture> {
+    fn blend_texture(&self, origin: [f64; 2]) -> Result<Option<BlendTexture>, GraphicsError> {
         self.blend_graph
             .as_ref()
             .map(|blend| blend.texture(blend.graph.resource(), self.graph, origin))
+            .transpose()
     }
 
     /// 画像の`bounds`の範囲だけを使う頂点。`name`は、位置を決める引数の名前。
@@ -209,7 +210,7 @@ impl Sprite<'_> {
         if self.blend_graph.as_ref().is_some_and(BlendGraph::hides_all) {
             return Ok(());
         }
-        let view = &self.graph.texture.view;
+        let view = &self.graph.texture.gpu()?.view;
         Ok(self
             .graphics
             .draw_blended_vertices(&self.state, view, blend, vertices)?)
@@ -227,7 +228,7 @@ impl Sprite<'_> {
         let Some(quad) = quad.clip_image([0.0, 0.0, width, height]) else {
             return Ok(());
         };
-        let blend = self.blend_texture(origin);
+        let blend = self.blend_texture(origin)?;
         let vertices = |cell: &Quad| -> Result<[Vertex; 6], CoreError> {
             let bounds = self.sampling_bounds(cell, quad.image, false);
             let mut vertices = [Vertex::new([0.0; 2], [0.0; 2], self.diffuse); 6];
@@ -285,7 +286,7 @@ impl Sprite<'_> {
             let reason = "拡大率を、並べるタイルの数が多すぎず、計算できる値にしてください";
             return Err(CoreError::invalid_argument(name, reason).into());
         };
-        let blend = self.blend_texture([0.0; 2]);
+        let blend = self.blend_texture([0.0; 2])?;
         let bounds = self.sampling_bounds(quad, quad.image, true);
         let mut vertices = Vec::with_capacity(TILE_VERTEX_NUM);
         for row in rows {
@@ -1158,7 +1159,7 @@ impl Dx {
         let vertices = quad::fan(&points)
             .map(|point| sprite.vertex(NAME, point, bounds))
             .collect::<Result<Vec<_>, _>>()?;
-        let blend = sprite.blend_texture([0.0; 2]);
+        let blend = sprite.blend_texture([0.0; 2])?;
         sprite.draw_vertices(blend.as_ref(), &vertices)
     }
 }

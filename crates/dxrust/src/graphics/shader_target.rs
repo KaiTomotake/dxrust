@@ -1,14 +1,9 @@
 //! 画像の1つの面のミップマップと、シェーダーが同時に描く複数の描画先。
 
 use dxrust_core::Error as CoreError;
-use windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView;
+use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
 
-use super::{
-    Graphics,
-    graph::{Graph, GraphTexture},
-    render_target::not_screen,
-    screen::Screen,
-};
+use super::{Graphics, graph::Graph, render_target::not_screen, screen::Screen};
 use crate::{Dx, Error, GraphicsError, app::Inner};
 
 /// 同時に描画先にできる画像の数の、すべての機能レベルでの上限。
@@ -100,19 +95,49 @@ struct ShaderTarget {
     surface: GraphSurface,
 }
 
+impl ShaderTarget {
+    fn new(inner: &Inner, graphics: &Graphics, surface: GraphSurface) -> Result<Self, Error> {
+        Ok(Self {
+            screen: surface.screen(inner, graphics, "target")?,
+            surface,
+        })
+    }
+}
+
 /// 2つ目以降の描画先の一覧。最初の要素が、描画先の番号の1に当たる。
 #[derive(Default)]
 pub(super) struct ShaderTargets([Option<ShaderTarget>; MAX_TARGET_NUM - 1]);
 
+/// 2つ目以降の描画先にする、画像の面。
+pub(super) type TargetSurfaces = [Option<GraphSurface>; MAX_TARGET_NUM - 1];
+
 impl ShaderTargets {
+    /// `surfaces`の資源を作る。
+    pub(super) fn new(
+        inner: &Inner,
+        graphics: &Graphics,
+        surfaces: &TargetSurfaces,
+    ) -> Result<Self, Error> {
+        let mut targets = Self::default();
+        for (target, surface) in targets.0.iter_mut().zip(surfaces) {
+            if let Some(surface) = surface {
+                *target = Some(ShaderTarget::new(inner, graphics, surface.clone())?);
+            }
+        }
+        Ok(targets)
+    }
+
+    pub(super) fn into_surfaces(self) -> TargetSurfaces {
+        self.0.map(|target| target.map(|target| target.surface))
+    }
+
     fn screens(&self) -> impl Iterator<Item = &Screen> {
         self.0.iter().flatten().map(|target| &target.screen)
     }
 
     /// `texture`を使う描画先があるか。
-    pub(super) fn contains(&self, texture: &GraphTexture) -> bool {
-        self.screens()
-            .any(|screen| screen.texture == texture.texture)
+    pub(super) fn contains(&self, texture: &ID3D11Texture2D) -> bool {
+        self.screens().any(|screen| screen.texture == *texture)
     }
 }
 
@@ -211,12 +236,7 @@ impl Dx {
             return self.set_draw_screen(target);
         };
         let target = target
-            .map(|surface| {
-                Ok::<_, Error>(ShaderTarget {
-                    screen: surface.screen(inner, &graphics, "target")?,
-                    surface,
-                })
-            })
+            .map(|surface| ShaderTarget::new(inner, &graphics, surface))
             .transpose()?;
         // 外す描画先の内容を、画像として使えるようにする。新しい描画先のミップマップを、作り直さなくなる前にも必要である。
         graphics.resolve_target()?;

@@ -29,7 +29,6 @@ use super::{
     lighting::Shadow,
     polygon::check_position,
     render_target::{ScreenOptions, Target, ZBufferBitDepth},
-    screen::Screen,
     transform::Transform,
 };
 #[cfg(feature = "testing")]
@@ -85,8 +84,6 @@ impl Eq for ShadowMap {}
 struct ShadowMapResource {
     /// 赤の成分に、手前を0、奥を1とする深度を記録する。
     texture: Rc<GraphTexture>,
-    /// `texture`を描画先とする資源。
-    screen: Screen,
     setting: Cell<ShadowMapSetting>,
 }
 
@@ -96,12 +93,22 @@ impl Resource for ShadowMapResource {
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "大きさ {}x{}", self.texture.width, self.texture.height)
     }
+
+    fn release_device(&self) {
+        self.texture.release_device();
+        // 内容がなくなるため、次に描くまで影を付けない。
+        self.update(|setting| setting.view_projection = None);
+    }
+
+    fn restore_device(&self, graphics: &Graphics) -> Result<(), Error> {
+        self.texture.restore_device(graphics)
+    }
 }
 
 #[cfg(feature = "testing")]
 impl ShadowMap {
-    pub(crate) fn texture(&self, inner: &Inner) -> Result<&ID3D11Texture2D, Error> {
-        Ok(&self.0.get(inner)?.texture.texture)
+    pub(crate) fn texture(&self, inner: &Inner) -> Result<ID3D11Texture2D, Error> {
+        Ok(self.0.get(inner)?.texture.gpu()?.texture.clone())
     }
 }
 
@@ -308,6 +315,9 @@ impl Graphics {
             let Some(view_projection) = setting.view_projection else {
                 continue;
             };
+            let Ok(gpu) = resource.texture.gpu() else {
+                continue;
+            };
             // 原点から遠くてもずれないように、行列を`f64`で1つにまとめる。
             let columns = (*inverse_view * view_projection).transpose().m;
             let columns = columns.map(|column| column.map(|value| value as f32));
@@ -318,7 +328,7 @@ impl Graphics {
             let [x, y, z, _] = columns;
             let sharpness = sharpness(setting.gradation);
             *constants = [x, y, z, [setting.adjust_depth, sharpness, 1.0, 0.0]];
-            *texture = Some(resource.texture.view.clone());
+            *texture = Some(gpu.view.clone());
         }
         Some(shadow)
     }
@@ -438,10 +448,8 @@ impl Dx {
             ..Default::default()
         };
         let texture = GraphTexture::empty(&graphics, width, height, &options)?;
-        let screen = (texture.screen.clone()).ok_or(image_error(ImageError::UnsupportedFormat))?;
         let resource = ShadowMapResource {
             texture: Rc::new(texture),
-            screen,
             setting: Cell::default(),
         };
         Ok(ShadowMap(Handle::new(inner, resource)))
@@ -622,7 +630,8 @@ impl Dx {
         let graphics = inner.graphics.get()?;
         graphics.check_not_shadow_map()?;
         let state = &inner.graphics;
-        let screen = &resource.screen;
+        let screen =
+            (resource.texture.screen()?).ok_or(image_error(ImageError::UnsupportedFormat))?;
 
         let setting = resource.setting.get();
         let corners = match setting.draw_area {
@@ -644,7 +653,7 @@ impl Dx {
         // 影を付ける図形が残っていれば、シャドウマップを変える前に描く。
         graphics.resolve_target()?;
 
-        let target = Target::shadow_map(graphics.draw_screen(), screen);
+        let target = Target::shadow_map(graphics.draw_screen(), &screen);
         let drawing = Drawing::begin(state, &graphics, target, transform);
         if let Some(z_buffer) = screen.z_buffer() {
             z_buffer.clear(&graphics.device);
@@ -752,7 +761,7 @@ impl Dx {
             [0.0, 0.0, 1.0, 1.0],
             ColorU8::new(255, 255, 255, 255),
         );
-        Ok(graphics.draw_vertices(&state, &resource.texture.view, &vertices)?)
+        Ok(graphics.draw_vertices(&state, &resource.texture.gpu()?.view, &vertices)?)
     }
 
     /// 既定のライトに、`slot`のシャドウマップで影を付けるかを設定します。`SetLightUseShadowMap`に当たります。

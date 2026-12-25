@@ -755,6 +755,7 @@ impl Inner {
         let callback = self.window.active_callback.replace(None);
         self.panics.catch(|| drop(callback));
         self.release_special_callbacks();
+        self.release_recovery_callbacks();
     }
 
     /// ウィンドウを破棄し、クラスの登録を消す。2回目以降は何もしない。
@@ -1014,9 +1015,12 @@ impl Inner {
             layout.screen_size = (width, height);
         });
         // 途中で呼ばれたコールバックが大きさを変えていれば、後から設定された方を残す。
-        // 失敗したときは、設定が元に戻っていなければ、画面も合わせる。
-        if self.window.screen_size() == (width, height) {
-            self.graphics.replace_screen(screen, (width, height))?;
+        // 失敗したときは、設定が元に戻っていなければ、画面も合わせる。途中でデバイスを作り直した後で、
+        // 設定が元に戻ったときも、画面を合わせる。
+        let size = self.window.screen_size();
+        if size == (width, height) || !self.graphics.main_fits(size) {
+            let screen = screen.filter(|screen| screen.size() == size);
+            self.graphics.replace_screen(screen, size)?;
         }
         Ok(applied?)
     }

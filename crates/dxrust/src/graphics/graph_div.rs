@@ -5,6 +5,7 @@ use std::{path::Path, rc::Rc};
 use dxrust_core::{Error as CoreError, ImageError, TextureFormat};
 
 use super::{
+    contents::keep_source,
     graph::{Graph, GraphArea, GraphResource, GraphTexture, image_error},
     graph_options::GraphOptions,
     graph_source::{GraphData, GraphSource, copy_base_image, copy_graph_image},
@@ -373,6 +374,7 @@ impl Dx {
         let areas = division
             .areas(data.image.width(), data.image.height(), options.reverse)
             .map_err(image_error)?;
+        let kept = keep_source(self, source, &data, options)?;
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
         let file_path: Option<Rc<Path>> = data.file_path.take().map(Rc::from);
@@ -383,6 +385,7 @@ impl Dx {
             })
         })?;
         let texture = Rc::new(GraphTexture::from_data(&graphics, data, options)?);
+        texture.set_source(kept, options);
         graphs.extend(
             areas
                 .into_iter()
@@ -463,7 +466,11 @@ impl Dx {
         };
         let file_path: Option<Rc<Path>> = data.file_path.take().map(Rc::from);
         match sheet_texture(&resources, &areas, (width, height)) {
-            Some(texture) => self.replace_sheet(texture, data, &options)?,
+            Some(texture) => {
+                let kept = keep_source(self, source, &data, &options)?;
+                self.replace_sheet(texture, data, &options)?;
+                texture.set_source(kept, &options);
+            }
             None => self.replace_cells(&resources, &areas, data, &options)?,
         }
         for resource in resources {
@@ -485,7 +492,7 @@ impl Dx {
         // このテクスチャを使う、先に呼ばれた描画を済ませる。
         graphics.render_vertex()?;
         if texture.transfer(&graphics, &surfaces, (0, 0), texture.rect())? {
-            texture.finish(&graphics);
+            texture.finish(&graphics)?;
         }
         Ok(())
     }
@@ -523,12 +530,19 @@ impl Dx {
         let graphics = self.enter().graphics.get()?;
         // これらのテクスチャを使う、先に呼ばれた描画を済ませる。
         graphics.render_vertex()?;
+        let source_position = |area: &GraphArea| (area.pixels.left as u32, area.pixels.top as u32);
+        // 失敗しうるため、画像を変える前に記録する。
+        for ((resource, area), &index) in resources.iter().zip(areas).zip(&indices) {
+            let (_, surfaces) = &converted[index];
+            (resource.texture)
+                .record_part(surfaces, source_position(area), resource.area.pixels)
+                .map_err(image_error)?;
+        }
         let mut unfinished: Vec<&Rc<GraphTexture>> = vec![];
         for ((resource, area), index) in resources.iter().zip(areas).zip(indices) {
             let texture = &resource.texture;
             let (_, surfaces) = &converted[index];
-            let src = area.pixels;
-            let src = (src.left as u32, src.top as u32);
+            let src = source_position(area);
             if texture.transfer(&graphics, surfaces, src, resource.area.pixels)?
                 && !unfinished.iter().any(|other| Rc::ptr_eq(other, texture))
             {
@@ -536,7 +550,7 @@ impl Dx {
             }
         }
         for texture in unfinished {
-            texture.finish(&graphics);
+            texture.finish(&graphics)?;
         }
         Ok(())
     }

@@ -8,6 +8,7 @@ mod control;
 mod draw;
 mod frame;
 mod material;
+mod mesh;
 mod motion;
 mod physics;
 mod shape;
@@ -16,7 +17,6 @@ mod texture;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     fmt,
-    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -30,6 +30,7 @@ use dxrust_model::{
     LoadModelOptions,
     Material,
     MaterialLayer,
+    MeshDrawMaterial,
     ModelData,
     ModelError,
     SaveMv1Options,
@@ -94,6 +95,8 @@ struct ModelResource {
     state: Cell<ModelState>,
     /// フレームごとに設定した値。
     frames: RefCell<Vec<FrameState>>,
+    /// メッシュごとに設定した値。
+    meshes: RefCell<Vec<MeshDrawMaterial>>,
     /// 取り付けたアニメーション。
     animation: RefCell<ModelAnimation>,
     shapes: RefCell<ModelShapes>,
@@ -179,25 +182,26 @@ impl ModelResource {
         )
     }
 
-    /// すべてのメッシュの、モデルとフレームに設定した値を掛けた色の倍率など。`data`は`self.base.data`の内容。
-    fn mesh_draw_materials(&self, data: &ModelData) -> Vec<DrawMaterial> {
+    /// すべてのメッシュの、モデル、フレーム、メッシュに設定した値を合わせたもの。`data`は`self.base.data`の内容。
+    fn mesh_draw_materials(&self, data: &ModelData) -> Vec<MeshDrawMaterial> {
         let frames = self.frames.borrow();
-        data.mesh_draw_materials(&self.state.get().material, |index| frames[index].material)
+        data.mesh_draw_materials(
+            &self.state.get().material,
+            |index| frames[index].material,
+            &self.meshes.borrow(),
+        )
     }
 
-    /// `frames`の範囲のフレームのメッシュに、半透明の部分があるか。
-    fn has_semi_trans(&self, frames: Range<usize>) -> bool {
-        let data = self.base.data.borrow();
-        let draw_materials = self.mesh_draw_materials(&data);
+    /// `meshes`の番号のメッシュのどれかに、半透明の部分があるか。`data`は`self.base.data`の内容。
+    fn has_semi_trans(&self, data: &ModelData, meshes: impl IntoIterator<Item = usize>) -> bool {
+        let draw_materials = self.mesh_draw_materials(data);
         let materials = &self.materials.borrow().materials;
         let textures = self.textures.borrow();
-        (data.frames()[frames].iter())
-            .flat_map(|frame| frame.meshes.clone())
-            .any(|mesh| {
-                data.mesh_semi_trans_state(mesh, materials, &draw_materials[mesh], |texture| {
-                    textures[texture].is_semi_trans()
-                })
+        meshes.into_iter().any(|mesh| {
+            data.mesh_semi_trans_state(mesh, materials, &draw_materials[mesh], |texture| {
+                textures[texture].is_semi_trans()
             })
+        })
     }
 }
 
@@ -268,12 +272,24 @@ impl Resource for ModelResource {
         }
         Ok(())
     }
+
+    fn release_device(&self) {
+        // どちらも、次に描くときに作り直す。
+        self.base.buffers.clear();
+        self.shapes.borrow_mut().release_buffers();
+    }
 }
 
 impl Model {
     fn new(inner: &Inner, base: Rc<ModelBase>) -> Self {
         let data = base.data.borrow();
         let frames = data.frames().iter().map(FrameState::new).collect();
+        let meshes = (data.meshes().iter())
+            .map(|mesh| MeshDrawMaterial {
+                scale: DrawMaterial::with_visible(mesh.visible),
+                ..Default::default()
+            })
+            .collect();
         let shapes = ModelShapes::new(data.shapes().len());
         let materials = MaterialStates::new(data.materials());
         let textures = (data.textures().iter().cloned().zip(&base.textures))
@@ -286,6 +302,7 @@ impl Model {
                 base,
                 state: Cell::default(),
                 frames: RefCell::new(frames),
+                meshes: RefCell::new(meshes),
                 animation: RefCell::default(),
                 shapes: RefCell::new(shapes),
                 materials: RefCell::new(materials),
@@ -479,7 +496,7 @@ impl Dx {
     ///
     /// 頂点やテクスチャなどを`model`と共有するため、読み込み直すより速く、メモリもほとんど使いません。
     /// 位置や再生中のアニメーションなどは、モデルごとに別です。`model`の状態は引き継がず、読み込んだ直後の状態になります。
-    /// フレームを初めに表示するかは、[`Dx::set_model_frame_base_visible`]の設定に従います。
+    /// フレームとメッシュを初めに表示するかは、[`Dx::set_model_frame_base_visible`]と[`Dx::set_model_mesh_base_visible`]の設定に従います。
     ///
     /// # Errors
     ///
@@ -496,7 +513,7 @@ impl Dx {
     /// 共有する部分がないため、頂点や材質などのデータを、`model`に影響を与えずに変えられます。
     /// モデルを並べるだけなら、[`Dx::duplicate_model`]のほうがメモリを使いません。
     /// `model`の位置などの状態は引き継がず、読み込んだ直後の状態になります。
-    /// フレームを初めに表示するかは、[`Dx::set_model_frame_base_visible`]の設定に従います。
+    /// フレームとメッシュを初めに表示するかは、[`Dx::set_model_frame_base_visible`]と[`Dx::set_model_mesh_base_visible`]の設定に従います。
     ///
     /// [`Dx::create_simple_model`]に渡した画像だけは、複製せずに共有します。
     ///
@@ -583,8 +600,9 @@ impl Dx {
 
     /// モデルをMV1ファイルに保存します。`MV1SaveModelToMV1File`に当たります。
     ///
-    /// 読み込んだ内容に、材質、テクスチャ、頂点のデータを変えた結果を加えて保存します。
-    /// 位置や色の倍率、再生中のアニメーションの状態と、[`Dx::set_model_material_draw_add_color`]と
+    /// 読み込んだ内容に、材質、テクスチャ、頂点のデータ、フレームとメッシュを初めに表示するか、メッシュの描かない面の向きと
+    /// 頂点の色を使うかを変えた結果を加えて保存します。
+    /// 位置や色の倍率、メッシュの合成の方法、再生中のアニメーションの状態と、[`Dx::set_model_material_draw_add_color`]と
     /// [`ModelMaterialType`]の値の設定は、保存しません。
     /// テクスチャは、画像そのものではなく、画像のファイルの名前を保存します。
     /// [`Dx::set_model_texture_graph`]で設定した画像は、保存しません。

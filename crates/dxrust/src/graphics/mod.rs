@@ -10,6 +10,7 @@ mod blend;
 mod blend_graph;
 mod camera;
 mod constant_buffer;
+mod contents;
 mod depth_fog;
 mod device;
 mod display;
@@ -22,6 +23,7 @@ mod graph_div;
 mod graph_lock;
 mod graph_options;
 mod graph_source;
+mod interop;
 mod layout;
 mod light;
 mod lighting;
@@ -33,6 +35,7 @@ mod paint;
 mod polygon;
 mod presenter;
 mod readback;
+mod recovery;
 mod render_target;
 mod screen;
 mod shader;
@@ -73,8 +76,9 @@ use self::{
     light::LightState,
     lighting::Lighting,
     mask::MaskState,
-    output::FlipTarget,
+    output::{FlipTarget, PauseGraph},
     presenter::Presenter,
+    recovery::RecoveryState,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
     shader_constants::ShaderConstantBuffers,
@@ -125,6 +129,7 @@ pub use self::{
     graph_lock::GraphLock,
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
     graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
+    interop::ExternalScreen,
     light::{Light, LightRangeAtten, LightType},
     mask::{Mask, MaskChannel, MaskTransMode},
     material::MaterialParam,
@@ -150,6 +155,7 @@ pub use self::{
     vertex_buffer::{BufferIndex, BufferVertex, IndexBuffer, Vertex3dShader, VertexBuffer},
 };
 pub(crate) use self::{
+    contents::Restoring,
     depth_fog::{
         IDENTITY_TEXTURE_TRANSFORM,
         TextureTransform,
@@ -181,14 +187,17 @@ pub(crate) use self::{
         ModelTextureSource,
         blend_mode,
         cmp_type,
+        culling,
         filter_draw_mode,
         to_address_mode,
         to_compare_function,
         to_draw_blend_mode,
         to_filter_mode,
+        to_mesh_culling,
         to_texture_address_mode,
     },
     polygon::{check_finite, check_position},
+    recovery::ignore_device_lost,
     screen::Screen,
     state::{DrawSetting, Transparency},
     transform::check_matrix,
@@ -201,6 +210,7 @@ use crate::{
     GraphicsError,
     Rect,
     app::Inner,
+    callback::PanicStore,
     system::now_sys_performance_count,
     window::WindowConfig,
 };
@@ -273,7 +283,9 @@ pub(crate) struct GraphicsState {
     filter_blend_mode: Cell<GraphFilterBltBlendMode>,
     graph_blend_scaling: Cell<GraphBlendScalingFilterMode>,
     frame: Cell<FrameInfo>,
-    swap_effect: SwapEffect,
+    config: GraphicsConfig,
+    /// デバイスの作り直しの状態。
+    pub(crate) recovery: RecoveryState,
     /// 画面を表示している途中か。
     showing: Cell<bool>,
     /// 非アクティブか最小化で、メインループが止まっているか。
@@ -294,7 +306,8 @@ impl GraphicsState {
             filter_blend_mode: Cell::default(),
             graph_blend_scaling: Cell::default(),
             frame: Cell::default(),
-            swap_effect: config.swap_effect,
+            config: config.clone(),
+            recovery: RecoveryState::default(),
             showing: Cell::default(),
             waiting: Cell::default(),
         })
@@ -305,7 +318,7 @@ impl GraphicsState {
         self.graphics
             .borrow()
             .clone()
-            .ok_or(GraphicsError::Disabled)
+            .ok_or_else(|| self.recovery.unavailable())
     }
 
     pub(crate) fn draw_setting(&self) -> DrawSetting {
@@ -323,7 +336,7 @@ impl GraphicsState {
         self.model.set(setting);
     }
 
-    /// 扱えるテクスチャの大きさの上限を返す。描画を使わない設定では、`u32::MAX`を返す。
+    /// 扱えるテクスチャの大きさの上限を返す。描画を使わない設定と、デバイスを作り直せていない間は、`u32::MAX`を返す。
     pub(crate) fn max_texture_size(&self) -> u32 {
         self.get()
             .map_or(u32::MAX, |graphics| graphics.max_texture_size())
@@ -349,31 +362,55 @@ impl GraphicsState {
 
     /// 描画画面を、`prepare_screen`が作ったものに替える。
     ///
+    /// `prepare_screen`の後でデバイスを作り直していれば、`screen`は使わずに、必要なら今のデバイスで作る。
     /// 描画画面が描画先なら、描く範囲とカメラを既定の状態に戻す。画像が描画先なら、描画先もカメラも変えない。
     pub(crate) fn replace_screen(
         &self,
         screen: Option<Screen>,
         screen_size: (u32, u32),
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), Error> {
         let graphics = self.get().ok();
-        if !(graphics.as_ref()).is_some_and(|graphics| graphics.draw_screen().is_graph()) {
+        let draws_main = match &graphics {
+            Some(graphics) => graphics.draw_screen().is_main(),
+            None => self.recovery.draws_main(),
+        };
+        if draws_main {
             self.transform.borrow_mut().reset(screen_size)?;
             let mut setting = self.draw_setting.get();
             setting.reset_area();
             self.draw_setting.set(setting);
         }
-        if let (Some(graphics), Some(screen)) = (graphics, screen) {
-            graphics.replace_main(screen);
-        }
+        let Some(graphics) = graphics else {
+            return Ok(());
+        };
+        let screen = screen.filter(|screen| graphics.device.check_owner(&screen.texture).is_ok());
+        let screen = match screen {
+            Some(screen) => screen,
+            // 新しい大きさになってから、デバイスを作り直した。
+            None if graphics.main_size() == screen_size => return Ok(()),
+            None => {
+                let (width, height) = screen_size;
+                Screen::new(&graphics.device, width, height, &graphics.main_desc)?
+            }
+        };
+        graphics.replace_main(screen);
         Ok(())
     }
 
+    /// 描画画面の大きさが`screen_size`か。描画画面がなければ`true`を返す。
+    pub(crate) fn main_fits(&self, screen_size: (u32, u32)) -> bool {
+        self.get()
+            .map_or(true, |graphics| graphics.main_size() == screen_size)
+    }
+
     /// 描画の資源を手放す。
-    pub(crate) fn release(&self) {
+    pub(crate) fn release(&self, panics: &PanicStore) {
+        // 設定した画像の破棄は、利用者の作成元を破棄することがある。
+        panics.catch(|| self.recovery.release());
         let graphics = self.graphics.borrow_mut().take();
         if let Some(graphics) = graphics {
             let context = graphics.device.context.clone();
-            drop(graphics);
+            panics.catch(|| drop(graphics));
             // 画像などのハンドルがデバイスを使い続けていても、同じウィンドウをもう一度使えるようにする。
             device::release_unused(&context);
         }
@@ -448,7 +485,7 @@ pub(crate) struct Graphics {
     /// `screen_flip`で表示する、メインウィンドウ以外のウィンドウ。
     flip_target: RefCell<Option<Rc<FlipTarget>>>,
     /// 停止中に、画面の代わりに表示する画像。
-    pause_graph: RefCell<Option<Screen>>,
+    pause_graph: RefCell<Option<PauseGraph>>,
     /// 最後に表示したのが利用者の画像なら、そのテクスチャ。
     shown_image: RefCell<Option<Screen>>,
     /// 表示する画素をCPUで読むための、作業用のテクスチャ。
@@ -612,6 +649,14 @@ impl Inner {
         if config.not_draw || window.not_win {
             return Ok(());
         }
+        let graphics = self.new_graphics()?;
+        self.graphics.graphics.replace(Some(Rc::new(graphics)));
+        Ok(())
+    }
+
+    /// デバイスと、描画の資源を作る。
+    fn new_graphics(&self) -> Result<Graphics, Error> {
+        let config = &self.graphics.config;
         let hwnd = self.window.display_hwnd()?;
         let device = Device::new(&config.device, self.window.window_rect()?)?;
         let (width, height) = self.window.screen_size();
@@ -621,7 +666,7 @@ impl Inner {
         let presenter = Presenter::new(&device)?;
         let client = self.window.client_size()?;
         let swap_chain = SwapChain::new(&device, hwnd, client, config.swap_effect)?;
-        *self.graphics.graphics.borrow_mut() = Some(Rc::new(Graphics {
+        Ok(Graphics {
             device,
             target: RefCell::new(Target::back(&main)),
             shader_targets: RefCell::default(),
@@ -647,8 +692,7 @@ impl Inner {
             pause_graph: RefCell::default(),
             shown_image: RefCell::default(),
             output_work: RefCell::default(),
-        }));
-        Ok(())
+        })
     }
 
     fn screen_flip(&self) -> Result<(), Error> {
@@ -675,6 +719,8 @@ impl Inner {
     fn present_screen(&self, source: &Screen) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
         self.show_screen(source, self.graphics.wait_vsync.get())?;
+        // 表示先のウィンドウがなくなったときなど、表示の関数を呼ばないことがある。
+        graphics.device.check_removed()?;
         self.graphics.frame.set(self.graphics.frame.get().next(
             graphics.batch.take_draw_call_count(),
             now_sys_performance_count(),
@@ -784,14 +830,19 @@ impl Dx {
     /// [`Dx::printf_dx`]などで書いた文字列があれば、表示する前に、裏画面の最も手前に描きます。
     /// 文字列を描くのに失敗したときは、画面を表示してから、そのエラーを返します。
     ///
+    /// グラフィックスデバイスが失われていれば、作り直します。このとき、裏画面の内容は消え、画面は表示しません。
+    /// くわしくは、[`Dx::restore_graph_system`]を参照してください。描画の処理の途中に呼ばれた利用者の関数の中では作り直さず、
+    /// [`GraphicsError::DeviceLost`]を返します。
+    ///
     /// # Errors
     ///
-    /// - グラフィックスデバイスが失われたときは[`GraphicsError::DeviceLost`]。
+    /// - グラフィックスデバイスを作り直したときは、[`Dx::restore_graph_system`]と同じエラー。
     /// - ウィンドウが破棄されているときは[`Error::Window`]。
     /// - そのほか、表示か、先に呼んだ描画に失敗したときは[`Error::Graphics`]。
     #[doc(alias = "ScreenCopy")]
     pub fn screen_flip(&self) -> Result<(), Error> {
         let result = self.enter().screen_flip();
+        let result = self.recover_device(result);
         self.enter();
         result
     }
@@ -887,7 +938,7 @@ impl Dx {
     ///
     /// [`DxBuilder::not_win`]を設定した場合も`true`です。
     pub fn not_draw_flag(&self) -> bool {
-        self.enter().graphics.get().is_err()
+        matches!(self.enter().graphics.get(), Err(GraphicsError::Disabled))
     }
 
     /// 使用しているDirect3D 11の機能レベルを返します。`GetUseDirect3D11FeatureLevel`に当たります。

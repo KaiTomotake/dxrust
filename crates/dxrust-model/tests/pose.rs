@@ -27,10 +27,18 @@ fn assert_point(matrix: &MatrixD, point: VectorD, expected: VectorD) {
 }
 
 /// 初期状態の値だけを使った、メッシュごとの色の倍率など。
-fn mesh_draw_materials(model: &ModelData, setting: &DrawMaterial) -> Vec<DrawMaterial> {
-    model.mesh_draw_materials(setting, |frame| {
-        DrawMaterial::with_visible(model.frames()[frame].visible)
-    })
+fn mesh_draw_materials(model: &ModelData, setting: &DrawMaterial) -> Vec<MeshDrawMaterial> {
+    let meshes = vec![MeshDrawMaterial::default(); model.meshes().len()];
+    let frame_material = |frame: usize| DrawMaterial::with_visible(model.frames()[frame].visible);
+    model.mesh_draw_materials(setting, frame_material, &meshes)
+}
+
+/// `scale`のほかは初期状態の、メッシュの設定。
+fn scaled(scale: DrawMaterial) -> MeshDrawMaterial {
+    MeshDrawMaterial {
+        scale,
+        ..Default::default()
+    }
 }
 
 /// `frames`のフレームに、材質の番号の一覧`meshes`のメッシュを1つずつ持たせたモデル。
@@ -341,12 +349,12 @@ fn 親が非表示なら子のメッシュも非表示になる() {
         ..Default::default()
     };
     let materials = mesh_draw_materials(&model, &setting);
-    let visible: Vec<_> = materials.iter().map(|material| material.visible).collect();
+    let visible: Vec<_> = materials.iter().map(|m| m.scale.visible).collect();
     assert_eq!(visible, [true, true, false, false, true]);
     assert!(
         materials
             .iter()
-            .all(|material| material.diffuse_scale == color(0.5))
+            .all(|material| material.scale.diffuse_scale == color(0.5))
     );
     assert_eq!(
         model.draw_order(
@@ -360,7 +368,7 @@ fn 親が非表示なら子のメッシュも非表示になる() {
     );
     setting.visible = false;
     let materials = mesh_draw_materials(&model, &setting);
-    assert!(materials.iter().all(|material| !material.visible));
+    assert!(materials.iter().all(|material| !material.scale.visible));
 }
 
 #[test]
@@ -383,11 +391,10 @@ fn 色の倍率などをモデルと祖先のフレームのすべてで掛け�
     };
     // 順に、モデルの0.5と、フレームごとの値。
     let rates = [0.5, 0.25, 0.125, 0.75, 1.0];
-    let materials = model.mesh_draw_materials(&setting(0.5), |frame| DrawMaterial {
+    let frame_material = |frame: usize| DrawMaterial {
         visible: frame != 1,
         ..setting(rates[frame])
-    });
-    let opacity: Vec<_> = materials.iter().map(|m| m.opacity_rate).collect();
+    };
     let expected = [
         0.5 * 0.5,
         0.5 * 0.5 * 0.25,
@@ -395,11 +402,38 @@ fn 色の倍率などをモデルと祖先のフレームのすべてで掛け�
         0.5 * 0.5 * 0.75,
         0.5,
     ];
-    assert_eq!(opacity, expected);
-    let red: Vec<_> = materials.iter().map(|m| m.diffuse_scale.r).collect();
-    assert_eq!(red, expected);
-    let visible: Vec<_> = materials.iter().map(|m| m.visible).collect();
-    assert_eq!(visible, [true, false, false, true, true]);
+    let check = |meshes: &[MeshDrawMaterial], expected: [f32; 5], expected_visible: [bool; 5]| {
+        let materials = model.mesh_draw_materials(&setting(0.5), frame_material, meshes);
+        let opacity: Vec<_> = materials.iter().map(|m| m.scale.opacity_rate).collect();
+        assert_eq!(opacity, expected);
+        let red: Vec<_> = materials.iter().map(|m| m.scale.diffuse_scale.r).collect();
+        assert_eq!(red, expected);
+        let visible: Vec<_> = materials.iter().map(|m| m.scale.visible).collect();
+        assert_eq!(visible, expected_visible);
+        materials
+    };
+    let mut meshes = vec![MeshDrawMaterial::default(); 5];
+    check(&meshes, expected, [true, false, false, true, true]);
+
+    // メッシュの値は、そのメッシュだけに掛ける。合成の設定は、そのまま返す。
+    meshes[0].scale = setting(0.75);
+    meshes[3].scale.visible = false;
+    meshes[3].draw_blend_mode = Some(DrawBlendMode::Add);
+    meshes[4].draw_blend_param = Some(7);
+    let mut scaled = expected;
+    scaled[0] *= 0.75;
+    let materials = check(&meshes, scaled, [true, false, false, false, true]);
+    let blends: Vec<_> = (materials.iter())
+        .map(|m| (m.draw_blend_mode, m.draw_blend_param))
+        .collect();
+    let expected = [
+        (None, None),
+        (None, None),
+        (None, None),
+        (Some(DrawBlendMode::Add), None),
+        (None, Some(7)),
+    ];
+    assert_eq!(blends, expected);
 }
 
 #[test]
@@ -413,8 +447,7 @@ fn 掛け合わせた色の倍率を範囲に収める() {
     );
     let limit = 1e6;
     // 上限の値を、`f32`の範囲を超える数だけ重ねてから、0を掛ける。
-    let materials = model.mesh_draw_materials(&DrawMaterial::default(), |frame| {
-        let g = if frame == last { 0.0 } else { limit };
+    let setting = |g| {
         let scale = ColorF::new(-limit, g, limit, -limit);
         DrawMaterial {
             diffuse_scale: scale,
@@ -423,9 +456,14 @@ fn 掛け合わせた色の倍率を範囲に収める() {
             ambient_scale: scale,
             ..Default::default()
         }
-    });
+    };
+    let frame_material = |frame| setting(if frame == last { 0.0 } else { limit });
+    let mut meshes = vec![MeshDrawMaterial::default(); last + 1];
+    // メッシュの値を掛けた結果も、範囲に収める。
+    meshes[7].scale = setting(limit);
+    let materials = model.mesh_draw_materials(&DrawMaterial::default(), frame_material, &meshes);
     let check = |index: usize, expected| {
-        let m = &materials[index];
+        let m = &materials[index].scale;
         for scale in [
             m.diffuse_scale,
             m.specular_scale,
@@ -437,6 +475,7 @@ fn 掛け合わせた色の倍率を範囲に収める() {
     };
     check(0, ColorF::new(-limit, limit, limit, -limit));
     check(1, ColorF::new(limit, limit, limit, limit));
+    check(7, ColorF::new(-limit, limit, limit, -limit));
     check(8, ColorF::new(-limit, limit, limit, -limit));
     check(9, ColorF::new(limit, 0.0, limit, limit));
 }
@@ -484,6 +523,7 @@ fn 半透明かを材質と色の倍率から決める() {
     ];
     let mut model = model(vec![(frame(None), &[0, 1, 2, 3, 4, 5, 6, 7, 8])], materials);
     let states = |model: &ModelData, setting: DrawMaterial| -> Vec<_> {
+        let setting = scaled(setting);
         (0..model.meshes().len())
             .filter(|&mesh| {
                 let materials = model.materials();
@@ -657,4 +697,122 @@ fn 材質とテクスチャだけを替える() {
             .with_materials(layered(MATERIAL_LAYER_MAX_NUM), new_textures)
             .is_ok()
     );
+}
+
+#[test]
+fn メッシュの合成の設定を材質の設定の代わりに使う() {
+    let add = Material {
+        draw_blend_mode: DrawBlendMode::Add,
+        ..Default::default()
+    };
+    let faint = Material {
+        draw_blend_param: 100,
+        ..Default::default()
+    };
+    let both = Material {
+        draw_blend_mode: DrawBlendMode::Sub,
+        draw_blend_param: 200,
+        ..Default::default()
+    };
+    let model = model(
+        vec![(frame(None), &[0, 1, 2, 3])],
+        vec![Material::default(), add, faint, both],
+    );
+    let setting = |draw_blend_mode, draw_blend_param| MeshDrawMaterial {
+        draw_blend_mode,
+        draw_blend_param,
+        ..Default::default()
+    };
+    let states = |setting: MeshDrawMaterial| {
+        [0, 1, 2, 3]
+            .map(|mesh| model.mesh_semi_trans_state(mesh, model.materials(), &setting, |_| false))
+    };
+    use DrawBlendMode::{Add, Alpha, NoBlend, Sub};
+    // 片方だけを設定すると、もう片方は材質のものを使う。
+    for (mode, param, expected) in [
+        (None, None, [false, true, true, true]),
+        (Some(Alpha), None, [false, false, true, true]),
+        (None, Some(255), [false, true, false, true]),
+        (Some(Alpha), Some(255), [false; 4]),
+        (Some(NoBlend), None, [true; 4]),
+        (None, Some(254), [true; 4]),
+        (None, Some(0), [true; 4]),
+    ] {
+        assert_eq!(states(setting(mode, param)), expected, "{mode:?} {param:?}");
+    }
+    let material = &model.materials()[3];
+    for (mode, param, expected) in [
+        (None, None, (Sub, 200)),
+        (Some(Add), None, (Add, 200)),
+        (None, Some(0), (Sub, 0)),
+        (Some(Alpha), Some(255), (Alpha, 255)),
+    ] {
+        let setting = setting(mode, param);
+        let actual = (setting.blend_mode(material), setting.blend_param(material));
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn メッシュの設定で半透明にしたものは元から半透明のものより先に描く() {
+    let glass = Material {
+        diffuse: ColorF::new(1.0, 1.0, 1.0, 0.5),
+        ..Default::default()
+    };
+    let add = Material {
+        draw_blend_mode: DrawBlendMode::Add,
+        ..Default::default()
+    };
+    let model = model(
+        vec![(frame(None), &[0, 1, 2]), (frame(None), &[1, 2])],
+        vec![glass, Material::default(), add],
+    );
+    let order = |change: &dyn Fn(&mut [MeshDrawMaterial])| {
+        let mut meshes = vec![MeshDrawMaterial::default(); 5];
+        change(&mut meshes);
+        let default = DrawMaterial::default();
+        let settings = model.mesh_draw_materials(&default, |_| default, &meshes);
+        let materials = model.materials();
+        model.draw_order(
+            None,
+            materials,
+            &settings,
+            SemiTransDrawMode::Always,
+            |_| false,
+        )
+    };
+    assert_eq!(order(&|_| {}), [1, 3, 0, 2, 4]);
+    assert_eq!(
+        order(&|meshes| meshes[1].draw_blend_mode = Some(DrawBlendMode::Add)),
+        [3, 1, 0, 2, 4]
+    );
+    assert_eq!(
+        order(&|meshes| meshes[1].draw_blend_param = Some(254)),
+        [3, 1, 0, 2, 4]
+    );
+    assert_eq!(
+        order(&|meshes| meshes[1].scale.opacity_rate = 0.5),
+        [3, 1, 0, 2, 4]
+    );
+    // 不透明にしたものは、不透明なものとして描く。
+    assert_eq!(
+        order(&|meshes| meshes[2].draw_blend_mode = Some(DrawBlendMode::Alpha)),
+        [1, 2, 3, 0, 4]
+    );
+    assert_eq!(
+        order(&|meshes| meshes[3].scale.visible = false),
+        [1, 0, 2, 4]
+    );
+
+    // 元から半透明かは、読み込んだときではなく、現在の材質で決める。
+    let mut materials = model.materials().to_vec();
+    materials[1].draw_blend_param = 128;
+    materials[2].draw_blend_mode = DrawBlendMode::Alpha;
+    let mut meshes = vec![MeshDrawMaterial::default(); 5];
+    meshes[2].draw_blend_param = Some(128);
+    let default = DrawMaterial::default();
+    let settings = model.mesh_draw_materials(&default, |_| default, &meshes);
+    let mode = SemiTransDrawMode::Always;
+    let order = model.draw_order(None, &materials, &settings, mode, |_| false);
+    assert_eq!(order, [4, 2, 0, 1, 3]);
 }

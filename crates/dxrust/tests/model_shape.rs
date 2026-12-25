@@ -8,6 +8,7 @@ mod common;
 
 use common::{
     assert_pixels,
+    device::references_after_recovery,
     graph::{Rgba, clear, color, screen},
     model::{
         anim_set,
@@ -768,4 +769,21 @@ fn 別のdxのモデルを拒む() {
         assert_eq!(result, Err(Error::HandleOwnerMismatch), "{index}");
     }
     dx.end().unwrap();
+}
+
+#[test]
+fn デバイスを作り直すと変形した頂点のバッファを手放す() {
+    let _lock = common::lock();
+    let dx = init();
+    let model = load_mesh(&dx, shaped(), red());
+    set_rate(&dx, &model, 0, 0.5);
+    let references = references_after_recovery(&dx);
+    let draw = || {
+        clear(&dx, BACK);
+        dx.draw_model(&model).unwrap();
+        screen(&dx)
+    };
+    let expected = draw();
+    assert_eq!(references_after_recovery(&dx), references);
+    assert_eq!(draw(), expected);
 }

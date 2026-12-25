@@ -48,6 +48,7 @@ use crate::{
     GraphicsError,
     OsError,
     SystemError,
+    app::Inner,
     error::OsResultExt as _,
     window::to_rect,
 };
@@ -809,14 +810,21 @@ impl Dx {
         &self,
         image: &BaseImage<D>,
     ) -> Result<(), Error> {
-        let inner = self.enter();
-        let graphics = inner.graphics.get()?;
+        let result = self.enter().screen_flip_image(image);
+        let result = self.recover_device(result);
+        self.enter();
+        result
+    }
+}
+
+impl Inner {
+    /// 描画画面の代わりに、`image`を表示する。
+    fn screen_flip_image<D: ImageData>(&self, image: &BaseImage<D>) -> Result<(), Error> {
+        let graphics = self.graphics.get()?;
         graphics.check_not_shadow_map()?;
         let source = graphics.user_screen(image)?;
         graphics.shown_image.replace(Some(source.clone()));
-        let result = inner.present_screen(&source);
-        self.enter();
-        result
+        self.present_screen(&source)
     }
 }
 

@@ -1,10 +1,10 @@
 //! モデルのデータの値と、描画の設定の値の対応。
 
-use dxrust_model::{AddressMode, CompareFunction, DrawBlendMode, FilterMode};
+use dxrust_model::{AddressMode, CompareFunction, DrawBlendMode, FilterMode, MeshCulling};
 
 use super::super::{
     BlendMode,
-    depth_fog::TextureAddressMode,
+    depth_fog::{Culling, TextureAddressMode},
     state::{CmpType, DrawMode},
 };
 
@@ -135,5 +135,21 @@ pub(crate) fn to_filter_mode(mode: DrawMode) -> FilterMode {
         DrawMode::Nearest => FilterMode::Nearest,
         DrawMode::Bilinear => FilterMode::Bilinear,
         DrawMode::Anisotropic => FilterMode::Anisotropic,
+    }
+}
+
+pub(crate) fn culling(culling: MeshCulling) -> Culling {
+    match culling {
+        MeshCulling::None => Culling::None,
+        MeshCulling::Left => Culling::Left,
+        MeshCulling::Right => Culling::Right,
+    }
+}
+
+pub(crate) fn to_mesh_culling(culling: Culling) -> MeshCulling {
+    match culling {
+        Culling::None => MeshCulling::None,
+        Culling::Left => MeshCulling::Left,
+        Culling::Right => MeshCulling::Right,
     }
 }
