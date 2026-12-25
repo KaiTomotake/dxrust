@@ -159,7 +159,7 @@ strcat_sDx,DxLib.h,2286,1,代替:Rust標準,,String
 strlenDx,DxLib.h,2287,1,代替:Rust標準,,str::len、str::chars
 strlen2Dx,DxLib.h,2288,1,代替:Rust標準,,str::len、str::chars
 strcmpDx,DxLib.h,2289,1,代替:Rust標準,,strの比較演算子
-stricmpDx,DxLib.h,2290,1,代替:Rust標準,,str::eq_ignore_ascii_case。順序は、小文字にそろえてからstrの比較演算子で調べる
+stricmpDx,DxLib.h,2290,1,代替:Rust標準,,str::eq_ignore_ascii_case。順序は、大文字にそろえてからstrの比較演算子で調べる
 strncmpDx,DxLib.h,2291,1,代替:Rust標準,,strの比較演算子
 strncmp2Dx,DxLib.h,2292,1,代替:Rust標準,,strの比較演算子
 strpncmpDx,DxLib.h,2293,1,代替:Rust標準,,strの比較演算子
