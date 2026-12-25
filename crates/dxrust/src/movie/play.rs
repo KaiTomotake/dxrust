@@ -13,7 +13,7 @@ pub enum MoviePlayType {
     /// 終わりまで再生します。
     #[doc(alias = "DX_MOVIEPLAYTYPE_NORMAL")]
     Normal,
-    /// キーかマウスのボタンを押すと、再生を終えます。
+    /// キー、ジョイパッド、マウスのボタンのどれかを押すと、再生を終えます。
     #[doc(alias = "DX_MOVIEPLAYTYPE_BCANCEL")]
     BCancel,
 }
@@ -42,7 +42,8 @@ impl Dx {
     /// 再生する間、裏画面に描き、[`Dx::screen_flip`]と[`Dx::process_message`]を呼びます。
     /// `process_message`が`false`を返したときは、再生を終えます。戻る前に、描画先を元に戻します。
     ///
-    /// [`MoviePlayType::BCancel`]では、ウィンドウがアクティブな間に、キーかマウスのボタンを押すと、再生を終えます。
+    /// [`MoviePlayType::BCancel`]では、ウィンドウがアクティブな間にキーかマウスのボタンを押すか、ジョイパッドを操作すると、
+    /// 再生を終えます。
     /// 呼んだときに押されていたものは、すべて離した後に押したときに判定します。
     ///
     /// # Errors

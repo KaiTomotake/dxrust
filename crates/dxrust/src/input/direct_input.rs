@@ -11,6 +11,7 @@ use windows::{
             DIERR_INPUTLOST,
             DIERR_NOTACQUIRED,
             DIERR_OTHERAPPHASPRIO,
+            DIERR_UNPLUGGED,
             DIMOUSESTATE2,
             DIOBJECTDATAFORMAT,
             DIRECTINPUT_VERSION,
@@ -30,7 +31,7 @@ use windows::{
         Foundation::HWND,
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     },
-    core::GUID,
+    core::{GUID, HRESULT},
 };
 
 use crate::{
@@ -43,10 +44,13 @@ use crate::{
 };
 
 /// ない場合も失敗にしないことを表す、`dwType`の値。`windows`クレートに定義がない。
-const DIDFT_OPTIONAL: u32 = 0x8000_0000;
-const DIDFT_AXIS: u32 = 0x3;
-const DIDFT_BUTTON: u32 = 0xC;
-const DIDFT_ANYINSTANCE: u32 = 0x00FF_FF00;
+pub(super) const DIDFT_OPTIONAL: u32 = 0x8000_0000;
+pub(super) const DIDFT_AXIS: u32 = 0x3;
+pub(super) const DIDFT_BUTTON: u32 = 0xC;
+pub(super) const DIDFT_ANYINSTANCE: u32 = 0x00FF_FF00;
+
+/// 装置の状態を、まだ得られないことを表す。`windows`クレートでは、URLの処理の定数としてだけ定義されている。
+const E_PENDING: HRESULT = HRESULT(0x8000_000A_u32 as i32);
 
 /// DirectInputのマウスを、非アクティブの間も使うかを表します。[`Dx::set_direct_input_mouse_mode`]に渡します。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -78,17 +82,7 @@ impl DirectInput {
         if !config.enabled {
             return Ok(Self::default());
         }
-        let instance = instance()?;
-        // SAFETY: COMは、`Inner`が初期化済みで、装置を手放すまで終了しない。
-        let direct_input: IDirectInput8W =
-            unsafe { CoCreateInstance(&CLSID_DirectInput8, None, CLSCTX_INPROC_SERVER) }
-                .os("DirectInputの作成")
-                .map_err(InputError::from)?;
-        // SAFETY: `instance`は、この実行ファイルのハンドルである。
-        unsafe { direct_input.Initialize(instance, DIRECTINPUT_VERSION) }
-            .os("IDirectInput8::Initialize")
-            .map_err(InputError::from)?;
-
+        let direct_input = create_direct_input()?;
         let keyboard = if config.exclude_keyboard {
             None
         } else {
@@ -143,8 +137,23 @@ impl DirectInput {
     }
 }
 
+/// DirectInputを作る。COMが初期化済みのスレッドで呼び、COMの終了より前に手放す。
+pub(super) fn create_direct_input() -> Result<IDirectInput8W, Error> {
+    let instance = instance()?;
+    // SAFETY: 呼び出し側の約束により、COMは初期化済みで、手放すまで終了しない。
+    let direct_input: IDirectInput8W =
+        unsafe { CoCreateInstance(&CLSID_DirectInput8, None, CLSCTX_INPROC_SERVER) }
+            .os("DirectInputの作成")
+            .map_err(InputError::from)?;
+    // SAFETY: `instance`は、この実行ファイルのハンドルである。
+    unsafe { direct_input.Initialize(instance, DIRECTINPUT_VERSION) }
+        .os("IDirectInput8::Initialize")
+        .map_err(InputError::from)?;
+    Ok(direct_input)
+}
+
 /// 装置を、ほかのアプリと共有する方法を返す。`exclusive`なら、前面にある間だけ占有する。
-fn cooperative_level(exclusive: bool) -> u32 {
+pub(super) fn cooperative_level(exclusive: bool) -> u32 {
     if exclusive {
         DISCL_EXCLUSIVE | DISCL_FOREGROUND
     } else {
@@ -152,11 +161,11 @@ fn cooperative_level(exclusive: bool) -> u32 {
     }
 }
 
-/// アクセス権を得た装置。
-struct Device(IDirectInputDevice8W);
+/// 形式を設定した装置。手放すときに、アクセス権も手放す。
+pub(super) struct Device(pub(super) IDirectInputDevice8W);
 
 impl Device {
-    /// `T`は、状態を受け取る型。
+    /// 移動量を取得する装置を作り、アクセス権を得る。`T`は、状態を受け取る型。
     fn new<T>(
         direct_input: &IDirectInput8W,
         id: &GUID,
@@ -164,17 +173,32 @@ impl Device {
         window: HWND,
         level: u32,
     ) -> Result<Self, OsError> {
+        let device = Self::create::<T>(direct_input, id, objects, DIDF_RELAXIS)?;
+        device.set_cooperative_level(window, level)?;
+        // 状態を最初に取得するまでの操作も反映されるように、アクセス権を得ておく。前面にないなどの理由で
+        // 得られなければ、状態を取得するときに得る。
+        // SAFETY: 形式は設定済みである。
+        let _ = unsafe { device.0.Acquire() };
+        Ok(device)
+    }
+
+    /// 装置を作り、形式を設定する。アクセス権はまだ得ない。`T`は、状態を受け取る型で、`flags`は`DIDF_…`。
+    pub(super) fn create<T>(
+        direct_input: &IDirectInput8W,
+        id: &GUID,
+        objects: &mut [DIOBJECTDATAFORMAT],
+        flags: u32,
+    ) -> Result<Self, OsError> {
         let mut format = DIDATAFORMAT {
             dwSize: size_of::<DIDATAFORMAT>() as u32,
             dwObjSize: size_of::<DIOBJECTDATAFORMAT>() as u32,
-            dwFlags: DIDF_RELAXIS,
+            dwFlags: flags,
             dwDataSize: size_of::<T>() as u32,
             dwNumObjs: objects.len() as u32,
             rgodf: objects.as_mut_ptr(),
         };
         let mut device = None;
         // SAFETY: `device`は書き込み可能である。`format`と、それが指す配列は、呼び出しの間有効である。
-        // `window`は、このスレッドが作った最上位のウィンドウである。
         let device = unsafe {
             direct_input
                 .CreateDevice(id, &mut device, None)
@@ -184,23 +208,24 @@ impl Device {
                 .SetDataFormat(&mut format)
                 .os("IDirectInputDevice8::SetDataFormat")?;
             device
-                .SetCooperativeLevel(window, level)
-                .os("IDirectInputDevice8::SetCooperativeLevel")?;
-            device
         };
-        // 状態を最初に取得するまでの操作も反映されるように、アクセス権を得ておく。前面にないなどの理由で
-        // 得られなければ、状態を取得するときに得る。
-        // SAFETY: 形式は設定済みである。
-        let _ = unsafe { device.Acquire() };
         Ok(Self(device))
     }
 
-    /// 状態を取得する。前面にないなどの理由で取得できない間は、`state`を変えない。
+    /// 装置を、ほかのアプリと共有する方法を設定する。アクセス権がない間に呼ぶ。
+    pub(super) fn set_cooperative_level(&self, window: HWND, level: u32) -> Result<(), OsError> {
+        // SAFETY: `window`は、このスレッドが作った最上位のウィンドウである。
+        unsafe { self.0.SetCooperativeLevel(window, level) }
+            .os("IDirectInputDevice8::SetCooperativeLevel")
+    }
+
+    /// 状態を取得する。前面にない、接続が切れたなどの理由で取得できない間は、`state`を変えずに
+    /// `false`を返す。
     ///
     /// # Safety
     ///
-    /// `T`は、`new`で設定した形式と一致し、どのビット列も有効な型でなければならない。
-    unsafe fn read<T>(&self, state: &mut T) -> Result<(), OsError> {
+    /// `T`は、作るときに設定した形式と一致し、どのビット列も有効な型でなければならない。
+    pub(super) unsafe fn read<T>(&self, state: &mut T) -> Result<bool, OsError> {
         let size = size_of::<T>() as u32;
         let state = std::ptr::from_mut(state).cast();
         // SAFETY: `state`は、`size`バイトの書き込み可能な領域を指す。
@@ -214,8 +239,9 @@ impl Device {
             };
         }
         match result.os("IDirectInputDevice8::GetDeviceState") {
-            Err(error) if !is_unavailable(error.code()) => Err(error),
-            _ => Ok(()),
+            Ok(()) => Ok(true),
+            Err(error) if is_unavailable(error.code()) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 }
@@ -228,12 +254,14 @@ impl Drop for Device {
     }
 }
 
-/// 前面にない、ほかのアプリが占有しているなど、後で取得できるようになる失敗か。
+/// 前面にない、ほかのアプリが占有している、接続が切れたなど、後で取得できるようになる失敗か。
 fn is_unavailable(code: i32) -> bool {
     [
         DIERR_INPUTLOST.0,
         DIERR_NOTACQUIRED.0,
         DIERR_OTHERAPPHASPRIO,
+        DIERR_UNPLUGGED,
+        E_PENDING.0,
     ]
     .contains(&code)
 }
@@ -419,8 +447,14 @@ mod tests {
 
     #[test]
     fn 後で取得できるようになる失敗を見分ける() {
-        // DIERR_INPUTLOST、DIERR_NOTACQUIRED、DIERR_OTHERAPPHASPRIO
-        for code in [0x8007_001E_u32, 0x8007_000C, 0x8007_0005] {
+        // DIERR_INPUTLOST、DIERR_NOTACQUIRED、DIERR_OTHERAPPHASPRIO、DIERR_UNPLUGGED、E_PENDING
+        for code in [
+            0x8007_001E_u32,
+            0x8007_000C,
+            0x8007_0005,
+            0x8004_0209,
+            0x8000_000A,
+        ] {
             assert!(is_unavailable(code as i32), "{code:#X}");
         }
         assert!(!is_unavailable(E_INVALIDARG.0));
