@@ -116,7 +116,7 @@ fn loop_text_path(path: &Path) -> PathBuf {
 /// - Ogg Vorbisファイル。16ビットの整数に変換します
 /// - WAVファイルの中の、ADPCMなどの圧縮した音。WindowsのACMにコーデックがあるもの
 /// - MP3、WMA、AAC(拡張子が`m4a`や`aac`のファイル)、FLACなど、WindowsのMedia Foundationが対応するもの。
-///   音声の入った動画ファイルでは、最初の音声を読みます
+///   音声の入った動画ファイルでは、最初の音声を読みます。AVIでは、Windowsが先頭の約2ミリ秒を返しません
 ///
 /// 最後の2つは、Windowsの版や構成によって、読めるものが異なります。コーデックがないときは、
 /// [`SoundDataError::CodecUnavailable`]か[`SoundDataError::UnknownFileFormat`]、WAVファイルでは

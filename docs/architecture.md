@@ -674,8 +674,9 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 - MP3、AAC、WMA、FLACは、`Wave::sweep`で計算した、高さの変わる音を、`Wave::encode_file`で、OSの符号化器
   (Media FoundationのSink Writer)を使って変換します。同じ周波数とチャンネルの数の設定のうち、最も高い
   ビットレートを使います。Wineでは動きません。
+  WindowsのMP3の符号化器は、終わりの数フレームを書かないことがあるので、MP3では後ろに無音を足します。
 - WAVファイルの中の圧縮形式は、同じ波形を、`Wave::encode_acm`で、ACMの符号化器を使って変換したものも試します。
-- 元の波形と照合するときは、`assert_similar`で、遅れを決めた範囲から探し、誤差の電力が元の波形の1/1000(30デシベル。ADPCMなどは1/100、20デシベル)
+- 元の波形と照合するときは、`assert_similar`で、遅れを決めた範囲から探し、誤差の電力が元の波形の1/1000(30デシベル。ADPCMとG.711は1/100、GSM 6.10は約1/4)
   以下であることを確かめます。遅れの上限は、形式ごとのフレームの大きさから決めています。
 
 MIDIの試験では、`dxrust::testing::ManualMidiOutput`を音源の代わりに使い、`advance`で時刻を進めて、送られたメッセージを

@@ -123,7 +123,7 @@ impl Wave {
     /// OSの符号化器で、`subtype`の形式のファイルを作る。入れ物の種類は、`path`の拡張子で決まる。
     ///
     /// WindowsのMP3の符号化器は、同じ音を渡しても、終わりの数フレームを書かないことがある。波形が欠けないように、
-    /// MP3では、後ろに4フレーム分の無音を足す。
+    /// MP3では、後ろに3フレーム分の無音を足す。
     ///
     /// 符号化器が対応する設定のうち、この波形と周波数とチャンネルの数が同じで、最もビットレートが高いものを使う。
     pub fn encode_file(&self, subtype: &GUID, path: &Path) -> Result<()> {
@@ -150,7 +150,7 @@ impl Wave {
                 let block = 4096 * usize::from(self.block_align());
                 let mut source = self.bytes();
                 if *subtype == MFAudioFormat_MP3 {
-                    source.resize(source.len() + 1152 * 4 * usize::from(self.block_align()), 0);
+                    source.resize(source.len() + 1152 * 3 * usize::from(self.block_align()), 0);
                 }
                 for (index, bytes) in source.chunks(block).enumerate() {
                     let start = index * block;
