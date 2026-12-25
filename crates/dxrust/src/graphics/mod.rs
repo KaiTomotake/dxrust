@@ -360,7 +360,12 @@ impl GraphicsState {
     /// 描画の資源を手放す。
     pub(crate) fn release(&self) {
         let graphics = self.graphics.borrow_mut().take();
-        drop(graphics);
+        if let Some(graphics) = graphics {
+            let context = graphics.device.context.clone();
+            drop(graphics);
+            // 画像などのハンドルがデバイスを使い続けていても、同じウィンドウをもう一度使えるようにする。
+            device::release_unused(&context);
+        }
     }
 
     pub(crate) fn background_color(&self) -> [f32; 4] {

@@ -2,6 +2,8 @@
 
 use std::{
     cell::RefCell,
+    os::windows::ffi::OsStrExt as _,
+    path::Path,
     sync::Once,
     time::{Duration, Instant},
 };
@@ -12,7 +14,7 @@ use dxrust::{
     testing::Image,
     windows::{
         Win32::{
-            Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+            Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
             Graphics::Gdi::{
                 BI_RGB,
                 BITMAPINFO,
@@ -36,26 +38,33 @@ use dxrust::{
                 SRCCOPY,
                 SelectObject,
             },
-            System::LibraryLoader::GetModuleHandleW,
-            UI::WindowsAndMessaging::{
-                CreateWindowExW,
-                DefWindowProcW,
-                DestroyWindow,
-                GWL_EXSTYLE,
-                GWL_STYLE,
-                GWLP_USERDATA,
-                GetClientRect,
-                GetWindowLongPtrW,
-                GetWindowRect,
-                RegisterClassW,
-                SendMessageW,
-                SetWindowLongPtrW,
-                WINDOW_EX_STYLE,
-                WINDOW_STYLE,
-                WM_PAINT,
-                WNDCLASSW,
-                WS_POPUP,
-                WS_VISIBLE,
+            System::{
+                LibraryLoader::GetModuleHandleW,
+                Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock},
+            },
+            UI::{
+                Shell::DROPFILES,
+                WindowsAndMessaging::{
+                    CreateWindowExW,
+                    DefWindowProcW,
+                    DestroyWindow,
+                    GWL_EXSTYLE,
+                    GWL_STYLE,
+                    GWLP_USERDATA,
+                    GetClientRect,
+                    GetWindowLongPtrW,
+                    GetWindowRect,
+                    RegisterClassW,
+                    SendMessageW,
+                    SetWindowLongPtrW,
+                    WINDOW_EX_STYLE,
+                    WINDOW_STYLE,
+                    WM_DROPFILES,
+                    WM_PAINT,
+                    WNDCLASSW,
+                    WS_POPUP,
+                    WS_VISIBLE,
+                },
             },
         },
         core::w,
@@ -307,4 +316,33 @@ pub fn wait_screen(rect: Rect, matches: impl Fn(&Image) -> bool) -> Image {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// `WM_DROPFILES`を送り、渡したメモリを返す。受け取った側が処理すると、メモリは解放されている。
+pub fn drop_files(hwnd: HWND, paths: &[&Path]) -> HGLOBAL {
+    let mut names: Vec<u16> = Vec::new();
+    for path in paths {
+        names.extend(path.as_os_str().encode_wide());
+        names.push(0);
+    }
+    names.push(0);
+    let header = size_of::<DROPFILES>();
+    // SAFETY: 見出しと名前が入る大きさを確保し、固定している間に書き込む。受け取った側が解放する。
+    let drop = unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, header + names.len() * 2).unwrap();
+        let address = GlobalLock(memory).cast::<u8>();
+        address.cast::<DROPFILES>().write_unaligned(DROPFILES {
+            pFiles: header as u32,
+            pt: POINT { x: 1, y: 2 },
+            fNC: false.into(),
+            fWide: true.into(),
+        });
+        address
+            .add(header)
+            .copy_from_nonoverlapping(names.as_ptr().cast(), names.len() * 2);
+        let _ = GlobalUnlock(memory);
+        memory
+    };
+    send(hwnd, WM_DROPFILES, drop.0 as usize, 0);
+    drop
 }

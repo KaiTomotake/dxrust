@@ -25,7 +25,7 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::{message::Message, placement::Position, wide};
+use super::{WindowState, message::Message, placement::Position, wide};
 use crate::{Dx, Error, WindowError, app::Inner};
 
 /// メッセージを受け取る、利用者の関数。
@@ -53,6 +53,8 @@ pub(super) struct SpecialState {
     not_use_paint_process: Cell<bool>,
     /// ウィンドウの形を設定しているか。
     pub(super) uses_rgn: Cell<bool>,
+    /// 利用者の画像で、ウィンドウの内容を決めているか。
+    pub(super) shows_image: Cell<bool>,
 }
 
 impl SpecialState {
@@ -66,7 +68,15 @@ impl SpecialState {
             painted: Cell::default(),
             not_use_paint_process: Cell::default(),
             uses_rgn: Cell::default(),
+            shows_image: Cell::default(),
         }
+    }
+}
+
+impl WindowState {
+    /// ライブラリが、`WM_PAINT`で画面を表示し直すか。
+    pub(crate) fn repaints(&self) -> bool {
+        !self.special.not_use_paint_process.get()
     }
 }
 
@@ -130,6 +140,11 @@ pub(super) fn handle_hook(inner: &Inner, message: &Message) -> Option<LRESULT> {
     // 呼び出す前に借用を手放す。
     let hook = inner.window.special.win_proc.borrow().clone()?;
     let result = hook(message.hwnd, message.id, message.wparam, message.lparam);
+    if message.id == WM_PAINT && result.is_some() {
+        // 描き終えたことを伝えないと、`WM_PAINT`が届き続ける。
+        // SAFETY: ハンドルはOSが確かめる。
+        let _ = unsafe { ValidateRect(Some(message.hwnd), None) };
+    }
     // 破棄の処理は、必ず行う。
     result.filter(|_| !matches!(message.id, WM_DESTROY | WM_NCDESTROY))
 }
@@ -188,7 +203,7 @@ pub(super) fn handle_paint(inner: &Inner, message: &Message) -> Option<LRESULT> 
     }
     let special = &inner.window.special;
     special.painted.set(true);
-    if special.not_use_paint_process.get() || inner.window.is_user_window() {
+    if !inner.window.repaints() || inner.window.is_user_window() {
         return None;
     }
     if !inner.repaint() {
@@ -203,7 +218,7 @@ pub(super) fn handle_paint(inner: &Inner, message: &Message) -> Option<LRESULT> 
 impl Inner {
     /// 利用者のウィンドウの`WM_PAINT`を、利用者のプロシージャが処理した後に、画面を表示し直す。
     pub(super) fn repaint_user_window(&self) {
-        if !self.window.special.not_use_paint_process.get() {
+        if self.window.repaints() {
             self.repaint();
         }
     }
@@ -216,6 +231,8 @@ impl Dx {
     /// 引数は、ウィンドウプロシージャと同じです。`Some`を返すと、その値をメッセージの結果とし、ライブラリの処理をしません。
     /// `SetUseHookWinProcReturnValue(TRUE)`に当たります。`None`を返すと、ライブラリが処理します。
     /// `WM_DESTROY`と`WM_NCDESTROY`では、何を返してもライブラリが処理します。
+    ///
+    /// `WM_TOUCH`や`WM_DROPFILES`のハンドルは、`Some`を返すなら、関数の中で解放してください。
     ///
     /// 前に設定した関数は破棄します。初期化と終了処理の間は呼びません。メッセージは、[`Dx::process_message`]のほか、
     /// ウィンドウを操作する関数などの中でも届きます。

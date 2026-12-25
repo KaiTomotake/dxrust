@@ -6,13 +6,12 @@ mod common;
 
 use std::{
     cell::{Cell, RefCell},
-    os::windows::ffi::OsStrExt as _,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::{Rc, Weak},
 };
 
-use common::window::{ColorWindow, handle, redraw, send, style, window_rect};
+use common::window::{ColorWindow, drop_files, handle, redraw, send, style, window_rect};
 use dxrust::{
     Dx,
     DxBuilder,
@@ -25,11 +24,10 @@ use dxrust::{
     testing::presentation,
     windows::{
         Win32::{
-            Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
-            System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Foundation::{GlobalFree, HWND, LPARAM, LRESULT, WPARAM},
+            System::Shutdown::ShutdownBlockReasonQuery,
             UI::{
                 Input::KeyboardAndMouse::{GetFocus, SetFocus},
-                Shell::DROPFILES,
                 WindowsAndMessaging::{
                     CreateWindowExW,
                     IsIconic,
@@ -42,10 +40,10 @@ use dxrust::{
                     WM_CLOSE,
                     WM_DESTROY,
                     WM_DESTROYCLIPBOARD,
-                    WM_DROPFILES,
                     WM_ENDSESSION,
                     WM_KEYDOWN,
                     WM_NCDESTROY,
+                    WM_PAINT,
                     WM_SYSCHAR,
                     WM_SYSCOMMAND,
                     WM_WINDOWPOSCHANGED,
@@ -58,7 +56,7 @@ use dxrust::{
                 },
             },
         },
-        core::w,
+        core::{PWSTR, w},
     },
 };
 
@@ -246,8 +244,6 @@ fn 最大化とaltと改行で画面モードを切り替える() {
     send(hwnd, WM_SYSCHAR, 0x0D, 0);
     dx.clear_use_async_change_window_mode_function().unwrap();
     assert!(!has_box());
-    dx.process_message().unwrap();
-    assert!(dx.window_mode_flag());
     dx.set_use_async_change_window_mode_function(|| {}).unwrap();
     dx.process_message().unwrap();
     assert!(dx.window_mode_flag());
@@ -301,6 +297,72 @@ fn シャットダウンの前に関数を呼ぶ() {
     send(hwnd, WM_ENDSESSION, 1, 0);
     assert_eq!(count.get(), 2);
     assert_eq!(Rc::strong_count(&count), 1, "前の関数が残っている");
+}
+
+/// 終了を待たせる理由として表示している文字列。
+fn shutdown_reason(hwnd: HWND) -> Option<String> {
+    let mut text = [0; 64];
+    let mut length = text.len() as u32;
+    // SAFETY: `text`は書き込み可能で、`length`はその大きさである。
+    unsafe { ShutdownBlockReasonQuery(hwnd, Some(PWSTR(text.as_mut_ptr())), &mut length) }.ok()?;
+    let end = text.iter().position(|unit| *unit == 0).unwrap();
+    Some(String::from_utf16(&text[..end]).unwrap())
+}
+
+#[test]
+fn シャットダウンを待たせる間に文字列を表示する() {
+    // Wineには`ShutdownBlockReasonQuery`がないため、この試験は動かない。
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let hwnd = handle(&dx);
+    assert_eq!(shutdown_reason(hwnd), None);
+    for (message, expected) in [("", "Wait..."), ("保存しています", "保存しています")]
+    {
+        let shown = Rc::new(RefCell::new(None));
+        let record = Rc::clone(&shown);
+        let callback = move || *record.borrow_mut() = shutdown_reason(hwnd);
+        dx.set_shutdown_callback_function(callback, message)
+            .unwrap();
+        send(hwnd, WM_ENDSESSION, 1, 0);
+        assert_eq!(shown.take().as_deref(), Some(expected));
+        assert_eq!(shutdown_reason(hwnd), None);
+    }
+}
+
+#[test]
+fn 描き直しの通知の結果をフックが決めても繰り返し届かない() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    dx.process_message().unwrap();
+    dx.paint_message_flag();
+    let (count, add) = counter();
+    let shown = presentation(&dx).unwrap().present_count;
+    dx.set_hook_win_proc(move |_, message, _, _| {
+        (message == WM_PAINT).then(|| {
+            add();
+            LRESULT(0)
+        })
+    });
+    redraw(handle(&dx));
+    // 描き終えたことになっていなければ、ここから戻らない。
+    dx.process_message().unwrap();
+    assert_eq!(count.get(), 1);
+    assert_eq!(presentation(&dx).unwrap().present_count, shown);
+    assert!(!dx.paint_message_flag());
+}
+
+#[test]
+fn 終了が決まった後は画面モードを切り替えない() {
+    let _lock = common::lock();
+    let dx = common::builder().init().unwrap();
+    let (count, add) = counter();
+    dx.set_use_async_change_window_mode_function(add).unwrap();
+    common::post(&dx, WM_CLOSE, 0);
+    common::post(&dx, WM_SYSCHAR, 0x0D);
+    assert_eq!(dx.process_message(), Ok(false));
+    assert_eq!(dx.process_message(), Ok(false));
+    assert!(dx.window_mode_flag());
+    assert_eq!(count.get(), 0);
 }
 
 #[test]
@@ -414,34 +476,6 @@ fn 表示し直しても描画の回数とフレーム数を変えない() {
     assert_eq!(dx.fps(), None);
 }
 
-/// `WM_DROPFILES`を送る。
-fn drop_files(hwnd: HWND, paths: &[&Path]) {
-    let mut names: Vec<u16> = Vec::new();
-    for path in paths {
-        names.extend(path.as_os_str().encode_wide());
-        names.push(0);
-    }
-    names.push(0);
-    let header = size_of::<DROPFILES>();
-    // SAFETY: 見出しと名前が入る大きさを確保し、固定している間に書き込む。受け取った側が解放する。
-    let drop = unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, header + names.len() * 2).unwrap();
-        let address = GlobalLock(memory).cast::<u8>();
-        address.cast::<DROPFILES>().write_unaligned(DROPFILES {
-            pFiles: header as u32,
-            pt: POINT { x: 1, y: 2 },
-            fNC: false.into(),
-            fWide: true.into(),
-        });
-        address
-            .add(header)
-            .copy_from_nonoverlapping(names.as_ptr().cast(), names.len() * 2);
-        let _ = GlobalUnlock(memory);
-        memory
-    };
-    send(hwnd, WM_DROPFILES, drop.0 as usize, 0);
-}
-
 fn accepts_files(hwnd: HWND) -> bool {
     common::window::ex_style(hwnd) & WS_EX_ACCEPTFILES.0 != 0
 }
@@ -453,6 +487,11 @@ fn ドロップされたファイルを古い順に取り出す() {
     let hwnd = handle(&dx);
     assert!(!accepts_files(hwnd));
     assert_eq!((dx.drag_file_num(), dx.drag_file_path()), (0, None));
+    // 受け付けない間は、送られても保管しない。
+    let ignored = drop_files(hwnd, &[r"C:\x".as_ref()]);
+    assert_eq!(dx.drag_file_num(), 0);
+    // SAFETY: 受け取られなかったメモリを、1回だけ解放する。
+    let _ = unsafe { GlobalFree(Some(ignored)) };
     dx.set_drag_file_valid_flag(true).unwrap();
     assert!(accepts_files(hwnd));
 

@@ -105,11 +105,7 @@ impl Quarters {
                 let (left, top) = (60 + x * 20, 70 + y * 15);
                 let rect = Rect::new(left, top, left + 20, top + 15);
                 let window = ColorWindow::new(rect, Self::color(x * 20, y * 15));
-                // SAFETY: このスレッドのウィンドウを、手前に出すだけである。
-                unsafe {
-                    let flags = SWP_NOMOVE | SWP_NOSIZE;
-                    SetWindowPos(window.0, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).unwrap();
-                }
+                to_front(window.0);
                 window.paint();
                 window
             })
@@ -129,6 +125,15 @@ impl Quarters {
             (true, false) => BLUE,
             (false, false) => [255, 255, 255, 255],
         }
+    }
+}
+
+/// ウィンドウを、画面の一番手前に出す。
+fn to_front(hwnd: HWND) {
+    // SAFETY: このスレッドのウィンドウの順序を変えるだけである。
+    unsafe {
+        let flags = SWP_NOMOVE | SWP_NOSIZE;
+        SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).unwrap();
     }
 }
 
@@ -217,19 +222,7 @@ fn ディスプレイの外は写さない() {
     image.fill(color([1, 2, 3, 255]));
     // 左上の角の外側の部分は、`image`に残る。
     let window = ColorWindow::new(Rect::new(left, top, left + 20, top + 20), RED);
-    // SAFETY: このスレッドのウィンドウを、手前に出すだけである。
-    unsafe {
-        SetWindowPos(
-            window.0,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
-        )
-        .unwrap();
-    }
+    to_front(window.0);
     window.paint();
     wait_screen(Rect::new(left, top, left + 20, top + 20), |image| {
         image.pixels.iter().all(|pixel| *pixel == RED)
@@ -289,6 +282,20 @@ fn デスクトップの画素を画像に写す() {
             GRAY
         }
     });
+    // 黒を、透過色として扱わない。
+    let black = ColorWindow::new(QUARTERS, BLACK);
+    to_front(black.0);
+    black.paint();
+    wait_screen(QUARTERS, |image| {
+        image.pixels.iter().all(|pixel| *pixel == BLACK)
+    });
+    dx.get_desktop_screen_graph(QUARTERS, &graph, 0, 0).unwrap();
+    assert_eq!(read_back_graph(&dx, &graph, 0).unwrap().pixel(9, 9), BLACK);
+    dx.fill_graph(&graph, color(GRAY)).unwrap();
+    dx.get_other_window_graph(black.0, Rect::new(0, 0, 9, 9), &graph, 0, 0)
+        .unwrap();
+    assert_eq!(read_back_graph(&dx, &graph, 0).unwrap().pixel(8, 8), BLACK);
+
     let empty = Rect::new(60, 70, 60, 80);
     assert_invalid_rect(dx.get_desktop_screen_graph(empty, &graph, 0, 0), empty);
 }
@@ -423,6 +430,66 @@ fn 裏画面の一部を拡大してほかのウィンドウに転送する() {
 }
 
 #[test]
+fn 設定した方法で拡大して転送する() {
+    let _lock = common::lock();
+    let dx = builder().window_init_position(300, 300).init().unwrap();
+    clear(&dx, RED);
+    fill(&dx, Rect::new(1, 0, 16, 12), BLUE);
+    let window = ColorWindow::new(Rect::new(60, 70, 100, 100), GRAY);
+    let (area, dest) = (Rect::new(0, 0, 2, 2), Rect::new(0, 0, 40, 30));
+    for (scaling, mixed) in [
+        (FullScreenScalingMode::Nearest, false),
+        (FullScreenScalingMode::Bilinear, true),
+    ] {
+        dx.set_full_screen_scaling_mode(scaling);
+        dx.blt_rect_back_screen_to_window(window.0, area, dest)
+            .unwrap();
+        let image = window_pixels(window.0, 40, 30);
+        assert_eq!((image.pixel(2, 15), image.pixel(37, 15)), (RED, BLUE));
+        // 境目の色。
+        let [r, _, b, _] = image.pixel(19, 15);
+        assert_eq!(r > 0 && b > 0, mixed, "{scaling:?}");
+    }
+}
+
+#[test]
+fn 描いている途中の内容は描き直しで表示しない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    dx.process_message().unwrap();
+    clear(&dx, RED);
+    dx.screen_flip().unwrap();
+    dx.screen_flip().unwrap();
+    let blue = color(BLUE);
+    dx.draw_box(Rect::new(0, 0, 16, 12), blue, dxrust::ShapeStyle::Fill)
+        .unwrap();
+    // バッファは2枚ある。
+    redraw(handle(&dx));
+    redraw(handle(&dx));
+    assert_pixels(&presentation(&dx).unwrap().image, |_, _| RED);
+    dx.screen_flip().unwrap();
+    assert_pixels(&read_back_screen(&dx).unwrap(), |_, _| BLUE);
+}
+
+#[test]
+fn シャドウマップに描いている間は表示先に写さない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    dx.process_message().unwrap();
+    let window = ColorWindow::new(Rect::new(60, 70, 100, 100), GRAY);
+    let map = dx.make_shadow_map(16, 16).unwrap();
+    let shown = presentation(&dx).unwrap().present_count;
+    dx.shadow_map_draw(&map, || {
+        let error = Err(GraphicsError::ShadowMapDrawing.into());
+        assert_eq!(dx.blt_back_screen_to_window(window.0, 0, 0), error);
+        redraw(handle(&dx));
+        Ok::<_, Error>(())
+    })
+    .unwrap();
+    assert_eq!(presentation(&dx).unwrap().present_count, shown);
+}
+
+#[test]
 fn 転送の範囲を検査する() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();
@@ -525,6 +592,30 @@ fn ほかのウィンドウに表示する() {
 }
 
 #[test]
+fn 表示先を続けて替える() {
+    // `Flip`の方式では、1つのウィンドウに2つのスワップチェインを作れない。
+    let _lock = common::lock();
+    for effect in [SwapEffect::FlipSequential, SwapEffect::FlipDiscard] {
+        let dx = builder().use_direct3d11_swap_effect(effect).init().unwrap();
+        let windows = [60, 200].map(|x| ColorWindow::new(Rect::new(x, 70, x + 50, 100), BLACK));
+        clear(&dx, RED);
+        for index in [0, 1, 0, 1] {
+            for scale in [1.0, 2.0] {
+                dx.set_screen_flip_target_window(windows[index].0, scale, scale)
+                    .unwrap();
+            }
+        }
+        dx.screen_flip().unwrap();
+        dx.set_screen_flip_target_window(windows[0].0, 1.0, 1.0)
+            .unwrap();
+        dx.clear_screen_flip_target_window().unwrap();
+        dx.set_screen_flip_target_window(windows[0].0, 1.0, 1.0)
+            .unwrap();
+        dx.screen_flip().unwrap();
+    }
+}
+
+#[test]
 fn 表示先のウィンドウが破棄されていれば何もしない() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();
@@ -560,7 +651,8 @@ fn 表示先の引数を検査する() {
 }
 
 /// 非アクティブにして`process_message`を呼び、待つ間に描き直させて、表示した内容を返す。
-fn shown_while_waiting(dx: &Dx) -> Image {
+/// `shows_pause`は、待ち始めたときに停止中の画像を表示するか。
+fn shown_while_waiting(dx: &Dx, shows_pause: bool) -> Image {
     let hwnd = handle(dx);
     let count = presentation(dx).unwrap().present_count;
     let paints = Rc::new(Cell::new(0));
@@ -578,14 +670,16 @@ fn shown_while_waiting(dx: &Dx) -> Image {
         None
     });
     send(hwnd, WM_ACTIVATE, 0, 0);
-    let sender = common::post_later(dx, Duration::from_millis(100), WM_APP, 0);
+    let sender = common::post_later(dx, Duration::from_millis(500), WM_APP, 0);
     assert_eq!(dx.process_message(), Ok(true));
     sender.join().unwrap();
     dx.clear_hook_win_proc();
     let result = presentation(dx).unwrap();
-    // 描き直しのほかに、待ち始めたときに1回だけ表示する。
     assert!(paints.get() > 0);
-    assert_eq!(result.present_count, count + 1 + paints.get());
+    assert_eq!(
+        result.present_count,
+        count + u32::from(shows_pause) + paints.get()
+    );
     result.image
 }
 
@@ -600,7 +694,7 @@ fn 停止中に画像を表示する() {
     dx.screen_flip().unwrap();
 
     // 設定しなければ、前に表示した内容のままにする。
-    assert_pixels(&shown_while_waiting(&dx), |_, _| BLUE);
+    assert_pixels(&shown_while_waiting(&dx, false), |_, _| BLUE);
 
     // 黒も透過色として扱わない。アルファも使わない。
     let mut pixels: Vec<_> = (0..16 * 12).map(|i| pattern(i % 16, i / 16)).collect();
@@ -608,7 +702,7 @@ fn 停止中に画像を表示する() {
     pixels[20][3] = 0;
     let image = base_image(ColorData::ARGB8, 16, &pixels);
     dx.load_pause_graph(&image).unwrap();
-    assert_pixels(&shown_while_waiting(&dx), |x, y| {
+    assert_pixels(&shown_while_waiting(&dx, true), |x, y| {
         let [r, g, b, _] = pixels[(y * 16 + x) as usize];
         [r, g, b, 255]
     });
@@ -626,9 +720,46 @@ fn 停止中に画像を表示する() {
         dx.load_pause_graph(&b"broken"[..]),
         Err(Error::ImageFile(ImageFileError::UnknownFormat))
     ));
-    assert_eq!(shown_while_waiting(&dx).pixel(5, 6), pattern(5, 6));
+    assert_eq!(shown_while_waiting(&dx, true).pixel(5, 6), pattern(5, 6));
     dx.clear_pause_graph().unwrap();
-    assert_pixels(&shown_while_waiting(&dx), |_, _| BLUE);
+    assert_pixels(&shown_while_waiting(&dx, false), |_, _| BLUE);
+}
+
+#[test]
+fn 描き直しをしない設定では停止中の画像も表示しない() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    dx.process_message().unwrap();
+    dx.set_always_run_flag(false);
+    dx.load_pause_graph(&pattern_image(16, 12)).unwrap();
+    dx.set_use_dx_lib_wm_paint_process(false);
+    let shown = presentation(&dx).unwrap().present_count;
+    let hwnd = handle(&dx);
+    send(hwnd, WM_ACTIVATE, 0, 0);
+    let waited = Rc::new(Cell::new(false));
+    let received = Rc::clone(&waited);
+    dx.set_hook_win_proc(move |_, message, _, _| {
+        if message == WM_APP {
+            received.set(true);
+            send(hwnd, WM_ACTIVATE, 1, 0);
+        }
+        None
+    });
+    let sender = common::post_later(&dx, Duration::from_millis(500), WM_APP, 0);
+    dx.process_message().unwrap();
+    sender.join().unwrap();
+    assert!(waited.get());
+    assert_eq!(presentation(&dx).unwrap().present_count, shown);
+}
+
+#[test]
+fn 大きすぎる停止中の画像をエラーにする() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    dx.load_pause_graph(&BaseImage::new(16384, 1, ColorData::XRGB8).unwrap())
+        .unwrap();
+    let image = BaseImage::new(16385, 1, ColorData::XRGB8).unwrap();
+    assert_invalid_argument(dx.load_pause_graph(&image), "source");
 }
 
 #[test]
@@ -639,7 +770,7 @@ fn 停止中の画像を画面の全体に広げる() {
     dx.set_always_run_flag(false);
     let image = base_image(ColorData::XRGB8, 2, &[RED, BLUE]);
     dx.load_pause_graph(&image).unwrap();
-    let shown = shown_while_waiting(&dx);
+    let shown = shown_while_waiting(&dx, true);
     // 左右の画素の中心より外側は、1つの色になる。
     for y in 0..12 {
         for x in 0..4 {
@@ -706,11 +837,7 @@ fn 透明にした部分の色を保つ() {
     fill(&dx, Rect::new(4, 4, 8, 8), RED);
     let back = ColorWindow::new(Rect::new(40, 50, 200, 200), BLUE);
     for hwnd in [back.0, handle(&dx)] {
-        // SAFETY: このスレッドのウィンドウを、手前に出すだけである。
-        unsafe {
-            let flags = SWP_NOMOVE | SWP_NOSIZE;
-            SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).unwrap();
-        }
+        to_front(hwnd);
     }
     back.paint();
     dx.screen_flip().unwrap();

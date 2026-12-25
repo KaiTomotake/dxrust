@@ -3,13 +3,14 @@
 use std::rc::Rc;
 
 use dxrust_core::{BaseImage, ChannelFormat, ChannelType, ColorData, ColorU8, Error as CoreError};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsIconic};
 
 use super::{
     Composition,
     FullScreenScalingMode,
     Graphics,
     MINIMIZED_WAIT,
+    device::release_unused,
     display::to_screen_pixels,
     graph::{image_error, read_texture},
     graph_options::{GraphOptions, TransColor},
@@ -46,7 +47,8 @@ fn to_target_color(color: ColorU8) -> [f32; 4] {
 impl Graphics {
     /// `source`の`area`を、大きさが`size`の画像の`dest`に転送した画素を、[`ColorData::ARGB8`]で返す。
     ///
-    /// `Presenter::draw`と同じ条件を満たす必要がある。
+    /// `area`は空でなく、`source`の内側になければならない。`area`と`dest`の大きさが同じなら、`dest`の左上は画像の内側に
+    /// なければならない。違えば、どこにはみ出してもよい。
     fn render_image(
         &self,
         source: (&Screen, Rect),
@@ -83,6 +85,15 @@ impl Graphics {
         target
             .as_ref()
             .map(|target| target.swap_chain.raw().clone())
+    }
+
+    /// 表示先をメインウィンドウに戻す。前の表示先のウィンドウを、次に設定できるようにする。
+    fn release_flip_target(&self) {
+        let old = self.flip_target.replace(None);
+        if old.is_some() {
+            drop(old);
+            release_unused(&self.device.context);
+        }
     }
 
     /// 停止中に表示する画像を、描画画面と同じ大きさにして返す。設定していなければ`None`を返す。
@@ -145,7 +156,8 @@ impl Inner {
         if self.is_layered() {
             self.wait_vsync_if(&graphics, wait_vsync);
             let trans_color = self.window.trans_color();
-            let image = self.compose_image(&graphics, source, trans_color.unwrap_or_default())?;
+            let background = trans_color.map_or(self.graphics.background_color(), to_target_color);
+            let image = self.compose_image(&graphics, source, &background)?;
             return match image {
                 Some(mut image) => self.show_layered_screen(&mut image, trans_color),
                 None => Ok(()),
@@ -184,6 +196,7 @@ impl Inner {
     ) -> Result<(), Error> {
         let hwnd = target.swap_chain.hwnd();
         if check_window(hwnd).is_err() {
+            self.wait_vsync_if(graphics, wait_vsync);
             return Ok(());
         }
         let client = client_size_of(hwnd).map_err(WindowError::from)?;
@@ -200,7 +213,12 @@ impl Inner {
             &self.graphics.background_color(),
         )?;
         drop(buffer);
-        Ok(target.swap_chain.present(wait_vsync)?)
+        target.swap_chain.present(wait_vsync)?;
+        // 最小化中は、表示が垂直同期を待たない。
+        // SAFETY: 状態を調べるだけである。
+        let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        self.wait_vsync_if(graphics, wait_vsync && minimized);
+        Ok(())
     }
 
     /// `source`を、クライアント領域と同じ大きさにした画素を返す。画面の外側は`background`にする。
@@ -210,7 +228,7 @@ impl Inner {
         &self,
         graphics: &Graphics,
         source: &Screen,
-        background: ColorU8,
+        background: &[f32; 4],
     ) -> Result<Option<BaseImage>, Error> {
         let client = self.window.client_size()?;
         if self.window.is_minimized() || client.0 == 0 || client.1 == 0 {
@@ -218,27 +236,31 @@ impl Inner {
         }
         let composition = self.composition(client);
         let (area, dest) = composition.rects(source.size(), client);
-        let background = to_target_color(background);
         let nearest = FullScreenScalingMode::Nearest;
         graphics
-            .render_image((source, area), client, dest, nearest, &background)
+            .render_image((source, area), client, dest, nearest, background)
             .map(Some)
     }
 
     /// 裏画面を、クライアント領域と同じ大きさにした画素を返す。条件は`compose_image`と同じ。
     pub(crate) fn client_image(&self, background: ColorU8) -> Result<Option<BaseImage>, Error> {
         let graphics = self.graphics.get()?;
-        self.compose_image(&graphics, &graphics.main_screen()?, background)
+        let background = to_target_color(background);
+        self.compose_image(&graphics, &graphics.main_screen()?, &background)
     }
 
     /// 停止中に表示する画像があれば、待ち始めたときに1回だけ表示する。
     pub(crate) fn show_pause_graph(&self) {
-        if !self.graphics.waiting.replace(true) && !self.window.is_minimized() {
+        let started = !self.graphics.waiting.replace(true);
+        let Ok(graphics) = self.graphics.get() else {
+            return;
+        };
+        if started && self.window.repaints() && graphics.pause_graph.borrow().is_some() {
             self.repaint();
         }
     }
 
-    /// 前に表示した内容か、停止中に表示する画像を、もう一度表示する。表示したら`true`を返す。
+    /// 前に表示した内容か、停止中に表示する画像を、もう一度表示する。内容が正しくなれば`true`を返す。
     ///
     /// メッセージの処理の中で呼ぶ。失敗しても、次の`screen_flip`が原因を返すため、ここでは伝えない。
     pub(crate) fn repaint(&self) -> bool {
@@ -251,6 +273,10 @@ impl Inner {
             || self.window.is_minimized()
         {
             return false;
+        }
+        if self.window.shows_layered_image() {
+            // 内容は、OSが保っている。
+            return true;
         }
         let show = || -> Result<(), Error> {
             if self.graphics.waiting.get()
@@ -404,7 +430,11 @@ impl Dx {
     /// 画面と大きさが違えば、画面の全体に広げて表示します。アルファと透過色は使いません。
     ///
     /// [`Dx::process_message`]が、[`Dx::always_run_flag`]が`false`のために待つ間だけ表示します。
-    /// アクティブに戻ると、次の[`Dx::screen_flip`]で画面を表示します。解除するには、[`Dx::clear_pause_graph`]を呼びます。
+    /// アクティブに戻ると、次の[`Dx::screen_flip`]で画面を表示します。
+    /// [`Dx::set_use_dx_lib_wm_paint_process`]が`false`のときと、[`Dx::update_layered_window_for_base_image`]などで
+    /// ウィンドウの内容を決めている間は、表示しません。
+    ///
+    /// 解除するには、[`Dx::clear_pause_graph`]を呼びます。
     ///
     /// ```no_run
     /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
@@ -453,16 +483,7 @@ impl Inner {
     fn set_flip_target(&self, target: Option<(HWND, (f64, f64))>) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
         let Some((hwnd, scale)) = target else {
-            let old = graphics.flip_target.replace(None);
-            if old.is_some() {
-                drop(old);
-                // Direct3D 11は解放を遅らせるため、すぐに解放させる。同じウィンドウを、次に設定できなくなるのを防ぐ。
-                // SAFETY: 引数はなく、デバイスのコンテキストは有効である。外した状態は、描くたびに設定し直す。
-                unsafe {
-                    graphics.device.context.ClearState();
-                    graphics.device.context.Flush();
-                }
-            }
+            graphics.release_flip_target();
             return Ok(());
         };
         check_window(hwnd)?;
@@ -482,12 +503,16 @@ impl Inner {
             Some(old) if old.swap_chain.hwnd() == hwnd => old.swap_chain.clone(),
             _ => {
                 let client = client_size_of(hwnd).map_err(WindowError::from)?;
-                SwapChain::new(&graphics.device, hwnd, client, self.graphics.swap_effect)?
+                let effect = self.graphics.swap_effect;
+                let swap_chain = SwapChain::new(&graphics.device, hwnd, client, effect)?;
+                // 関連付けが1つのウィンドウに限られても、メインウィンドウでAlt+Enterを止めたままにする。
+                graphics.swap_chain.associate(&graphics.device)?;
+                graphics.release_flip_target();
+                swap_chain
             }
         };
         let target = Rc::new(FlipTarget { swap_chain, scale });
-        let old = graphics.flip_target.replace(Some(target));
-        drop(old);
+        graphics.flip_target.replace(Some(target));
         Ok(())
     }
 }

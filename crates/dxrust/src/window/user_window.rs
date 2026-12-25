@@ -9,6 +9,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{
         CallWindowProcW,
         DefWindowProcW,
+        GWL_EXSTYLE,
         GWLP_WNDPROC,
         GetClientRect,
         GetWindowLongPtrW,
@@ -19,6 +20,7 @@ use windows::Win32::{
         WM_PAINT,
         WM_SYSCHAR,
         WNDPROC,
+        WS_EX_ACCEPTFILES,
     },
 };
 
@@ -177,6 +179,10 @@ impl Inner {
     pub(super) fn attach_user_window(self: &Rc<Self>, hwnd: HWND) -> Result<(), WindowError> {
         let inner = Rc::as_ptr(self);
         self.window.hwnd.set(Some(hwnd));
+        // SAFETY: 値を読むだけである。
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let accepts_files = style & WS_EX_ACCEPTFILES.0 != 0;
+        self.window.accepted_files.set(accepts_files);
         let reused = HOOKED.with_borrow_mut(|hooked| {
             // 前に使ったときに、ほかの処理がさらにプロシージャを替えていて、戻せなかった場合に残っている。
             let old = hooked.iter_mut().find(|it| it.hwnd == hwnd);
@@ -214,10 +220,9 @@ impl Inner {
     /// 利用者のウィンドウを、使う前の状態に戻す。
     pub(super) fn detach_user_window(&self) {
         self.release_window_rgn();
-        if self.window.drag_valid.get() {
-            // ウィンドウがなければ、戻す必要もない。
-            let _ = self.set_drag_file_valid(false);
-        }
+        self.unregister_touch_window();
+        // ウィンドウがなければ、戻す必要もない。
+        let _ = self.set_drag_file_valid(self.window.accepted_files.get());
         let Some(hwnd) = self.window.hwnd.take() else {
             return;
         };
@@ -310,11 +315,13 @@ impl DxBuilder {
     /// [`WindowError::UserWindow`]を返します。クライアント領域の大きさが変わると、縦横比を保って拡大します。
     /// 非アクティブでも、[`Dx::process_message`](crate::Dx::process_message)の中で待ちません。
     ///
-    /// 終了すると、ウィンドウを使う前の状態に戻します。ウィンドウは破棄しません。先にウィンドウが破棄されると、
+    /// 終了すると、ウィンドウを使う前の状態に戻します。ただし、[`Dx::set_window_rgn`](crate::Dx::set_window_rgn)などで
+    /// 形を変えたときは、四角形に戻します。ウィンドウは破棄しません。先にウィンドウが破棄されると、
     /// [`Dx::process_message`](crate::Dx::process_message)が`false`を返します。
     ///
     /// ウィンドウのメッセージは、ライブラリが先に処理してから、元のウィンドウプロシージャに渡します。
     /// IMEやドロップされたファイルなど、ライブラリが使ったメッセージは渡しません。
+    /// `init`の後に、ほかの処理がウィンドウプロシージャを替えるときは、替える前のプロシージャに渡し続けてください。
     #[doc(alias = "SetUserWindow")]
     pub fn user_window(mut self, hwnd: HWND) -> Self {
         self.window.user_window.hwnd = Some(hwnd.0 as isize);

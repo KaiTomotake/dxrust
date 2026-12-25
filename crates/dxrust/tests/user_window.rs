@@ -16,6 +16,7 @@ use common::{
     window::{
         ColorWindow,
         client_rect,
+        drop_files,
         ex_style,
         handle,
         read_pixels,
@@ -38,29 +39,37 @@ use dxrust::{
     WindowZOrder,
     testing::presentation,
     windows::Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
-        UI::WindowsAndMessaging::{
-            DestroyWindow,
-            GWLP_WNDPROC,
-            GetWindowLongPtrW,
-            GetWindowTextW,
-            HICON,
-            IsWindow,
-            IsWindowVisible,
-            PostMessageW,
-            SWP_NOMOVE,
-            SWP_NOZORDER,
-            SetWindowLongPtrW,
-            SetWindowPos,
-            WM_ACTIVATE,
-            WM_APP,
-            WM_CLOSE,
-            WM_KEYDOWN,
-            WM_MOUSEWHEEL,
-            WM_PAINT,
-            WS_CHILD,
-            WS_OVERLAPPEDWINDOW,
-            WS_VISIBLE,
+        Foundation::{GlobalFree, HWND, LPARAM, WPARAM},
+        UI::{
+            Input::Touch::{IsTouchWindow, REGISTER_TOUCH_WINDOW_FLAGS, RegisterTouchWindow},
+            Shell::DragAcceptFiles,
+            WindowsAndMessaging::{
+                DestroyWindow,
+                GWLP_WNDPROC,
+                GetWindowLongPtrW,
+                GetWindowTextW,
+                HICON,
+                IsWindow,
+                IsWindowVisible,
+                PostMessageW,
+                SWP_NOMOVE,
+                SWP_NOZORDER,
+                SetWindowLongPtrW,
+                SetWindowPos,
+                WM_ACTIVATE,
+                WM_APP,
+                WM_CLOSE,
+                WM_DROPFILES,
+                WM_ENDSESSION,
+                WM_KEYDOWN,
+                WM_MOUSEWHEEL,
+                WM_PAINT,
+                WM_SYSCHAR,
+                WS_CHILD,
+                WS_EX_ACCEPTFILES,
+                WS_OVERLAPPEDWINDOW,
+                WS_VISIBLE,
+            },
         },
     },
 };
@@ -173,9 +182,30 @@ fn 利用者のウィンドウを変えずに使い元に戻す() {
         assert_eq!(GetWindowRgn(window.0, region), RGN_ERROR);
         let _ = DeleteObject(region.into());
     }
-    // 同じウィンドウを、もう一度使える。
-    let dx = builder(&window).graph_mode(32, 24).init().unwrap();
-    assert_eq!(dx.draw_screen_size(), (32, 24));
+}
+
+#[test]
+fn 画像のハンドルが残っていても同じウィンドウをもう一度使える() {
+    let _lock = common::lock();
+    let window = window();
+    let mut graphs = Vec::new();
+    for effect in [
+        SwapEffect::Sequential,
+        SwapEffect::FlipDiscard,
+        SwapEffect::FlipSequential,
+    ] {
+        for _ in 0..2 {
+            let dx = builder(&window)
+                .graph_mode(32, 24)
+                .use_direct3d11_swap_effect(effect)
+                .init()
+                .unwrap();
+            assert_eq!(dx.draw_screen_size(), (32, 24));
+            dx.screen_flip().unwrap();
+            // 終了しても、デバイスが解放されない。
+            graphs.push(dx.make_graph(4, 4).unwrap());
+        }
+    }
 }
 
 #[test]
@@ -207,6 +237,62 @@ fn メッセージをライブラリと利用者の両方が受け取る() {
     send(window.0, WM_APP, 3, 0);
     assert_eq!(hooked.get(), 2);
     assert_eq!(window.take_messages(WM_APP), [3]);
+}
+
+#[test]
+fn ライブラリの処理も利用者のウィンドウで働く() {
+    let _lock = common::lock();
+    let window = window();
+    let dx = builder(&window).init().unwrap();
+    let count = Rc::new(Cell::new(0));
+    let counter = Rc::clone(&count);
+    dx.set_shutdown_callback_function(move || counter.set(counter.get() + 1), "")
+        .unwrap();
+    send(window.0, WM_ENDSESSION, 1, 0);
+    assert_eq!(count.get(), 1);
+    assert_eq!(window.take_messages(WM_ENDSESSION), [1]);
+    // メニューのキー操作は、利用者のプロシージャも受け取る。
+    send(window.0, WM_SYSCHAR, 'a' as usize, 0);
+    assert_eq!(window.take_messages(WM_SYSCHAR), ['a' as usize]);
+    // 受け付けるときだけ、ドロップされたファイルをライブラリが受け取る。
+    let path = std::path::Path::new(r"C:\あ.txt");
+    let ignored = drop_files(window.0, &[path]);
+    assert_eq!(window.take_messages(WM_DROPFILES).len(), 1);
+    assert_eq!(dx.drag_file_num(), 0);
+    // SAFETY: 受け取られなかったメモリを、1回だけ解放する。
+    let _ = unsafe { GlobalFree(Some(ignored)) };
+    dx.set_drag_file_valid_flag(true).unwrap();
+    drop_files(window.0, &[path]);
+    assert_eq!(window.take_messages(WM_DROPFILES), []);
+    assert_eq!(dx.drag_file_path().as_deref(), Some(path));
+}
+
+#[test]
+fn 利用者が登録したタッチとドロップを保つ() {
+    let _lock = common::lock();
+    let window = window();
+    // SAFETY: このスレッドのウィンドウを調べるだけである。
+    let is_touch = || unsafe { IsTouchWindow(window.0, None) }.as_bool();
+    let accepts = || ex_style(window.0) & WS_EX_ACCEPTFILES.0 != 0;
+    // 登録していなければ、終了した後に登録を残さない。
+    drop(builder(&window).drag_file_valid_flag(true).init().unwrap());
+    assert!(!is_touch());
+    assert!(!accepts());
+
+    // SAFETY: このスレッドのウィンドウである。
+    let supports_touch = unsafe {
+        DragAcceptFiles(window.0, true);
+        RegisterTouchWindow(window.0, REGISTER_TOUCH_WINDOW_FLAGS(0)).is_ok()
+    };
+    for valid in [true, false] {
+        let dx = builder(&window).init().unwrap();
+        assert!(accepts());
+        dx.set_drag_file_valid_flag(valid).unwrap();
+        assert_eq!(accepts(), valid);
+        drop(dx);
+        assert!(accepts());
+        assert_eq!(is_touch(), supports_touch);
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
 };
 
-use super::{placement::Position, region::same_rgb};
+use super::{WindowState, placement::Position, region::same_rgb};
 use crate::{
     DibGraph,
     DibGraphOptions,
@@ -118,6 +118,13 @@ fn update(hwnd: HWND, image: &BaseImage) -> Result<(), Error> {
     Ok(())
 }
 
+impl WindowState {
+    /// 裏画面ではなく、利用者の画像を、透明な部分を持つウィンドウに表示しているか。
+    pub(crate) fn shows_layered_image(&self) -> bool {
+        self.special.shows_image.get() && self.layout.get().is_layered()
+    }
+}
+
 impl Inner {
     /// 今の設定で、透明な部分を持つウィンドウになっているか。
     pub(crate) fn is_layered(&self) -> bool {
@@ -143,7 +150,9 @@ impl Inner {
         let hwnd = self.window.library_hwnd()?;
         apply_trans_color(image, trans_color)?;
         let image = layered_image(image, AlphaMode::Premultiplied, self.window_frame()?)?;
-        update(hwnd, &image)
+        update(hwnd, &image)?;
+        self.window.special.shows_image.set(false);
+        Ok(())
     }
 
     fn update_layered_window<D: ImageData>(
@@ -159,7 +168,9 @@ impl Inner {
         if self.window.is_minimized() {
             return Ok(());
         }
-        update(hwnd, &layered_image(image, mode, self.window_frame()?)?)
+        update(hwnd, &layered_image(image, mode, self.window_frame()?)?)?;
+        self.window.special.shows_image.set(true);
+        Ok(())
     }
 }
 
@@ -216,6 +227,7 @@ impl Dx {
     ///
     /// `Some`にすると、[`Dx::screen_flip`]が、`trans_color`と同じ色の部分を透明に、ほかを不透明にして表示します。
     /// 透明な部分をクリックすると、後ろのウィンドウが受け取ります。アルファは使いません。
+    /// 画面の外側の、[`Dx::set_background_color`]の色になる部分も透明にします。
     /// 拡大して表示するときは、[`Dx::set_full_screen_scaling_mode`]の設定によらず、色を補間しません。
     /// `None`(既定値)なら、全体を不透明にして表示します。
     ///
@@ -281,6 +293,8 @@ impl Dx {
     ///
     /// `image`のアルファに合わせて、後ろのウィンドウが透けます。アルファを持たない画像は不透明です。
     /// クライアント領域は`image`と同じ大きさになります。ウィンドウの左上の位置は変わりません。最小化しているときは何もしません。
+    /// 内容は、次に[`Dx::screen_flip`]などで画面を表示するまで残ります。
+    /// フルスクリーンからウィンドウモードに戻した後は、もう一度呼んでください。
     ///
     /// 画像の一部だけを使うには、[`BaseImage::derivation`]で切り出したイメージを渡します。
     /// `UpdateLayerdWindowForBaseImageRect`と`UpdateLayerdWindowForSoftImageRect`に当たります。

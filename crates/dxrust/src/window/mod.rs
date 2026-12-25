@@ -373,6 +373,8 @@ pub(crate) struct WindowState {
     special: SpecialState,
     user_window: UserWindowConfig,
     drag_valid: Cell<bool>,
+    /// 利用者のウィンドウが、使う前からドロップを受け付けていたか。
+    accepted_files: Cell<bool>,
     drag_files: RefCell<DragFiles>,
     end_post_quit_message: Cell<bool>,
 }
@@ -409,6 +411,7 @@ impl WindowState {
             special: SpecialState::new(),
             user_window: config.user_window,
             drag_valid: Cell::new(false),
+            accepted_files: Cell::new(false),
             drag_files: RefCell::default(),
             // 初期化に失敗したときは送らないように、初期化の最後に設定する。
             end_post_quit_message: Cell::new(false),

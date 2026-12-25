@@ -4,9 +4,11 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{
     graph::{Rgba, base_image, clear, color},
-    window::{ColorWindow, client_rect, ex_style, handle, wait_screen, window_rect},
+    window::{ColorWindow, client_rect, ex_style, handle, redraw, send, wait_screen, window_rect},
 };
 use dxrust::{
     BaseImage,
@@ -39,6 +41,8 @@ use dxrust::{
             SWP_NOMOVE,
             SWP_NOSIZE,
             SetWindowPos,
+            WM_ACTIVATE,
+            WM_APP,
             WS_EX_LAYERED,
             WS_EX_TOOLWINDOW,
             WS_EX_TRANSPARENT,
@@ -288,6 +292,87 @@ fn 枠と拡大に合わせて裏画面の形を写す() {
     assert_region(ActualRgn::of(hwnd).region, size, |x, y| {
         (30..90).contains(&(x - left)) && (40..50).contains(&(y - top))
     });
+}
+
+#[test]
+fn 表示する範囲と画面の外側に合わせて裏画面の形を写す() {
+    let _lock = common::lock();
+    // 裏画面の(4, 0)から8×12の範囲だけを、3倍にして表示する。
+    let dx = borderless()
+        .graph_mode(16, 12)
+        .graph_display_area(Rect::new(4, 0, 12, 12))
+        .window_size_extend_rate(8.0, 4.0)
+        .init()
+        .unwrap();
+    clear(&dx, GREEN);
+    fill(&dx, Rect::new(0, 3, 6, 5), RED);
+    dx.update_trans_color_window_rgn(color(GREEN)).unwrap();
+    let client = client_rect(handle(&dx));
+    let (width, height) = (client.width() as i32, client.height() as i32);
+    assert_eq!((width % 8, height % 12), (0, 0));
+    let (x_rate, y_rate) = (width / 8, height / 12);
+    assert_region(
+        ActualRgn::of(handle(&dx)).region,
+        (width, height),
+        |x, y| (0..2).contains(&(x / x_rate)) && (3..5).contains(&(y / y_rate)),
+    );
+    drop(dx);
+
+    // 最大化すると、上下に画面の外側ができる。そこは形に含めない。
+    let dx = maximized().init().unwrap();
+    clear(&dx, RED);
+    dx.update_trans_color_window_rgn(color(GREEN)).unwrap();
+    let hwnd = handle(&dx);
+    let (window, client) = (window_rect(hwnd), client_rect(hwnd));
+    let region = ActualRgn::of(hwnd);
+    let at = |x: i32, y: i32| {
+        let offset = (client.left - window.left, client.top - window.top);
+        contains(region.region, x + offset.0, y + offset.1)
+    };
+    let (width, height) = (client.width() as i32, client.height() as i32);
+    let top = (height - width / 8) / 2;
+    for x in [0, width / 2, width - 1] {
+        for (y, expected) in [
+            (0, false),
+            (top - 2, false),
+            (top + 2, true),
+            (height / 2, true),
+            (height - top - 2, true),
+            (height - top + 2, false),
+            (height - 1, false),
+        ] {
+            assert_eq!(at(x, y), expected, "({x}, {y})");
+        }
+    }
+}
+
+/// 横長の裏画面を、最大化したウィンドウに表示する設定。上下に、画面の外側ができる。
+fn maximized() -> DxBuilder {
+    borderless()
+        .graph_mode(64, 8)
+        .window_style_mode(WindowStyleMode::StartMaximized)
+}
+
+#[test]
+fn 透過色がなければ画面の外側を背景色にする() {
+    let _lock = common::lock();
+    let dx = maximized()
+        .use_update_layered_window_flag(true)
+        .init()
+        .unwrap();
+    let _back = place_over_blue(&dx);
+    clear(&dx, RED);
+    dx.set_background_color(1, 2, 3, 0);
+    dx.screen_flip().unwrap();
+    let client = client_rect(handle(&dx));
+    for (y, expected) in [
+        (client.top, [1, 2, 3, 255]),
+        ((client.top + client.bottom) / 2, RED),
+    ] {
+        let rect = Rect::new(client.left, y, client.left + 4, y + 1);
+        let image = wait_screen(rect, |image| image.pixels == [expected; 4]);
+        assert_eq!(image.pixels, [expected; 4]);
+    }
 }
 
 #[test]
@@ -563,6 +648,78 @@ fn アルファのない画像は不透明にする() {
     let image = base_image(ColorData::XRGB8, 16, &[[200, 100, 50, 255]; 16 * 8]);
     dx.update_layered_window_for_base_image(&image).unwrap();
     assert_screen((16, 8), 0, |_, _| [200, 100, 50, 255]);
+}
+
+#[test]
+fn 枠のある様式でもクライアント領域に画像を表示する() {
+    let _lock = common::lock();
+    let dx = borderless()
+        .window_style_mode(WindowStyleMode::Default)
+        .use_update_layered_window_flag(true)
+        .init()
+        .unwrap();
+    let _back = place_over_blue(&dx);
+    let image = base_image(ColorData::XRGB8, 16, &[RED; 16 * 8]);
+    dx.update_layered_window_for_base_image(&image).unwrap();
+    let client = client_rect(handle(&dx));
+    assert_eq!((client.width(), client.height()), (16, 8));
+    let top = client.top - 100;
+    assert!(top > 0, "タイトルバーがない");
+    let (left, right) = (client.left - 100, client.right - 100);
+    // 枠とタイトルバーの部分は透明になる。
+    let size = (right + 2, top + 8 + 2);
+    assert_screen(size, 0, |x, y| {
+        let inside = (left..right).contains(&(x as i32)) && (top..top + 8).contains(&(y as i32));
+        if inside { RED } else { BLUE }
+    });
+}
+
+#[test]
+fn 画像で決めた内容を描き直しと停止で変えない() {
+    let _lock = common::lock();
+    let dx = borderless()
+        .use_update_layered_window_flag(true)
+        .init()
+        .unwrap();
+    dx.process_message().unwrap();
+    let _back = place_over_blue(&dx);
+    let hwnd = handle(&dx);
+    // 停止中の画像も、表示しない。
+    dx.load_pause_graph(&base_image(ColorData::XRGB8, 1, &[GREEN]))
+        .unwrap();
+    dx.set_always_run_flag(false);
+    let image = base_image(ColorData::XRGB8, 64, &[RED; 64 * 48]);
+    dx.update_layered_window_for_base_image(&image).unwrap();
+    let size = client_rect(hwnd);
+    let stop = |check: &dyn Fn()| {
+        send(hwnd, WM_ACTIVATE, 0, 0);
+        dx.set_hook_win_proc(move |_, message, _, _| {
+            if message == WM_APP {
+                redraw(hwnd);
+                send(hwnd, WM_ACTIVATE, 1, 0);
+            }
+            None
+        });
+        let sender = common::post_later(&dx, Duration::from_millis(300), WM_APP, 0);
+        dx.process_message().unwrap();
+        sender.join().unwrap();
+        check();
+    };
+    stop(&|| {
+        assert_eq!(client_rect(hwnd), size);
+        assert_screen((64, 48), 0, |_, _| RED);
+    });
+    redraw(hwnd);
+    assert_screen((64, 48), 0, |_, _| RED);
+
+    // 裏画面を表示した後は、停止中の画像と裏画面を表示する。
+    clear(&dx, [9, 8, 7, 255]);
+    dx.screen_flip().unwrap();
+    let shown = |expected| assert_screen((64, 48), 0, |_, _| expected);
+    shown([9, 8, 7, 255]);
+    stop(&|| shown(GREEN));
+    redraw(hwnd);
+    shown([9, 8, 7, 255]);
 }
 
 #[test]
