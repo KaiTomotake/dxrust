@@ -14,14 +14,16 @@ impl Dx {
     /// ID3v2と、ファイルの終わりにあるID3v1を読みます。同じ項目が両方にあれば、ID3v2のものを使います。
     /// どちらのタグもなければ`None`を返します。MP3ファイルかどうかは確かめません。
     ///
-    /// ジャケットの画像は、JPEGやPNGなどのファイルの内容のまま返すので、メモリから画像を作る関数に渡します。
+    /// ジャケットの画像は、JPEGやPNGなどのファイルの内容のまま返します。画像にするには、[`Dx::create_graph`]に渡します。
     ///
     /// ```no_run
+    /// use dxrust::GraphOptions;
+    ///
     /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
     /// if let Some(tag) = dx.mp3_tag_info("music.mp3")? {
     ///     println!("{}", tag.title.as_deref().unwrap_or("(曲名なし)"));
     ///     if let Some(picture) = &tag.picture {
-    ///         let jacket = dx.create_graph_from_mem(picture)?;
+    ///         let jacket = dx.create_graph(picture, &GraphOptions::default())?;
     ///     }
     /// }
     /// # Ok(())
