@@ -137,10 +137,11 @@ impl DirectInput {
     }
 }
 
-/// DirectInputを作る。COMが初期化済みのスレッドで呼び、COMの終了より前に手放す。
+/// DirectInputを作る。
 pub(super) fn create_direct_input() -> Result<IDirectInput8W, Error> {
     let instance = instance()?;
-    // SAFETY: 呼び出し側の約束により、COMは初期化済みで、手放すまで終了しない。
+    // SAFETY: 入力の準備は、`Inner`がCOMを初期化した後に、同じスレッドでだけ行う。`Inner`は、入力の装置を
+    // すべて手放してから、COMを終了する。
     let direct_input: IDirectInput8W =
         unsafe { CoCreateInstance(&CLSID_DirectInput8, None, CLSCTX_INPROC_SERVER) }
             .os("DirectInputの作成")
@@ -214,7 +215,7 @@ impl Device {
 
     /// 装置を、ほかのアプリと共有する方法を設定する。アクセス権がない間に呼ぶ。
     pub(super) fn set_cooperative_level(&self, window: HWND, level: u32) -> Result<(), OsError> {
-        // SAFETY: `window`は、このスレッドが作った最上位のウィンドウである。
+        // SAFETY: 前提条件はない。`window`が正しくなければ、エラーを返す。
         unsafe { self.0.SetCooperativeLevel(window, level) }
             .os("IDirectInputDevice8::SetCooperativeLevel")
     }

@@ -117,10 +117,23 @@ const AXES: [(GUID, usize); 6] = [
 
 /// 装置を見分ける値。検出し直しても変わらない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PadId {
+enum PadId {
     XInput(u32),
     DirectInput(GUID),
     Multimedia(u32),
+}
+
+/// 装置を検出し直すときに、同じ装置へ引き継ぐ値。
+pub(super) struct Snapshot {
+    id: PadId,
+    state: Result<PadState, OsError>,
+    vibration: Vibration,
+}
+
+impl Snapshot {
+    pub(super) fn is_of(&self, pad: &Pad) -> bool {
+        self.id == pad.id()
+    }
 }
 
 /// 装置から取得した状態。
@@ -154,19 +167,33 @@ enum Driver {
 
 impl Pad {
     fn new(driver: Driver) -> Self {
-        let xinput = matches!(driver, Driver::XInput(_)).then(JoypadXInputState::default);
-        let state = PadState {
-            xinput,
-            ..Default::default()
-        };
-        Self {
+        let pad = Self {
             driver,
-            state: Cell::new(Ok(state)),
+            state: Cell::new(Ok(PadState::default())),
             vibration: Cell::default(),
+        };
+        pad.clear();
+        pad
+    }
+
+    /// 検出し直す前の、同じ装置の状態を引き継ぐ。`vibrates`なら、振動も引き継ぐ。
+    pub(super) fn take_over(&self, old: &Snapshot, vibrates: bool) {
+        self.state.set(old.state.clone());
+        if vibrates {
+            self.vibration.set(old.vibration);
         }
     }
 
-    pub(super) fn id(&self) -> PadId {
+    /// 装置を手放した後も残す値を返す。
+    pub(super) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            id: self.id(),
+            state: self.state(),
+            vibration: self.vibration.get(),
+        }
+    }
+
+    fn id(&self) -> PadId {
         match &self.driver {
             Driver::XInput(pad) => PadId::XInput(pad.index),
             Driver::DirectInput(pad) => PadId::DirectInput(pad.info.guidInstance),
@@ -279,11 +306,21 @@ struct XInputPad {
 #[derive(Debug, Clone, Copy, Default)]
 struct Sent<T> {
     value: T,
-    /// 設定した時刻。一度も設定していなければ`None`。
+    /// 設定したか、その値のままだと確かめた時刻。一度も設定していなければ`None`。
     time: Option<Instant>,
+    /// 設定に失敗したか。
+    is_failed: bool,
 }
 
 impl<T> Sent<T> {
+    fn new(value: T, now: Instant, is_failed: bool) -> Self {
+        Self {
+            value,
+            time: Some(now),
+            is_failed,
+        }
+    }
+
     fn is_old(&self, now: Instant) -> bool {
         self.time
             .is_none_or(|time| now.duration_since(time) >= REFRESH_INTERVAL)
@@ -293,16 +330,16 @@ impl<T> Sent<T> {
 impl XInputPad {
     fn read(&self) -> Result<windows::Win32::UI::Input::XboxController::XINPUT_GAMEPAD, OsError> {
         match self.api.xinput_state(self.index) {
-            Err(error) if error.code() == ERROR_DEVICE_NOT_CONNECTED.to_hresult() => {
-                Ok(Default::default())
-            }
+            Err(error) if is_disconnected(&error) => Ok(Default::default()),
             result => result.os("XInputGetState"),
         }
     }
 
     fn vibrate(&self, powers: [u32; 2], now: Instant) {
         let sent = self.sent.get();
-        if powers == sent.value && (powers == [0; 2] || !sent.is_old(now)) {
+        // 止めた後は、失敗したときのほかは設定し直さない。
+        let refreshes = sent.is_failed || powers != [0; 2];
+        if powers == sent.value && !(refreshes && sent.is_old(now)) {
             return;
         }
         let speed = |power: u32| (power * u32::from(u16::MAX) / MAX_POWER) as u16;
@@ -310,13 +347,15 @@ impl XInputPad {
             wLeftMotorSpeed: speed(powers[0]),
             wRightMotorSpeed: speed(powers[1]),
         };
-        // 失敗するのは接続が切れたときなどで、`REFRESH_INTERVAL`ごとに設定し直すので、無視する。
-        let _ = self.api.set_xinput_vibration(self.index, vibration);
-        self.sent.set(Sent {
-            value: powers,
-            time: Some(now),
-        });
+        // 失敗するのは、接続が切れたときなど。`REFRESH_INTERVAL`ごとに設定し直す。
+        let result = self.api.set_xinput_vibration(self.index, vibration);
+        self.sent.set(Sent::new(powers, now, result.is_err()));
     }
+}
+
+/// XInputの装置が接続されていないことを表す失敗か。
+fn is_disconnected(error: &windows::core::Error) -> bool {
+    error.code() == ERROR_DEVICE_NOT_CONNECTED.to_hresult()
 }
 
 impl Drop for XInputPad {
@@ -541,13 +580,12 @@ impl Effect {
     fn new(device: &Device, motor: JoypadMotor) -> Result<Self, OsError> {
         let mut axes = [AXES[0].1 as u32, AXES[1].1 as u32];
         let mut direction = [0; 2];
-        let (id, coordinates) = match motor {
-            JoypadMotor::Left => (&GUID_ConstantForce, DIEFF_CARTESIAN),
-            JoypadMotor::Right => (&GUID_Sine, DIEFF_POLAR),
+        let id = match motor {
+            JoypadMotor::Left => &GUID_ConstantForce,
+            JoypadMotor::Right => &GUID_Sine,
         };
         let mut effect = None;
         with_parameters(motor, DI_FFNOMINALMAX, |parameters| {
-            parameters.dwFlags = coordinates | DIEFF_OBJECTOFFSETS;
             parameters.dwDuration = INFINITE;
             parameters.dwGain = DI_FFNOMINALMAX;
             parameters.dwTriggerButton = DIEB_NOTRIGGER;
@@ -568,12 +606,19 @@ impl Effect {
     /// 強さを変える。0なら止める。
     fn play(&self, power: u32, now: Instant) {
         let sent = self.sent.get();
-        if power == sent.value && (power == 0 || !sent.is_old(now) || self.is_playing()) {
-            return;
+        if power == sent.value {
+            // 止めた後は、失敗したときのほかは設定し直さない。
+            let refreshes = sent.is_failed || power != 0;
+            if !(refreshes && sent.is_old(now)) {
+                return;
+            }
+            if !sent.is_failed && self.is_playing() {
+                self.sent.set(Sent::new(power, now, false));
+                return;
+            }
         }
-        // 失敗するのは、占有できていないか、接続が切れたときなので、無視する。振動していなければ、
-        // `REFRESH_INTERVAL`ごとに始め直す。
-        let _ = if power == 0 {
+        // 失敗するのは、占有できていないか、接続が切れたときなど。`REFRESH_INTERVAL`ごとに設定し直す。
+        let result = if power == 0 {
             // SAFETY: 前提条件はない。
             unsafe { self.effect.Stop() }
         } else {
@@ -584,10 +629,7 @@ impl Effect {
                 unsafe { self.effect.SetParameters(parameters, flags) }
             })
         };
-        self.sent.set(Sent {
-            value: power,
-            time: Some(now),
-        });
+        self.sent.set(Sent::new(power, now, result.is_err()));
     }
 
     fn is_playing(&self) -> bool {
@@ -623,13 +665,21 @@ fn with_parameters<T>(
         // 原典と同じく、1.5秒の周期にする。
         dwPeriod: DI_SECONDS / 2 * 3,
     };
-    let (size, specific) = match motor {
-        JoypadMotor::Left => (size_of_val(&constant), from_mut(&mut constant).cast()),
-        JoypadMotor::Right => (size_of_val(&periodic), from_mut(&mut periodic).cast()),
+    let (coordinates, size, specific) = match motor {
+        JoypadMotor::Left => (
+            DIEFF_CARTESIAN,
+            size_of_val(&constant),
+            from_mut(&mut constant).cast(),
+        ),
+        JoypadMotor::Right => (
+            DIEFF_POLAR,
+            size_of_val(&periodic),
+            from_mut(&mut periodic).cast(),
+        ),
     };
     call(&mut DIEFFECT {
         dwSize: size_of::<DIEFFECT>() as u32,
-        dwFlags: 0,
+        dwFlags: coordinates | DIEFF_OBJECTOFFSETS,
         dwDuration: 0,
         dwSamplePeriod: 0,
         dwGain: 0,
@@ -661,14 +711,23 @@ pub(super) fn detect(
 ) -> Result<Detected, Error> {
     let mut detected = Detected::default();
     if config.use_xinput {
-        let connected = (0..XINPUT_PADS).filter(|index| api.xinput_state(*index).is_ok());
-        detected.pads.extend(connected.map(|index| {
-            Rc::new(Pad::new(Driver::XInput(XInputPad {
-                api: Rc::clone(api),
-                index,
-                sent: Cell::default(),
-            })))
-        }));
+        for index in 0..XINPUT_PADS {
+            match api.xinput_state(index) {
+                Ok(_) => detected
+                    .pads
+                    .push(Rc::new(Pad::new(Driver::XInput(XInputPad {
+                        api: Rc::clone(api),
+                        index,
+                        sent: Cell::default(),
+                    })))),
+                Err(error) if is_disconnected(&error) => {}
+                Err(error) => {
+                    let message =
+                        format!("XInputの{index}番の装置の状態を取得できませんでした: {error}");
+                    detected.failures.push(message);
+                }
+            }
+        }
     }
     // 同じ装置を、XInputと二重に使わない。
     let excluded = if detected.pads.is_empty() || config.use_xbox_controller_direct_input {

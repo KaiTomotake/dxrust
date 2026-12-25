@@ -33,13 +33,14 @@ use dxrust::{
     windows::{
         Win32::{
             Devices::HumanInterfaceDevice::{DIERR_INPUTLOST, DIJOYSTATE},
-            Foundation::{E_FAIL, ERROR_DEVICE_NOT_CONNECTED, LPARAM, WPARAM},
+            Foundation::{E_FAIL, E_NOTIMPL, ERROR_DEVICE_NOT_CONNECTED, LPARAM, WPARAM},
             Media::Multimedia::{JOYCAPSW, JOYINFOEX},
             UI::{
                 Input::{
                     KeyboardAndMouse::{
                         SetKeyboardState,
                         VIRTUAL_KEY,
+                        VK_LBUTTON,
                         VK_LEFT,
                         VK_RIGHT,
                         VK_SPACE,
@@ -49,7 +50,13 @@ use dxrust::{
                     },
                     XboxController::XINPUT_GAMEPAD,
                 },
-                WindowsAndMessaging::{SendMessageW, WM_ACTIVATE, WM_CLOSE, WM_DEVICECHANGE},
+                WindowsAndMessaging::{
+                    DestroyWindow,
+                    SendMessageW,
+                    WM_ACTIVATE,
+                    WM_CLOSE,
+                    WM_DEVICECHANGE,
+                },
             },
         },
         core::{GUID, HRESULT},
@@ -511,6 +518,8 @@ fn 準備できない装置を除いてログに書く() {
     let _lock = common::lock();
     let joypads = Joypads::install();
     joypads.plug_xinput(0);
+    joypads.plug_xinput(2);
+    joypads.lock().xinput[2].as_mut().unwrap().error = Some(E_FAIL);
     joypads.lock().names = None;
     joypads.plug_direct(1).lock().create_error = Some(E_FAIL);
     joypads.plug_direct(2);
@@ -530,6 +539,12 @@ fn 準備できない装置を除いてログに書く() {
     );
     assert!(log.contains("0x80004005"), "{log}");
     assert!(!log.contains("製品1"), "{log}");
+    assert!(
+        log.contains("XInputの2番の装置の状態を取得できませんでした"),
+        "{log}"
+    );
+    // 接続されていないだけなら、書かない。
+    assert!(!log.contains("XInputの1番"), "{log}");
     assert!(
         log.contains("XInputの装置の一覧を取得できませんでした"),
         "{log}"
@@ -583,6 +598,70 @@ fn 接続が変わると検出し直す() {
     // 変わらなければ、検出し直さない。
     process(&dx);
     assert_eq!(joypads.lock().direct_input_count, first + 1);
+    // 設定が同じときも、検出し直さない。
+    dx.set_use_joypad_vibration_flag(true).unwrap();
+    dx.set_use_xinput_flag(true).unwrap();
+    dx.set_joypad_not_direct_input_flag(false).unwrap();
+    assert_eq!(joypads.lock().direct_input_count, first + 1);
+}
+
+#[test]
+fn 検出の途中に変わるともう一度検出する() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    let device = joypads.plug_direct(1);
+    let dx = start(common::builder());
+    let first = joypads.lock().direct_input_count;
+    device.lock().notifies = true;
+    dx.re_setup_joypad().unwrap();
+    process(&dx);
+    assert_eq!(joypads.lock().direct_input_count, first + 2);
+    process(&dx);
+    assert_eq!(joypads.lock().direct_input_count, first + 2);
+}
+
+#[test]
+fn ログに書けなくても設定は変わる() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    let directory = TempDir::new();
+    joypads.plug_xinput(0);
+    joypads.plug_direct(1).lock().create_error = Some(E_FAIL);
+    let dx = start(
+        common::builder()
+            .out_application_log_valid_flag(true)
+            .application_log_save_directory(&directory.0),
+    );
+    assert_eq!(dx.joypad_num(), Ok(1));
+    // ファイルの全体をロックすると、ほかのハンドルからの書き込みが失敗する。
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.0.join("Log.txt"))
+        .unwrap();
+    file.lock().unwrap();
+    let result = dx.set_use_xinput_flag(false);
+    assert!(matches!(result, Err(Error::Log(_))), "{result:?}");
+    file.unlock().unwrap();
+    assert_eq!(dx.joypad_num(), Ok(0));
+    process(&dx);
+    assert_eq!(dx.joypad_num(), Ok(0));
+}
+
+#[test]
+fn ウィンドウがなくなると検出し直せない() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    joypads.plug_xinput(0);
+    let dx = start(common::builder());
+    // SAFETY: このスレッドが作ったウィンドウを破棄する。
+    unsafe { DestroyWindow(dx.main_window_handle().unwrap()) }.unwrap();
+    assert!(!dx.process_message().unwrap());
+    let destroyed = || Err(WindowError::Destroyed.into());
+    assert_eq!(dx.re_setup_joypad(), destroyed());
+    assert_eq!(dx.set_use_xinput_flag(false), destroyed());
+    assert_eq!(dx.set_use_joypad_vibration_flag(false), destroyed());
+    assert_eq!(dx.set_joypad_not_direct_input_flag(true), destroyed());
 }
 
 #[test]
@@ -635,7 +714,8 @@ fn 状態を取得できないとき() {
     set(Some(E_FAIL), None);
     assert_eq!(os_code(dx.joypad_input_state(first)), E_FAIL.0);
     assert_eq!(os_code(dx.joypad_xinput_state(first)), E_FAIL.0);
-    assert_eq!(os_code(dx.check_hit_key_all(CheckInput::PAD)), E_FAIL.0);
+    let hit = HitInput::Pad(second, JoypadInput::BUTTON_2);
+    assert_eq!(dx.check_hit_key_all(CheckInput::PAD), Ok(Some(hit)));
     assert_eq!(dx.joypad_input_state(second), Ok(JoypadInput::BUTTON_2));
     // 取得できるようになると、元に戻る。
     set(None, None);
@@ -808,7 +888,7 @@ fn 指定した時間だけ振動させる() {
     let joypads = Joypads::install();
     joypads.plug_xinput(0);
     let dx = active(common::builder());
-    let time = Duration::from_millis(1300);
+    let time = Duration::from_millis(3500);
     let begin = Instant::now();
     dx.start_joypad_vibration(Joypad::Pad1, 100, Some(time), LEFT)
         .unwrap();
@@ -824,12 +904,17 @@ fn 指定した時間だけ振動させる() {
         std::thread::sleep(Duration::from_millis(5));
     }
     // 装置が止めてしまっても続くように、1秒ごとに設定し直す。
-    let [(first, _), (again, refreshed), (last, stopped)] = speeds[..] else {
-        panic!("{speeds:?}");
+    let Some(((last, stopped), repeated)) = speeds.split_last() else {
+        panic!("振動していない");
     };
-    assert_eq!((first, again, last), ((6553, 0), (6553, 0), (0, 0)));
-    assert!(refreshed >= Duration::from_secs(1), "{refreshed:?}");
-    assert!(stopped >= time, "{stopped:?}");
+    assert_eq!(*last, (0, 0));
+    assert!(*stopped >= time, "{stopped:?}");
+    // 処理が遅れると、回数は減る。
+    assert!((2..=4).contains(&repeated.len()), "{repeated:?}");
+    for (count, (speed, elapsed)) in repeated.iter().enumerate() {
+        assert_eq!(*speed, (6553, 0));
+        assert!(*elapsed >= Duration::from_secs(count as u64));
+    }
 }
 
 #[test]
@@ -847,7 +932,19 @@ fn 非アクティブの間は振動を止める() {
     send(&dx, WM_ACTIVATE, 1);
     dx.set_always_run_flag(false);
     send(&dx, WM_ACTIVATE, 0);
-    let thread = common::post_later(&dx, Duration::from_millis(100), WM_ACTIVATE, 1);
+    // 止まってから、アクティブに戻す。止まらなければ、待つのをやめる。
+    let activate = common::poster(&dx, WM_ACTIVATE, 1);
+    let fake = joypads.clone();
+    let thread = std::thread::spawn(move || {
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_secs(20) {
+            if fake.lock().xinput[0].as_ref().unwrap().speeds == [(0, 0)] {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        activate();
+    });
     process(&dx);
     thread.join().unwrap();
     assert_eq!(joypads.take_speeds(0), [(0, 0), (65535, 65535)]);
@@ -1045,6 +1142,119 @@ fn 検出し直しても振動を続ける() {
 }
 
 #[test]
+fn 同じ製品の装置を見分けて振動を続ける() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    let devices = [joypads.plug_force_feedback(), joypads.plug_force_feedback()];
+    let dx = active(common::builder());
+    dx.start_joypad_vibration(Joypad::Pad2, 1000, None, None)
+        .unwrap();
+    dx.re_setup_joypad().unwrap();
+    assert_eq!(devices[0].lock().playing, [false; 2]);
+    assert_eq!(devices[1].lock().playing, [true; 2]);
+}
+
+#[test]
+fn 検出し直しても状態は変わらない() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    joypads.plug_xinput(1);
+    joypads.set_xinput(1, buttons(0x1000));
+    let device = joypads.plug_direct(1);
+    device.lock().state.rgbButtons[1] = 0x80;
+    let dx = start(common::builder());
+    let state = |pad| dx.joypad_input_state(pad);
+    // 状態を取得するのは、`process_message`だけである。
+    joypads.set_xinput(1, buttons(0));
+    device.lock().state.rgbButtons[1] = 0;
+    joypads.plug_xinput(0);
+    joypads.set_xinput(0, buttons(0x2000));
+    dx.re_setup_joypad().unwrap();
+    assert_eq!(state(Joypad::Pad1), Ok(JoypadInput::default()));
+    assert_eq!(state(Joypad::Pad2), Ok(JoypadInput::BUTTON_1));
+    let raw = dx.joypad_xinput_state(Joypad::Pad2).unwrap();
+    assert!(raw.buttons.is_pressed(XInputButton::A));
+    assert_eq!(state(Joypad::Pad3), Ok(JoypadInput::BUTTON_2));
+    dx.set_use_joypad_vibration_flag(false).unwrap();
+    assert_eq!(state(Joypad::Pad2), Ok(JoypadInput::BUTTON_1));
+    process(&dx);
+    assert_eq!(state(Joypad::Pad1), Ok(JoypadInput::BUTTON_2));
+    assert_eq!(state(Joypad::Pad2), Ok(JoypadInput::default()));
+    assert_eq!(state(Joypad::Pad3), Ok(JoypadInput::default()));
+}
+
+#[test]
+fn 振動を止められないと止め直す() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    joypads.plug_xinput(0);
+    let device = joypads.plug_force_feedback();
+    let dx = active(common::builder());
+    let pads = [Joypad::Pad1, Joypad::Pad2];
+    for pad in pads {
+        dx.start_joypad_vibration(pad, 1000, None, LEFT).unwrap();
+    }
+    let set_error = |error| {
+        joypads.lock().xinput[0].as_mut().unwrap().vibration_error = error;
+        device.lock().vibration_error = error;
+    };
+    joypads.take_speeds(0);
+    device.lock().take_events();
+    set_error(Some(E_FAIL));
+    let begin = Instant::now();
+    for pad in pads {
+        dx.stop_joypad_vibration(pad, None).unwrap();
+    }
+    process(&dx);
+    // 間隔を空けて、止め直す。
+    assert_eq!(joypads.take_speeds(0), [(0, 0)]);
+    assert_eq!(device.lock().take_events(), [Event::Stop(0)]);
+    set_error(None);
+    let (mut speeds, mut events) = (Vec::new(), Vec::new());
+    while speeds.is_empty() || events.is_empty() {
+        assert!(begin.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+        process(&dx);
+        speeds.extend(joypads.take_speeds(0));
+        events.extend(device.lock().take_events());
+    }
+    assert!(begin.elapsed() >= Duration::from_secs(1));
+    assert_eq!((speeds, events), (vec![(0, 0)], vec![Event::Stop(0)]));
+    assert_eq!(device.lock().playing, [false; 2]);
+    // 止めた後は、設定し直さない。
+    std::thread::sleep(Duration::from_millis(1100));
+    process(&dx);
+    assert_eq!(joypads.take_speeds(0), []);
+    assert_eq!(device.lock().take_events(), []);
+}
+
+#[test]
+fn 振動の状態は1秒ごとに調べる() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    let device = joypads.plug_force_feedback();
+    let dx = active(common::builder());
+    dx.start_joypad_vibration(Joypad::Pad1, 1000, None, LEFT)
+        .unwrap();
+    device.lock().take_events();
+    let begin = Instant::now();
+    while device.lock().status_count == 0 {
+        assert!(begin.elapsed() < Duration::from_secs(20));
+        process(&dx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let checked = Instant::now();
+    for _ in 0..10 {
+        process(&dx);
+    }
+    // 処理が遅れると、その間に1回ずつ増える。
+    let limit = 1 + checked.elapsed().as_secs() as usize + 1;
+    let count = device.lock().status_count;
+    assert!((1..=limit).contains(&count), "{count}");
+    assert_eq!(device.lock().take_events(), []);
+}
+
+#[test]
 fn 振動を使わない設定() {
     let _lock = common::lock();
     let joypads = Joypads::install();
@@ -1118,6 +1328,63 @@ fn 何か入力されているかを調べる() {
     assert_eq!(dx.check_hit_key_all(CheckInput::ALL), Ok(hit));
 }
 
+/// 左ボタンを押した状態にして、マウスの入力が見つかるようにする。
+fn press_mouse(dx: &Dx) -> (Keyboard, Option<HitInput>) {
+    let keyboard = Keyboard::press(&[VK_LBUTTON]);
+    process(dx);
+    let begin = Instant::now();
+    // 動かした直後に、Windowsがカーソルを前の位置へ戻すことがある。
+    loop {
+        dx.set_mouse_point(5, 5).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        let hit = dx.check_hit_key_all(CheckInput::MOUSE).unwrap();
+        if dx.mouse_point() == Ok((5, 5)) && matches!(hit, Some(HitInput::Mouse(_))) {
+            return (keyboard, hit);
+        }
+        assert!(begin.elapsed() < Duration::from_secs(20), "{hit:?}");
+    }
+}
+
+#[test]
+fn ジョイパッドをマウスより先に調べる() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    joypads.plug_xinput(0);
+    let dx = active(common::builder());
+    let (_keyboard, mouse) = press_mouse(&dx);
+    assert_eq!(dx.check_hit_key_all(CheckInput::ALL), Ok(mouse));
+    joypads.set_xinput(0, buttons(0x1000));
+    process(&dx);
+    let hit = Some(HitInput::Pad(Joypad::Pad1, JoypadInput::BUTTON_1));
+    assert_eq!(dx.check_hit_key_all(CheckInput::ALL), Ok(hit));
+}
+
+#[test]
+fn 状態を取得できない装置があってもほかの入力を調べる() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    let device = joypads.plug_direct(1);
+    let other = joypads.plug_direct(2);
+    let last = joypads.plug_direct(3);
+    let dx = active(common::builder());
+    device.lock().read_error = Some(E_FAIL);
+    last.lock().read_error = Some(E_NOTIMPL);
+    process(&dx);
+    let check = |check| dx.check_hit_key_all(check);
+    // 何も入力されていなければ、最初の失敗を返す。
+    assert_eq!(os_code(check(CheckInput::PAD)), E_FAIL.0);
+    assert_eq!(check(CheckInput::KEY), Ok(None));
+    let (keyboard, mouse) = press_mouse(&dx);
+    assert_eq!(check(CheckInput::ALL), Ok(mouse));
+    drop(keyboard);
+    process(&dx);
+    assert_eq!(os_code(check(CheckInput::ALL)), E_FAIL.0);
+    other.lock().state.rgbButtons[0] = 0x80;
+    process(&dx);
+    let hit = Some(HitInput::Pad(Joypad::Pad2, JoypadInput::BUTTON_1));
+    assert_eq!(check(CheckInput::ALL), Ok(hit));
+}
+
 #[test]
 fn ジョイパッドの入力を待つ() {
     let _lock = common::lock();
@@ -1131,10 +1398,17 @@ fn ジョイパッドの入力を待つ() {
     let close = common::poster(&dx, WM_CLOSE, 0);
     let (done, finished) = mpsc::channel();
     let thread = std::thread::spawn(move || {
-        for state in [buttons(0x1000), buttons(0), buttons(0x2000)] {
+        let reads = || fake.lock().xinput[0].as_ref().unwrap().reads;
+        let begin = Instant::now();
+        // それぞれの状態を、2回は取得させてから、次に進む。
+        for state in [buttons(0x1000), buttons(0)] {
             fake.set_xinput(0, state);
-            std::thread::sleep(Duration::from_millis(300));
+            let first = reads();
+            while reads() < first + 2 && begin.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
+        fake.set_xinput(0, buttons(0x2000));
         if finished.recv_timeout(Duration::from_secs(20)).is_err() {
             close();
         }

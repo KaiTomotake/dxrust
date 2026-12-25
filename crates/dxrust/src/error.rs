@@ -41,7 +41,7 @@ pub enum Error {
     /// 描画のエラーです。
     #[error(transparent)]
     Graphics(#[from] GraphicsError),
-    /// キーボード、マウス、タッチの入力のエラーです。
+    /// キーボード、マウス、タッチ、ジョイパッドの入力のエラーです。
     #[error(transparent)]
     Input(#[from] InputError),
     /// ログのエラーです。

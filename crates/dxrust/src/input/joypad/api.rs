@@ -173,3 +173,21 @@ impl XInput {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 実際の入力装置の名前を取得する() {
+        // 装置の数は環境によるが、名前はどれも`\\\\?\\`から始まる。
+        let names = System.raw_input_names().unwrap();
+        for name in &names {
+            assert!(
+                name.starts_with(r"\\?\") || name.starts_with(r"\??\"),
+                "{name}"
+            );
+            assert!(!name.contains('\0'), "{name}");
+        }
+    }
+}

@@ -231,10 +231,14 @@ impl Inner {
                 return Ok(Some(HitInput::Key(key)));
             }
         }
-        if check.contains(CheckInput::PAD)
-            && let Some((pad, hit)) = input.joypad.find_hit()?
-        {
-            return Ok(Some(HitInput::Pad(pad, hit)));
+        let mut result = Ok(None);
+        if check.contains(CheckInput::PAD) {
+            match input.joypad.find_hit() {
+                Ok(Some((pad, hit))) => return Ok(Some(HitInput::Pad(pad, hit))),
+                Ok(None) => {}
+                // ジョイパッドの失敗で、マウスの入力を見逃さない。
+                Err(error) => result = Err(error.into()),
+            }
         }
         if check.contains(CheckInput::MOUSE) {
             let buttons = input.buttons.get();
@@ -242,7 +246,7 @@ impl Inner {
                 return Ok(Some(HitInput::Mouse(buttons)));
             }
         }
-        Ok(None)
+        result
     }
 }
 
@@ -382,7 +386,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - 入力を使わない設定のときと、ジョイパッドの状態かカーソルの位置を取得できないときは[`Error::Input`]。
+    /// - 入力を使わない設定のときと、カーソルの位置を取得できないときは[`Error::Input`]。
+    /// - 状態を取得できないジョイパッドがあり、ほかに何も入力されていないときも[`Error::Input`]。
     /// - ウィンドウを使わない設定のときと、マウスを調べるときにウィンドウがなければ[`Error::Window`]。
     pub fn check_hit_key_all(&self, check: CheckInput) -> Result<Option<HitInput>, Error> {
         self.enter().check_hit_key_all(check)

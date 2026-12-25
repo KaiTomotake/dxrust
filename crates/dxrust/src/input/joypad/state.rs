@@ -481,6 +481,9 @@ impl XInputButton {
 pub struct XInputButtons(u16);
 
 impl XInputButtons {
+    /// [`XInputButton`]に対応するビット。
+    const DEFINED: u16 = 0xF3FF;
+
     /// ボタンが押されているかを返します。
     pub fn is_pressed(self, button: XInputButton) -> bool {
         self.0 & (1 << button as u8) != 0
@@ -529,7 +532,8 @@ pub struct JoypadXInputState {
 impl JoypadXInputState {
     pub(super) fn new(raw: &XINPUT_GAMEPAD) -> Self {
         Self {
-            buttons: XInputButtons(raw.wButtons.0),
+            // 番号の定義がないビットは除く。
+            buttons: XInputButtons(raw.wButtons.0 & XInputButtons::DEFINED),
             left_trigger: raw.bLeftTrigger,
             right_trigger: raw.bRightTrigger,
             thumb_lx: raw.sThumbLX,
@@ -891,6 +895,9 @@ mod tests {
         // 番号の定義がないビットは、ボタンとしない。
         let unknown = JoypadXInputState::new(&gamepad(0x0C00)).buttons;
         assert!(unknown.is_empty());
+        assert_eq!(unknown, XInputButtons::default());
+        let all = JoypadXInputState::new(&gamepad(0xFFFF)).buttons;
+        assert_eq!(all.iter().count(), 14);
         assert_eq!(format!("{:?}", XInputButtons(0x8001)), "{DpadUp, Y}");
     }
 

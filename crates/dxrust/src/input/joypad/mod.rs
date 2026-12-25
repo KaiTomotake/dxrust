@@ -132,15 +132,19 @@ impl JoypadState {
         }
     }
 
-    /// 接続されていて、何か入力されている最初のジョイパッドを返す。
+    /// 接続されていて、何か入力されている最初のジョイパッドを返す。なければ、状態を取得できなかった
+    /// ジョイパッドの、最初の原因を返す。
     pub(super) fn find_hit(&self) -> Result<Option<(Joypad, JoypadInput)>, InputError> {
+        let mut result = Ok(None);
         for pad in Joypad::ALL {
-            let input = JoypadInput::from_state(&self.state(pad)?);
-            if !input.is_empty() {
-                return Ok(Some((pad, input)));
+            match self.state(pad).map(|state| JoypadInput::from_state(&state)) {
+                Ok(input) if !input.is_empty() => return Ok(Some((pad, input))),
+                Ok(_) => {}
+                // 1台の失敗で、ほかの装置の入力を見逃さない。
+                Err(error) => result = result.and(Err(error)),
             }
         }
-        Ok(None)
+        result
     }
 }
 
@@ -149,17 +153,14 @@ impl Inner {
         Ok(&self.input()?.joypad)
     }
 
-    /// 装置を検出し直す。同じ装置の振動は続ける。
+    /// 装置を検出し直す。同じ装置では、取得した状態を残し、振動を続ける。
     ///
     /// 失敗したときは、ジョイパッドが1つもない状態になる。
     pub(super) fn set_up_joypads(&self) -> Result<(), Error> {
         let window = self.window.hwnd()?;
         let joypad = self.joypad()?;
         let old = joypad.pads.take();
-        let vibrations: Vec<_> = old
-            .iter()
-            .map(|pad| (pad.id(), pad.vibration.get()))
-            .collect();
+        let snapshots: Vec<_> = old.iter().map(|pad| pad.snapshot()).collect();
         // 同じ装置を占有できるように、先に手放す。
         drop(old);
         let config = joypad.config.get();
@@ -168,12 +169,9 @@ impl Inner {
         let detected = detect(&joypad.api, &config, window).inspect_err(|_| {
             joypad.is_changed.set(true);
         })?;
-        if config.use_vibration {
-            for pad in &detected.pads {
-                let found = vibrations.iter().find(|(id, _)| *id == pad.id());
-                if let Some((_, vibration)) = found {
-                    pad.vibration.set(*vibration);
-                }
+        for pad in &detected.pads {
+            if let Some(old) = snapshots.iter().find(|old| old.is_of(pad)) {
+                pad.take_over(old, config.use_vibration);
             }
         }
         joypad.pads.replace(detected.pads);
@@ -345,6 +343,8 @@ const XINPUT_NAME: &str = "Controller (XBOX 360 For Windows)";
 impl DxBuilder {
     /// ジョイパッドにDirectInputを使わないかを設定します。
     /// [`Dx::set_joypad_not_direct_input_flag`]を参照してください。
+    ///
+    /// 既定値の`false`では、DirectInputを使えないと[`DxBuilder::init`]が[`Error::Input`]を返します。
     pub fn joypad_not_direct_input_flag(mut self, not_use: bool) -> Self {
         self.input.joypad.not_direct_input = not_use;
         self
@@ -387,11 +387,16 @@ impl DxBuilder {
 /// 状態は[`Dx::process_message`]が取得し、次に呼ぶまで変わりません。ウィンドウが非アクティブの間も取得します。
 /// 接続と切断は[`Dx::process_message`]が調べ、番号を付け直します。
 ///
+/// [`Dx::re_setup_joypad`]と、設定を変える関数でジョイパッドを検出し直しても、同じ装置を同じ方法で使うなら、
+/// 状態は変わりません。ほかのジョイパッドは、次に[`Dx::process_message`]を呼ぶまで、何も入力されていない
+/// ものとします。
+///
 /// # Errors
 ///
 /// どの関数も、入力を使わない設定のときは[`Error::Input`]を、ウィンドウを使わない設定のときは
 /// [`Error::Window`]を返します。装置から状態を取得できなかったときは、そのジョイパッドの状態を返す関数が
 /// [`Error::Input`]を返します。接続が切れたときは失敗とせず、何も入力されていないものとします。
+/// Windowsの標準の機能を使うときは、原因を区別できないため、どの失敗も接続が切れたものとします。
 impl Dx {
     /// 接続されているジョイパッドの数を返します。`GetJoypadNum`に当たります。
     ///
@@ -599,7 +604,8 @@ impl Dx {
 
     /// 1つのジョイパッドの、スティックとトリガーの無効な範囲を設定します。`SetJoypadDeadZone`に当たります。
     ///
-    /// 傾きの割合が`zone`以下なら、傾きがないものとします。0.0から1.0で、既定値は0.35です。次に
+    /// 傾きの割合が`zone`以下なら、傾きがないものとします。ただし、いっぱいに倒したときは、`zone`が1.0でも
+    /// 傾きがあるものとします。`zone`は0.0から1.0で、既定値は0.35です。次に
     /// [`Dx::process_message`]を呼ぶと反映されます。設定は番号ごとに保存し、接続されていなくても設定できます。
     ///
     /// # Errors
