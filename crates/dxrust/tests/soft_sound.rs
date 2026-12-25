@@ -121,7 +121,11 @@ fn 読み書きの失敗を返す() {
     // 使わない設定にした処理は、ここでも使わない。
     let path = dir.0.join("a.wav");
     dx.save_soft_sound(&soft(MONO, &[1]), &path).unwrap();
-    dx.set_disable_read_sound_function_mask(&[ReadSoundFunction::Pcm]);
+    dx.set_disable_read_sound_function_mask(&[
+        ReadSoundFunction::Pcm,
+        ReadSoundFunction::Acm,
+        ReadSoundFunction::MediaFoundation,
+    ]);
     assert_eq!(dx.load_soft_sound(&path), unknown);
 }
 
