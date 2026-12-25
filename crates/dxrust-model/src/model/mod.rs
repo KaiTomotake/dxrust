@@ -8,6 +8,7 @@ mod source;
 
 pub use codes::*;
 pub use data::*;
+pub use normal::{face_tangents, orthonormal_tangents};
 pub(crate) use normal::{make_simple_normals, make_tangents, smooth_normals};
 pub(crate) use optimize::{position_optimize, re_make_normals};
 pub use pose::*;

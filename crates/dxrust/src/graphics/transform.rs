@@ -19,6 +19,16 @@ pub(super) type Matrix2d = [[f32; 3]; 3];
 /// 何も変えない`Matrix2d`。
 pub(super) const IDENTITY_2D: Matrix2d = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
+/// `matrix`を、4行4列の行列にする。変換した結果のZ座標は、いつも0になる。
+pub(super) fn from_matrix_2d(matrix: &Matrix2d) -> MatrixD {
+    let [x, y, origin] = matrix
+        .map(|row| row.map(f64::from))
+        .map(|[x, y, w]| [x, y, 0.0, w]);
+    MatrixD {
+        m: [x, y, [0.0; 4], origin],
+    }
+}
+
 /// 視点からz = 0の面までの距離に足す、既定の奥のクリップ面までの距離。原典の`DEFAULT_FAR`に当たる。
 const DEFAULT_FAR: f64 = 20000.0;
 

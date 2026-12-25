@@ -277,6 +277,8 @@ pub use graphics::{
     ShaderConstantBuffer,
     ShaderModel,
     ShaderType,
+    ShaderVertex2d,
+    ShaderVertex3d,
     ShadowMap,
     ShapeStyle,
     SurfaceColor,
@@ -285,6 +287,7 @@ pub use graphics::{
     TransColor,
     UseDisplay,
     Vertex2d,
+    Vertex2dShader,
     Vertex3d,
     Vertex3dShader,
     VertexBuffer,
@@ -292,6 +295,8 @@ pub use graphics::{
     VideoMemorySize,
     WriteZMode,
     ZBufferBitDepth,
+    calc_polygon_binormal_and_tangents_to_shader,
+    calc_polygon_indexed_binormal_and_tangents_to_shader,
 };
 pub use handle::HandleType;
 pub use input::{

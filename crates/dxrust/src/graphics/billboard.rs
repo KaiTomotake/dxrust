@@ -1,6 +1,9 @@
 //! カメラの方を向く画像(ビルボード)の描画。
 
-use dxrust_core::math::{Real, Vector3, VectorD};
+use dxrust_core::{
+    Error as CoreError,
+    math::{Real, Vector3, VectorD},
+};
 
 use super::{
     Graph,
@@ -69,13 +72,49 @@ impl Default for RotaGraph3dStyle {
 
 /// 回転する前の、画像の範囲。カメラの右と上の向きの、3D空間での長さで表す。
 #[derive(Debug, Clone, Copy)]
-struct Board {
+pub(super) struct Board {
     /// 指定した座標から見た、画像の左下の位置。
     left_bottom: (f64, f64),
     size: (f64, f64),
     angle: f64,
     reverse: (bool, bool),
 }
+
+impl BillboardStyle {
+    /// 大きさが`width`×`height`の画像の範囲を求める。
+    pub(super) fn board(&self, (width, height): (f32, f32)) -> Result<Board, CoreError> {
+        let Self {
+            center: (center_x, center_y),
+            size,
+            angle,
+            reverse_x,
+            reverse_y,
+        } = *self;
+        check_finite("style", [center_x, center_y, size, angle])?;
+        let size = f64::from(size);
+        let size = (size, size * f64::from(height) / f64::from(width));
+        Ok(Board {
+            left_bottom: (-f64::from(center_x) * size.0, -f64::from(center_y) * size.1),
+            size,
+            angle: angle.into(),
+            reverse: (reverse_x, reverse_y),
+        })
+    }
+}
+
+impl Board {
+    /// 画像の左上、右上、左下、右下の位置。
+    fn corners(&self) -> [(f64, f64); 4] {
+        let (left, bottom) = self.left_bottom;
+        let (right, top) = (left + self.size.0, bottom + self.size.1);
+        let (sin, cos) = self.angle.sin_cos();
+        [(left, top), (right, top), (left, bottom), (right, bottom)]
+            .map(|(x, y)| (x * cos - y * sin, x * sin + y * cos))
+    }
+}
+
+/// 画像を2つの三角形に分ける、`Painter::board_vertices`の頂点の番号。
+pub(super) const BOARD_INDICES: [usize; 6] = [0, 1, 2, 3, 2, 1];
 
 impl Painter<'_> {
     /// `name`は、位置と大きさを決める引数の名前。
@@ -86,12 +125,16 @@ impl Painter<'_> {
         board: Board,
         trans: bool,
     ) -> Result<(), Error> {
-        let (left, bottom) = board.left_bottom;
-        let (right, top) = (left + board.size.0, bottom + board.size.1);
-        let (sin, cos) = board.angle.sin_cos();
-        let corners = [(left, top), (right, top), (left, bottom), (right, bottom)]
-            .map(|(x, y)| (x * cos - y * sin, x * sin + y * cos));
-        self.draw_corners(name, position, corners, board.reverse, trans)
+        self.draw_corners(name, position, board.corners(), board.reverse, trans)
+    }
+
+    /// `position`に置く`board`の、左上、右上、左下、右下の、ワールド行列で変換する前の座標と、テクスチャの座標。
+    pub(super) fn board_vertices(
+        &self,
+        position: VectorD,
+        board: &Board,
+    ) -> [(VectorD, [f32; 2]); 4] {
+        self.corner_vertices(position, board.corners(), board.reverse)
     }
 
     /// 画像の左上、右上、左下、右下を、`position`からカメラの右と上の向きに`corners`だけ離れた位置に描く。
@@ -100,9 +143,24 @@ impl Painter<'_> {
         name: &'static str,
         position: VectorD,
         corners: [(f64, f64); 4],
-        (reverse_x, reverse_y): (bool, bool),
+        reverse: (bool, bool),
         trans: bool,
     ) -> Result<(), Error> {
+        let diffuse = self.setting.diffuse_color();
+        let vertices = self
+            .corner_vertices(position, corners, reverse)
+            .map(|(position, uv)| LocalVertex::without_light(position, uv, diffuse));
+        let state = self.graph_state(Topology::Triangles, trans);
+        self.draw_3d(name, state, vertices, &BOARD_INDICES)
+    }
+
+    /// `position`からカメラの右と上の向きに`corners`だけ離れた4つの座標と、テクスチャの座標。
+    fn corner_vertices(
+        &self,
+        position: VectorD,
+        corners: [(f64, f64); 4],
+        (reverse_x, reverse_y): (bool, bool),
+    ) -> [(VectorD, [f32; 2]); 4] {
         let [mut left, mut top, mut right, mut bottom] = self.area_uv();
         if reverse_x {
             std::mem::swap(&mut left, &mut right);
@@ -112,12 +170,10 @@ impl Painter<'_> {
         }
         let uvs = [[left, top], [right, top], [left, bottom], [right, bottom]];
         let (right, up) = self.billboard_axes();
-        let diffuse = self.setting.diffuse_color();
-        let vertices = corners.into_iter().zip(uvs).map(|((x, y), uv)| {
-            LocalVertex::without_light(position + right * x + up * y, uv, diffuse)
-        });
-        let state = self.graph_state(Topology::Triangles, trans);
-        self.draw_3d(name, state, vertices, &[0, 1, 2, 3, 2, 1])
+        std::array::from_fn(|i| {
+            let (x, y) = corners[i];
+            (position + right * x + up * y, uvs[i])
+        })
     }
 }
 
@@ -167,23 +223,7 @@ impl Dx {
     ) -> Result<(), Error> {
         self.enter();
         let position = check_position("position", position)?;
-        let BillboardStyle {
-            center: (center_x, center_y),
-            size,
-            angle,
-            reverse_x,
-            reverse_y,
-        } = *style;
-        check_finite("style", [center_x, center_y, size, angle])?;
-        let (width, height) = self.graph_size_f(graph)?;
-        let size = f64::from(size);
-        let size = (size, size * f64::from(height) / f64::from(width));
-        let board = Board {
-            left_bottom: (-f64::from(center_x) * size.0, -f64::from(center_y) * size.1),
-            size,
-            angle: angle.into(),
-            reverse: (reverse_x, reverse_y),
-        };
+        let board = style.board(self.graph_size_f(graph)?)?;
         self.polygon_painter(Some(graph))?
             .draw_board("position, style", position, board, trans)
     }

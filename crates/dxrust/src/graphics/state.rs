@@ -273,6 +273,11 @@ impl DrawSetting {
         self.alpha_test = other.alpha_test;
     }
 
+    /// 設定されたアルファテストの、比べ方と基準の値。設定されていなければ`None`。
+    pub(super) fn alpha_test(&self) -> Option<(CmpType, u8)> {
+        self.alpha_test
+    }
+
     /// 頂点の色。原典の`GetDiffuseColor`に当たる。
     pub(crate) fn diffuse_color(&self) -> ColorU8 {
         let [r, g, b] = self.bright;
