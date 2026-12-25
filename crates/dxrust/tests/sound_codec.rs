@@ -281,8 +281,11 @@ fn コーデックがなければエラーを返す() {
         dx.set_disable_read_sound_function_mask(&[Pcm, MediaFoundation]);
         let result = error(&unknown);
         assert!(
-            // ACMERR_NOTPOSSIBLE
-            matches!(result, SoundDataError::CodecUnavailable { code: 512, .. }),
+            // MMSYSERR_NODRIVERか、ACMERR_NOTPOSSIBLE。`acmFormatSuggest`は、どちらも返すことがある。
+            matches!(
+                result,
+                SoundDataError::CodecUnavailable { code: 6 | 512, .. }
+            ),
             "{result:?}"
         );
         // 0で割って異常終了するコーデックがあるので、渡さない。
@@ -541,7 +544,9 @@ fn encode(dir: &TempDir, wave: &Wave, subtype: &GUID, name: &str) -> Vec<u8> {
     let path = dir.0.join(name);
     wave.encode_file(subtype, &path)
         .unwrap_or_else(|error| panic!("{name}: {error}"));
-    std::fs::read(path).unwrap()
+    let image = std::fs::read(path).unwrap();
+    println!("{name}、{}チャンネル、{}バイト", wave.channels, image.len());
+    image
 }
 
 /// 試験に使う波形。長さは1.5秒。
@@ -567,7 +572,6 @@ fn osの符号化器で作ったファイルを復号する() {
             ("a.wma", &MFAudioFormat_WMAudioV9, WMA_LIMIT),
             ("a.flac", &MFAudioFormat_FLAC, exact),
         ] {
-            println!("{name}、{channels}チャンネル");
             let image = encode(&dir, &wave, subtype, name);
             let sound = dx.load_soft_sound(dir.0.join(name)).unwrap();
             if limit.ratio == f64::INFINITY {
@@ -710,7 +714,11 @@ fn 動画ファイルの音声を読む() {
     let expected: Vec<_> = (0..11025)
         .map(|position| (sound.sample)(position, 0))
         .collect();
-    assert_eq!(samples(&loaded), expected);
+    // Windowsは、AVIでは、読み始めの約2ミリ秒(44標本)の音を返さない。動画の試験でも確かめている。
+    let actual = samples(&loaded);
+    let missing = expected.len() - actual.len();
+    assert!(missing <= 45, "{missing}");
+    assert!(actual == expected[missing..]);
     // 音声がなければ、音として扱えない。
     let path = dir.write("b.avi", source(None).avi(24));
     let error = data_error(dx.load_soft_sound(path));

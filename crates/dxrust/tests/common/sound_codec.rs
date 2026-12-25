@@ -163,13 +163,17 @@ impl Wave {
             let flags = MFT_ENUM_FLAG_ALL.0 as u32;
             let types = MFTranscodeGetAudioOutputAvailableTypes(subtype, flags, None)?;
             let mut best = None;
+            let mut all = Vec::new();
             for index in 0..types.GetElementCount()? {
                 let media_type: IMFMediaType = types.GetElement(index)?.cast()?;
                 let number = |key| media_type.GetUINT32(key).unwrap_or(0);
                 let rate = number(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND);
                 let bits = number(&MF_MT_AUDIO_BITS_PER_SAMPLE);
-                if number(&MF_MT_AUDIO_SAMPLES_PER_SECOND) == self.samples_per_sec
-                    && number(&MF_MT_AUDIO_NUM_CHANNELS) == u32::from(self.channels)
+                let samples_per_sec = number(&MF_MT_AUDIO_SAMPLES_PER_SECOND);
+                let channels = number(&MF_MT_AUDIO_NUM_CHANNELS);
+                all.push((samples_per_sec, channels, bits, rate));
+                if samples_per_sec == self.samples_per_sec
+                    && channels == u32::from(self.channels)
                     && matches!(bits, 0 | 16)
                     && best.as_ref().is_none_or(|(best, _)| rate > *best)
                 {
@@ -177,7 +181,7 @@ impl Wave {
                 }
             }
             best.map(|(_, media_type)| media_type)
-                .ok_or_else(|| Error::new(E_FAIL, "対応する符号化の設定がありません"))
+                .ok_or_else(|| Error::new(E_FAIL, format!("設定がありません: {all:?}")))
         }
     }
 
