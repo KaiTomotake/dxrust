@@ -62,7 +62,7 @@ pub fn clamp_pan(pan: i32) -> i32 {
 }
 
 /// 音量を振幅の倍率に変換する。
-fn amplitude(volume: i32) -> f32 {
+pub(super) fn amplitude(volume: i32) -> f32 {
     if volume <= MIN_VOLUME {
         0.0
     } else {
@@ -111,11 +111,16 @@ fn speaker(position: u32) -> [f32; 2] {
     }
 }
 
+/// パンによる、左右の倍率を求める。
+pub(super) fn pan_gains(pan: i32) -> [f32; 2] {
+    [amplitude(-pan.max(0)), amplitude(pan.min(0))]
+}
+
 /// 各チャンネルを左右に振り分ける倍率を求める。
 ///
 /// `volumes`の数がチャンネルの数を表す。
 pub(super) fn gains(volumes: &[i32], channel_mask: u32, pan: i32) -> [[f32; 2]; 8] {
-    let pan = [amplitude(-pan.max(0)), amplitude(pan.min(0))];
+    let pan = pan_gains(pan);
     let mut mask = if channel_mask == 0 {
         default_mask(volumes.len())
     } else {

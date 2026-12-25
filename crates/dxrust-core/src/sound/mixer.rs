@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 
 use super::{
+    beep::Beep,
     level::{milli_seconds_to_samples, samples_to_milli_seconds},
     loop_area::LoopArea,
     player::SamplePlayer,
+    reverb::{Reverb, ReverbBuffer, SoundReverbParam},
     route::PlayPlan,
     source::SampleSource,
-    voice::{Params, SoundCurrentTimeType, Voice},
+    spatial::{Emitter, NextEmitter, SoundListener, check_radius, check_vector},
+    voice::{MixContext, Params, SoundCurrentTimeType, Voice},
 };
-use crate::{SoundDataError, SoundFormat};
+use crate::{Error, SoundDataError, SoundFormat, math::VectorD};
 
 /// ミキサーに登録した音の識別子です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,6 +30,8 @@ pub struct Mixer {
     paused: bool,
     /// 取り除いた後、まだ破棄していない音。
     finished: Vec<MixerSound>,
+    listener: SoundListener,
+    beep: Beep,
 }
 
 /// 音の再生の仕方の変更です。[`Mixer::plan`]に渡します。
@@ -58,7 +63,28 @@ impl Mixer {
             mixed: 0,
             paused: false,
             finished: Vec::new(),
+            listener: SoundListener::default(),
+            beep: Beep::default(),
         }
+    }
+
+    /// 3D音響で、音を聞く側の状態を返します。変えると、次に混ぜる音から適用します。
+    pub fn listener_mut(&mut self) -> &mut SoundListener {
+        &mut self.listener
+    }
+
+    /// ビープ音の周波数(Hz)を設定します。鳴っている間に変えると、続けて新しい高さで鳴らします。
+    ///
+    /// # Errors
+    ///
+    /// 1から22050までにないときは[`Error::InvalidArgument`]。
+    pub fn set_beep_frequency(&mut self, frequency: u32) -> Result<(), Error> {
+        self.beep.set_frequency(frequency)
+    }
+
+    /// ビープ音を鳴らし続けるか、止めます。
+    pub fn set_beep_playing(&mut self, playing: bool) {
+        self.beep.set_playing(playing);
     }
 
     /// これまでに混ぜたフレームの数を返します。
@@ -74,16 +100,37 @@ impl Mixer {
         source: S,
         others: impl IntoIterator<Item = S>,
     ) -> SoundId {
+        self.add_sound(source, others, false)
+    }
+
+    /// 3D音響で鳴らす音を登録します。引数は[`Self::add`]と同じです。
+    ///
+    /// 音源は原点に置きます。すべてのチャンネルの音を足し合わせ、リスナーとの位置の関係に合わせて鳴らします。
+    pub fn add_3d<S: SampleSource + 'static>(
+        &mut self,
+        source: S,
+        others: impl IntoIterator<Item = S>,
+    ) -> SoundId {
+        self.add_sound(source, others, true)
+    }
+
+    fn add_sound<S: SampleSource + 'static>(
+        &mut self,
+        source: S,
+        others: impl IntoIterator<Item = S>,
+        is_3d: bool,
+    ) -> SoundId {
         let format = source.format();
         let params = Params {
             volumes: vec![0; format.channels.into()],
             pan: 0,
             frequency: format.samples_per_sec,
+            emitter: Emitter::default(),
         };
         let total_samples = source.total_samples();
         let voices = std::iter::once(source)
             .chain(others)
-            .map(|source| Voice::new(Box::new(source), params.clone()))
+            .map(|source| Voice::new(Box::new(source), params.clone(), is_3d))
             .collect();
         let mut sound = MixerSound {
             samples_per_sec: format.samples_per_sec,
@@ -98,8 +145,9 @@ impl Mixer {
             loop_area: LoopArea::default(),
             delete_on_finish: false,
             released: false,
+            reverb: is_3d.then(Reverb::default),
         };
-        sound.announce();
+        sound.announce(&self.listener);
         let id = self.new_id();
         self.sounds.insert(id, sound);
         id
@@ -150,7 +198,7 @@ impl Mixer {
     /// 間は、鳴り終わるまで残します。
     pub fn release(&mut self, id: SoundId) -> Option<MixerSound> {
         let sound = self.sounds.get_mut(&id)?;
-        if sound.delete_on_finish && sound.is_playing() {
+        if sound.delete_on_finish && sound.is_sounding() {
             sound.released = true;
             None
         } else {
@@ -173,17 +221,25 @@ impl Mixer {
         self.sounds.len()
     }
 
+    /// 登録したすべての音を、設定を変えられる形で返します。
+    pub fn sounds_mut(&mut self) -> impl Iterator<Item = &mut MixerSound> {
+        self.sounds.values_mut()
+    }
+
     /// すべての音の再生位置を止めるか、再び進めます。止めている間は、無音を作ります。
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
     }
 
-    /// すべての音の再生を止めます。プレイヤーは止めません。
+    /// すべての音の再生と残響を止めます。プレイヤーとビープ音は止めません。
     ///
     /// 鳴り終わるのを待っていた音は取り除きます。[`Self::take_finished`]で受け取ってください。
     pub fn stop_all(&mut self) {
         for sound in self.sounds.values_mut() {
-            sound.stop(self.mixed);
+            sound.stop(self.mixed, &self.listener);
+            if let Some(reverb) = &mut sound.reverb {
+                reverb.stop();
+            }
         }
         self.remove_finished();
     }
@@ -191,7 +247,7 @@ impl Mixer {
     fn remove_finished(&mut self) {
         let finished = self
             .sounds
-            .extract_if(.., |_, sound| sound.released && !sound.is_playing());
+            .extract_if(.., |_, sound| sound.released && !sound.is_sounding());
         self.finished.extend(finished.map(|(_, sound)| sound));
     }
 
@@ -207,18 +263,17 @@ impl Mixer {
     /// [`Self::take_finished`]で受け取ってください。
     pub fn render(&mut self, output: &mut [[f32; 2]]) {
         output.fill([0.0; 2]);
+        let context = MixContext {
+            frame: self.mixed,
+            out_rate: self.samples_per_sec,
+            paused: self.paused,
+            listener: &self.listener,
+        };
         for sound in self.sounds.values_mut() {
-            for voice in &mut sound.voices {
-                voice.mix(
-                    output,
-                    sound.loop_area,
-                    self.mixed,
-                    self.samples_per_sec,
-                    self.paused,
-                );
-            }
+            sound.mix(output, context);
         }
         if !self.paused {
+            self.beep.mix(output, self.samples_per_sec);
             for player in self.players.values_mut() {
                 player.mix(output, self.mixed);
             }
@@ -242,7 +297,7 @@ impl Mixer {
     pub fn play(&mut self, id: SoundId, looping: bool, top_position: bool) {
         let frame = self.mixed;
         if let Some(sound) = self.sounds.get_mut(&id) {
-            sound.play(looping, top_position, frame);
+            sound.play(looping, top_position, frame, &self.listener);
         }
     }
 
@@ -254,9 +309,9 @@ impl Mixer {
         };
         if next_loop_end {
             sound.voices.iter_mut().for_each(Voice::stop_at_loop_end);
-            sound.announce();
+            sound.announce(&self.listener);
         } else {
-            sound.stop(frame);
+            sound.stop(frame, &self.listener);
         }
     }
 
@@ -294,7 +349,7 @@ impl Mixer {
         if let Some(voice) = sound.voices.get_mut(sound.current) {
             voice.move_to(position, frame);
         }
-        sound.announce();
+        sound.announce(&self.listener);
         Ok(())
     }
 
@@ -320,7 +375,7 @@ impl Mixer {
                 }
             }
         }
-        sound.announce();
+        sound.announce(&self.listener);
         Ok(())
     }
 
@@ -343,7 +398,7 @@ impl Mixer {
         let Some(voice) = sound.current() else {
             return Ok(None);
         };
-        let mut plan = voice.plan(sound.loop_area);
+        let mut plan = voice.plan(sound.loop_area, &self.listener);
         match change {
             PlanChange::Play {
                 looping,
@@ -357,8 +412,8 @@ impl Mixer {
                 } else {
                     voice.resume_position()
                 };
-                plan = voice.plan_from(position, sound.loop_area, looping);
-                plan.frequency = sound.next.frequency.unwrap_or(sound.params.frequency);
+                plan = voice.plan_from(position, sound.loop_area, looping, &self.listener);
+                plan.frequency = voice.heard_frequency(&sound.next_params(), &self.listener);
             }
             PlanChange::StopAtLoopEnd => {
                 if !sound.is_playing() {
@@ -393,6 +448,7 @@ struct NextPlay {
     volumes: Vec<Option<i32>>,
     pan: Option<i32>,
     frequency: Option<u32>,
+    emitter: NextEmitter,
 }
 
 /// ミキサーに登録した1つの音です。
@@ -408,6 +464,8 @@ pub struct MixerSound {
     delete_on_finish: bool,
     /// 持ち主がいなくなり、鳴り終わるのを待っている。
     released: bool,
+    /// 3D音響で鳴らさない音では`None`。
+    reverb: Option<Reverb>,
 }
 
 impl MixerSound {
@@ -415,8 +473,27 @@ impl MixerSound {
         self.voices.get(self.current)
     }
 
-    fn is_playing(&self) -> bool {
+    /// 重ねた再生のどれかが、続いているかを返します。
+    pub fn is_playing(&self) -> bool {
         self.voices.iter().any(Voice::is_playing)
+    }
+
+    /// 再生中か、残響が残っているか。
+    fn is_sounding(&self) -> bool {
+        self.is_playing() || self.reverb.as_ref().is_some_and(Reverb::is_ringing)
+    }
+
+    /// `output`に音を加える。
+    fn mix(&mut self, output: &mut [[f32; 2]], context: MixContext<'_>) {
+        // 止めている間は、残響も止めておく。
+        let mut reverb = self.reverb.as_mut().filter(|_| !context.paused);
+        let mut input = (reverb.as_mut()).and_then(|reverb| reverb.input(output.len()));
+        for voice in &mut self.voices {
+            voice.mix(output, input.as_deref_mut(), self.loop_area, context);
+        }
+        if let Some(reverb) = reverb {
+            reverb.mix(output);
+        }
     }
 
     /// 重ねて鳴らさない音か。
@@ -433,38 +510,49 @@ impl MixerSound {
         }
     }
 
-    fn play(&mut self, looping: bool, top_position: bool, frame: u64) {
+    /// 次の再生に使う設定を返す。
+    fn next_params(&self) -> Params {
+        let volumes = self.params.volumes.iter().zip(&self.next.volumes);
+        Params {
+            volumes: volumes.map(|(base, next)| next.unwrap_or(*base)).collect(),
+            pan: self.next.pan.unwrap_or(self.params.pan),
+            frequency: self.next.frequency.unwrap_or(self.params.frequency),
+            emitter: self.next.emitter.apply_to(self.params.emitter),
+        }
+    }
+
+    fn play(&mut self, looping: bool, top_position: bool, frame: u64, listener: &SoundListener) {
         let previous = self.current().map_or(0, Voice::resume_position);
         let index = self.next_index();
-        let voice = &mut self.voices[index];
-        if !top_position && voice.is_playing() {
+        if !top_position && self.voices[index].is_playing() {
             return;
         }
         self.current = index;
 
-        voice.params = self.params.clone();
-        for (volume, next) in voice.params.volumes.iter_mut().zip(&mut self.next.volumes) {
-            *volume = next.take().unwrap_or(*volume);
-        }
-        voice.params.pan = self.next.pan.take().unwrap_or(self.params.pan);
-        voice.params.frequency = self.next.frequency.take().unwrap_or(self.params.frequency);
+        let params = self.next_params();
+        self.next = NextPlay {
+            volumes: vec![None; params.volumes.len()],
+            ..NextPlay::default()
+        };
+        let voice = &mut self.voices[index];
+        voice.params = params;
 
         let position = if top_position { 0 } else { previous };
         voice.play(position, looping, frame);
-        self.announce();
+        self.announce(listener);
     }
 
-    fn stop(&mut self, frame: u64) {
+    fn stop(&mut self, frame: u64, listener: &SoundListener) {
         for voice in &mut self.voices {
             voice.stop(frame);
         }
-        self.announce();
+        self.announce(listener);
     }
 
     /// これから再生する位置を、供給元に伝える。
-    fn announce(&mut self) {
+    fn announce(&mut self, listener: &SoundListener) {
         for voice in &mut self.voices {
-            voice.announce(self.loop_area);
+            voice.announce(self.loop_area, listener);
         }
     }
 
@@ -606,5 +694,137 @@ impl MixerSound {
     }
 }
 
+/// 3D音響の設定です。長さの単位はメートルです。
+///
+/// 3D音響で鳴らさない音では、どの関数も[`SoundDataError::Not3dSound`]を返します。
+impl MixerSound {
+    /// 3D音響で鳴らす音かを返します。
+    pub fn is_3d(&self) -> bool {
+        self.reverb.is_some()
+    }
+
+    fn reverb(&self) -> Result<&Reverb, SoundDataError> {
+        self.reverb.as_ref().ok_or(SoundDataError::Not3dSound)
+    }
+
+    /// すべての再生の音源と、これからの再生の音源を変える。
+    fn change_emitters(&mut self, change: impl Fn(&mut Emitter)) {
+        change(&mut self.params.emitter);
+        for voice in &mut self.voices {
+            change(&mut voice.params.emitter);
+        }
+    }
+
+    /// 音源の位置を設定します。
+    ///
+    /// # Errors
+    ///
+    /// 有限でない値があるときは[`Error::InvalidArgument`]。
+    pub fn set_3d_position(&mut self, position: VectorD) -> Result<(), Error> {
+        self.reverb()?;
+        check_vector("position", position)?;
+        self.change_emitters(|emitter| emitter.position = position);
+        Ok(())
+    }
+
+    /// 音が聞こえる距離を設定します。
+    ///
+    /// # Errors
+    ///
+    /// 0より大きい有限の値でないときは[`Error::InvalidArgument`]。
+    pub fn set_3d_radius(&mut self, radius: f64) -> Result<(), Error> {
+        self.reverb()?;
+        check_radius(radius)?;
+        self.change_emitters(|emitter| emitter.radius = radius);
+        Ok(())
+    }
+
+    /// 音源が1秒間に進む距離を設定します。
+    ///
+    /// # Errors
+    ///
+    /// 有限でない値があるときは[`Error::InvalidArgument`]。
+    pub fn set_3d_velocity(&mut self, velocity: VectorD) -> Result<(), Error> {
+        self.reverb()?;
+        check_vector("velocity", velocity)?;
+        self.change_emitters(|emitter| emitter.velocity = velocity);
+        Ok(())
+    }
+
+    /// 次の再生だけに使う音源の位置を設定します。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::set_3d_position`]と同じです。
+    pub fn set_next_3d_position(&mut self, position: VectorD) -> Result<(), Error> {
+        self.reverb()?;
+        check_vector("position", position)?;
+        self.next.emitter.position = Some(position);
+        Ok(())
+    }
+
+    /// 次の再生だけに使う、音が聞こえる距離を設定します。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::set_3d_radius`]と同じです。
+    pub fn set_next_3d_radius(&mut self, radius: f64) -> Result<(), Error> {
+        self.reverb()?;
+        check_radius(radius)?;
+        self.next.emitter.radius = Some(radius);
+        Ok(())
+    }
+
+    /// 次の再生だけに使う、音源が1秒間に進む距離を設定します。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::set_3d_velocity`]と同じです。
+    pub fn set_next_3d_velocity(&mut self, velocity: VectorD) -> Result<(), Error> {
+        self.reverb()?;
+        check_vector("velocity", velocity)?;
+        self.next.emitter.velocity = Some(velocity);
+        Ok(())
+    }
+
+    /// 残響の設定を返します。
+    ///
+    /// # Errors
+    ///
+    /// 3D音響で鳴らさない音では[`SoundDataError::Not3dSound`]。
+    pub fn reverb_param(&self) -> Result<SoundReverbParam, SoundDataError> {
+        Ok(self.reverb()?.param())
+    }
+
+    /// `param`を設定するときに、[`Self::set_reverb`]に[`ReverbBuffer`]を渡す必要があるかを返します。
+    ///
+    /// 3D音響で鳴らさない音、残響が聞こえない設定、前に渡した音では`false`です。
+    pub fn needs_reverb_buffer(&self, param: &SoundReverbParam) -> bool {
+        (self.reverb.as_ref()).is_some_and(|reverb| reverb.needs_buffer(param))
+    }
+
+    /// 残響を設定します。鳴っている残響にも、すぐに適用します。
+    ///
+    /// `buffer`には、[`Self::needs_reverb_buffer`]が`true`のとき、出力と同じサンプリング周波数で作った値を渡します。
+    /// `None`を渡すと、設定だけを変え、残響は鳴りません。使わなかった`buffer`は、ミキサーのロックを手放してから
+    /// 破棄できるように、そのまま返します。
+    ///
+    /// # Errors
+    ///
+    /// - `param`の値が範囲にないときは[`Error::InvalidArgument`]。
+    /// - 3D音響で鳴らさない音では[`SoundDataError::Not3dSound`]。
+    pub fn set_reverb(
+        &mut self,
+        param: SoundReverbParam,
+        buffer: Option<ReverbBuffer>,
+    ) -> Result<Option<ReverbBuffer>, Error> {
+        let reverb = self.reverb.as_mut().ok_or(SoundDataError::Not3dSound)?;
+        reverb.set_param(param, buffer)
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod spatial_tests;

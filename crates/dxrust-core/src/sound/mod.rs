@@ -3,6 +3,7 @@
 //! 音を鳴らす処理は、すべて[`Mixer`]が行います。`dxrust`は、混ぜた標本を出力機器に渡すだけです。
 //! 新しい種類の音は、[`SampleSource`]を実装して追加します。
 
+mod beep;
 mod clock;
 mod error;
 mod fft;
@@ -12,11 +13,14 @@ mod level;
 mod loop_area;
 mod mixer;
 mod pcm;
+mod pitch;
 mod player;
 mod resample;
+mod reverb;
 mod route;
 mod soft_sound;
 mod source;
+mod spatial;
 mod stream;
 mod stretch;
 mod voice;
@@ -37,10 +41,13 @@ pub use level::{
 pub use loop_area::LoopArea;
 pub use mixer::{Mixer, MixerSound, PlanChange, SoundId};
 pub use pcm::PcmSound;
+pub use pitch::{change_pitch, pitch_ratio};
 pub use player::{SamplePlayer, SoftSoundPlayerStock};
+pub use reverb::{ReverbBuffer, ReverbPreset, SoundReverbParam};
 pub use route::{PlayPlan, StreamSection};
 pub use soft_sound::SoftSound;
 pub use source::{MAX_CHANNELS, SampleSource};
+pub use spatial::SoundListener;
 pub use stream::{
     PreparedStream,
     SampleDecoder,

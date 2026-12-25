@@ -590,7 +590,7 @@ Zバッファ・フォグ・カリング・テクスチャ座標
 
 - 対象機能: `Set3DReverbParamSoundMem`、`Set3DPresetReverbParamSoundMem`、`Set3DReverbParamSoundMemAll`、`Set3DPresetReverbParamSoundMemAll`、`Get3DReverbParamSoundMem`、`Get3DPresetReverbParamSoundMem`など。全体は割り当て表の`u47-sound-3d`を参照
 - 原典: `DxSound.cpp`、`Windows/DxSoundWin.cpp`
-- 主なファイル: `crates/dxrust/src/sound/{spatial,reverb,pitch,beep}.rs`
+- 主なファイル: `crates/dxrust-core/src/sound/`と`crates/dxrust/src/sound/`の`{spatial,reverb,pitch,beep}.rs`
 - 完了条件: 距離減衰、左右の振り分け、ドップラー、残響の設定、音程と長さの変更を標本で試験する。
 
 ### u48-vorbis

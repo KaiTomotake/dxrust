@@ -4,6 +4,9 @@ use crate::FileIoError;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SoundDataError {
+    /// 3D音響で鳴らす音ではありません。
+    #[error("3D音響で鳴らす音ではありません")]
+    Not3dSound,
     /// 対応する音声ファイルの形式ではありません。使わない設定の形式も含みます。
     #[error("対応する音声ファイルの形式ではありません")]
     UnknownFileFormat,

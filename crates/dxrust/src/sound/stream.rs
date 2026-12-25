@@ -250,7 +250,8 @@ impl Dx {
     /// - スレッドを作れないときは[`SoundError::CreateThread`]。
     pub fn setup_stream_sound_mem(&self, stream: StreamSound) -> Result<Sound, Error> {
         self.enter();
-        self.register_sound(SoundInput::Stream(stream.0), 1, LoopArea::default())
+        let is_3d = self.create_3d_sound();
+        self.register_sound(SoundInput::Stream(stream.0), 1, LoopArea::default(), is_3d)
     }
 
     /// BGMに向いた設定で、音声ファイルを読み込みます。`LoadBGM`に当たります。
@@ -272,7 +273,7 @@ impl Dx {
         } else {
             SoundDataType::MemPress
         };
-        self.load_sound_file(path, 1, data_type)
+        self.load_sound_file(path, 1, data_type, self.create_3d_sound())
     }
 
     /// 音を読み込むときの、データの用意の仕方を設定します。`SetCreateSoundDataType`に当たります。

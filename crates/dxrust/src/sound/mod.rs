@@ -3,13 +3,17 @@
 //! 音を混ぜる処理は`dxrust_core::Mixer`にあり、ここでは公開する関数と、機器への出力を扱う。
 
 pub(crate) mod backend;
+mod beep;
 mod level;
 mod load;
 mod ogg;
+mod pitch;
 mod play;
 mod position;
+mod reverb;
 mod soft_player;
 mod soft_sound;
+mod spatial;
 mod stream;
 
 use std::{
@@ -33,6 +37,7 @@ use dxrust_core::{
 
 use self::{
     backend::{Backend, OutputThread, Shared, XAudio2},
+    pitch::PitchSettings,
     stream::StreamThread,
 };
 pub use self::{
@@ -47,16 +52,28 @@ use crate::{
 };
 
 /// 初期化前の設定。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct SoundConfig {
     /// 音の出力方式。`None`ならXAudio2を使う。
     pub(crate) backend: Option<Arc<dyn Backend>>,
+    /// 3D音響で、1メートルとする座標の長さ。
+    one_metre: f32,
+}
+
+impl Default for SoundConfig {
+    fn default() -> Self {
+        Self {
+            backend: None,
+            one_metre: 1.0,
+        }
+    }
 }
 
 impl fmt::Debug for SoundConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SoundConfig")
             .field("is_backend_default", &self.backend.is_none())
+            .field("one_metre", &self.one_metre)
             .finish()
     }
 }
@@ -71,6 +88,7 @@ pub(crate) struct SoundState {
     volume_curve: Cell<VolumeCurve>,
     current_time_type: Cell<SoundCurrentTimeType>,
     create: CreateSettings,
+    one_metre: f64,
 }
 
 /// 音を読み込むときに使う設定。
@@ -80,6 +98,8 @@ struct CreateSettings {
     ignore_loop_area: Cell<bool>,
     disabled_functions: RefCell<Vec<ReadSoundFunction>>,
     data_type: Cell<SoundDataType>,
+    pitch: Cell<PitchSettings>,
+    is_3d: Cell<bool>,
 }
 
 /// 読み込む音に設定するループ範囲。
@@ -104,6 +124,7 @@ impl SoundState {
             volume_curve: Cell::default(),
             current_time_type: Cell::default(),
             create: CreateSettings::default(),
+            one_metre: config.one_metre.into(),
         }
     }
 

@@ -71,6 +71,8 @@ impl Dx {
     /// `is_next_loop_end`を`true`にすると、すぐには止めず、今の周回をループの終わりまで再生してから止めます。
     /// [`StreamSound`](crate::StreamSound)で後に音を加えていれば、残りの繰り返しを飛ばし、後の音を1回ずつ再生してから止めます。
     ///
+    /// 3D音響の音の残響は、自然に消えるまで続きます。残響もすぐに消すときは、[`Dx::init_sound_mem`]を使います。
+    ///
     /// # Errors
     ///
     /// - 別の[`Dx`]で作った音を渡したときは[`Error::HandleOwnerMismatch`]。
@@ -136,7 +138,7 @@ impl Dx {
         })
     }
 
-    /// すべての音の再生を止めます。`InitSoundMem`に当たります。
+    /// すべての音の再生と残響を止めます。`InitSoundMem`に当たります。
     ///
     /// [`Dx::play_sound_file`]で再生した音は解放します。ほかの音は、[`Sound`]を破棄したときに解放します。
     pub fn init_sound_mem(&self) {
