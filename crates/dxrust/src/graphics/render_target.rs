@@ -695,12 +695,13 @@ impl Dx {
             surface.keep_mip_maps(&screen);
         }
         let old = graphics.target.replace(Target::new(draw_screen, screen));
-        drop(old);
         self.update_draw_setting(|setting| {
             if reset {
                 setting.reset_area();
             }
         });
+        // 画像の破棄は、利用者の作成元を破棄することがあるため、設定を終えてから行う。
+        drop(old);
         Ok(())
     }
 
@@ -751,7 +752,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 終了した[`Dx`]か別の[`Dx`]で作った画像のとき、[`Error::HandleOwnerMismatch`]を返します。
+    /// - 終了した[`Dx`]か別の[`Dx`]で作った画像のとき、[`Error::HandleOwnerMismatch`]を返します。
+    /// - デバイスが失われたときに捨てた画像のとき、[`GraphicsError::GraphDeleted`]を返します。
     pub fn check_draw_valid_graph(&self, graph: &Graph) -> Result<bool, Error> {
         Ok(graph.get(self.enter())?.is_draw_valid())
     }

@@ -704,6 +704,30 @@ fn 画像として使えないテクスチャに描く() {
     clear(&dx, RED);
     assert_eq!(dx.get_pixel(3, 3).unwrap(), color(RED));
     assert_pixels(&read(&dx, &source, 0), |_, _| RED);
+    let graph = dx.make_screen(16, 8, false).unwrap();
+    dx.get_draw_screen_graph(Rect::new(0, 0, 16, 8), &graph)
+        .unwrap();
+    assert_pixels(&read_back_graph(&dx, &graph, 0).unwrap(), |_, _| RED);
+}
+
+/// ビューを渡す前に、溜めていた描画を済ませる。
+#[test]
+fn 描画を済ませてから画像のビューを渡す() {
+    let _lock = common::lock();
+    let dx = init();
+    // コンテキストを得るときにも描画を済ませるので、先に得ておく。
+    let context = dx.direct3d11_device_context().unwrap();
+    let target = dx.make_screen(20, 10, false).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    dx.draw_box(Rect::new(0, 0, 20, 10), color(RED), ShapeStyle::Fill)
+        .unwrap();
+    let view = dx.graph_id3d11_render_target_view(&target).unwrap();
+    // SAFETY: ビューは、コンテキストと同じデバイスのものである。
+    unsafe { context.ClearRenderTargetView(&view, &[0.0, 1.0, 0.0, 1.0]) };
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    assert_pixels(&read_back_graph(&dx, &target, 0).unwrap(), |_, _| {
+        [0, 255, 0, 255]
+    });
 }
 
 /// 画像として使えないテクスチャの、小さいミップマップと、そのZバッファに描く。

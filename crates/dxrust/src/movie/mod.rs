@@ -32,6 +32,7 @@ use self::{
 use crate::{
     Error,
     Graph,
+    GraphicsError,
     OsError,
     app::Inner,
     graphics::{Restoring, ignore_device_lost},
@@ -353,6 +354,10 @@ impl MovieResource {
 
     /// 止まっていれば、今のフレームから再生を始める。
     fn play(&self, inner: &Inner, looping: bool) -> Result<(), Error> {
+        if self.graph.is_deleted() {
+            // 表示できないので、音声も鳴らさない。
+            return Err(GraphicsError::GraphDeleted.into());
+        }
         self.with_decoder(|decoder| {
             let (playing, frame, time) = self.timeline(|timeline| {
                 (

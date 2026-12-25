@@ -1,8 +1,8 @@
 //! グラフィックスデバイスを作り直す処理の試験。
 //!
 //! Direct3D 11には、デバイスを失わせる公開された関数がないため、`testing::lose_device`で、描画と表示の関数が
-//! DXGIの文書にあるエラーを返したことにする。期待値は、原典の`Graphics_RestoreOrChangeGraphSystem`と
-//! `Graphics_Image_ReloadFileGraphAll`の処理から決めた。
+//! DXGIの文書にあるエラーを返したことにする。期待値は、原典の
+//! `Graphics_RestoreOrChangeSetupGraphSystem`と`Graphics_Image_DefaultRestoreGraphFunction`の処理から決めた。
 
 #![cfg(windows)]
 
@@ -1301,6 +1301,26 @@ fn 描画の途中では作り直さない() {
     })
     .unwrap();
 
+    // 描画の設定を変える途中で、利用者の作成元が破棄される。
+    let dx = Rc::new(dx);
+    let calls = Rc::new(Cell::new(0));
+    let (weak, count) = (Rc::downgrade(&dx), Rc::clone(&calls));
+    let graph = on_drop_graph(&dx, move || {
+        let Some(dx) = weak.upgrade() else { return };
+        assert_graphics_error(dx.restore_graph_system(), GraphicsError::DeviceInUse);
+        // 失われていても、描画の途中では作り直さず、失われたことを返す。
+        lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
+        assert_lost(dx.screen_flip(), DXGI_ERROR_DEVICE_REMOVED);
+        count.set(count.get() + 1);
+    });
+    dx.set_mask_screen_graph(Some(&graph)).unwrap();
+    drop(graph);
+    dx.set_mask_screen_graph(None).unwrap();
+    assert_eq!(calls.get(), 1);
+    dx.screen_flip().unwrap();
+    clear(&dx, RED);
+    assert_eq!(screen(&dx).pixel(0, 0), RED);
+
     drop((shadow_map, dx));
     let dx = common::builder().not_draw(true).init().unwrap();
     assert_graphics_error(dx.restore_graph_system(), GraphicsError::Disabled);
@@ -1501,7 +1521,71 @@ fn 捨てた描画先の縦横比を残さない() {
     assert_eq!(actual, expected);
 }
 
-/// 作り直せていない間に画面の大きさを変えても、描画先の画像の設定は変わらない。
+/// 画面の大きさを変える途中でデバイスを失い、作り直せなくても、描画先に合わせて描く範囲を決める。
+#[test]
+fn 画面の大きさを変える途中で作り直せない() {
+    let _lock = common::lock();
+    for is_graph in [false, true] {
+        let dx = Rc::new(init());
+        let target = dx.make_screen(50, 40, false).unwrap();
+        if is_graph {
+            dx.set_draw_screen(&target).unwrap();
+        }
+        let area = Rect::new(1, 2, 30, 20);
+        dx.set_draw_area(area);
+        let weak = Rc::downgrade(&dx);
+        let calls = Rc::new(Cell::new(0));
+        let count = Rc::clone(&calls);
+        dx.set_hook_win_proc(move |_, message, _, _| {
+            if message == WM_SIZE
+                && count.get() == 0
+                && let Some(dx) = weak.upgrade()
+            {
+                count.set(1);
+                fail_device_rebuilds(&dx, 1, None);
+                assert_lost(dx.restore_graph_system(), DXGI_ERROR_DEVICE_REMOVED);
+            }
+            None
+        });
+        dx.set_graph_mode(400, 300).unwrap();
+        assert_eq!(calls.get(), 1);
+        dx.screen_flip().unwrap();
+        let expected = if is_graph {
+            area
+        } else {
+            Rect::new(0, 0, 400, 300)
+        };
+        assert_eq!(dx.draw_area(), expected);
+        dx.set_draw_screen(DrawScreen::Back).unwrap();
+        clear(&dx, RED);
+        assert_eq!(screen(&dx).pixel(399, 299), RED);
+        dx.clear_hook_win_proc();
+    }
+}
+
+/// 画像の一部を表す画像に、画像の全体と同じ大きさを転送しても、共有するほかの部分を変えない。
+#[test]
+fn 一部を表す画像への転送を戻す() {
+    let _lock = common::lock();
+    let dx = init();
+    let graph = pattern_graph(&dx, 1);
+    let part = dx.derivation_graph(&graph, Rect::new(4, 0, 8, 6)).unwrap();
+    dx.blt_to_graph(
+        &image(8, 6, pattern(2)),
+        0,
+        0,
+        &part,
+        &GraphOptions::default(),
+    )
+    .unwrap();
+    let (left, right) = (pattern(1), pattern(2));
+    let expected = |x, y| if x < 4 { left(x, y) } else { right(x - 4, y) };
+    assert_graph(&dx, &graph, expected);
+    recover(&dx);
+    assert_graph(&dx, &graph, expected);
+}
+
+/// 作り直せていない間は画面の大きさを変えられず、描画先の画像の設定も変わらない。
 #[test]
 fn 作り直せない間も画像の描く範囲を残す() {
     let _lock = common::lock();
@@ -1523,16 +1607,26 @@ fn 作り直せない間も画像の描く範囲を残す() {
 fn 作り直す前に加えた捨てる設定に従う() {
     let _lock = common::lock();
     let dx = init();
-    let target = dx.make_screen(50, 40, false).unwrap();
-    dx.set_draw_screen(&target).unwrap();
-    fail_device_rebuilds(&dx, 2, None);
-    lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
-    assert!(dx.screen_flip().is_err());
-    dx.set_device_lost_delete_graph_flag(&target, true).unwrap();
-    assert!(dx.screen_flip().is_err());
-    dx.screen_flip().unwrap();
-    assert!(matches!(dx.draw_screen(), DrawScreen::Back));
-    assert_eq!(dx.draw_screen_size(), (320, 240));
+    // 設定した後に、もう一度失敗してもしなくても、同じ結果になる。
+    for failures in [1, 2] {
+        let target = dx.make_screen(50, 40, false).unwrap();
+        dx.set_draw_screen(&target).unwrap();
+        fail_device_rebuilds(&dx, failures, None);
+        lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
+        assert!(dx.screen_flip().is_err());
+        dx.set_device_lost_delete_graph_flag(&target, true).unwrap();
+        for _ in 1..failures {
+            assert!(dx.screen_flip().is_err());
+        }
+        dx.screen_flip().unwrap();
+        assert_graphics_error(dx.graph_size(&target), GraphicsError::GraphDeleted);
+        assert_graphics_error(
+            dx.check_draw_valid_graph(&target),
+            GraphicsError::GraphDeleted,
+        );
+        assert!(matches!(dx.draw_screen(), DrawScreen::Back));
+        assert_eq!(dx.draw_screen_size(), (320, 240));
+    }
 }
 
 #[test]
@@ -1732,6 +1826,11 @@ fn 動画の今のフレームを戻す() {
     assert!(dx.process_message().unwrap());
     assert!(!dx.movie_state_to_graph(&movie).unwrap());
     dx.screen_flip().unwrap();
+    assert!(!dx.movie_state_to_graph(&movie).unwrap());
+    assert_graphics_error(
+        dx.play_movie_to_graph(&movie, PlayType::Loop),
+        GraphicsError::GraphDeleted,
+    );
     assert!(!dx.movie_state_to_graph(&movie).unwrap());
 }
 

@@ -316,9 +316,11 @@ impl Inner {
                 let pause_graph = graphics.create_pause_graph(Rc::clone(image))?;
                 graphics.pause_graph.replace(Some(pause_graph));
             }
-            if let Some((hwnd, scale)) = saved.flip_target {
-                self.restore_flip_target(&graphics, hwnd, scale)?;
-            }
+        }
+        // DXGIの関数がウィンドウプロシージャを呼ぶことがあるので、借用を終えてから作る。
+        let flip_target = (recovery.saved.borrow().as_ref()).and_then(|saved| saved.flip_target);
+        if let Some((hwnd, scale)) = flip_target {
+            self.restore_flip_target(&graphics, hwnd, scale)?;
         }
         // 上で確かめたので、必ずある。
         let Some(saved) = recovery.saved.take() else {
@@ -394,6 +396,9 @@ impl Dx {
                 callback(self);
             }
             self.enter().release_device(reason)?;
+        } else {
+            // 前に作り直せなかった後で加えた、画像を捨てる設定に従う。
+            self.enter().release_handles();
         }
         self.enter().rebuild_graphics().inspect_err(|error| {
             log(format_args!(
