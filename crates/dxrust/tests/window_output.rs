@@ -665,7 +665,8 @@ fn shown_while_waiting(dx: &Dx, shows_pause: bool) -> Image {
         match message {
             WM_PAINT => counter.set(counter.get() + 1),
             WM_APP => {
-                // バッファは2枚あるため、もう一度同じ内容を表示させる。
+                // バッファは2枚あるため、両方に同じ内容を表示させる。
+                redraw(hwnd);
                 redraw(hwnd);
                 send(hwnd, WM_ACTIVATE, 1, 0);
             }
