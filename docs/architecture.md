@@ -10,6 +10,7 @@
 | `crates/dxrust-core/src/color/` | 画素の形式`ColorData`、色、パレット。成分の変換は`component.rs`にまとめる |
 | `crates/dxrust-core/src/image/` | 画素を操作できる`BaseImage`と、圧縮形式などの`TextureImage` |
 | `crates/dxrust-core/src/sound/` | 音のデータの読み取り、音を混ぜる`Mixer`、標本を操作できる`SoftSound`と波形の計算。再生する順の計算は`route.rs`、ストリーム再生の先読みは`stream.rs` |
+| `crates/dxrust-core/src/midi/` | 標準MIDIファイルの読み取り(`song.rs`)と、経過した時間に合わせて音源に送るメッセージを決める処理(`sequencer.rs`) |
 | `crates/dxrust-core/src/math/` | ベクトル、行列、クォータニオン。`Real`で`f32`と`f64`の両方に対応する |
 | `crates/dxrust-core/src/archive/` | DXアーカイブの解析と展開。`stream_function.rs`の`ArchiveStreamFunction`が、書庫をフォルダーに見立てる |
 | `crates/dxrust-core/src/geometry/` | 図形の最も近い点と当たり判定。計算は`closest.rs`にまとめ、`f64`で行う |
@@ -38,6 +39,7 @@
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
 | `crates/dxrust/src/window/full_screen.rs` | フルスクリーンのための、画面モードの変更と復元 |
 | `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
+| `crates/dxrust/src/input/joypad/` | ジョイパッド。値の変換は`state.rs`、装置の検出と操作は`device.rs`、振動の強さと時間は`vibration.rs`、OSの関数の呼び出しは`api.rs`に書く |
 | `crates/dxrust/src/text_input/` | 文字列入力とIME。編集は`editor.rs`、描く位置の計算は`wrap.rs`と`ime_layout.rs`、IMEの関数の呼び出しは`ime/`に書く |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
 | `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
@@ -94,6 +96,7 @@
 | `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、アニメーションは`animation.rs`、シェイプは`shape.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、形式ごとの読み込みとVMDファイルの検索は`motion.rs`、描画する関数は`draw.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。ストリーム再生のスレッドと、音をつなぐ関数は`stream.rs`、機器への出力は`backend/` |
+| `crates/dxrust/src/music/` | 曲のハンドル`Music`と、MIDIの演奏。演奏するスレッドは`player.rs`、OSの音源への出力は`midi_out.rs` |
 | `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`と`theora.rs`、音声は`sound.rs` |
 | `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
@@ -158,6 +161,18 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 操作の履歴とホイールの回転量は、メッセージが届いたときに記録します。
 
 入力を取得する関数は、`Inner::input`から始めます。`not_input`と`not_win`の設定のときに`Error`になります。
+
+ジョイパッドは、XInput、DirectInput、Windowsの標準の機能(`joyGetPosEx`)のどれかで使います。違いは
+`joypad/device.rs`の`Driver`に閉じ込め、値はどれも`JoypadDirectInputState`にそろえます。
+`Inner::set_up_joypads`が装置を検出し、番号を付けます。`WM_DEVICECHANGE`が届いたときは、次の`update_input`で
+検出し直します。
+
+- 検出では、1台の準備の失敗を`Error`にせず、その装置を除いて、原因をログに書きます。ほかの装置まで使えなくしないためです。
+- 状態の取得の失敗は、`process_message`では返さず、その装置の状態を返す関数が返します。
+- 検出し直すときは、同じ装置の状態と振動を`Snapshot`で引き継ぎます。状態が変わるのを、`process_message`のときだけにするためです。
+- 振動は、利用者が求めた強さと時間を`Vibration`に保存し、`Inner::update_joypad_vibration`が装置に設定します。
+  メインループのたびに呼び、非アクティブで待っている間は止めます。DirectInputの装置は、振動させるために占有が必要なので、
+  アクティブな間だけ占有します。
 
 ### 文字列入力とIME
 
@@ -474,6 +489,15 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
   用意するスレッドが終わり、ファイルを閉じます。
 - 利用者の`Stream`で起きたpanicは、次に音を再生するときや状態を調べるときに、呼んだスレッドで再開します。
 
+### MIDI
+
+`Music`は、MIDIファイルなら`MidiSong`を、ほかの音声ファイルなら`Sound`を持ちます。どちらかは、読み込むときに先頭の
+12バイトで決めます。
+
+演奏を始めるたびに、`MidiPlayback`がスレッドを作ります。スレッドは、`MidiBackend`で音源を開き、経過した時間を
+`MidiSequencer`に渡して、返ってきたメッセージを`MidiOutput`に送ります。`MidiPlayback`を破棄すると、スレッドが音源を
+閉じて終わるのを待ちます。`MidiSequencer`は時計もスレッドも使わないので、送るメッセージの試験は`dxrust-core`に書きます。
+
 ### 動画
 
 動画は、映像の復号器`MovieDecoder`、音声の`MovieSound`、再生位置を求める`Timeline`からなります。
@@ -530,6 +554,9 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 音の試験では、`dxrust::testing::ManualSoundOutput`を機器の代わりに使い、出力された標本を比べます。
 ストリーム再生の音では、`wait_stream_sound`で標本がそろうのを待ってから、次の音を受け取ります。
 
+MIDIの試験では、`dxrust::testing::ManualMidiOutput`を音源の代わりに使い、`advance`で時刻を進めて、送られたメッセージを
+比べます。
+
 動画の試験では、`dxrust::testing::set_movie_clock`で時計を止め、時刻を1つずつ進めます。
 試験用の動画は、`common::movie::Source`に、大きさ、フレームレート、フレームと座標から画素を決める関数、位置から音声の標本を
 決める関数を書いて、試験の実行時に作ります。ファイルとしては保存しません。
@@ -539,6 +566,9 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
   H.264とAACのMP4を作ります。色が変わるので、離れた色を使い、許容誤差を付けて比べます。Wineでは動きません。
 - Ogg Theoraの動画の試験では、`dxrust-codec`の試験の共通処理(`crates/dxrust-codec/tests/common/`)で、映像と音声の
   パケットからファイルを組み立てます。音声は、同じものを`VorbisReader`で読んだ標本と比べます。
+
+ジョイパッドの試験では、`common::joypad::Joypads::install`で、OSの機能を偽の装置に替えてから初期化します。
+DirectInputの装置はCOMの偽の実装で、アクセス権と占有の順序の決まりも調べます。
 
 `testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。
 

@@ -41,7 +41,7 @@ pub enum Error {
     /// 描画のエラーです。
     #[error(transparent)]
     Graphics(#[from] GraphicsError),
-    /// キーボード、マウス、タッチの入力のエラーです。
+    /// キーボード、マウス、タッチ、ジョイパッドの入力のエラーです。
     #[error(transparent)]
     Input(#[from] InputError),
     /// ログのエラーです。
@@ -71,6 +71,9 @@ pub enum Error {
     /// 動画のエラーです。
     #[error(transparent)]
     Movie(#[from] crate::MovieError),
+    /// MIDIの演奏のエラーです。
+    #[error(transparent)]
+    Music(#[from] MusicError),
     /// 通信のエラーです。
     #[error(transparent)]
     Network(#[from] NetworkError),
@@ -99,6 +102,12 @@ impl From<dxrust_core::FileError> for Error {
 
 impl From<dxrust_core::SoundDataError> for Error {
     fn from(error: dxrust_core::SoundDataError) -> Self {
+        Self::Core(error.into())
+    }
+}
+
+impl From<dxrust_core::MidiError> for Error {
+    fn from(error: dxrust_core::MidiError) -> Self {
         Self::Core(error.into())
     }
 }
@@ -224,6 +233,12 @@ pub enum InputError {
     /// 入力された文字を保管する場所がいっぱいです。
     #[error("入力された文字を保管する場所がいっぱいです")]
     CharBufferFull,
+    /// 指定した番号のジョイパッドが接続されていません。
+    #[error("指定した番号のジョイパッドが接続されていません")]
+    JoypadNotConnected,
+    /// ジョイパッドが、指定した機能に対応していません。
+    #[error("ジョイパッドが、指定した機能に対応していません")]
+    JoypadUnsupported,
     /// OSの機能が失敗しました。
     #[error(transparent)]
     Os(#[from] OsError),
@@ -309,6 +324,25 @@ pub enum SoundError {
         /// 原因。
         source: OsError,
     },
+}
+
+/// MIDIの演奏で起きるエラーです。
+///
+/// MIDIファイルのデータのエラーは[`MidiError`](crate::MidiError)で、[`Error::Core`]が包みます。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MusicError {
+    /// MIDIの音源を使えません。音源がないときや、演奏中に取り外されたときに起きます。
+    #[error("MIDIの音源を使えません({operation}の戻り値: {code})")]
+    OutputUnavailable {
+        /// 失敗したOSの関数の名前。
+        operation: &'static str,
+        /// 関数が返した、`MMSYSERR_…`か`MIDIERR_…`の値。
+        code: u32,
+    },
+    /// 演奏するスレッドを作れません。
+    #[error("MIDIを演奏するスレッドを作れません")]
+    CreateThread(#[source] OsError),
 }
 
 /// 通信で起きるエラーです。

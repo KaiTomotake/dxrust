@@ -386,6 +386,11 @@ impl WindowState {
         self.active.get()
     }
 
+    /// 非アクティブでも処理を続ける設定かを返す。
+    pub(crate) fn always_runs(&self) -> bool {
+        self.always_run.get()
+    }
+
     /// 描画画面の大きさを返す。
     pub(crate) fn screen_size(&self) -> (u32, u32) {
         self.layout.get().screen_size
@@ -1094,7 +1099,8 @@ impl DxBuilder {
 
 /// ウィンドウとメッセージ処理の関数です。
 impl Dx {
-    /// ウィンドウメッセージを処理し、キーとマウスのボタンの状態を取得します。`ProcessMessage`に当たります。
+    /// ウィンドウメッセージを処理し、キー、マウスのボタン、ジョイパッドの状態を取得します。
+    /// `ProcessMessage`に当たります。
     /// 入力された文字をアクティブな入力欄([`Dx::set_active_key_input`])に渡し、
     /// 再生中の動画([`Movie`](crate::Movie))を今の時刻のフレームまで進めます。
     ///
@@ -1107,8 +1113,9 @@ impl Dx {
     /// # Errors
     ///
     /// - メッセージを待てないときと、フルスクリーンの画面モードを変えられないときは[`Error::Window`]。
-    /// - キーやマウスの状態を取得できないときは[`Error::Input`]。
-    /// - 入力欄の操作でクリップボードを使えなかったことを、ログに書けないときは[`Error::Log`]。
+    /// - キーやマウスの状態を取得できないときと、接続が変わったジョイパッドを検出し直せないときは[`Error::Input`]。
+    /// - 入力欄の操作でクリップボードを使えなかったことや、準備できないジョイパッドがあることを、
+    ///   ログに書けないときは[`Error::Log`]。
     /// - [`DrawScreen::Front`](crate::DrawScreen::Front)を描画先にしているときは、[`Dx::screen_flip`]と同じエラー。
     /// - 再生中の動画を復号できないときは[`MovieError::Decode`](crate::MovieError::Decode)。
     ///   その動画の再生は止まり、ほかの動画の再生は続きます。もう一度呼べば、処理を続けられます。
