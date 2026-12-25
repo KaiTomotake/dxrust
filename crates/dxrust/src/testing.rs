@@ -89,7 +89,15 @@ use crate::{
     ZBufferBitDepth,
     app::Inner,
     error::{OsResultExt as _, required},
-    graphics::{Composition, Geometry, Graphics, Screen, Topology, compile_all_shaders},
+    graphics::{
+        Composition,
+        Geometry,
+        Graphics,
+        Screen,
+        ShaderDraw,
+        Topology,
+        compile_all_shaders,
+    },
     handle::{Handle, HandleType, Resource},
     window::Message,
 };
@@ -298,7 +306,13 @@ pub fn bound_sampler(dx: &Dx) -> Result<(i32, u32), Error> {
 /// `three_d`なら、3D描画用のZバッファの設定を使います。
 pub fn draw_with_user_shader(dx: &Dx, vertex_num: u32, three_d: bool) -> Result<(), Error> {
     let geometry = Geometry::without_vertices(Topology::Triangles, vertex_num);
-    dx.enter().draw_with_user_shader(&geometry, None, three_d)
+    let draw = ShaderDraw {
+        geometry: &geometry,
+        layout: None,
+        texture: None,
+    };
+    dx.enter()
+        .draw_with_user_shader(&draw, three_d, ("vertex_num", &|| 0.0))
 }
 
 /// 裏画面を、`width`×`height`のウィンドウに表示するときの画像にします。

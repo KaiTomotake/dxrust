@@ -9,7 +9,7 @@ mod common;
 use common::{
     assert_pixels,
     graph::{Rgba, clear, color, screen},
-    scene::{HEIGHT, WIDTH, builder, in_polygon, ortho, painted_bounds, set_ortho_camera},
+    scene::{HEIGHT, WIDTH, builder, in_polygon, ortho, painted_bounds, set_ortho_camera, v},
     shader::{compile, pixel_shader, vertex_shader},
 };
 use dxrust::{
@@ -23,6 +23,7 @@ use dxrust::{
     Error,
     Float4,
     GraphicsError,
+    MatrixD,
     PrimitiveType,
     Rect,
     ShapeStyle,
@@ -593,17 +594,74 @@ fn 描けない範囲と設定を拒む() {
     })
     .unwrap();
 
-    let pixel = pixel_shader(&dx, PASS);
     dx.set_use_pixel_shader(None).unwrap();
-    for result in draw(0..3) {
-        assert_invalid(result, "shader");
-    }
-    dx.set_use_pixel_shader(Some(&pixel)).unwrap();
-    dx.set_use_vertex_shader(None).unwrap();
     for result in draw(0..3) {
         assert_invalid(result, "shader");
     }
     // 描くものがなければ、シェーダーがなくても成功する。
     assert_eq!(draw(3..3), [Ok(()), Ok(())]);
     assert_pixels(&screen(&dx), |_, _| BACK);
+}
+
+/// 頂点シェーダーを設定しなければ、ライブラリの3D描画と同じ位置に描く。
+#[test]
+fn 頂点シェーダーがなければライブラリのものを使う() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_vertex_shader(None).unwrap();
+    let world = MatrixD::rotation_y(0.2) * MatrixD::translation(v(2.0, 1.0, 3.0));
+    dx.set_transform_to_world(world).unwrap();
+    dx.set_camera_position_and_angle(v(3.0, -2.0, 1.0), 0.05, 0.1, 0.2)
+        .unwrap();
+    let points = [(4.3, 4.2), (50.6, 9.4), (21.2, 40.3)];
+    let library = points.map(|(x, y)| Vertex3d {
+        position: ortho(x, y, 50.0).to_f32(),
+        normal: Vector::new(0.0, 0.0, -1.0),
+        uv: (0.0, 0.0),
+        diffuse: color(RED),
+        specular: color(BLUE),
+    });
+    let vertices = library.map(|vertex| Vertex3dShader {
+        position: vertex.position,
+        diffuse: vertex.diffuse,
+        ..Default::default()
+    });
+    let buffer = vertex_buffer(&dx, &vertices);
+    let indices = dx.create_index_buffer::<u16>(3).unwrap();
+    dx.set_index_buffer_data(0, &[0, 1, 2], &indices).unwrap();
+    let draw = || {
+        [
+            dx.draw_polygon_3d_to_shader_use_vertex_buffer(&buffer),
+            dx.draw_polygon_indexed_3d_to_shader_use_vertex_buffer(&buffer, &indices),
+        ]
+    };
+    clear(&dx, BACK);
+    assert_eq!(draw(), [Ok(()), Ok(())]);
+    let actual = screen(&dx);
+    let expected = render(&dx, || dx.draw_polygon_3d(&library, None, false));
+    assert!(painted_bounds(&expected, BACK).is_some());
+    assert_eq!(actual.pixels, expected.pixels);
+
+    // カメラから見た位置を`f32`で表せないことがあれば、断る。使わない頂点の位置も含む。
+    let mut far = vertices.to_vec();
+    far.push(Vertex3dShader {
+        position: Vector::new(3e38, 0.0, 0.0),
+        ..Default::default()
+    });
+    let far = vertex_buffer(&dx, &far);
+    let list = PrimitiveType::TriangleList;
+    dx.set_transform_to_world(MatrixD::scaling(v(10.0, 1.0, 1.0)))
+        .unwrap();
+    let draw = || {
+        [
+            dx.draw_primitive_3d_to_shader_use_vertex_buffer(&far, list, 0..3),
+            dx.draw_primitive_indexed_3d_to_shader_use_vertex_buffer(&far, &indices, list, 0, ..),
+        ]
+    };
+    for result in draw() {
+        assert_invalid(result, "vertex_buffer");
+    }
+    // 利用者の頂点シェーダーでは、調べない。
+    use_shaders(&dx, COLORED, PASS);
+    assert_eq!(draw(), [Ok(()), Ok(())]);
 }

@@ -37,6 +37,8 @@ mod render_target;
 mod screen;
 mod shader;
 mod shader_code;
+mod shader_constants;
+mod shader_draw;
 mod shader_target;
 mod shadow_map;
 mod shape2d;
@@ -71,22 +73,24 @@ use self::{
     light::LightState,
     lighting::Lighting,
     mask::MaskState,
-    model::ShaderConstantBuffers,
     output::FlipTarget,
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
+    shader_constants::ShaderConstantBuffers,
+    shader_draw::ShaderDrawBuffers,
     shader_target::ShaderTargets,
     shape2d::ShapeTextures,
     state::DrawState,
     swap_chain::SwapChain,
     transform::Transform,
-    user_shader::UserShaderSetting,
+    user_shader::{DefaultVertexShaders, UserShaderSetting},
 };
 #[cfg(feature = "testing")]
 pub(crate) use self::{
     batch::{Geometry, Topology},
     shader::compile_all_shaders,
+    user_shader::ShaderDraw,
 };
 pub use self::{
     billboard::{BillboardStyle, RotaGraph3dStyle},
@@ -128,6 +132,13 @@ pub use self::{
     polygon::{PolygonVertex, PrimitiveType, Vertex2d, Vertex3d},
     readback::ImageSaveType,
     render_target::{DrawScreen, MultiSample, ScreenOptions, ZBufferBitDepth},
+    shader_draw::{
+        ShaderVertex2d,
+        ShaderVertex3d,
+        Vertex2dShader,
+        calc_polygon_binormal_and_tangents_to_shader,
+        calc_polygon_indexed_binormal_and_tangents_to_shader,
+    },
     shader_target::GraphSurface,
     shadow_map::ShadowMap,
     shape2d::{LineData, PointData, RectData, ShapeStyle},
@@ -422,8 +433,12 @@ pub(crate) struct Graphics {
     /// 用途ごとに、フィルターで最後に使った作業用のテクスチャ。
     filter_works: RefCell<[Option<Rc<GraphTexture>>; filter::WORK_NUM]>,
     batch: Batch,
-    /// モデルを描く利用者のシェーダーに渡す値を入れるバッファ。
-    model_constants: ShaderConstantBuffers,
+    /// 利用者のシェーダーに渡す、ライブラリの値を入れるバッファ。
+    shader_constants: ShaderConstantBuffers,
+    /// 利用者が頂点シェーダーを設定していないときに使う、ライブラリの頂点シェーダー。最初に使うときに作る。
+    default_vertex_shaders: DefaultVertexShaders,
+    /// 利用者のシェーダーで描く頂点と番号を、GPUに送るバッファ。
+    shader_draw_buffers: ShaderDrawBuffers,
     /// トゥーンレンダリングで使う画像。最初に使うときに作る。
     toon_textures: OnceCell<toon::ToonTextures>,
     /// 図形の描画に使う画像。最初に使うときに作る。
@@ -621,7 +636,9 @@ impl Inner {
             user_image: RefCell::new(None),
             filter_works: RefCell::default(),
             batch,
-            model_constants: ShaderConstantBuffers::default(),
+            shader_constants: ShaderConstantBuffers::default(),
+            default_vertex_shaders: DefaultVertexShaders::default(),
+            shader_draw_buffers: ShaderDrawBuffers::default(),
             toon_textures: OnceCell::new(),
             shape_textures: RefCell::new(None),
             presenter,

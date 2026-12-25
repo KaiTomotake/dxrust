@@ -215,6 +215,9 @@ pub(crate) fn compile_all_shaders(level: FeatureLevel) -> Result<(), GraphicsErr
             compile(source, stage, level)?;
         }
     }
+    for shader in super::user_shader::DefaultVertexShader::ALL {
+        shader.compile(level)?;
+    }
     for shader in super::filter::shaders().chain(super::mask::render::SHADERS) {
         if shader.check(level).is_ok() {
             shader.compile(level)?;

@@ -577,13 +577,7 @@ fn constants(state: &DrawState, size: (u32, u32), reversed_z: bool) -> Constants
 
     let to_screen = match &state.three_d {
         Some(state) => state.projection_viewport.m,
-        None => {
-            let [x, y, origin] = state
-                .transform_2d
-                .map(|row| row.map(f64::from))
-                .map(|[x, y, w]| [x, y, 0.0, w]);
-            [x, y, [0.0; 4], origin]
-        }
+        None => super::transform::from_matrix_2d(&state.transform_2d).m,
     };
     let [position_x, position_y, position_z, position_origin] =
         to_clip(&to_screen, size, reversed_z);
