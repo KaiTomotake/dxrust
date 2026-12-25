@@ -116,12 +116,7 @@ impl Dx {
     /// - ファイルを開けないときは[`FileError::Open`]。
     /// - 開いた後に大きさを調べられないときは[`FileError::Io`]。
     pub fn file_read_open(&self, path: impl AsRef<Path>) -> Result<FileRead, Error> {
-        let path = path.as_ref();
-        let stream = self
-            .stream_function()
-            .open(path)
-            .map_err(|error| FileError::open(path, error))?;
-        Ok(FileRead::new(stream)?)
+        self.loader().file_read_open(path.as_ref())
     }
 
     /// ファイルの大きさをバイト数で返します。`FileRead_size`に当たります。

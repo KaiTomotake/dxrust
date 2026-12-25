@@ -33,12 +33,15 @@ use super::{
     vertex_buffer::VertexLayout,
 };
 use crate::{
+    AsyncLoad,
+    AsyncLoadTask,
     Dx,
     Error,
     GraphicsError,
     app::Inner,
     error::{OsResultExt as _, required},
     handle::{Handle, HandleType, Resource},
+    loader::Loader,
 };
 
 /// 利用者のシェーダーに渡すシャドウマップの、最初の番号。原典と同じ番号。
@@ -152,13 +155,14 @@ impl UserShader for ID3D11PixelShader {
 }
 
 impl<T: UserShader> ShaderResource<T> {
+    /// 機能レベルが`level`のデバイスで使えるシェーダーかを調べる。
+    fn check(level: FeatureLevel, code: &[u8]) -> Result<(), GraphicsError> {
+        check_code(level, ShaderCode::parse(code)?, T::SHADER_TYPE)
+    }
+
     /// `device`で使えるシェーダーかを調べてから作る。
     fn new(device: &Device, code: &[u8]) -> Result<Self, GraphicsError> {
-        check_code(
-            device.feature_level,
-            ShaderCode::parse(code)?,
-            T::SHADER_TYPE,
-        )?;
+        Self::check(device.feature_level, code)?;
         Ok(Self {
             shader: T::create(device, code)?.into(),
             code: code.into(),
@@ -723,6 +727,96 @@ impl Dx {
         let inner = self.enter();
         let resource = ShaderResource::new(&inner.graphics.get()?.device, code)?;
         Ok(PixelShader(Handle::new(inner, resource)))
+    }
+}
+
+/// 利用者のシェーダーの読み込みです。
+impl AsyncLoad<'_> {
+    /// [`Dx::load_vertex_shader`]の、別のスレッドで行う版です。
+    pub fn load_vertex_shader(&self, path: impl AsRef<Path>) -> AsyncLoadTask<VertexShader> {
+        self.load_shader::<Rc<VertexShaderCode>, _>(path.as_ref(), Dx::load_vertex_shader_from_mem)
+    }
+
+    /// [`Dx::load_geometry_shader`]の、別のスレッドで行う版です。
+    pub fn load_geometry_shader(&self, path: impl AsRef<Path>) -> AsyncLoadTask<GeometryShader> {
+        self.load_shader::<ID3D11GeometryShader, _>(
+            path.as_ref(),
+            Dx::load_geometry_shader_from_mem,
+        )
+    }
+
+    /// [`Dx::load_pixel_shader`]の、別のスレッドで行う版です。
+    pub fn load_pixel_shader(&self, path: impl AsRef<Path>) -> AsyncLoadTask<PixelShader> {
+        self.load_shader::<ID3D11PixelShader, _>(path.as_ref(), Dx::load_pixel_shader_from_mem)
+    }
+
+    /// [`Dx::load_vertex_shader_from_mem`]の、別のスレッドで行う版です。
+    pub fn load_vertex_shader_from_mem(
+        &self,
+        code: impl Into<Vec<u8>>,
+    ) -> AsyncLoadTask<VertexShader> {
+        self.start_shader::<Rc<VertexShaderCode>, _, _>(
+            code.into(),
+            |_, code| Ok(code),
+            Dx::load_vertex_shader_from_mem,
+        )
+    }
+
+    /// [`Dx::load_geometry_shader_from_mem`]の、別のスレッドで行う版です。
+    pub fn load_geometry_shader_from_mem(
+        &self,
+        code: impl Into<Vec<u8>>,
+    ) -> AsyncLoadTask<GeometryShader> {
+        self.start_shader::<ID3D11GeometryShader, _, _>(
+            code.into(),
+            |_, code| Ok(code),
+            Dx::load_geometry_shader_from_mem,
+        )
+    }
+
+    /// [`Dx::load_pixel_shader_from_mem`]の、別のスレッドで行う版です。
+    pub fn load_pixel_shader_from_mem(
+        &self,
+        code: impl Into<Vec<u8>>,
+    ) -> AsyncLoadTask<PixelShader> {
+        self.start_shader::<ID3D11PixelShader, _, _>(
+            code.into(),
+            |_, code| Ok(code),
+            Dx::load_pixel_shader_from_mem,
+        )
+    }
+
+    fn load_shader<S: UserShader, T: 'static>(
+        &self,
+        path: &Path,
+        create: fn(&Dx, &[u8]) -> Result<T, Error>,
+    ) -> AsyncLoadTask<T> {
+        self.start_shader::<S, _, _>(
+            self.dx.async_load_path(path),
+            |loader, path| loader.file_read_fully_load(&path),
+            create,
+        )
+    }
+
+    /// `source`から`read`でコンパイルしたシェーダーを読み、使えるかを調べてから、`create`で作る。
+    fn start_shader<S: UserShader, P: Send + 'static, T: 'static>(
+        &self,
+        source: P,
+        read: fn(&Loader, P) -> Result<Vec<u8>, Error>,
+        create: fn(&Dx, &[u8]) -> Result<T, Error>,
+    ) -> AsyncLoadTask<T> {
+        let prepared = (self.dx.enter().graphics.get())
+            .map(|graphics| (graphics.device.feature_level, source))
+            .map_err(Error::from);
+        self.start(
+            prepared,
+            move |loader, (level, source)| {
+                let code = read(loader, source)?;
+                ShaderResource::<S>::check(level, &code)?;
+                Ok(code)
+            },
+            move |dx, code| create(dx, &code),
+        )
     }
 }
 

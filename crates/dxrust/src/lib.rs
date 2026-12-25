@@ -40,6 +40,7 @@
 
 mod app;
 mod archive;
+mod async_load;
 mod callback;
 mod com;
 mod date;
@@ -54,6 +55,7 @@ mod image;
 mod image_wic;
 mod input;
 mod instance;
+mod loader;
 mod log;
 mod log_draw;
 mod model;
@@ -73,6 +75,7 @@ mod window;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use app::{Dx, DxBuilder};
+pub use async_load::{AsyncLoad, AsyncLoadError, AsyncLoadTask};
 pub use date::DateData;
 pub use dib::{
     BmpInfo,
@@ -216,6 +219,7 @@ pub use font::{
 pub use graphics::{
     AdapterLuid,
     AlphaMasked,
+    AsyncGraphSource,
     BillboardStyle,
     Blend,
     BlendDesc,

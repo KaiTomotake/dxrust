@@ -20,6 +20,7 @@ mod glyph;
 mod graph;
 mod graph_create;
 mod graph_div;
+mod graph_load;
 mod graph_lock;
 mod graph_options;
 mod graph_source;
@@ -126,6 +127,7 @@ pub use self::{
     },
     graph::Graph,
     graph_div::GraphDivision,
+    graph_load::AsyncGraphSource,
     graph_lock::GraphLock,
     graph_options::{GraphColorBitDepth, GraphOptions, TransColor},
     graph_source::{AlphaMasked, BmpImage, GraphData, GraphSource, ResourceGraph},
@@ -174,6 +176,8 @@ pub(crate) use self::{
         select_display_mode,
     },
     glyph::{Corner, GlyphTexture},
+    graph::GraphSupport,
+    graph_load::PreparedModelGraph,
     layout::{ImageView, visible_area},
     mask::mask_value,
     material::check_color,

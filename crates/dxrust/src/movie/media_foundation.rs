@@ -195,6 +195,11 @@ struct Reader {
     platform: Platform,
 }
 
+// SAFETY: Media Foundationのオブジェクトは、呼び出したスレッドのアパートメントに属さず、直接のポインターで渡される。
+// 部品はすべてスレッド安全でなければならず、STAのオブジェクトにはできない(Microsoftの文書「Media Foundation and COM」)。
+// そのため、作ったスレッドと違うスレッドでも、使って解放できる。`Sync`ではないので、同時に使うのは1つのスレッドだけになる。
+unsafe impl Send for Reader {}
+
 /// 読んだ標本。
 struct Sample {
     /// ファイルに書かれた時刻(100ナノ秒)。
@@ -684,6 +689,9 @@ struct Picture {
     sample: IMFSample,
     layout: Layout,
 }
+
+// SAFETY: `Reader`と同じ。
+unsafe impl Send for Picture {}
 
 /// 動画ファイルの映像の復号。
 pub(super) struct VideoDecoder {

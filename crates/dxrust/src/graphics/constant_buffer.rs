@@ -19,6 +19,8 @@ use super::{
     device::{Device, DeviceCell},
 };
 use crate::{
+    AsyncLoad,
+    AsyncLoadTask,
     Dx,
     Error,
     GraphicsError,
@@ -277,5 +279,15 @@ impl Dx {
         let inner = self.enter();
         let resource = buffer.get(inner)?;
         Ok(resource.update(&inner.graphics.get()?.device)?)
+    }
+}
+
+impl AsyncLoad<'_> {
+    /// [`Dx::create_shader_constant_buffer`]を、[`Dx::process_message`]の中で行います。
+    pub fn create_shader_constant_buffer(
+        &self,
+        size: usize,
+    ) -> AsyncLoadTask<ShaderConstantBuffer> {
+        self.defer(move |dx| dx.create_shader_constant_buffer(size))
     }
 }

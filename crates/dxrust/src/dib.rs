@@ -434,6 +434,7 @@ impl Dx {
         let path = path.as_ref();
         let graph = self.create_dib_graph(path, load_options, options)?;
         let mask = self
+            .loader()
             .create_alpha_mask(path, load_options)?
             .map(|mask| DibGraph::new(&mask, options))
             .transpose()?;

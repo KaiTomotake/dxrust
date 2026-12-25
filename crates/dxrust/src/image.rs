@@ -3,7 +3,6 @@
 use std::{
     cell::RefCell,
     ffi::OsString,
-    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -15,9 +14,9 @@ use dxrust_codec::image::{
     LoadImageOptions,
     jpeg::JpegSampling,
 };
-use dxrust_core::{BaseImage, Error as CoreError, FileError, ImageData, TextureImage};
+use dxrust_core::{BaseImage, Error as CoreError, ImageData, TextureImage};
 
-use crate::{Dx, Error, UserGraphLoadFunction, app::Inner, image_wic};
+use crate::{AsyncLoad, AsyncLoadTask, Dx, Error, UserGraphLoadFunction, app::Inner, image_wic};
 
 type SharedFunction = Arc<dyn UserGraphLoadFunction>;
 
@@ -60,7 +59,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - ファイルを読めないとき: [`FileError`]
+    /// - ファイルを読めないとき: [`FileError`](crate::FileError)
     /// - 対応する形式でないとき: [`ImageFileError::UnknownFormat`]
     /// - 内容が途中で終わるか不正なとき、対応していない機能を使うとき、メモリが足りないとき: その原因を表す
     ///   [`ImageFileError`]
@@ -93,8 +92,7 @@ impl Dx {
         file_image: &[u8],
         options: &LoadImageOptions,
     ) -> Result<BaseImage, Error> {
-        let image = self.create_graph_image_to_mem(file_image, options)?;
-        Ok(image.into_base_image().map_err(ImageFileError::from)?)
+        self.loader().create_base_image_to_mem(file_image, options)
     }
 
     /// 画像ファイルを、圧縮形式、ミップマップ、キューブマップを保ったまま読み込みます。
@@ -126,10 +124,7 @@ impl Dx {
         file_image: &[u8],
         options: &LoadImageOptions,
     ) -> Result<GraphImage, Error> {
-        let functions = self.user_graph_load_functions();
-        let com = self.enter().com();
-        let fallback = |data: &[u8], error| image_wic::load(&com, data, error);
-        codec::create_graph_image_with(file_image, options, &functions, fallback)
+        self.loader().create_graph_image_to_mem(file_image, options)
     }
 
     /// 画像ファイルと、対になるアルファマスクのファイルを読み込みます。`CreateGraphImage_plus_Alpha`に当たります。
@@ -152,28 +147,7 @@ impl Dx {
     ) -> Result<(GraphImage, Option<BaseImage>), Error> {
         let path = path.as_ref();
         let image = self.create_graph_image_to_file(path, options)?;
-        Ok((image, self.create_alpha_mask(path, options)?))
-    }
-
-    /// `path`と対になるアルファマスクを読む。ファイルがなければ`None`を返す。
-    pub(crate) fn create_alpha_mask(
-        &self,
-        path: &Path,
-        options: &LoadImageOptions,
-    ) -> Result<Option<BaseImage>, Error> {
-        let options = LoadImageOptions {
-            reverse: options.reverse,
-            ..Default::default()
-        };
-        match self.create_base_image_to_file(alpha_mask_path(path), &options) {
-            Ok(image) => Ok(Some(image)),
-            Err(Error::Core(CoreError::File(FileError::Open { source, .. })))
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
+        Ok((image, self.loader().create_alpha_mask(path, options)?))
     }
 
     /// 画像ファイルの幅と高さを返します。`GetImageSize_File`に当たります。
@@ -374,7 +348,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - ファイルを読めないとき: [`FileError`]
+    /// - ファイルを読めないとき: [`FileError`](crate::FileError)
     /// - JPEGファイルでないとき: [`ImageFileError::UnknownFormat`]
     /// - Exif情報か画素のデータが見つかる前に終わっているか、マーカーが不正なとき: その原因を表す[`ImageFileError`]
     #[doc(alias = "ReadJpegExif")]
@@ -399,7 +373,7 @@ impl Dx {
     }
 
     /// 登録された読み込み関数の複製。関数の中から登録を変えられるように、借用を残さない。
-    fn user_graph_load_functions(&self) -> Vec<SharedFunction> {
+    pub(crate) fn user_graph_load_functions(&self) -> Vec<SharedFunction> {
         self.enter().image.load_functions.borrow().clone()
     }
 }
@@ -409,7 +383,7 @@ fn save(path: &Path, data: &[u8]) -> Result<(), Error> {
 }
 
 /// 拡張子の前に`_a`を付けた名前。
-fn alpha_mask_path(path: &Path) -> PathBuf {
+pub(crate) fn alpha_mask_path(path: &Path) -> PathBuf {
     let mut name = OsString::from(path.file_stem().unwrap_or_default());
     name.push("_a");
     if let Some(extension) = path.extension() {
@@ -417,6 +391,65 @@ fn alpha_mask_path(path: &Path) -> PathBuf {
         name.push(extension);
     }
     path.with_file_name(name)
+}
+
+/// イメージ(ソフトウェア画像)の読み込みです。
+impl AsyncLoad<'_> {
+    /// [`Dx::create_base_image_to_file`]の、別のスレッドで行う版です。
+    pub fn create_base_image_to_file(
+        &self,
+        path: impl AsRef<Path>,
+        options: &LoadImageOptions,
+    ) -> AsyncLoadTask<BaseImage> {
+        let options = *options;
+        self.start(
+            Ok(self.dx.async_load_path(path.as_ref())),
+            move |loader, path| loader.create_base_image_to_file(&path, &options),
+            |_, image| Ok(image),
+        )
+    }
+
+    /// [`Dx::create_base_image_to_mem`]の、別のスレッドで行う版です。
+    pub fn create_base_image_to_mem(
+        &self,
+        file_image: impl Into<Vec<u8>>,
+        options: &LoadImageOptions,
+    ) -> AsyncLoadTask<BaseImage> {
+        let options = *options;
+        self.start(
+            Ok(file_image.into()),
+            move |loader, file_image| loader.create_base_image_to_mem(&file_image, &options),
+            |_, image| Ok(image),
+        )
+    }
+
+    /// [`Dx::create_graph_image_to_file`]の、別のスレッドで行う版です。
+    pub fn create_graph_image_to_file(
+        &self,
+        path: impl AsRef<Path>,
+        options: &LoadImageOptions,
+    ) -> AsyncLoadTask<GraphImage> {
+        let options = *options;
+        self.start(
+            Ok(self.dx.async_load_path(path.as_ref())),
+            move |loader, path| loader.create_graph_image_to_file(&path, &options),
+            |_, image| Ok(image),
+        )
+    }
+
+    /// [`Dx::create_graph_image_to_mem`]の、別のスレッドで行う版です。
+    pub fn create_graph_image_to_mem(
+        &self,
+        file_image: impl Into<Vec<u8>>,
+        options: &LoadImageOptions,
+    ) -> AsyncLoadTask<GraphImage> {
+        let options = *options;
+        self.start(
+            Ok(file_image.into()),
+            move |loader, file_image| loader.create_graph_image_to_mem(&file_image, &options),
+            |_, image| Ok(image),
+        )
+    }
 }
 
 #[cfg(test)]

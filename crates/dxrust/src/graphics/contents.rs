@@ -81,17 +81,18 @@ pub(super) fn keep_source(
 ) -> Result<Rc<dyn GraphSource>, Error> {
     match source.restore_source(dx, options)? {
         Some(source) => Ok(source),
-        None => keep_data(data),
+        None => Ok(Rc::new(KeptData::copy(data)?)),
     }
 }
 
-/// `data`の画素を複製して、後からもう一度使えるようにする。
-pub(super) fn keep_data(data: &GraphData) -> Result<Rc<dyn GraphSource>, Error> {
-    Ok(Rc::new(KeptData(copy_data(data).map_err(image_error)?)))
-}
-
 /// 複製しておいた画素。
-struct KeptData(GraphData);
+pub(super) struct KeptData(GraphData);
+
+impl KeptData {
+    pub(super) fn copy(data: &GraphData) -> Result<Self, Error> {
+        Ok(Self(copy_data(data).map_err(image_error)?))
+    }
+}
 
 impl GraphSource for KeptData {
     fn graph_data(&self, _: &Dx, _: &GraphOptions) -> Result<GraphData, Error> {
@@ -100,7 +101,7 @@ impl GraphSource for KeptData {
 }
 
 /// 画素を複製する。ファイルのパスは含めない。
-fn copy_data(data: &GraphData) -> Result<GraphData, ImageError> {
+pub(super) fn copy_data(data: &GraphData) -> Result<GraphData, ImageError> {
     Ok(GraphData {
         image: copy_graph_image(&data.image)?,
         alpha_mask: data.alpha_mask.as_ref().map(copy_base_image).transpose()?,

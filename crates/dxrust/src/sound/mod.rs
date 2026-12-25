@@ -10,6 +10,7 @@ mod ogg;
 mod pitch;
 mod play;
 mod position;
+mod prepare;
 mod reverb;
 mod soft_player;
 mod soft_sound;
@@ -35,6 +36,7 @@ use dxrust_core::{
     VolumeCurve,
 };
 
+pub(crate) use self::prepare::{PreparedSound, SoundLoadSettings};
 use self::{
     backend::{Backend, OutputThread, Shared, XAudio2},
     pitch::PitchSettings,

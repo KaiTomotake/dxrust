@@ -28,7 +28,12 @@ use dxrust_core::{
     WavReader,
 };
 
-use super::{ReadSoundFunction, Sound, load::SoundInput};
+use super::{
+    ReadSoundFunction,
+    Sound,
+    load::SoundInput,
+    prepare::{PreparedSound, SoundLoadSettings},
+};
 use crate::{CoreError, Dx, Error, SoundError, error::OsError};
 
 /// 再生の仕方を変えるときに、標本がそろうのを待つ最長の時間。過ぎたら、音が欠けても再生を続ける。
@@ -236,7 +241,7 @@ impl Dx {
         loop_num: StreamLoop,
         data_type: SoundDataType,
     ) -> Result<(), Error> {
-        let sound = self.open_sound(file, data_type)?;
+        let sound = (self.sound_load_settings()).open_sound(file, data_type)?;
         Ok(sound.add_to(&mut stream.0, loop_num)?)
     }
 
@@ -250,8 +255,12 @@ impl Dx {
     /// - スレッドを作れないときは[`SoundError::CreateThread`]。
     pub fn setup_stream_sound_mem(&self, stream: StreamSound) -> Result<Sound, Error> {
         self.enter();
-        let is_3d = self.create_3d_sound();
-        self.register_sound(SoundInput::Stream(stream.0), 1, LoopArea::default(), is_3d)
+        self.register_sound(PreparedSound {
+            input: SoundInput::Stream(stream.0),
+            buffer_num: 1,
+            area: LoopArea::default(),
+            is_3d: self.create_3d_sound(),
+        })
     }
 
     /// BGMに向いた設定で、音声ファイルを読み込みます。`LoadBGM`に当たります。
@@ -265,15 +274,8 @@ impl Dx {
     pub fn load_bgm(&self, path: impl AsRef<Path>) -> Result<Sound, Error> {
         self.enter();
         let path = path.as_ref();
-        let is_wav = path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
-        let data_type = if is_wav {
-            SoundDataType::File
-        } else {
-            SoundDataType::MemPress
-        };
-        self.load_sound_file(path, 1, data_type, self.create_3d_sound())
+        let settings = (self.sound_load_settings()).with_data_type(bgm_data_type(path));
+        self.register_sound(settings.load_file(&self.loader(), path, 1)?)
     }
 
     /// 音を読み込むときの、データの用意の仕方を設定します。`SetCreateSoundDataType`に当たります。
@@ -290,7 +292,21 @@ impl Dx {
     pub fn create_sound_data_type(&self) -> SoundDataType {
         self.enter().sound.create.data_type.get()
     }
+}
 
+/// BGMに向いた、データの用意の仕方。
+pub(super) fn bgm_data_type(path: &Path) -> SoundDataType {
+    let is_wav = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
+    if is_wav {
+        SoundDataType::File
+    } else {
+        SoundDataType::MemPress
+    }
+}
+
+impl SoundLoadSettings {
     /// `data_type`に従って音声ファイルを開く。`file`は先頭にあるものとする。
     pub(super) fn open_sound(
         &self,
@@ -304,8 +320,7 @@ impl Dx {
             SoundDataType::MemPress => file = FileRead::open_mem(file.fully_load()?),
             SoundDataType::File => {}
         }
-        // 利用者の`Stream`を呼ぶ前に、借用を手放す。
-        let disabled = self.disable_read_sound_function_mask();
+        let disabled = &self.disabled_functions;
         if !disabled.contains(&ReadSoundFunction::Pcm) {
             let mut header = [0; 12];
             let read = file.read(&mut header)?;

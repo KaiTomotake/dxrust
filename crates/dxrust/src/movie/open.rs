@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use dxrust_core::{FileRead, ImageError};
+use dxrust_core::{BaseImage, FileRead, ImageError};
 
 use super::{
     Movie,
@@ -22,7 +22,17 @@ use super::{
     theora::TheoraDecoder,
     timeline::Timeline,
 };
-use crate::{Dx, Error, GraphOptions, TransColor, app::Inner, handle::Handle, log::Chain};
+use crate::{
+    AsyncLoad,
+    AsyncLoadTask,
+    Dx,
+    Error,
+    GraphOptions,
+    TransColor,
+    handle::Handle,
+    log::Chain,
+    sound::backend::Shared,
+};
 
 /// 動画を開く関数と、画像の大きさを調べる関数です。
 ///
@@ -111,72 +121,20 @@ impl Dx {
         options: OpenMovieOptions,
         open: impl Fn() -> Result<FileRead, Error>,
     ) -> Result<Movie, Error> {
-        self.enter().graphics.get()?;
-        let name = path.map(Path::to_string_lossy);
-        let Opened {
-            mut decoder,
-            info,
-            sound,
-        } = Opened::open(&open, name.as_deref(), options.color_a8r8g8b8)?;
-        let image = decoder.read(0).map_err(MovieError::Open)?.map(Rc::new);
-        let image = image.ok_or(MovieError::NoVideoStream)?;
+        let shared = self.prepare_movie()?;
+        PreparedMovie::open(&open, path, options, shared)?.movie(self)
+    }
 
-        let (width, height) = info.size;
-        let width = if options.right_image_alpha {
-            if width < 2 {
-                return Err(ImageError::InvalidSize { width: 0, height }.into());
-            }
-            width / 2
-        } else {
-            width
-        };
-        let graph = self.make_graph_with_options(
-            width,
-            height,
-            &GraphOptions {
-                alpha_channel: options.right_image_alpha || info.has_alpha,
-                trans_color: TransColor::None,
-                ..GraphOptions::default()
-            },
-        )?;
-
-        let timeline = Timeline::new(info.rate, info.total_frames);
-        let sound = open().and_then(|file| {
-            let duration = info.rate.time_of(info.total_frames);
-            (self.enter()).open_movie_sound(file, sound, duration)
-        });
+    /// 描画を使えるかを確かめ、動画の音声を登録するミキサーを返す。
+    ///
+    /// 音を出力できないときは、内側の`Err`を返す。
+    fn prepare_movie(&self) -> Result<Result<Arc<Shared>, Error>, Error> {
         let inner = self.enter();
-        let sound = sound.unwrap_or_else(|error| {
-            // 記録に失敗しても、映像は再生できる。
-            let _ = (inner.log).add_system(format_args!(
-                "動画{}の音声を使えません: {}",
-                file_name(path),
-                Chain(&error)
-            ));
-            None
-        });
-        let resource = MovieResource {
-            graph,
-            path: path.map(PathBuf::from),
-            right_image_alpha: options.right_image_alpha,
-            size: info.size,
-            decoder: RefCell::new(decoder),
-            sound,
-            needs_seek: Cell::new(false),
-            player: RefCell::new(Player {
-                timeline,
-                volume: 0,
-                image: Rc::clone(&image),
-                image_updated: true,
-                last_update: None,
-            }),
-        };
-        resource
-            .graph
-            .write_whole(inner, &*resource.graph_image(&image)?)?;
-        let movie = Handle::new(inner, resource);
-        inner.movie.movies.borrow_mut().push(movie.downgrade());
-        Ok(Movie(movie))
+        inner.graphics.get()?;
+        Ok(inner
+            .sound
+            .start()
+            .map(|()| Arc::clone(&inner.sound.shared)))
     }
 
     /// 動画ファイルの映像の幅と高さを返します。`GetMovieImageSize_File`に当たります。
@@ -210,9 +168,161 @@ impl Dx {
     }
 }
 
+/// 最初の画像まで復号した動画。
+struct PreparedMovie {
+    path: Option<PathBuf>,
+    options: OpenMovieOptions,
+    decoder: Box<dyn MovieDecoder + Send>,
+    info: MovieInfo,
+    image: BaseImage,
+    /// `Err`なら、映像だけを再生する。
+    sound: Result<Option<MovieSound>, Error>,
+}
+
+impl PreparedMovie {
+    /// `open`は、呼ぶたびに同じファイルを新しく開く。`shared`は、`Dx::prepare_movie`で得たもの。
+    fn open(
+        open: &dyn Fn() -> Result<FileRead, Error>,
+        path: Option<&Path>,
+        options: OpenMovieOptions,
+        shared: Result<Arc<Shared>, Error>,
+    ) -> Result<Self, Error> {
+        let name = path.map(Path::to_string_lossy);
+        let Opened {
+            mut decoder,
+            info,
+            sound,
+        } = Opened::open(open, name.as_deref(), options.color_a8r8g8b8)?;
+        let image = decoder.read(0).map_err(MovieError::Open)?;
+        let image = image.ok_or(MovieError::NoVideoStream)?;
+        if options.right_image_alpha && info.size.0 < 2 {
+            let height = info.size.1;
+            return Err(ImageError::InvalidSize { width: 0, height }.into());
+        }
+        let sound = shared.and_then(|shared| {
+            let duration = info.rate.time_of(info.total_frames);
+            Ok(MovieSound::open(shared, open()?, sound, duration)?)
+        });
+        Ok(Self {
+            path: path.map(PathBuf::from),
+            options,
+            decoder,
+            info,
+            image,
+            sound,
+        })
+    }
+
+    fn movie(self, dx: &Dx) -> Result<Movie, Error> {
+        let Self {
+            path,
+            options,
+            decoder,
+            info,
+            image,
+            sound,
+        } = self;
+        let (width, height) = info.size;
+        let width = if options.right_image_alpha {
+            width / 2
+        } else {
+            width
+        };
+        let graph = dx.make_graph_with_options(
+            width,
+            height,
+            &GraphOptions {
+                alpha_channel: options.right_image_alpha || info.has_alpha,
+                trans_color: TransColor::None,
+                ..GraphOptions::default()
+            },
+        )?;
+        let inner = dx.enter();
+        let sound = sound.unwrap_or_else(|error| {
+            // 記録に失敗しても、映像は再生できる。
+            let _ = (inner.log).add_system(format_args!(
+                "動画{}の音声を使えません: {}",
+                file_name(path.as_deref()),
+                Chain(&error)
+            ));
+            None
+        });
+        let image = Rc::new(image);
+        let resource = MovieResource {
+            graph,
+            path,
+            right_image_alpha: options.right_image_alpha,
+            size: info.size,
+            decoder: RefCell::new(decoder),
+            sound,
+            needs_seek: Cell::new(false),
+            player: RefCell::new(Player {
+                timeline: Timeline::new(info.rate, info.total_frames),
+                volume: 0,
+                image: Rc::clone(&image),
+                image_updated: true,
+                last_update: None,
+            }),
+        };
+        resource
+            .graph
+            .write_whole(inner, &*resource.graph_image(&image)?)?;
+        let movie = Handle::new(inner, resource);
+        inner.movie.movies.borrow_mut().push(movie.downgrade());
+        Ok(Movie(movie))
+    }
+}
+
+/// 動画の読み込みです。
+///
+/// 形式の判定、最初のフレームの復号、音声の用意を、別のスレッドで行います。
+impl AsyncLoad<'_> {
+    /// [`Dx::open_movie_to_graph`]の、別のスレッドで行う版です。
+    pub fn open_movie_to_graph(&self, path: impl AsRef<Path>) -> AsyncLoadTask<Movie> {
+        self.open_movie_to_graph_with_options(path, &OpenMovieOptions::default())
+    }
+
+    /// [`Dx::open_movie_to_graph_with_options`]の、別のスレッドで行う版です。
+    pub fn open_movie_to_graph_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        options: &OpenMovieOptions,
+    ) -> AsyncLoadTask<Movie> {
+        let path = path.as_ref().to_owned();
+        let open_path = self.dx.async_load_path(&path);
+        let options = *options;
+        self.start(
+            self.dx.prepare_movie(),
+            move |loader, shared| {
+                let open = || loader.file_read_open(&open_path);
+                PreparedMovie::open(&open, Some(&path), options, shared)
+            },
+            |dx, prepared| prepared.movie(dx),
+        )
+    }
+
+    /// [`Dx::open_movie_to_graph_from_mem`]の、別のスレッドで行う版です。
+    pub fn open_movie_to_graph_from_mem(
+        &self,
+        file_image: impl Into<Arc<[u8]>>,
+        options: &OpenMovieOptions,
+    ) -> AsyncLoadTask<Movie> {
+        let file_image = file_image.into();
+        let options = *options;
+        self.start(
+            self.dx.prepare_movie(),
+            move |_, shared| {
+                let open = || Ok(FileRead::open_mem(Arc::clone(&file_image)));
+                PreparedMovie::open(&open, None, options, shared)
+            },
+            |dx, prepared| prepared.movie(dx),
+        )
+    }
+}
+
 /// 形式を判定して開いた動画。
 struct Opened {
-    decoder: Box<dyn MovieDecoder>,
+    decoder: Box<dyn MovieDecoder + Send>,
     info: MovieInfo,
     /// 同じファイルの音声を開く方法。
     sound: SoundInput,
@@ -240,18 +350,5 @@ impl Opened {
             sound: SoundInput::MediaFoundation(name.map(Into::into)),
             decoder: Box::new(decoder),
         })
-    }
-}
-
-impl Inner {
-    fn open_movie_sound(
-        &self,
-        file: FileRead,
-        input: SoundInput,
-        duration: u64,
-    ) -> Result<Option<MovieSound>, Error> {
-        self.sound.start()?;
-        let shared = Arc::clone(&self.sound.shared);
-        Ok(MovieSound::open(shared, file, input, duration)?)
     }
 }
