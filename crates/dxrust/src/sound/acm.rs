@@ -624,6 +624,7 @@ mod tests {
             assert_eq!(layout.is_independent(), is_independent, "{layout:?}");
         }
     }
+
     #[test]
     fn 形式の情報の内容を読む() {
         let mut format: Vec<u8> = (0..40).collect();

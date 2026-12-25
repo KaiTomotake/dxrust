@@ -1007,3 +1007,30 @@ fn タグの付いたmp3も再生できる() {
         assert!(load_vbr(byte_rate) == sound, "{byte_rate}");
     }
 }
+
+#[test]
+fn 最も低いビットレートのmp3も欠けずに復号する() {
+    const FRAMES: usize = 1000;
+
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    // MPEG-2、レイヤー3、毎秒8キロビット、24000Hz、2チャンネルの無音。576標本が24バイトに入る。
+    // 1バイト当たりの標本が最も多い。
+    let mut frame = [0; 72 * 8000 / 24_000];
+    frame[..4].copy_from_slice(&[0xFF, 0xF3, 0x14, 0]);
+    // 正しい値と、出力の大きさの見積もりが小さくなる値。
+    for byte_rate in [1000, 8000, 40_000] {
+        let mut format = [MP3, 2].map(u16::to_le_bytes).concat();
+        format.extend([24_000, byte_rate].map(u32::to_le_bytes).concat());
+        format.extend([1, 0, 12].map(u16::to_le_bytes).concat());
+        format.extend([1, 0, 2, 24, 1, 0].map(u16::to_le_bytes).concat());
+        let image = wav_file(&format, &frame.repeat(FRAMES), &[], None);
+        let sound = dx.load_soft_sound_from_mem_image(&image).unwrap();
+        // 始まりと終わりの1フレームずつは、復号器によって出ないことがある。途中の欠けは、フレームの倍数にならないか、
+        // 2フレームを超える。
+        let len = sound.sample_num();
+        println!("{byte_rate}: {len}");
+        assert_eq!(len % 576, 0);
+        assert!((FRAMES - 2..=FRAMES).contains(&(len / 576)), "{len}");
+    }
+}
