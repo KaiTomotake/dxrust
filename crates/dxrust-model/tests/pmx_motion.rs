@@ -186,6 +186,8 @@ fn 元のボーンの回転を率の分だけ加える() {
             (1.0, 1.2),
             (2.0, 2.4),
             (-0.5, -0.6),
+            (-2.0, -2.4),
+            (2.5, 3.0),
             (0.0, 0.0),
         ] {
             let pmx = append_model(append(0, ratio));
@@ -955,6 +957,23 @@ fn 付与を受ける目標の親の動きをikに使う() {
         bone("目標の親", -1, Vector::default()),
     ]);
     let model = load(&pmx, vec![rotated("目標の親", Z, 0.5)]);
+    assert_rotation(rotation(&model, "関節"), &[(Z, 0.5)]);
+}
+
+#[test]
+fn 付与の元でもある目標の親の祖先の動きをikに使う() {
+    let mut pmx = joint(side(Z), side(Z), 1, UNLIMITED, link(0));
+    pmx.bones[2].parent = 3;
+    pmx.bones[2].layer = 1;
+    pmx.bones.extend([
+        bone("元", 4, Vector::default()),
+        bone("元の親", -1, Vector::default()),
+        PmxBone {
+            append: Some(append(3, 1.0)),
+            ..bone("他", -1, Vector::default())
+        },
+    ]);
+    let model = load(&pmx, vec![rotated("元の親", Z, 0.5)]);
     assert_rotation(rotation(&model, "関節"), &[(Z, 0.5)]);
 }
 
