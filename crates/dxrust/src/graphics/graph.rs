@@ -1468,7 +1468,6 @@ impl Dx {
     /// # Errors
     ///
     /// [`Dx::graph_size`]と同じです。
-    #[doc(alias = "GetTexColorData3")]
     pub fn graph_texture_format(&self, graph: &Graph) -> Result<TextureFormat, Error> {
         Ok(graph.get(self.enter())?.texture.format)
     }
@@ -1499,6 +1498,7 @@ impl Dx {
     /// 描画を使わない設定のとき、[`GraphicsError::Disabled`]を返します。
     #[doc(alias = "GetTexColorData")]
     #[doc(alias = "GetTexColorData2")]
+    #[doc(alias = "GetTexColorData3")]
     #[doc(alias = "GetTexFormatIndex")]
     pub fn tex_color_data(
         &self,

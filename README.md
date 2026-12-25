@@ -14,7 +14,7 @@ DxLibの関数を直接呼び出すラッパーではなく、Rustで新しく�
 dxrust = { git = "https://github.com/KaiTomotake/dxrust" }
 ```
 
-初期化して、`process_message`が`false`を返すまで描画を繰り返します。
+初期化して、`process_message`が`false`を返すまで描画を繰り返します。ファイルの相対パスは、実行したときのフォルダーが基準です。
 
 ```rust,no_run
 use dxrust::Dx;

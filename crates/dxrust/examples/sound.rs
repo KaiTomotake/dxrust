@@ -6,7 +6,8 @@ use dxrust::{Dx, Error, KeyInput, PlayType, Rect, ShapeStyle, Sound, SoundOutput
 
 /// 曲と効果音。
 ///
-/// どのフォルダーからでも実行できるように、このPCでの絶対パスを使う。配布するプログラムでは、実行ファイルと一緒に置いて相対パスで開く。
+/// どのフォルダーからでも実行できるように、このPCでの絶対パスを使う。配布するプログラムでは、素材を一緒に置いて相対パスで開く。
+/// 相対パスは、実行したときのフォルダーが基準になる。
 const BGM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/bgm.wav");
 const JUMP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/jump.wav");
 /// 音量の最大値と、1フレームに変える量。

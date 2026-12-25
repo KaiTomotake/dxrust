@@ -159,7 +159,7 @@ strcat_sDx,DxLib.h,2286,1,代替:Rust標準,,String
 strlenDx,DxLib.h,2287,1,代替:Rust標準,,str::len、str::chars
 strlen2Dx,DxLib.h,2288,1,代替:Rust標準,,str::len、str::chars
 strcmpDx,DxLib.h,2289,1,代替:Rust標準,,strの比較演算子
-stricmpDx,DxLib.h,2290,1,代替:Rust標準,,strの比較演算子
+stricmpDx,DxLib.h,2290,1,代替:Rust標準,,str::eq_ignore_ascii_case。順序は、小文字にそろえてからstrの比較演算子で調べる
 strncmpDx,DxLib.h,2291,1,代替:Rust標準,,strの比較演算子
 strncmp2Dx,DxLib.h,2292,1,代替:Rust標準,,strの比較演算子
 strpncmpDx,DxLib.h,2293,1,代替:Rust標準,,strの比較演算子
@@ -400,8 +400,8 @@ BltBmpOrGraphImageToGraph,DxLib.h,2667,1,実装,u21-graph-create,Dx::blt_to_grap
 BltBmpOrGraphImageToGraph2,DxLib.h,2668,1,実装,u21-graph-create,Dx::blt_to_graph
 BltBmpOrGraphImageToDivGraph,DxLib.h,2669,1,実装,u21-graph-create,Dx::re_create_div_graph
 BltBmpOrGraphImageToDivGraphF,DxLib.h,2670,1,実装,u21-graph-create,Dx::re_create_div_graph GraphDivision::new_f
-LoadBmpToGraph,DxLib.h,2673,1,実装,u21-graph-create,Dx::load_graph
-LoadBmpToGraphWithStrLen,DxLib.h,2674,1,統合,u21-graph-create,Dx::load_graph
+LoadBmpToGraph,DxLib.h,2673,1,実装,u21-graph-create,Dx::load_graph Dx::load_graph_with_options GraphOptions::reverse
+LoadBmpToGraphWithStrLen,DxLib.h,2674,1,統合,u21-graph-create,Dx::load_graph Dx::load_graph_with_options GraphOptions::reverse
 LoadGraph,DxLib.h,2675,1,実装,u19-draw2d,Dx::load_graph
 LoadGraphWithStrLen,DxLib.h,2676,1,統合,u19-draw2d,Dx::load_graph
 LoadReverseGraph,DxLib.h,2677,1,実装,u21-graph-create,Dx::load_graph_with_options GraphOptions::reverse
@@ -410,10 +410,10 @@ LoadDivGraph,DxLib.h,2679,1,実装,u21-graph-create,Dx::load_div_graph
 LoadDivGraphWithStrLen,DxLib.h,2680,1,統合,u21-graph-create,Dx::load_div_graph
 LoadDivGraphF,DxLib.h,2681,1,実装,u21-graph-create,Dx::load_div_graph GraphDivision::new_f
 LoadDivGraphFWithStrLen,DxLib.h,2682,1,統合,u21-graph-create,Dx::load_div_graph GraphDivision::new_f
-LoadDivBmpToGraph,DxLib.h,2683,1,実装,u21-graph-create,Dx::load_div_graph
-LoadDivBmpToGraphWithStrLen,DxLib.h,2684,1,統合,u21-graph-create,Dx::load_div_graph
-LoadDivBmpToGraphF,DxLib.h,2685,1,実装,u21-graph-create,Dx::load_div_graph GraphDivision::new_f
-LoadDivBmpToGraphFWithStrLen,DxLib.h,2686,1,統合,u21-graph-create,Dx::load_div_graph GraphDivision::new_f
+LoadDivBmpToGraph,DxLib.h,2683,1,実装,u21-graph-create,Dx::load_div_graph Dx::create_div_graph GraphOptions::reverse
+LoadDivBmpToGraphWithStrLen,DxLib.h,2684,1,統合,u21-graph-create,Dx::load_div_graph Dx::create_div_graph GraphOptions::reverse
+LoadDivBmpToGraphF,DxLib.h,2685,1,実装,u21-graph-create,Dx::load_div_graph Dx::create_div_graph GraphOptions::reverse GraphDivision::new_f
+LoadDivBmpToGraphFWithStrLen,DxLib.h,2686,1,統合,u21-graph-create,Dx::load_div_graph Dx::create_div_graph GraphOptions::reverse GraphDivision::new_f
 LoadReverseDivGraph,DxLib.h,2687,1,実装,u21-graph-create,Dx::create_div_graph GraphOptions::reverse
 LoadReverseDivGraphWithStrLen,DxLib.h,2688,1,統合,u21-graph-create,Dx::create_div_graph GraphOptions::reverse
 LoadReverseDivGraphF,DxLib.h,2689,1,実装,u21-graph-create,Dx::create_div_graph GraphOptions::reverse GraphDivision::new_f
@@ -556,7 +556,7 @@ GetGraphFilePath,DxLib.h,2844,1,実装,u20-graph-settings,Dx::graph_file_path
 CheckDrawValidGraph,DxLib.h,2845,1,実装,u24-render-target,Dx::check_draw_valid_graph
 GetTexColorData,DxLib.h,2847,3,実装,u20-graph-settings,Dx::tex_color_data
 GetTexColorData2,DxLib.h,2852,1,実装,u20-graph-settings,Dx::tex_color_data
-GetTexColorData3,DxLib.h,2853,1,実装,u20-graph-settings,Dx::graph_texture_format
+GetTexColorData3,DxLib.h,2853,1,実装,u20-graph-settings,Dx::tex_color_data
 GetMaxGraphTextureSize,DxLib.h,2854,1,実装,u20-graph-settings,Dx::max_graph_texture_size
 GetValidRestoreShredPoint,DxLib.h,2855,1,実装,u43-device-interop,Dx::valid_restore_graph_callback
 GetCreateGraphColorData,DxLib.h,2856,1,対象外:原典でも無効,,
@@ -825,8 +825,8 @@ BltDrawValidGraph,DxLib.h,3165,1,実装,u24-render-target,Dx::blt_draw_valid_gra
 ScreenFlip,DxLib.h,3166,1,実装,u01-foundation,Dx::screen_flip
 ScreenCopy,DxLib.h,3167,1,実装,u24-render-target,Dx::screen_flip
 WaitVSync,DxLib.h,3168,1,実装,u01-foundation,Dx::wait_vsync
-ClearDrawScreen,DxLib.h,3169,1,実装,u01-foundation,Dx::clear_draw_screen
-ClearDrawScreenZBuffer,DxLib.h,3170,1,実装,u24-render-target,Dx::clear_draw_screen_z_buffer
+ClearDrawScreen,DxLib.h,3169,1,実装,u01-foundation,Dx::clear_draw_screen Dx::clear_draw_screen_rect
+ClearDrawScreenZBuffer,DxLib.h,3170,1,実装,u24-render-target,Dx::clear_draw_screen_z_buffer Dx::clear_draw_screen_z_buffer_rect
 ClsDrawScreen,DxLib.h,3171,1,実装,u01-foundation,Dx::clear_draw_screen
 SetDrawScreen,DxLib.h,3172,1,実装,u24-render-target,Dx::set_draw_screen
 GetDrawScreen,DxLib.h,3173,1,実装,u24-render-target,Dx::draw_screen
@@ -834,10 +834,10 @@ GetActiveGraph,DxLib.h,3174,1,実装,u24-render-target,Dx::draw_screen
 SetUseSetDrawScreenSettingReset,DxLib.h,3175,1,実装,u24-render-target,Dx::set_use_set_draw_screen_setting_reset
 GetUseSetDrawScreenSettingReset,DxLib.h,3176,1,実装,u24-render-target,Dx::use_set_draw_screen_setting_reset
 SetDrawZBuffer,DxLib.h,3177,1,実装,u24-render-target,Dx::set_draw_z_buffer
-SetGraphMode,DxLib.h,3178,1,実装,u01-foundation,Dx::set_graph_mode
+SetGraphMode,DxLib.h,3178,1,実装,u01-foundation,Dx::set_graph_mode Dx::set_full_screen_refresh_rate
 SetUserScreenImage,DxLib.h,3179,1,実装,u16-display,Dx::screen_flip_user_screen_image
 SetFullScreenResolutionMode,DxLib.h,3180,1,実装,u16-display,Dx::set_full_screen_resolution_mode
-GetFullScreenResolutionMode,DxLib.h,3181,1,実装,u16-display,Dx::full_screen_resolution_mode
+GetFullScreenResolutionMode,DxLib.h,3181,1,実装,u16-display,Dx::full_screen_resolution_mode Dx::use_full_screen_resolution_mode
 GetUseFullScreenResolutionMode,DxLib.h,3182,1,実装,u16-display,Dx::use_full_screen_resolution_mode
 SetFullScreenScalingMode,DxLib.h,3183,1,実装,u16-display,Dx::set_full_screen_scaling_mode
 SetEmulation320x240,DxLib.h,3184,1,実装,u16-display,DxBuilder::emulation_320x240
@@ -1716,8 +1716,8 @@ SetGraphDataShavedMode,DxLib.h,4619,1,実装,u10-image-basic,ColorMatchBltOption
 GetGraphDataShavedMode,DxLib.h,4620,1,実装,u10-image-basic,ColorMatchBltOptions::shaved_mode DibGraphOptions::shaved_mode
 SetUsePremulAlphaConvertLoad,DxLib.h,4621,1,実装,u10-image-basic,GraphOptions::premul_alpha LoadImageOptions::premul_alpha
 GetUsePremulAlphaConvertLoad,DxLib.h,4622,1,実装,u10-image-basic,GraphOptions::premul_alpha LoadImageOptions::premul_alpha
-SetUseConvertNormalFormatLoad,DxLib.h,4623,1,実装,u10-image-basic,Dx::create_base_image_to_file
-GetUseConvertNormalFormatLoad,DxLib.h,4624,1,実装,u10-image-basic,Dx::create_base_image_to_file
+SetUseConvertNormalFormatLoad,DxLib.h,4623,1,実装,u10-image-basic,Dx::create_base_image_to_file Dx::create_graph_image_to_file
+GetUseConvertNormalFormatLoad,DxLib.h,4624,1,実装,u10-image-basic,Dx::create_base_image_to_file Dx::create_graph_image_to_file
 CreateBaseImage,DxLib.h,4627,1,実装,u10-image-basic,Dx::create_base_image_to_file Dx::create_base_image_to_mem
 CreateBaseImageWithStrLen,DxLib.h,4628,1,統合,u10-image-basic,Dx::create_base_image_to_file Dx::create_base_image_to_mem
 CreateGraphImage,DxLib.h,4629,1,実装,u10-image-basic,Dx::create_graph_image_to_file Dx::create_graph_image_to_mem
@@ -2133,9 +2133,9 @@ MV1SetLoadModelTriangleListUseMaxBoneNum,DxLib.h,5216,1,実装,u57-model,LoadMod
 MV1SetLoadModelTextureLoad,DxLib.h,5217,1,実装,u57-model,LoadModelOptions::texture_load
 MV1SetLoadModelIgnoreIK,DxLib.h,5218,1,実装,u57-model,LoadModelOptions::ignore_ik
 MV1SaveModelToMV1File,DxLib.h,5221,1,実装,u57-model,Dx::save_model_to_mv1_file SaveMv1Options
-MV1SaveModelToMV1FileWithStrLen,DxLib.h,5222,1,統合,u57-model,Dx::save_model_to_mv1_file
+MV1SaveModelToMV1FileWithStrLen,DxLib.h,5222,1,統合,u57-model,Dx::save_model_to_mv1_file SaveMv1Options
 MV1SaveModelToXFile,DxLib.h,5224,1,実装,u64-loader-x,Dx::save_model_to_x_file SaveXOptions
-MV1SaveModelToXFileWithStrLen,DxLib.h,5225,1,統合,u64-loader-x,Dx::save_model_to_x_file
+MV1SaveModelToXFileWithStrLen,DxLib.h,5225,1,統合,u64-loader-x,Dx::save_model_to_x_file SaveXOptions
 MV1SetNotSaveTopFrameName,DxLib.h,5227,1,実装,u57-model,SaveMv1Options::not_save_top_frame_name
 MV1SetNotSaveTopFrameNameWithStrLen,DxLib.h,5228,1,統合,u57-model,SaveMv1Options::not_save_top_frame_name
 MV1DrawModel,DxLib.h,5231,1,実装,u58-model-draw,Dx::draw_model
@@ -2542,7 +2542,7 @@ GetUseSSE2Flag,DxFunctionWin.h,51,1,実装,u06-system,use_sse2_flag
 GetWindowCloseFlag,DxFunctionWin.h,52,1,実装,u01-foundation,Dx::window_close_flag
 GetTaskInstance,DxFunctionWin.h,53,1,実装,u06-system,task_instance
 GetUseWindowRgnFlag,DxFunctionWin.h,54,1,実装,u15-window-special,Dx::use_window_rgn_flag
-GetWindowSizeChangeEnableFlag,DxFunctionWin.h,55,1,実装,u13-window,Dx::window_size_change_enable_flag
+GetWindowSizeChangeEnableFlag,DxFunctionWin.h,55,1,実装,u13-window,Dx::window_size_change_enable_flag Dx::window_fit_screen_flag
 GetWindowSizeExtendRate,DxFunctionWin.h,56,1,実装,u13-window,Dx::window_size_extend_rate
 GetWindowSize,DxFunctionWin.h,57,1,実装,u13-window,Dx::window_size
 GetWindowEdgeWidth,DxFunctionWin.h,58,1,実装,u13-window,Dx::window_edge_width

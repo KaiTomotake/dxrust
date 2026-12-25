@@ -6,7 +6,8 @@ use dxrust::{AttachedAnim, Dx, Error, KeyInput, Model, Vector, get_color};
 
 /// 手足を振って歩く動きを持つ、Xファイル。
 ///
-/// どのフォルダーからでも実行できるように、このPCでの絶対パスを使う。配布するプログラムでは、実行ファイルと一緒に置いて相対パスで開く。
+/// どのフォルダーからでも実行できるように、このPCでの絶対パスを使う。配布するプログラムでは、素材を一緒に置いて相対パスで開く。
+/// 相対パスは、実行したときのフォルダーが基準になる。
 const ROBOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/robot.x");
 /// アニメーションを、1フレームに進める時間。
 const TIME_STEP: f32 = 0.5;
