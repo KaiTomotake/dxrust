@@ -43,6 +43,7 @@ use windows::Win32::Graphics::{
         D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT,
         D3D11_USAGE_STAGING,
+        ID3D11Device,
         ID3D11ShaderResourceView,
         ID3D11Texture2D,
     },
@@ -277,8 +278,8 @@ fn dxgi_format(format: TextureFormat) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// 画像のテクスチャとして使える、`format`に当たる形式。
-pub(super) fn texture_format(format: DXGI_FORMAT) -> Option<TextureFormat> {
+/// 圧縮していないテクスチャに使う形式。
+fn normal_color_data() -> impl Iterator<Item = ColorData> {
     let channels = [1, 2, 4].into_iter().flat_map(|num| {
         [
             ChannelType::U8,
@@ -290,7 +291,7 @@ pub(super) fn texture_format(format: DXGI_FORMAT) -> Option<TextureFormat> {
         .filter_map(move |channel_type| ChannelFormat::new(num, channel_type).ok())
         .map(ColorData::from)
     });
-    let normal = [
+    [
         ColorData::ARGB8,
         ColorData::XRGB8,
         ColorData::ARGB4,
@@ -299,7 +300,10 @@ pub(super) fn texture_format(format: DXGI_FORMAT) -> Option<TextureFormat> {
     ]
     .into_iter()
     .chain(channels)
-    .map(TextureFormat::Normal);
+}
+
+/// 画像のテクスチャとして使える、`format`に当たる形式。
+pub(super) fn texture_format(format: DXGI_FORMAT) -> Option<TextureFormat> {
     let compressed = [
         CompressedFormat::Dxt1,
         CompressedFormat::Dxt3,
@@ -308,7 +312,8 @@ pub(super) fn texture_format(format: DXGI_FORMAT) -> Option<TextureFormat> {
         CompressedFormat::Bc7UnormSrgb,
     ]
     .map(TextureFormat::Compressed);
-    normal
+    normal_color_data()
+        .map(TextureFormat::Normal)
         .chain(compressed)
         .find(|&candidate| dxgi_format(candidate) == Some(format))
 }
@@ -333,62 +338,134 @@ fn max_cube_map_size(level: FeatureLevel) -> u32 {
     }
 }
 
-/// 画像の大きさと、描画先にできる画像のミップマップの数を調べる。
-fn check_size(
-    graphics: &Graphics,
-    width: u32,
-    height: u32,
-    options: &GraphOptions,
-) -> Result<(), ImageError> {
-    let level = graphics.device.feature_level;
-    let max = if options.cube_map {
-        max_cube_map_size(level)
-    } else {
-        max_texture_size(level)
-    };
-    let valid = 1..=max;
-    // キューブマップの面は、正方形でなければならない。
-    if !(valid.contains(&width)
-        && valid.contains(&height)
-        && (!options.cube_map || width == height))
-    {
-        return Err(ImageError::InvalidSize { width, height });
-    }
-    if let Some(screen) = &options.draw_valid
-        && !(1..=width.max(height).ilog2() + 1).contains(&screen.mip_levels)
-    {
-        return Err(ImageError::InvalidMipMapCount(screen.mip_levels));
-    }
-    Ok(())
+/// 作れる画像の大きさと形式。
+///
+/// デバイスを使わずに調べられるので、作業スレッドで画素を変換するときにも使える。
+#[derive(Debug, Clone)]
+pub(crate) struct GraphSupport {
+    level: FeatureLevel,
+    /// 形式と、使い方を表す`D3D11_FORMAT_SUPPORT_…`の組み合わせ。
+    formats: Vec<(ColorData, u32)>,
 }
 
-/// `color_data`の形式の画像を作れるか。`mip_map`は、ミップマップを持つか。
-///
-/// 16ビットの形式と、アルファを持たない形式を扱えないデバイスがある。
-fn supports_format(
-    graphics: &Graphics,
-    color_data: ColorData,
-    options: &GraphOptions,
-    mip_map: bool,
-) -> bool {
-    let Some(format) = dxgi_format(color_data.into()) else {
-        return false;
-    };
-    let mut required = D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0;
-    if options.cube_map {
-        required |= D3D11_FORMAT_SUPPORT_TEXTURECUBE.0;
+impl GraphSupport {
+    pub(super) fn new(device: &ID3D11Device, level: FeatureLevel) -> Self {
+        let formats = normal_color_data()
+            .filter_map(|color_data| {
+                let format = dxgi_format(color_data.into())?;
+                // SAFETY: 値の取得だけで、前提条件はない。扱えない形式では`Error`になる。
+                let support = unsafe { device.CheckFormatSupport(format) }.ok()?;
+                Some((color_data, support))
+            })
+            .collect();
+        Self { level, formats }
     }
-    if options.draw_valid.is_some() {
-        required |= D3D11_FORMAT_SUPPORT_RENDER_TARGET.0;
+
+    /// 画像の大きさと、描画先にできる画像のミップマップの数を調べる。
+    fn check_size(
+        &self,
+        width: u32,
+        height: u32,
+        options: &GraphOptions,
+    ) -> Result<(), ImageError> {
+        let max = if options.cube_map {
+            max_cube_map_size(self.level)
+        } else {
+            max_texture_size(self.level)
+        };
+        let valid = 1..=max;
+        // キューブマップの面は、正方形でなければならない。
+        if !(valid.contains(&width)
+            && valid.contains(&height)
+            && (!options.cube_map || width == height))
+        {
+            return Err(ImageError::InvalidSize { width, height });
+        }
+        if let Some(screen) = &options.draw_valid
+            && !(1..=width.max(height).ilog2() + 1).contains(&screen.mip_levels)
+        {
+            return Err(ImageError::InvalidMipMapCount(screen.mip_levels));
+        }
+        Ok(())
     }
-    if mip_map {
-        // 塗りつぶした後に、ミップマップを作り直すために使う。
-        required |= D3D11_FORMAT_SUPPORT_RENDER_TARGET.0 | D3D11_FORMAT_SUPPORT_MIP_AUTOGEN.0;
+
+    /// `color_data`の形式の画像を作れるか。`mip_map`は、ミップマップを持つか。
+    ///
+    /// 16ビットの形式と、アルファを持たない形式を扱えないデバイスがある。
+    fn supports(&self, color_data: ColorData, options: &GraphOptions, mip_map: bool) -> bool {
+        let mut required = D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0;
+        if options.cube_map {
+            required |= D3D11_FORMAT_SUPPORT_TEXTURECUBE.0;
+        }
+        if options.draw_valid.is_some() {
+            required |= D3D11_FORMAT_SUPPORT_RENDER_TARGET.0;
+        }
+        if mip_map {
+            // 塗りつぶした後に、ミップマップを作り直すために使う。
+            required |= D3D11_FORMAT_SUPPORT_RENDER_TARGET.0 | D3D11_FORMAT_SUPPORT_MIP_AUTOGEN.0;
+        }
+        let required = required as u32;
+        (self.formats.iter())
+            .any(|&(format, support)| format == color_data && support & required == required)
     }
-    let required = required as u32;
-    // SAFETY: 値の取得だけで、前提条件はない。扱えない形式では`Error`になる。
-    let support = unsafe { graphics.device.device.CheckFormatSupport(format) };
-    support.is_ok_and(|support| support & required == required)
+
+    /// 作成元の画素を、設定に従って、テクスチャに送る画素に変換する。
+    pub(super) fn surfaces(
+        &self,
+        data: GraphData,
+        options: &GraphOptions,
+    ) -> Result<Surfaces, Error> {
+        data.check_alpha_mask()?;
+        let GraphData {
+            image, alpha_mask, ..
+        } = data;
+        self.check_size(image.width(), image.height(), options)
+            .map_err(image_error)?;
+        Surfaces::new(image, alpha_mask, options, |color_data, mip_map| {
+            self.supports(color_data, options, mip_map)
+        })
+        .map_err(image_error)
+    }
+
+    /// すべての画素が0の画像の、テクスチャに送る画素を作る。
+    pub(super) fn empty_surfaces(
+        &self,
+        width: u32,
+        height: u32,
+        options: &GraphOptions,
+    ) -> Result<Surfaces, Error> {
+        self.check_size(width, height, options)
+            .and_then(|()| {
+                Surfaces::empty(width, height, options, |color_data, mip_map| {
+                    self.supports(color_data, options, mip_map)
+                })
+            })
+            .map_err(image_error)
+    }
+
+    /// 圧縮していない画像にミップマップがなければ、最も小さいものまでの場所を加える。
+    ///
+    /// 加えたら`true`を返す。中身は、テクスチャを作った後に`GraphTexture::finish`で作る。
+    pub(super) fn add_mip_maps(
+        &self,
+        surfaces: &mut Surfaces,
+        options: &GraphOptions,
+    ) -> Result<bool, Error> {
+        // 機能レベル9では、大きさが2の累乗でない画像にミップマップを使えない。
+        let supports_size = self.level >= FeatureLevel::Level10_0
+            || surfaces.width.is_power_of_two() && surfaces.height.is_power_of_two();
+        if let TextureFormat::Normal(color_data) = surfaces.format
+            && surfaces.mip_map_count == 1
+            && supports_size
+            && self.supports(color_data, options, true)
+        {
+            surfaces
+                .add_empty_mip_maps(color_data)
+                .map_err(image_error)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 pub(super) fn image_error(error: ImageError) -> Error {
@@ -400,7 +477,9 @@ impl Graphics {
     pub(super) fn screen_format(&self, options: &GraphOptions) -> Result<DXGI_FORMAT, Error> {
         // `draw_valid`があるため、元の画像の形式は結果に影響しない。
         surfaces::tex_color_data(ColorData::ARGB8, options, |color_data, mip_map| {
-            supports_format(self, color_data, options, mip_map)
+            self.device
+                .graph_support
+                .supports(color_data, options, mip_map)
         })
         .ok()
         .and_then(|color_data| dxgi_format(color_data.into()))
@@ -477,7 +556,7 @@ impl GpuTexture {
 }
 
 impl GraphTexture {
-    fn new(
+    pub(super) fn new(
         graphics: &Graphics,
         surfaces: &Surfaces,
         options: &GraphOptions,
@@ -594,23 +673,6 @@ impl GraphTexture {
         Ok(())
     }
 
-    /// `data`の画素を、テクスチャに送る形にする。
-    fn surfaces(
-        graphics: &Graphics,
-        data: GraphData,
-        options: &GraphOptions,
-    ) -> Result<Surfaces, Error> {
-        data.check_alpha_mask()?;
-        let GraphData {
-            image, alpha_mask, ..
-        } = data;
-        check_size(graphics, image.width(), image.height(), options).map_err(image_error)?;
-        Surfaces::new(image, alpha_mask, options, |color_data, mip_map| {
-            supports_format(graphics, color_data, options, mip_map)
-        })
-        .map_err(image_error)
-    }
-
     /// すべての成分が0のテクスチャを作る。
     pub(super) fn empty(
         graphics: &Graphics,
@@ -618,11 +680,7 @@ impl GraphTexture {
         height: u32,
         options: &GraphOptions,
     ) -> Result<Self, Error> {
-        check_size(graphics, width, height, options).map_err(image_error)?;
-        let surfaces = Surfaces::empty(width, height, options, |color_data, mip_map| {
-            supports_format(graphics, color_data, options, mip_map)
-        })
-        .map_err(image_error)?;
+        let surfaces = (graphics.device.graph_support).empty_surfaces(width, height, options)?;
         Self::new(graphics, &surfaces, options)
     }
 
@@ -632,36 +690,8 @@ impl GraphTexture {
         data: GraphData,
         options: &GraphOptions,
     ) -> Result<Self, Error> {
-        Self::new(graphics, &Self::surfaces(graphics, data, options)?, options)
-    }
-
-    /// `from_data`と同じ。ただし、圧縮していない画像にミップマップがなければ、最も小さいものまで作る。
-    ///
-    /// ミップマップを使えない形式と、機能レベル10.0未満で大きさが2のべき乗でないときは、作らない。
-    pub(super) fn from_data_with_mip_maps(
-        graphics: &Graphics,
-        data: GraphData,
-        options: &GraphOptions,
-    ) -> Result<Self, Error> {
-        let mut surfaces = Self::surfaces(graphics, data, options)?;
-        let supports_size = graphics.device.feature_level >= FeatureLevel::Level10_0
-            || surfaces.width.is_power_of_two() && surfaces.height.is_power_of_two();
-        let mut generates = false;
-        if let TextureFormat::Normal(color_data) = surfaces.format
-            && surfaces.mip_map_count == 1
-            && supports_size
-            && supports_format(graphics, color_data, options, true)
-        {
-            surfaces
-                .add_empty_mip_maps(color_data)
-                .map_err(image_error)?;
-            generates = true;
-        }
-        let texture = Self::new(graphics, &surfaces, options)?;
-        if generates {
-            texture.finish(graphics)?;
-        }
-        Ok(texture)
+        let surfaces = graphics.device.graph_support.surfaces(data, options)?;
+        Self::new(graphics, &surfaces, options)
     }
 
     /// 同じ内容の、別のテクスチャを作る。描画先にできるテクスチャと、利用者のテクスチャでは呼べない。
@@ -1477,7 +1507,7 @@ impl Dx {
     ) -> Result<ColorData, Error> {
         let graphics = self.enter().graphics.get()?;
         surfaces::tex_color_data(source, options, |color_data, mip_map| {
-            supports_format(&graphics, color_data, options, mip_map)
+            (graphics.device.graph_support).supports(color_data, options, mip_map)
         })
         .map_err(image_error)
     }

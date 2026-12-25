@@ -4,7 +4,7 @@ use std::{fs::File, path::Path};
 
 use dxrust_core::SoftSound;
 
-use super::{Sound, load::check_buffer_num};
+use super::{Sound, load::check_buffer_num, prepare::SoundLoadSettings};
 use crate::{Dx, Error, SoundError, error::OsError};
 
 /// 標本を操作できる音[`SoftSound`]の関数です。
@@ -38,8 +38,7 @@ impl Dx {
     /// - ファイルを読めないときは[`FileError`](crate::FileError)。
     /// - 音のデータを扱えないときと、メモリが足りないときは[`SoundDataError`](crate::SoundDataError)。
     pub fn load_soft_sound(&self, path: impl AsRef<Path>) -> Result<SoftSound, Error> {
-        let sound = self.read_sound(self.file_read_fully_load(path)?)?;
-        Ok(SoftSound::from_pcm(&sound)?)
+        (self.sound_load_settings()).read_soft_sound(self.file_read_fully_load(path)?)
     }
 
     /// メモリにある音声ファイルの内容から、標本を操作できる音を作ります。`LoadSoftSoundFromMemImage`に当たります。
@@ -49,7 +48,7 @@ impl Dx {
     /// ファイルのエラーを除き、[`Dx::load_soft_sound`]と同じです。
     pub fn load_soft_sound_from_mem_image(&self, file_image: &[u8]) -> Result<SoftSound, Error> {
         self.enter();
-        Ok(SoftSound::from_pcm(&self.read_sound(file_image.to_vec())?)?)
+        (self.sound_load_settings()).read_soft_sound(file_image.to_vec())
     }
 
     /// 音をWAVファイルに保存します。`SaveSoftSound`に当たります。
@@ -92,7 +91,14 @@ impl Dx {
     ) -> Result<Sound, Error> {
         self.enter();
         check_buffer_num(buffer_num)?;
-        let is_3d = self.create_3d_sound();
-        self.create_sound(soft_sound.to_pcm()?, buffer_num, None, is_3d)
+        let settings = self.sound_load_settings();
+        self.register_sound(settings.prepare(soft_sound.to_pcm()?.into(), buffer_num, None)?)
+    }
+}
+
+impl SoundLoadSettings {
+    /// メモリにある音声ファイルの内容から、標本を操作できる音を作る。
+    pub(super) fn read_soft_sound(&self, file_image: Vec<u8>) -> Result<SoftSound, Error> {
+        Ok(SoftSound::from_pcm(&self.read_sound(file_image)?)?)
     }
 }

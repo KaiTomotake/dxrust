@@ -2,7 +2,7 @@
 
 mod stream;
 
-use std::{ffi::c_void, sync::OnceLock};
+use std::{ffi::c_void, ops::Deref, sync::OnceLock};
 
 use dxrust_core::FileIoError;
 use windows::{
@@ -136,13 +136,34 @@ impl Drop for Platform {
     }
 }
 
+/// 作ったスレッドと違うスレッドでも使える、Media Foundationのオブジェクト。
+pub(crate) struct FreeThreaded<T>(pub(crate) T);
+
+impl<T> Deref for FreeThreaded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+macro_rules! impl_send {
+    ($($type:ty),*) => {$(
+        // SAFETY: Media Foundationのオブジェクトは、呼び出したスレッドのアパートメントに属さず、直接のポインターで渡される。
+        // 部品はすべてスレッド安全でなければならず、STAのオブジェクトにはできない(Microsoftの文書「Media Foundation and COM」)。
+        // そのため、作ったスレッドと違うスレッドでも、使って解放できる。`Sync`ではないので、同時に使うのは1つのスレッドだけになる。
+        unsafe impl Send for FreeThreaded<$type> {}
+    )*};
+}
+impl_send!(IMFSourceReader, IMFMediaType, IMFSample);
+
 /// 1つのストリームだけを読むリーダー。
 pub(crate) struct Reader {
-    reader: IMFSourceReader,
+    reader: FreeThreaded<IMFSourceReader>,
     /// 失敗した後に開き直すための、ファイルと名前、復号した結果の形式。
     file: SharedFile,
     name: Option<HSTRING>,
-    output: Option<IMFMediaType>,
+    output: Option<FreeThreaded<IMFMediaType>>,
     stream: u32,
     /// `reader`が読むストリームの失敗。
     failure: StreamFailure,
@@ -234,7 +255,7 @@ impl Reader {
         };
         failure.resume_panic();
         let reader = Self {
-            reader,
+            reader: FreeThreaded(reader),
             file,
             name,
             output: None,
@@ -259,7 +280,7 @@ impl Reader {
         // 前のリーダーの処理がOSのスレッドに残っていても、その失敗は、新しい記録に混ざらない。
         self.failure = failure;
         let reader = Self::create(&self.platform, bytes, self.name.as_ref());
-        self.reader = self.failure.check(reader)?;
+        self.reader = FreeThreaded(self.failure.check(reader)?);
         self.failure.check(self.select_stream())?;
         self.apply_output()
     }
@@ -322,7 +343,7 @@ impl Reader {
 
     /// 復号した結果の形式を選ぶ。`output`は`Platform::media_type`で作る。
     pub(crate) fn set_output(&mut self, output: IMFMediaType) -> Result<(), OsError> {
-        self.output = Some(output);
+        self.output = Some(FreeThreaded(output));
         self.apply_output()
     }
 
@@ -334,7 +355,7 @@ impl Reader {
     fn apply_output(&self) -> Result<(), OsError> {
         // SAFETY: ストリームの番号と形式は有効である。
         let result =
-            unsafe { (self.reader).SetCurrentMediaType(self.stream, None, self.output.as_ref()) };
+            unsafe { (self.reader).SetCurrentMediaType(self.stream, None, self.output.as_deref()) };
         self.failure.check(result.os("SetCurrentMediaType"))
     }
 

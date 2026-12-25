@@ -4,6 +4,7 @@
 
 #![allow(dead_code, reason = "試験の実行ファイルごとに、使う関数が異なるため")]
 
+pub mod async_load;
 pub mod constants;
 pub mod device;
 pub mod font;
@@ -192,5 +193,23 @@ pub fn resource_module(dir: &Path, kind: PCWSTR, name: PCWSTR, data: &[u8]) -> H
         UpdateResourceW(update, kind, name, 0, Some(address), data.len() as u32).unwrap();
         EndUpdateResourceW(update, false).unwrap();
         LoadLibraryExW(&path, None, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE).unwrap()
+    }
+}
+
+/// 破棄すると、カレントディレクトリを元に戻す。`lock`を持つ間に使う。
+pub struct RestoreDir(PathBuf);
+
+impl RestoreDir {
+    /// カレントディレクトリを`dir`にする。
+    pub fn change(dir: &Path) -> Self {
+        let current = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        Self(current)
+    }
+}
+
+impl Drop for RestoreDir {
+    fn drop(&mut self) {
+        std::env::set_current_dir(&self.0).unwrap();
     }
 }

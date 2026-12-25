@@ -16,13 +16,16 @@ use dxrust_core::{MidiSequencer, MidiSong};
 pub(crate) use self::midi_out::MidiOut;
 use self::player::{MidiBackend, MidiPlayback};
 use crate::{
+    AsyncLoad,
+    AsyncLoadTask,
     Dx,
     Error,
     PlayType,
     ResourceId,
     Sound,
-    SoundDataType,
     handle::{Handle, HandleType, Resource, WeakHandle},
+    loader::Loader,
+    sound::{PreparedSound, SoundLoadSettings},
 };
 
 /// 音量の既定値。
@@ -191,18 +194,12 @@ impl Dx {
     /// - MIDIファイルの内容を扱えないときは[`MidiError`](crate::MidiError)。
     /// - MIDIファイルではないときは、[`Dx::load_sound_mem`]と同じエラー。
     pub fn load_music_mem(&self, path: impl AsRef<Path>) -> Result<Music, Error> {
-        self.enter().sound.check_enabled()?;
-        let path = path.as_ref();
-        let mut file = self.file_read_open(path)?;
-        let mut header = [0; MidiSong::SIGNATURE_LEN];
-        let len = file.read(&mut header)?;
-        let data = if MidiSong::is_midi(&header[..len]) {
-            MusicData::midi(&file.fully_load()?)?
-        } else {
-            drop(file);
-            MusicData::Sound(self.load_sound_file(path, 1, SoundDataType::MemPress, false)?)
-        };
-        Ok(self.create_music(data))
+        let settings = self.music_load_settings()?;
+        self.create_music(PreparedMusic::load_file(
+            &self.loader(),
+            &settings,
+            path.as_ref(),
+        )?)
     }
 
     /// メモリにあるファイルの内容から、曲を作ります。`LoadMusicMemByMemImage`に当たります。
@@ -213,18 +210,8 @@ impl Dx {
     ///
     /// ファイルのエラーを除き、[`Dx::load_music_mem`]と同じです。
     pub fn load_music_mem_by_mem_image(&self, file_image: &[u8]) -> Result<Music, Error> {
-        self.enter().sound.check_enabled()?;
-        let data = if MidiSong::is_midi(file_image) {
-            MusicData::midi(file_image)?
-        } else {
-            MusicData::Sound(self.load_sound_image(
-                file_image,
-                1,
-                SoundDataType::MemPress,
-                false,
-            )?)
-        };
-        Ok(self.create_music(data))
+        let settings = self.music_load_settings()?;
+        self.create_music(PreparedMusic::load_image(&settings, file_image.to_vec())?)
     }
 
     /// 埋め込まれたリソースから、曲を作ります。`LoadMusicMemByResource`に当たります。
@@ -243,9 +230,25 @@ impl Dx {
         self.load_music_mem_by_mem_image(self.resource_info(name, kind)?)
     }
 
-    fn create_music(&self, data: MusicData) -> Music {
+    /// 音を使わない設定なら、曲を読む前にエラーを返す。
+    fn music_load_settings(&self) -> Result<SoundLoadSettings, Error> {
+        self.enter().sound.check_enabled()?;
+        Ok(self.sound_load_settings().for_music())
+    }
+
+    fn create_music(&self, music: PreparedMusic) -> Result<Music, Error> {
+        let data = match music {
+            PreparedMusic::Midi(song) => MusicData::Midi {
+                song,
+                playback: RefCell::default(),
+            },
+            PreparedMusic::Sound(sound) => MusicData::Sound(self.register_sound(*sound)?),
+        };
         let volume = Cell::new(DEFAULT_VOLUME);
-        Music(Handle::new(self.enter(), MusicResource { data, volume }))
+        Ok(Music(Handle::new(
+            self.enter(),
+            MusicResource { data, volume },
+        )))
     }
 
     /// 曲を先頭から再生します。`PlayMusicMem`に当たります。
@@ -424,12 +427,85 @@ impl Dx {
     }
 }
 
-impl MusicData {
-    fn midi(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self::Midi {
-            song: Arc::new(MidiSong::parse(bytes)?),
-            playback: RefCell::new(None),
+/// 曲を作るだけの状態にしたもの。
+enum PreparedMusic {
+    Midi(Arc<MidiSong>),
+    Sound(Box<PreparedSound>),
+}
+
+impl PreparedMusic {
+    /// `settings`は、`Dx::music_load_settings`で得たもの。
+    fn load_file(
+        loader: &Loader,
+        settings: &SoundLoadSettings,
+        path: &Path,
+    ) -> Result<Self, Error> {
+        let mut file = loader.file_read_open(path)?;
+        let mut header = [0; MidiSong::SIGNATURE_LEN];
+        let len = file.read(&mut header)?;
+        if MidiSong::is_midi(&header[..len]) {
+            return Self::midi(&file.fully_load()?);
+        }
+        drop(file);
+        Ok(Self::Sound(settings.load_file(loader, path, 1)?.into()))
+    }
+
+    /// `settings`は、`Dx::music_load_settings`で得たもの。
+    fn load_image(settings: &SoundLoadSettings, file_image: Vec<u8>) -> Result<Self, Error> {
+        if MidiSong::is_midi(&file_image) {
+            return Self::midi(&file_image);
+        }
+        Ok(Self::Sound(settings.load_image(file_image, 1)?.into()))
+    }
+
+    fn midi(file_image: &[u8]) -> Result<Self, Error> {
+        Ok(Self::Midi(Arc::new(MidiSong::parse(file_image)?)))
+    }
+}
+
+/// 曲の読み込みです。
+impl AsyncLoad<'_> {
+    /// [`Dx::load_music_mem`]の、別のスレッドで行う版です。
+    pub fn load_music_mem(&self, path: impl AsRef<Path>) -> AsyncLoadTask<Music> {
+        let path = self.dx.async_load_path(path.as_ref());
+        self.load_music(Ok(path), |loader, settings, path| {
+            PreparedMusic::load_file(loader, settings, &path)
         })
+    }
+
+    /// [`Dx::load_music_mem_by_mem_image`]の、別のスレッドで行う版です。
+    pub fn load_music_mem_by_mem_image(
+        &self,
+        file_image: impl Into<Vec<u8>>,
+    ) -> AsyncLoadTask<Music> {
+        self.load_music(Ok(file_image.into()), |_, settings, file_image| {
+            PreparedMusic::load_image(settings, file_image)
+        })
+    }
+
+    /// [`Dx::load_music_mem_by_resource`]の、別のスレッドで行う版です。
+    pub fn load_music_mem_by_resource<'a>(
+        &self,
+        name: impl Into<ResourceId<'a>>,
+        kind: impl Into<ResourceId<'a>>,
+    ) -> AsyncLoadTask<Music> {
+        let file_image = self.dx.resource_info(name, kind).map(<[u8]>::to_vec);
+        self.load_music(file_image, |_, settings, file_image| {
+            PreparedMusic::load_image(settings, file_image)
+        })
+    }
+
+    fn load_music<P: Send + 'static>(
+        &self,
+        source: Result<P, Error>,
+        load: fn(&Loader, &SoundLoadSettings, P) -> Result<PreparedMusic, Error>,
+    ) -> AsyncLoadTask<Music> {
+        let settings = self.dx.music_load_settings();
+        self.start(
+            settings.and_then(|settings| Ok((settings, source?))),
+            move |loader, (settings, source)| load(loader, &settings, source),
+            |dx, prepared| dx.create_music(prepared),
+        )
     }
 }
 

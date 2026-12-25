@@ -268,7 +268,8 @@ fn 各方式で機器に出力する() {
             buffer_samples: None,
         },
         SoundOutput::WaveOut {
-            buffer_samples: Some(1000),
+            // 機器によっては、受け取っただけの音も再生し終えたと知らせるため、バッファは短くする。
+            buffer_samples: Some(300),
         },
     ] {
         for samples_per_sec in [44100, 8000] {

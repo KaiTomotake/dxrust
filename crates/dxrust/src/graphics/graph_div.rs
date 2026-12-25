@@ -5,13 +5,15 @@ use std::{path::Path, rc::Rc};
 use dxrust_core::{Error as CoreError, ImageError, TextureFormat};
 
 use super::{
-    contents::keep_source,
+    Graphics,
+    contents::{copy_data, keep_source},
     graph::{Graph, GraphArea, GraphResource, GraphTexture, image_error},
+    graph_create::surfaces_for,
     graph_options::GraphOptions,
-    graph_source::{GraphData, GraphSource, copy_base_image, copy_graph_image},
+    graph_source::{GraphData, GraphSource},
     surfaces::Surfaces,
 };
-use crate::{Dx, Error, Rect};
+use crate::{Dx, Error, Rect, app::Inner};
 
 /// 計算の誤差とみなす、画像からはみ出す長さ。原典が小数の端数を無視する長さと同じ。
 const EPSILON: f64 = 0.01;
@@ -365,11 +367,7 @@ impl Dx {
         options: &GraphOptions,
     ) -> Result<Vec<Graph>, Error> {
         self.enter().graphics.get()?;
-        division.check()?;
-        if options.cube_map {
-            let reason = "キューブマップは分割できません";
-            return Err(CoreError::invalid_argument("options", reason).into());
-        }
+        check_create_div(division, options)?;
         let mut data = source.graph_data(self, options)?;
         let areas = division
             .areas(data.image.width(), data.image.height(), options.reverse)
@@ -378,20 +376,9 @@ impl Dx {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
         let file_path: Option<Rc<Path>> = data.file_path.take().map(Rc::from);
-        let mut graphs = Vec::new();
-        graphs.try_reserve_exact(areas.len()).map_err(|_| {
-            image_error(ImageError::OutOfMemory {
-                bytes: areas.len().saturating_mul(size_of::<Graph>()),
-            })
-        })?;
-        let texture = Rc::new(GraphTexture::from_data(&graphics, data, options)?);
+        let texture = GraphTexture::from_data(&graphics, data, options)?;
         texture.set_source(kept, options);
-        graphs.extend(
-            areas
-                .into_iter()
-                .map(|area| Graph::new(inner, Rc::clone(&texture), area, file_path.clone())),
-        );
-        Ok(graphs)
+        divided_graphs(inner, texture, areas, file_path.as_ref())
     }
 
     /// 分割した画像の内容を、`source`の画像に置き換えます。`ReloadDivGraph`や`ReCreateDivGraphFromMem`などに当たります。
@@ -431,9 +418,27 @@ impl Dx {
         division: &GraphDivision,
         options: &GraphOptions,
     ) -> Result<(), Error> {
+        self.enter().graphics.get()?;
+        let target = self.div_target(graphs, division)?;
+        let mut data = source.graph_data(self, options)?;
+        data.check_alpha_mask()?;
+        let sheet = target.sheet(division, &data, options)?;
+        let file_path = data.file_path.take().map(Rc::from);
+        let kept = (sheet.is_whole)
+            .then(|| keep_source(self, source, &data, options))
+            .transpose()?;
+        let surfaces = target.surfaces(&sheet, data, options)?;
+        self.write_div_graphs(graphs, &sheet.areas, &surfaces, kept, file_path, options)
+    }
+
+    /// 内容を置き換える画像を調べる。
+    pub(super) fn div_target(
+        &self,
+        graphs: &[Graph],
+        division: &GraphDivision,
+    ) -> Result<DivTarget, Error> {
         let error = |reason| Err(CoreError::invalid_argument("graphs", reason).into());
         let inner = self.enter();
-        inner.graphics.get()?;
         division.check()?;
         if graphs.len() != division.all_num as usize {
             return error("分割の総数と同じ数の画像が必要です");
@@ -445,129 +450,203 @@ impl Dx {
         if resources.iter().any(|resource| resource.texture.cube_map) {
             return error("キューブマップは使えません");
         }
-        let mut data = source.graph_data(self, options)?;
-        data.check_alpha_mask()?;
-        let (width, height) = (data.image.width(), data.image.height());
-        let areas = division
-            .areas(width, height, options.reverse)
-            .map_err(image_error)?;
-        let size = |rect: Rect| (rect.width(), rect.height());
-        if !resources
+        let shared = resources.first().map(|resource| &resource.texture);
+        let shared = shared.filter(|texture| {
+            (resources.iter()).all(|resource| Rc::ptr_eq(&resource.texture, texture))
+        });
+        Ok(DivTarget {
+            cells: resources
+                .iter()
+                .map(|resource| (resource.area, resource.texture.format))
+                .collect(),
+            shared_size: shared.map(|texture| (texture.width, texture.height)),
+        })
+    }
+
+    /// `div_target`で調べた画像に、`surfaces`を書き込む。`kept`は、テクスチャの全体を置き換えるときの作成元。
+    pub(super) fn write_div_graphs(
+        &self,
+        graphs: &[Graph],
+        areas: &[GraphArea],
+        surfaces: &DivSurfaces,
+        kept: Option<Rc<dyn GraphSource>>,
+        file_path: Option<Rc<Path>>,
+        options: &GraphOptions,
+    ) -> Result<(), Error> {
+        let inner = self.enter();
+        let resources = graphs
             .iter()
-            .zip(&areas)
-            .all(|(resource, area)| resource.size() == size(area.pixels))
-        {
-            return error("分割の大きさと同じ大きさの画像が必要です");
-        }
-        let options = GraphOptions {
-            cube_map: false,
-            draw_valid: None,
-            ..options.clone()
-        };
-        let file_path: Option<Rc<Path>> = data.file_path.take().map(Rc::from);
-        match sheet_texture(&resources, &areas, (width, height)) {
-            Some(texture) => {
-                let kept = keep_source(self, source, &data, &options)?;
-                self.replace_sheet(texture, data, &options)?;
-                texture.set_source(kept, &options);
+            .map(|graph| graph.get(inner))
+            .collect::<Result<Vec<_>, _>>()?;
+        let graphics = inner.graphics.get()?;
+        // これらのテクスチャを使う、先に呼ばれた描画を済ませる。
+        graphics.render_vertex()?;
+        match surfaces {
+            DivSurfaces::Whole(surfaces) => {
+                let texture = &resources[0].texture;
+                if texture.transfer(&graphics, surfaces, (0, 0), texture.rect())? {
+                    texture.finish(&graphics)?;
+                }
+                if let Some(kept) = kept {
+                    texture.set_source(kept, options);
+                }
             }
-            None => self.replace_cells(&resources, &areas, data, &options)?,
+            DivSurfaces::Cells(converted) => {
+                write_cells(&graphics, &resources, areas, converted)?;
+            }
         }
         for resource in resources {
             resource.file_path.replace(file_path.clone());
         }
         Ok(())
     }
+}
 
-    /// テクスチャの全体を`data`に置き換える。
-    fn replace_sheet(
+/// 分割した画像を作る引数を調べる。
+pub(super) fn check_create_div(
+    division: &GraphDivision,
+    options: &GraphOptions,
+) -> Result<(), Error> {
+    division.check()?;
+    if options.cube_map {
+        let reason = "キューブマップは分割できません";
+        return Err(CoreError::invalid_argument("options", reason).into());
+    }
+    Ok(())
+}
+
+/// `texture`の`areas`の部分を使う画像を作る。
+pub(super) fn divided_graphs(
+    inner: &Inner,
+    texture: GraphTexture,
+    areas: Vec<GraphArea>,
+    file_path: Option<&Rc<Path>>,
+) -> Result<Vec<Graph>, Error> {
+    let mut graphs = Vec::new();
+    graphs.try_reserve_exact(areas.len()).map_err(|_| {
+        image_error(ImageError::OutOfMemory {
+            bytes: areas.len().saturating_mul(size_of::<Graph>()),
+        })
+    })?;
+    let texture = Rc::new(texture);
+    graphs.extend(
+        areas
+            .into_iter()
+            .map(|area| Graph::new(inner, Rc::clone(&texture), area, file_path.cloned())),
+    );
+    Ok(graphs)
+}
+
+/// 内容を置き換える、分割した画像の情報。デバイスを使わずに画素を用意するために写しておく。
+pub(super) struct DivTarget {
+    /// 画像ごとの、テクスチャの範囲と形式。
+    cells: Vec<(GraphArea, TextureFormat)>,
+    /// すべての画像が同じテクスチャを使うときの、その大きさ。
+    shared_size: Option<(u32, u32)>,
+}
+
+/// 作成元の画像の、分割した範囲。
+pub(super) struct DivSheet {
+    pub(super) areas: Vec<GraphArea>,
+    /// 分割した画像が、作成元と同じ大きさのテクスチャの、同じ範囲を使うか。このときは、テクスチャの全体を置き換える。
+    pub(super) is_whole: bool,
+}
+
+/// 分割した画像に書き込む画素。
+pub(super) enum DivSurfaces {
+    /// テクスチャの全体を置き換える画素。
+    Whole(Surfaces),
+    /// 画像ごとに書き込むための、作成元の全体の画素。テクスチャの形式ごとに1つずつある。
+    Cells(Vec<(TextureFormat, Surfaces)>),
+}
+
+impl DivTarget {
+    /// `data`の画像を分割した範囲を求め、大きさを確かめる。
+    pub(super) fn sheet(
         &self,
-        texture: &GraphTexture,
-        data: GraphData,
+        division: &GraphDivision,
+        data: &GraphData,
         options: &GraphOptions,
-    ) -> Result<(), Error> {
-        let surfaces = Surfaces::for_texture(data.image, data.alpha_mask, options, texture.format)
+    ) -> Result<DivSheet, Error> {
+        let size = (data.image.width(), data.image.height());
+        let areas = division
+            .areas(size.0, size.1, options.reverse)
             .map_err(image_error)?;
-        let graphics = self.enter().graphics.get()?;
-        // このテクスチャを使う、先に呼ばれた描画を済ませる。
-        graphics.render_vertex()?;
-        if texture.transfer(&graphics, &surfaces, (0, 0), texture.rect())? {
-            texture.finish(&graphics)?;
+        let pixels_size = |area: &GraphArea| (area.pixels.width(), area.pixels.height());
+        let mut pairs = self.cells.iter().zip(&areas);
+        if !pairs.all(|((cell, _), area)| pixels_size(cell) == pixels_size(area)) {
+            let reason = "分割の大きさと同じ大きさの画像が必要です";
+            return Err(CoreError::invalid_argument("graphs", reason).into());
         }
-        Ok(())
+        let is_whole = self.shared_size == Some(size)
+            && (self.cells.iter().zip(&areas)).all(|((cell, _), area)| cell == area);
+        Ok(DivSheet { areas, is_whole })
     }
 
-    /// `data`の`areas`の範囲を、同じ順の画像に転送する。
-    fn replace_cells(
+    pub(super) fn surfaces(
         &self,
-        resources: &[&GraphResource],
-        areas: &[GraphArea],
+        sheet: &DivSheet,
         data: GraphData,
         options: &GraphOptions,
-    ) -> Result<(), Error> {
-        // 転送を始めた後に失敗しないように、必要な形式を先にすべて用意する。
+    ) -> Result<DivSurfaces, Error> {
+        if sheet.is_whole {
+            let (_, format) = self.cells[0];
+            return Ok(DivSurfaces::Whole(surfaces_for(
+                format, false, data, options,
+            )?));
+        }
         let mut converted: Vec<(TextureFormat, Surfaces)> = vec![];
-        let mut indices = vec![];
-        for resource in resources {
-            let format = resource.texture.format;
-            if let Some(index) = converted.iter().position(|(other, _)| *other == format) {
-                indices.push(index);
+        for &(_, format) in &self.cells {
+            if converted.iter().any(|(other, _)| *other == format) {
                 continue;
             }
             if let TextureFormat::Compressed(_) = format {
                 return Err(image_error(ImageError::UnsupportedFormat));
             }
-            let surfaces = copy_graph_image(&data.image)
-                .and_then(|image| {
-                    let mask = data.alpha_mask.as_ref().map(copy_base_image).transpose()?;
-                    Surfaces::for_texture(image, mask, options, format)
-                })
-                .map_err(image_error)?;
-            indices.push(converted.len());
-            converted.push((format, surfaces));
+            let copy = copy_data(&data).map_err(image_error)?;
+            converted.push((format, surfaces_for(format, false, copy, options)?));
         }
-
-        let graphics = self.enter().graphics.get()?;
-        // これらのテクスチャを使う、先に呼ばれた描画を済ませる。
-        graphics.render_vertex()?;
-        let source_position = |area: &GraphArea| (area.pixels.left as u32, area.pixels.top as u32);
-        // 失敗しうるため、画像を変える前に記録する。
-        for ((resource, area), &index) in resources.iter().zip(areas).zip(&indices) {
-            let (_, surfaces) = &converted[index];
-            (resource.texture)
-                .record_part(surfaces, source_position(area), resource.area.pixels)
-                .map_err(image_error)?;
-        }
-        let mut unfinished: Vec<&Rc<GraphTexture>> = vec![];
-        for ((resource, area), index) in resources.iter().zip(areas).zip(indices) {
-            let texture = &resource.texture;
-            let (_, surfaces) = &converted[index];
-            let src = source_position(area);
-            if texture.transfer(&graphics, surfaces, src, resource.area.pixels)?
-                && !unfinished.iter().any(|other| Rc::ptr_eq(other, texture))
-            {
-                unfinished.push(texture);
-            }
-        }
-        for texture in unfinished {
-            texture.finish(&graphics)?;
-        }
-        Ok(())
+        Ok(DivSurfaces::Cells(converted))
     }
 }
 
-/// すべての画像が、大きさが`size`の1つのテクスチャを`areas`のとおりに分けたものなら、そのテクスチャを返す。
-fn sheet_texture<'a>(
-    resources: &[&'a GraphResource],
+/// 作成元の`areas`の画素を、それぞれの画像に書き込む。
+fn write_cells(
+    graphics: &Graphics,
+    resources: &[&GraphResource],
     areas: &[GraphArea],
-    size: (u32, u32),
-) -> Option<&'a GraphTexture> {
-    let texture = &resources.first()?.texture;
-    let same = resources
+    converted: &[(TextureFormat, Surfaces)],
+) -> Result<(), Error> {
+    // `DivTarget::surfaces`が、すべての形式を用意している。
+    let cells: Vec<_> = resources
         .iter()
         .zip(areas)
-        .all(|(resource, area)| Rc::ptr_eq(&resource.texture, texture) && resource.area == *area);
-    (same && (texture.width, texture.height) == size).then_some(texture)
+        .filter_map(|(resource, area)| {
+            let (_, surfaces) =
+                (converted.iter()).find(|(format, _)| *format == resource.texture.format)?;
+            let position = (area.pixels.left as u32, area.pixels.top as u32);
+            Some((resource, surfaces, position))
+        })
+        .collect();
+    // 失敗しうるため、画像を変える前に記録する。
+    for &(resource, surfaces, position) in &cells {
+        (resource.texture)
+            .record_part(surfaces, position, resource.area.pixels)
+            .map_err(image_error)?;
+    }
+    let mut unfinished: Vec<&Rc<GraphTexture>> = vec![];
+    for (resource, surfaces, position) in cells {
+        let texture = &resource.texture;
+        if texture.transfer(graphics, surfaces, position, resource.area.pixels)?
+            && !unfinished.iter().any(|other| Rc::ptr_eq(other, texture))
+        {
+            unfinished.push(texture);
+        }
+    }
+    for texture in unfinished {
+        texture.finish(graphics)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

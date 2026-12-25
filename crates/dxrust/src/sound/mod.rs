@@ -16,6 +16,7 @@ mod output;
 mod pitch;
 mod play;
 mod position;
+mod prepare;
 mod reverb;
 mod soft_player;
 mod soft_sound;
@@ -42,6 +43,7 @@ use dxrust_core::{
     VolumeCurve,
 };
 
+pub(crate) use self::prepare::{PreparedSound, SoundLoadSettings};
 use self::{
     backend::{Backend, DirectSoundSlot, OutputThread, Shared},
     pitch::PitchSettings,

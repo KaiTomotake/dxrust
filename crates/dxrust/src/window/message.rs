@@ -32,7 +32,7 @@ use windows::Win32::{
     },
 };
 
-use crate::{WindowError, app::Inner, error::OsError};
+use crate::{Dx, WindowError, app::Inner, error::OsError};
 
 /// 停止中に、次のメッセージを待つ最長の時間(ミリ秒)。
 ///
@@ -103,12 +103,13 @@ pub(super) fn handle_user_message(inner: &Inner, message: &Message) -> Option<LR
 }
 
 impl Inner {
-    pub(super) fn process_message(&self) -> Result<bool, WindowError> {
+    /// `dx`は、`self`を持つ`Dx`。
+    pub(super) fn process_message(&self, dx: &Dx) -> Result<bool, WindowError> {
         if self.window.not_win {
             self.process_net_message();
             return Ok(true);
         }
-        let result = self.wait_until_active();
+        let result = self.wait_until_active(dx);
         self.graphics.waiting.set(false);
         self.sound.set_paused(false);
         self.movie.set_paused(false);
@@ -117,7 +118,7 @@ impl Inner {
 
     /// メッセージを処理し、ウィンドウが非アクティブなら、アクティブになるまで音と動画を止めて待つ。
     /// 終了が決まれば`false`を返す。
-    fn wait_until_active(&self) -> Result<bool, WindowError> {
+    fn wait_until_active(&self, dx: &Dx) -> Result<bool, WindowError> {
         loop {
             if self.window.takes_messages() {
                 self.pump_messages();
@@ -145,6 +146,8 @@ impl Inner {
             self.movie.set_paused(true);
             self.window.paused.set(true);
             self.show_pause_graph();
+            // 待つ間も、非同期読み込みを終わらせる。panicは、次の繰り返しで見つけて、待つのをやめる。
+            self.panics.catch(|| dx.process_async_load());
             // SAFETY: ハンドルを渡さず、このスレッドのメッセージだけを待つ。
             let waited = unsafe {
                 MsgWaitForMultipleObjectsEx(None, PAUSE_INTERVAL, QS_ALLINPUT, MWMO_INPUTAVAILABLE)

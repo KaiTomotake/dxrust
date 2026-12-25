@@ -63,7 +63,8 @@ struct Cached {
 pub struct ArchiveStreamFunction {
     base: Arc<dyn StreamFunction>,
     settings: Mutex<Settings>,
-    archives: Mutex<Archives>,
+    /// 設定を写したものと共有する。
+    archives: Arc<Mutex<Archives>>,
 }
 
 /// 書庫として調べるファイル。
@@ -92,7 +93,18 @@ impl ArchiveStreamFunction {
                 extension: "dxa".to_owned(),
                 key_string: KeyString::default(),
             }),
-            archives: Mutex::default(),
+            archives: Arc::default(),
+        }
+    }
+
+    /// 今の設定を写したものを作ります。後で元の設定を変えても、写しには影響しません。
+    ///
+    /// 開いた書庫は、元のものと共有します。
+    pub fn copy_settings(&self) -> Self {
+        Self {
+            base: Arc::clone(&self.base),
+            settings: Mutex::new(lock(&self.settings).clone()),
+            archives: Arc::clone(&self.archives),
         }
     }
 

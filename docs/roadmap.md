@@ -671,7 +671,7 @@ Ogg Theora動画の再生
 
 - 対象機能: `SetUseASyncLoadFlag`、`GetUseASyncLoadFlag`、`CheckHandleASyncLoad`、`GetHandleASyncLoadResult`、`SetASyncLoadFinishDeleteFlag`、`SetASyncLoadFinishCallback`など。全体は割り当て表の`u56-async-load`を参照
 - 原典: `DxASyncLoad.cpp`、`DxHandle.cpp`、`DxSystem.cpp`
-- 主なファイル: `crates/dxrust/src/async_load.rs`
+- 主なファイル: `crates/dxrust/src/async_load/`、`crates/dxrust/src/loader.rs`、`crates/dxrust/src/graphics/graph_load.rs`、`crates/dxrust/src/model/load.rs`、`crates/dxrust/src/sound/prepare.rs`
 - 完了条件: 原典が非同期に対応する全処理(ファイル読み込み、画像、ソフトウェア画像、マスク、フォントとフォントデータ、シェーダー、定数バッファ、シャドウマップ、音声、ソフトウェア制御サウンド、MIDI、動画、モデルとそのテクスチャの読み込み、物理演算の事前計算、通信の接続と送受信)を別スレッドで行える。完了確認、待機、失敗、途中での破棄、並列数を試験する。
 
 ### u57-model

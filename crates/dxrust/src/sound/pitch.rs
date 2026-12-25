@@ -2,7 +2,7 @@
 
 use dxrust_core::{LoopArea, change_pitch, pitch_ratio};
 
-use super::{SoundDataType, load::SoundInput};
+use super::{SoundDataType, load::SoundInput, prepare::SoundLoadSettings};
 use crate::{CoreError, Dx, Error};
 
 /// 音程を変える範囲(セント)。10オクターブ。
@@ -96,11 +96,13 @@ impl Dx {
     pub fn create_sound_time_stretch_rate(&self) -> f32 {
         self.enter().sound.create.pitch.get().stretch
     }
+}
 
-    /// 音程か長さを変えるときは、すべての標本を展開する種類を返す。
-    pub(super) fn data_type_for_pitch(&self, data_type: SoundDataType) -> SoundDataType {
-        if self.enter().sound.create.pitch.get() == PitchSettings::default() {
-            data_type
+impl SoundLoadSettings {
+    /// データの用意の仕方。音程か長さを変えるときは、すべての標本を展開する種類にする。
+    pub(super) fn data_type_for_pitch(&self) -> SoundDataType {
+        if self.pitch == PitchSettings::default() {
+            self.data_type
         } else {
             SoundDataType::MemNoPress
         }
@@ -112,7 +114,7 @@ impl Dx {
         data: SoundInput,
         area: LoopArea,
     ) -> Result<(SoundInput, LoopArea), Error> {
-        let pitch = self.enter().sound.create.pitch.get();
+        let pitch = self.pitch;
         match data {
             SoundInput::Memory(sound) if pitch != PitchSettings::default() => {
                 let ratio = pitch_ratio(pitch.cents);

@@ -77,6 +77,9 @@ pub enum Error {
     /// 通信のエラーです。
     #[error(transparent)]
     Network(#[from] NetworkError),
+    /// 非同期読み込みのエラーです。
+    #[error(transparent)]
+    AsyncLoad(#[from] crate::AsyncLoadError),
     /// 日時を変換できません。
     #[error("日時を変換できません")]
     DateTime(#[source] OsError),

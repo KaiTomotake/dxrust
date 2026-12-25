@@ -20,7 +20,17 @@ use dxrust_core::{
 use dxrust_model::Texture;
 
 use super::ModelTexture;
-use crate::{Dx, Error, GraphData, GraphImage, GraphOptions, LoadImageOptions, TransColor};
+use crate::{
+    Dx,
+    Error,
+    GraphData,
+    GraphImage,
+    GraphOptions,
+    LoadImageOptions,
+    TransColor,
+    graphics::{GraphSupport, PreparedModelGraph},
+    loader::Loader,
+};
 
 /// 高さから法線を求めるときの、隣の画素との距離の下限。原典と同じ値。
 const MIN_NEXT_PIXEL_LENGTH: f32 = 0.000_001;
@@ -36,9 +46,48 @@ pub(in crate::model) struct ImageFiles {
     pub(in crate::model) alpha: bool,
 }
 
+/// 読み込んで、作る画像の形式に変換したテクスチャ。別のスレッドで用意できる。
+pub(in crate::model) enum PreparedTexture {
+    /// 画像がない。
+    None,
+    Loaded {
+        /// テクスチャの名前。ログに使う。
+        name: String,
+        graph: Box<PreparedModelGraph>,
+        semi_trans: bool,
+        missing: ImageFiles,
+    },
+}
+
+impl PreparedTexture {
+    /// 画像を作る。
+    pub(in crate::model) fn texture(self, dx: &Dx) -> Result<ModelTexture, Error> {
+        Ok(match self {
+            Self::None => ModelTexture::None,
+            Self::Loaded {
+                name,
+                graph,
+                semi_trans,
+                missing,
+            } => ModelTexture::Loaded {
+                graph: graph
+                    .graph(dx)
+                    .inspect_err(|error| dx.write_logs(vec![failed_text(&name, error)]))?,
+                semi_trans,
+                missing,
+            },
+        })
+    }
+}
+
+fn failed_text(name: &str, error: &Error) -> String {
+    format!("モデルのテクスチャ「{name}」を読み込めません: {error}")
+}
+
 /// テクスチャの画像を読み込む。
 pub(in crate::model) struct TextureLoader<'a, 'b> {
-    dx: &'a Dx,
+    loader: &'a Loader,
+    support: &'a GraphSupport,
     read_file: &'a mut ReadFile<'b>,
     /// 開けなければ、白い画像を使わずに`Error`にするファイル。
     required: ImageFiles,
@@ -48,33 +97,33 @@ pub(in crate::model) struct TextureLoader<'a, 'b> {
 
 impl<'a, 'b> TextureLoader<'a, 'b> {
     pub(in crate::model) fn new(
-        dx: &'a Dx,
+        loader: &'a Loader,
+        support: &'a GraphSupport,
         read_file: &'a mut ReadFile<'b>,
         required: ImageFiles,
     ) -> Self {
         Self {
-            dx,
+            loader,
+            support,
             read_file,
             required,
             missing: ImageFiles::default(),
         }
     }
 
-    /// `texture`の画像を作る。
+    /// `texture`の画像を読み込む。
     ///
     /// 開けないファイルは、`required`に含まれなければ、白い画像で代用する。
-    pub(in crate::model) fn load(&mut self, texture: &Texture) -> Result<ModelTexture, Error> {
+    pub(in crate::model) fn load(&mut self, texture: &Texture) -> Result<PreparedTexture, Error> {
         let result = self.load_graph(texture);
         if let Err(error) = &result {
-            self.log(format_args!(
-                "モデルのテクスチャ「{}」を読み込めません: {error}",
-                texture.name
-            ));
+            let text = failed_text(&texture.name, error);
+            self.loader.log(format_args!("{text}"));
         }
         result
     }
 
-    fn load_graph(&mut self, texture: &Texture) -> Result<ModelTexture, Error> {
+    fn load_graph(&mut self, texture: &Texture) -> Result<PreparedTexture, Error> {
         self.missing = ImageFiles::default();
         let color_path = texture.color_file_path.as_deref();
         let color = color_path
@@ -84,7 +133,7 @@ impl<'a, 'b> TextureLoader<'a, 'b> {
         let mut image = match (color, &alpha) {
             (Some(image), _) => image,
             (None, Some(alpha)) => white_image(alpha.width(), alpha.height())?.into(),
-            (None, None) => return Ok(ModelTexture::None),
+            (None, None) => return Ok(PreparedTexture::None),
         };
         if let Some(length) = texture.bump_image_next_pixel_length {
             let base_image = image.into_base_image()?;
@@ -120,9 +169,10 @@ impl<'a, 'b> TextureLoader<'a, 'b> {
             trans_color: TransColor::None,
             ..Default::default()
         };
-        let graph = self.dx.create_graph_with_mip_maps(data, &options)?;
-        Ok(ModelTexture::Loaded {
-            graph,
+        let graph = PreparedModelGraph::new(self.support, data, options)?;
+        Ok(PreparedTexture::Loaded {
+            name: texture.name.clone(),
+            graph: Box::new(graph),
             semi_trans,
             missing: self.missing,
         })
@@ -145,7 +195,7 @@ impl<'a, 'b> TextureLoader<'a, 'b> {
             }
         };
         let mut image = self
-            .dx
+            .loader
             .create_graph_image_to_mem(&file_image, &LoadImageOptions::default())?;
         if all_zero_to_xrgb8
             && file_image.starts_with(b"BM")
@@ -181,23 +231,18 @@ impl<'a, 'b> TextureLoader<'a, 'b> {
             }
             (None, None) => return Ok(None),
         };
-        self.dx
+        self.loader
             .create_base_image_to_mem(&file_image, &LoadImageOptions::default())
             .map(Some)
     }
 
     /// 見つからないファイルの代わりに使う画像。
     fn missing_image(&self, path: &Path) -> Result<BaseImage, ImageError> {
-        self.log(format_args!(
+        self.loader.log(format_args!(
             "モデルのテクスチャの画像`{}`がないため、白い画像を使います",
             path.display()
         ));
         white_image(8, 8)
-    }
-
-    /// ログに記録する。記録できなくても、読み込みは続ける。
-    fn log(&self, text: std::fmt::Arguments<'_>) {
-        let _ = self.dx.log_file_fmt_add(text);
     }
 }
 
