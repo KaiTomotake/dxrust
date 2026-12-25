@@ -308,14 +308,21 @@ fn コーデックがなければエラーを返す() {
                 SoundDataError::UnsupportedFormat { .. }
             ));
         }
+        let mut uneven = ima_adpcm(2, 4);
+        uneven.format[12..14].copy_from_slice(&2012_u16.to_le_bytes());
+        uneven.format[18..20].copy_from_slice(&2005_u16.to_le_bytes());
+        let uneven = uneven.wav(None, None);
         for image in [
             // nAvgBytesPerSec、nBlockAlign
             edit(ima_adpcm(1, 1), 8..12, 0),
             edit(ima_adpcm(1, 1), 12..14, 0),
+            edit(g711(G711_MU, 1, 1000), 12..14, 0),
             // wSamplesPerBlock。nBlockAlignに合わない値を渡すと、範囲外を読み書きするコーデックがある。
             edit(ima_adpcm(1, 1), 18..20, 0),
             edit(ima_adpcm(2, 1), 18..20, 1701),
             edit(ima_adpcm(2, 1), 18..20, 51781),
+            // 2つの値は合うが、チャンネルごとに4バイトずつの並びに合わない。
+            uneven,
             edit(ms_adpcm(2, 1), 18..20, 0),
             edit(ms_adpcm(2, 1), 18..20, u16::MAX),
             // ブロックの先頭の情報より小さい、nBlockAlign。
@@ -961,5 +968,42 @@ fn タグの付いたmp3も再生できる() {
         let mut format = format.clone();
         format[8..12].copy_from_slice(&byte_rate.to_le_bytes());
         assert!(load(&format, bare) == sound, "{byte_rate}");
+    }
+
+    // 可変ビットレートの、静かな部分が長く続く音。毎秒32キロビットの無音のフレームを間に挟んで作る。
+    // MPEG-1、レイヤー3、CRCなし、44100Hz、2チャンネル。ほかをすべて0にすると、無音になる。
+    const SILENT_FRAMES: usize = 200;
+    let mut silent = [0; 144 * 32_000 / 44_100];
+    silent[..4].copy_from_slice(&[0xFF, 0xFB, 0x10, 0]);
+    let data = [bare, &silent.repeat(SILENT_FRAMES), bare].concat();
+    let mut frame_num = 0;
+    let mut rest = bare;
+    while rest.len() >= 4 && rest[0] == 0xFF {
+        assert_eq!(rest[2] >> 4, bare[2] >> 4);
+        let padding = usize::from(rest[2] >> 1 & 1);
+        let len = 144 * 8 * byte_rate as usize / 44_100 + padding;
+        rest = &rest[len.min(rest.len())..];
+        frame_num += 1;
+    }
+    let total = (frame_num * 2 + SILENT_FRAMES) * 1152;
+    let second = (frame_num + SILENT_FRAMES) * 1152;
+    let mut expected = Wave {
+        samples: vec![0; total * 2],
+        ..wave
+    };
+    for start in [0, second * 2] {
+        let len = wave.samples.len().min(expected.samples.len() - start);
+        expected.samples[start..start + len].copy_from_slice(&wave.samples[..len]);
+    }
+    // 平均の値、0、最も高い値。
+    let average = (data.len() * 44_100 / total) as u32;
+    let mut load_vbr = |byte_rate: u32| {
+        format[8..12].copy_from_slice(&byte_rate.to_le_bytes());
+        load(&format, &data)
+    };
+    let sound = load_vbr(average);
+    assert_similar(&expected, &sound, MP3_LIMIT);
+    for byte_rate in [0, 40_000] {
+        assert!(load_vbr(byte_rate) == sound, "{byte_rate}");
     }
 }

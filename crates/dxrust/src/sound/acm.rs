@@ -40,6 +40,15 @@ const FORMAT_PADDING: usize = 256;
 /// 使えない値の代わりに渡す、MPEG音声の1秒のバイト数。どのサンプリング周波数でも使える、毎秒64キロビットとする。
 const MPEG_BYTE_RATE: u32 = 8000;
 
+/// MPEG音声の、1バイト当たりの最も多いサンプル数。
+///
+/// 24000Hzで毎秒8キロビットのとき、1152標本が48バイトに入る。32000Hz以上では、最も低いビットレートが毎秒32キロビットなので、
+/// 1バイト当たり12標本までになる。
+const MPEG_MAX_SAMPLES_PER_BYTE: usize = 24;
+
+/// MPEG音声のコーデックの中に残っている、前に渡したデータの最も大きなバイト数。最も大きなフレーム(1729バイト)を上回る。
+const MPEG_MAX_REMAINDER: usize = 2048;
+
 type FormatSuggestFn =
     unsafe extern "system" fn(HACMDRIVER, *mut WAVEFORMATEX, *mut WAVEFORMATEX, u32, u32) -> u32;
 type StreamOpenFn = unsafe extern "system" fn(
@@ -156,7 +165,14 @@ impl AcmStream {
     }
 
     /// `source`を変換して`output`に加え、使ったバイト数を返す。
-    fn convert(&self, source: &mut [u8], output: &mut Vec<u8>) -> Result<usize, SoundDataError> {
+    ///
+    /// 変換した結果が`min_output_len`バイト以下なら、必ずすべてを受け取れる。
+    fn convert(
+        &self,
+        source: &mut [u8],
+        min_output_len: u32,
+        output: &mut Vec<u8>,
+    ) -> Result<usize, SoundDataError> {
         /// 準備したヘッダー。
         struct Prepared<'a> {
             stream: &'a AcmStream,
@@ -189,6 +205,7 @@ impl AcmStream {
             )
         };
         check("acmStreamSize", code)?;
+        let output_len = output_len.max(min_output_len);
         let mut converted = Vec::new();
         converted
             .try_reserve_exact(output_len as usize)
@@ -256,6 +273,7 @@ const IMA_ADPCM: u16 = 0x0011;
 const GSM610: u16 = 0x0031;
 /// MPEG音声の、レイヤー1と2。
 const MPEG: u16 = 0x0050;
+const EXTENSIBLE: u16 = 0xFFFE;
 /// MPEG音声の、レイヤー3。
 const MP3: u16 = 0x0055;
 
@@ -279,8 +297,13 @@ impl Layout {
                 .map_or(0, |bytes| u16::from_le_bytes(*bytes))
         };
         let double_word = |at| u32::from(word(at)) | u32::from(word(at + 2)) << 16;
+        // `WAVEFORMATEXTENSIBLE`では、`SubFormat`の先頭に、元の形式タグがある。
+        let tag = match word(0) {
+            EXTENSIBLE => word(24),
+            tag => tag,
+        };
         Self {
-            tag: word(0),
+            tag,
             channels: word(2),
             samples_per_sec: double_word(4),
             byte_rate: double_word(8),
@@ -311,13 +334,20 @@ impl Layout {
     pub(super) fn samples_per_block(&self) -> Option<u16> {
         // ブロックの先頭にある、チャンネルごとの情報の後に、4ビットの標本が続く。
         let adpcm = |header: u16, header_samples: u16| {
-            let bytes = (self.block_align.checked_div(self.channels)?).checked_sub(header)?;
-            let samples = bytes.checked_mul(2)?.checked_add(header_samples)?;
-            (samples == self.written_samples).then_some(samples)
+            let (block_align, channels) = (u32::from(self.block_align), u32::from(self.channels));
+            let bytes = block_align.checked_sub(u32::from(header) * channels)?;
+            let samples = (bytes * 2).checked_div(channels)? + u32::from(header_samples);
+            (samples == u32::from(self.written_samples)).then_some(self.written_samples)
         };
         match self.tag {
             MS_ADPCM => adpcm(7, 2),
-            IMA_ADPCM => adpcm(4, 1),
+            // 2チャンネル以上では、チャンネルごとに4バイトずつ並べる。端数があると、範囲外を読むコーデックがある。
+            IMA_ADPCM
+                if self.channels == 1
+                    || u32::from(self.block_align).is_multiple_of(4 * u32::from(self.channels)) =>
+            {
+                adpcm(4, 1)
+            }
             A_LAW | MU_LAW if self.block_align == self.channels => Some(1),
             // 65バイトに、320標本が入る。
             GSM610 if self.block_align.is_multiple_of(65) => {
@@ -508,8 +538,15 @@ impl<R: Read + Seek + Send> PacketDecoder for AcmSound<R> {
                 source: error.into(),
             })?;
         let start = bytes.len();
-        let used = stream.convert(&mut source, bytes)?;
         let sample_bytes = self.format.block_align();
+        // `acmStreamSize`の見積もりは、`nAvgBytesPerSec`による平均の値なので、可変ビットレートの静かな部分では足りない。
+        // 足りない分は、エラーにならずに失われることがある。
+        let min_output_len = if self.layout.is_mpeg() {
+            (len + MPEG_MAX_REMAINDER) * MPEG_MAX_SAMPLES_PER_BYTE * sample_bytes
+        } else {
+            0
+        };
+        let used = stream.convert(&mut source, min_output_len as u32, bytes)?;
         let mut samples = ((bytes.len() - start) / sample_bytes) as u64;
         if let Some(end) = self.end {
             samples = samples.min(end - self.position);
@@ -560,6 +597,15 @@ mod tests {
             (layout(MS_ADPCM, 1, 256, 499), None, false),
             (layout(IMA_ADPCM, 2, 1024, 1016), None, false),
             (layout(IMA_ADPCM, 1, 3, 0), None, false),
+            // 2チャンネルでは、4バイトずつ交互に並ぶので、8の倍数でなければならない。
+            (layout(IMA_ADPCM, 1, 1003, 1999), Some(1999), true),
+            (layout(IMA_ADPCM, 2, 12, 5), None, false),
+            (layout(IMA_ADPCM, 2, 2012, 2005), None, false),
+            (layout(IMA_ADPCM, 2, 2016, 2009), Some(2009), true),
+            (layout(IMA_ADPCM, 0, 1024, 1017), None, false),
+            // 2チャンネルのMS ADPCMでは、1バイトに1組の標本が入る。
+            (layout(MS_ADPCM, 2, 1025, 1013), Some(1013), true),
+            (layout(MS_ADPCM, 2, 1025, 1012), None, false),
             (layout(IMA_ADPCM, 1, u16::MAX, 5), None, false),
             (layout(A_LAW, 2, 2, 0), Some(1), true),
             (layout(MU_LAW, 1, 1, 0), Some(1), true),
@@ -578,6 +624,30 @@ mod tests {
             assert_eq!(layout.is_independent(), is_independent, "{layout:?}");
         }
     }
+    #[test]
+    fn 形式の情報の内容を読む() {
+        let mut format: Vec<u8> = (0..40).collect();
+        let layout = Layout {
+            tag: 0x0100,
+            channels: 0x0302,
+            samples_per_sec: 0x0706_0504,
+            byte_rate: 0x0B0A_0908,
+            block_align: 0x0D0C,
+            written_samples: 0x1312,
+        };
+        assert_eq!(Layout::new(&format), layout);
+        format[..2].copy_from_slice(&EXTENSIBLE.to_le_bytes());
+        let tag = 0x1918;
+        assert_eq!(Layout::new(&format), Layout { tag, ..layout });
+        // 途中までしかない。
+        let layout = Layout {
+            tag: 0,
+            written_samples: 0,
+            ..layout
+        };
+        assert_eq!(Layout::new(&format[..18]), layout);
+    }
+
     #[test]
     fn mpeg音声の1秒のバイト数を確かめる() {
         let is_valid = |tag, byte_rate| {
