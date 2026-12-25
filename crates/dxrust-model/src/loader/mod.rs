@@ -2,13 +2,20 @@
 
 mod mmd;
 mod mmd_ik;
+mod mmd_physics;
 mod pmd;
 mod pmx;
 mod vmd;
 
 use dxrust_core::CharCodeFormat;
 
-pub use self::{mmd::VmdMotion, pmd::load_pmd, pmx::load_pmx, vmd::load_vmd};
+pub use self::{
+    mmd::VmdMotion,
+    mmd_physics::VmdGravity,
+    pmd::load_pmd,
+    pmx::load_pmx,
+    vmd::load_vmd,
+};
 use crate::{ModelError, mv1::reader::decode_lossy};
 
 type Result<T> = std::result::Result<T, ModelError>;

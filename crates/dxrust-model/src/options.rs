@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use dxrust_core::Error;
+use dxrust_core::{Error, math::Vector};
 
 /// PMDかPMXとともに読み込むVMDのアニメーションの、1秒当たりのコマ数です。
 ///
@@ -15,6 +15,65 @@ pub enum PmdPmxAnimationFpsMode {
     /// 60コマ。
     #[doc(alias = "DX_LOADMODEL_PMD_PMX_ANIMATION_FPSMODE_60")]
     Fps60,
+}
+
+/// モデルに記録された物理演算の情報の使い方です。[`LoadModelOptions::use_physics_mode`]で設定します。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UsePhysicsMode {
+    /// PMDとPMXでは、読み込むときに計算して、一緒に読み込むVMDのアニメーションに結果を加えます。
+    ///
+    /// アニメーションを再生するだけで、髪や服が動きます。VMDがなければ、物理演算の情報を使いません。
+    /// MV1では、[`UsePhysicsMode::RealTime`]と同じです。
+    #[default]
+    #[doc(alias = "DX_LOADMODEL_PHYSICS_LOADCALC")]
+    LoadCalc,
+    /// 使いません。
+    #[doc(alias = "DX_LOADMODEL_PHYSICS_DISABLE")]
+    Disable,
+    /// モデルに情報を残し、実行中に計算します。
+    ///
+    /// `dxrust`の`Dx::model_physics_calculation`を毎フレーム呼んで動かします。
+    #[doc(alias = "DX_LOADMODEL_PHYSICS_REALTIME")]
+    RealTime,
+}
+
+/// 読み込むときの物理演算で、1秒を分ける回数です。[`LoadModelOptions::physics_calc_precision`]で設定します。
+///
+/// 多いほど、速い動きや固いばねの計算が正確になります。計算にかかる時間は、回数に比例します。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PhysicsCalcPrecision {
+    /// 60回。
+    #[default]
+    Fps60,
+    /// 120回。
+    Fps120,
+    /// 240回。
+    Fps240,
+    /// 480回。
+    Fps480,
+    /// 960回。
+    Fps960,
+    /// 1920回。
+    Fps1920,
+}
+
+impl PhysicsCalcPrecision {
+    /// 60分の1秒を分ける回数。
+    pub(crate) fn division(self) -> u32 {
+        1 << self as u32
+    }
+}
+
+/// [`LoadModelOptions::disable_physics_name_words`]を使うVMDファイルです。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DisablePhysicsNameWordMode {
+    /// 名前に`NP`が付いていないファイル。`NP`が付いたファイルでは、すべての剛体の物理演算を省きます。
+    #[default]
+    #[doc(alias = "DX_LOADMODEL_PHYSICS_DISABLENAMEWORD_ALWAYS")]
+    Always,
+    /// 名前に`NP`が付いたファイル。言葉を名前に含まない剛体は、`NP`が付いていても計算します。
+    #[doc(alias = "DX_LOADMODEL_PHYSICS_DISABLENAMEWORD_DISABLEPHYSICSFILEONLY")]
+    DisablePhysicsFileOnly,
 }
 
 /// 3Dモデルの読み込みと作成の設定です。
@@ -72,7 +131,39 @@ pub struct LoadModelOptions {
     /// PMXでは、別のボーンの動きを加える「付与」の計算も省きます。
     #[doc(alias = "MV1SetLoadModelIgnoreIK")]
     pub ignore_ik: bool,
+    /// モデルに記録された物理演算の情報の使い方。既定は[`UsePhysicsMode::LoadCalc`]です。
+    #[doc(alias = "MV1SetLoadModelUsePhysicsMode")]
+    pub use_physics_mode: UsePhysicsMode,
+    /// 物理演算の重力のY成分。既定は-122.5です。PMDとPMXだけで使います。
+    ///
+    /// 単位は、モデルの長さの単位毎秒毎秒です。MV1では、ファイルに記録された値を使います。
+    #[doc(alias = "MV1SetLoadModelPhysicsWorldGravity")]
+    #[doc(alias = "MV1GetLoadModelPhysicsWorldGravity")]
+    pub physics_world_gravity: f32,
+    /// 読み込むときの物理演算で、VMDファイルの名前の`G`の後の番号で選ぶ重力。既定は空です。
+    ///
+    /// `踊り000G1.vmd`なら、1番の要素を使います。要素のない番号では、重力がなくなります。
+    #[doc(alias = "MV1SetLoadCalcPhysicsWorldGravity")]
+    #[doc(alias = "MV1GetLoadCalcPhysicsWorldGravity")]
+    pub load_calc_physics_world_gravity: Vec<Vector>,
+    /// 読み込むときの物理演算の細かさ。既定は[`PhysicsCalcPrecision::Fps60`]です。
+    #[doc(alias = "MV1SetLoadModelPhysicsCalcPrecision")]
+    pub physics_calc_precision: PhysicsCalcPrecision,
+    /// 読み込むときの物理演算で使わない剛体の名前に含まれる言葉。既定は空です。
+    ///
+    /// 言葉のどれかを名前に含む剛体と、それをつなぐジョイントを使いません。空の言葉は、すべての名前に含まれます。
+    #[doc(alias = "MV1AddLoadModelDisablePhysicsNameWord")]
+    #[doc(alias = "MV1AddLoadModelDisablePhysicsNameWordWithStrLen")]
+    #[doc(alias = "MV1ResetLoadModelDisablePhysicsNameWord")]
+    pub disable_physics_name_words: Vec<String>,
+    /// [`disable_physics_name_words`](Self::disable_physics_name_words)を使うVMDファイル。
+    /// 既定は[`DisablePhysicsNameWordMode::Always`]です。
+    #[doc(alias = "MV1SetLoadModelDisablePhysicsNameWordMode")]
+    pub disable_physics_name_word_mode: DisablePhysicsNameWordMode,
 }
+
+/// [`LoadModelOptions::physics_world_gravity`]の既定値。
+const PHYSICS_WORLD_GRAVITY: f32 = -9.8 * 12.5;
 
 /// [`LoadModelOptions::triangle_list_use_max_bone_num`]の最大値と既定値。
 pub(crate) const USE_BONE_MAX_NUM: usize = 54;
@@ -93,6 +184,12 @@ impl Default for LoadModelOptions {
             triangle_list_use_max_bone_num: USE_BONE_MAX_NUM,
             texture_load: true,
             ignore_ik: false,
+            use_physics_mode: UsePhysicsMode::default(),
+            physics_world_gravity: PHYSICS_WORLD_GRAVITY,
+            load_calc_physics_world_gravity: Vec::new(),
+            physics_calc_precision: PhysicsCalcPrecision::default(),
+            disable_physics_name_words: Vec::new(),
+            disable_physics_name_word_mode: DisablePhysicsNameWordMode::default(),
         }
     }
 }
@@ -106,6 +203,7 @@ impl LoadModelOptions {
     ///
     /// - `re_make_normal_smoothing_angle`が0からπの範囲にない
     /// - `triangle_list_use_max_bone_num`が8から54の範囲にない
+    /// - `physics_world_gravity`か`load_calc_physics_world_gravity`に、無限大か非数がある
     pub fn check(&self) -> Result<(), Error> {
         if !(0.0..=std::f32::consts::PI).contains(&self.re_make_normal_smoothing_angle) {
             return Err(Error::invalid_argument(
@@ -117,6 +215,21 @@ impl LoadModelOptions {
             return Err(Error::invalid_argument(
                 "triangle_list_use_max_bone_num",
                 "8から54までにしてください",
+            ));
+        }
+        const FINITE: &str = "有限の値にしてください";
+        if !self.physics_world_gravity.is_finite() {
+            return Err(Error::invalid_argument("physics_world_gravity", FINITE));
+        }
+        let is_finite = |vector: &Vector| {
+            [vector.x, vector.y, vector.z]
+                .iter()
+                .all(|value| value.is_finite())
+        };
+        if !self.load_calc_physics_world_gravity.iter().all(is_finite) {
+            return Err(Error::invalid_argument(
+                "load_calc_physics_world_gravity",
+                FINITE,
             ));
         }
         Ok(())

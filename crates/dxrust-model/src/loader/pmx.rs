@@ -17,11 +17,13 @@ use super::{
         face_materials,
         read_array,
     },
-    mmd_ik::{Append, Ik, Limit, PoseStep},
+    mmd_ik::{Append, Ik, Limit, PoseStep, PoseSteps},
+    mmd_physics::{BodyRecord, physics, read_joint},
     vmd::NameTable,
 };
 use crate::{
     GradTexture,
+    Joint,
     LayerBlendType,
     LoadModelOptions,
     Material,
@@ -34,6 +36,7 @@ use crate::{
     SourceModel,
     SourceShape,
     SourceShapeVertex,
+    UsePhysicsMode,
     mv1::reader::{Cursor, File, to_usize},
 };
 
@@ -108,6 +111,7 @@ struct Header {
     material_index: IndexSize,
     bone_index: IndexSize,
     morph_index: IndexSize,
+    body_index: IndexSize,
 }
 
 struct MaterialRecord {
@@ -152,6 +156,8 @@ struct Pmx {
     /// `bones`と同じ順に並ぶ。
     rules: Vec<BoneRule>,
     morphs: Vec<VertexMorph>,
+    bodies: Vec<BodyRecord>,
+    joints: Vec<Joint>,
 }
 
 impl Header {
@@ -174,7 +180,7 @@ impl Header {
                 material,
                 bone,
                 morph,
-                _rigid_body,
+                rigid_body,
             ],
         ) = cursor.take(size)?.first_chunk()
         else {
@@ -198,6 +204,7 @@ impl Header {
             material_index: IndexSize::new(material)?,
             bone_index: IndexSize::new(bone)?,
             morph_index: IndexSize::new(morph)?,
+            body_index: IndexSize::new(rigid_body)?,
         };
         // モデルの名前とコメントの、日本語と英語。
         for _ in 0..4 {
@@ -480,6 +487,48 @@ impl Header {
     }
 }
 
+impl Header {
+    /// 画面に並べるボーンとモーフの枠を読み飛ばす。
+    fn skip_display_frame(&self, cursor: &mut Cursor<'_, '_>) -> Result<()> {
+        // 日本語と英語の名前と、特別な枠かの印。
+        skip_text(cursor)?;
+        skip_text(cursor)?;
+        cursor.take(1)?;
+        let num = to_usize(cursor.u32()?);
+        for _ in 0..num {
+            let size = match cursor.u8()? {
+                0 => self.bone_index,
+                1 => self.morph_index,
+                _ => {
+                    return Err(ModelError::corrupted(
+                        "表示枠の要素の種類が正しくありません",
+                    ));
+                }
+            };
+            cursor.take(size.bytes())?;
+        }
+        Ok(())
+    }
+
+    fn read_body(&self, cursor: &mut Cursor<'_, '_>, bone_num: usize) -> Result<BodyRecord> {
+        let name = self.read_name(cursor)?;
+        let bone = (self.bone_index).read_checked(cursor, bone_num, "剛体のボーンがありません")?;
+        BodyRecord::read(cursor, name, bone)
+    }
+
+    fn read_joint(&self, cursor: &mut Cursor<'_, '_>, body_num: usize) -> Result<Joint> {
+        let name = self.read_name(cursor)?;
+        // 種類。バージョン2.0では、ばね付きの6自由度だけ。
+        if cursor.u8()? != 0 {
+            return Err(ModelError::corrupted("ジョイントの種類が正しくありません"));
+        }
+        let mut body =
+            || (self.body_index).read_checked(cursor, body_num, "ジョイントの剛体がありません");
+        let bodies = [body()?, body()?];
+        read_joint(cursor, name, bodies)
+    }
+}
+
 fn skip_text(cursor: &mut Cursor<'_, '_>) -> Result<()> {
     let size = to_usize(cursor.u32()?);
     cursor.take(size)?;
@@ -487,7 +536,8 @@ fn skip_text(cursor: &mut Cursor<'_, '_>) -> Result<()> {
 }
 
 impl Pmx {
-    fn parse(file_image: &[u8]) -> Result<Self> {
+    /// `has_physics`が`false`なら、剛体とジョイントを読まない。
+    fn parse(file_image: &[u8], has_physics: bool) -> Result<Self> {
         if !file_image.starts_with(MAGIC) {
             return Err(ModelError::UnknownFormat);
         }
@@ -527,6 +577,21 @@ impl Pmx {
         for _ in 0..morph_num {
             morphs.extend(header.read_morph(cursor, vertex_num)?);
         }
+        let (mut bodies, mut joints) = (Vec::new(), Vec::new());
+        // 残りの部分がないファイルでは、物理演算をしない。
+        if has_physics && !cursor.is_empty() {
+            for _ in 0..cursor.u32()? {
+                header.skip_display_frame(cursor)?;
+            }
+            let body_num = to_usize(cursor.u32()?);
+            bodies = read_array(cursor, body_num, |cursor| {
+                header.read_body(cursor, bone_num)
+            })?;
+            let joint_num = to_usize(cursor.u32()?);
+            joints = read_array(cursor, joint_num, |cursor| {
+                header.read_joint(cursor, body_num)
+            })?;
+        }
         Ok(Self {
             vertices,
             faces,
@@ -535,6 +600,8 @@ impl Pmx {
             bones,
             rules,
             morphs,
+            bodies,
+            joints,
         })
     }
 
@@ -609,12 +676,17 @@ impl Pmx {
     /// IKと付与を、計算する順に並べる。
     ///
     /// 物理演算より前か、変形階層、ボーンの番号の順で、1つのボーンでは付与が先になる。
-    fn pose_steps(self, frames: &[usize]) -> Vec<PoseStep> {
+    fn pose_steps(self, frames: &[usize]) -> PoseSteps {
         let mut rules = self.rules;
         // 同じ階層のものは、ボーンの番号の順のままになる。
         rules.sort_by_key(|rule| (rule.after_physics, rule.layer));
-        let mut steps = Vec::new();
+        let mut all = PoseSteps::default();
         for rule in rules {
+            let steps = if rule.after_physics {
+                &mut all.after_physics
+            } else {
+                &mut all.before_physics
+            };
             steps.extend(rule.append.map(|append| {
                 PoseStep::Append(Append {
                     frame: frames[append.frame],
@@ -633,7 +705,7 @@ impl Pmx {
                 })
             }));
         }
-        steps
+        all
     }
 }
 
@@ -654,17 +726,17 @@ fn vmd_name(name: &str) -> Option<Vec<u8>> {
 /// - 頂点を動かすもの以外のモーフ
 /// - 追加のテクスチャ座標と、それを使うスフィアマップ
 /// - SDEFの補正の値。SDEFの頂点は、2つのボーンの重みだけで動かします
-/// - 剛体とジョイント
 ///
-/// `motions`の扱いは、[`load_pmd`](super::load_pmd)と同じです。IKのほかに、別のボーンの回転や移動を加える「付与」も計算して、
-/// アニメーションに記録します。[`LoadModelOptions::ignore_ik`]で、IKと付与を省けます。
+/// `motions`と物理演算の情報の扱いは、[`load_pmd`](super::load_pmd)と同じです。IKのほかに、別のボーンの回転や移動を加える「付与」も計算して、
+/// アニメーションに記録します。[`LoadModelOptions::ignore_ik`]で、IKと付与を省けます。物理演算の後に計算する指定の
+/// ボーンのIKと付与には、物理演算の結果が反映されます。
 ///
 /// # Errors
 ///
 /// - PMXファイルでないとき: [`ModelError::UnknownFormat`]
 /// - 途中で終わっているときや、番号の表す要素がないときや、`motions`がVMDファイルでないとき: [`ModelError::Corrupted`]
 /// - バージョンが2.0でないとき: [`ModelError::Unsupported`]
-/// - 頂点、アニメーションのキー、IKと付与の計算が多すぎるとき: [`ModelError::TooLarge`]
+/// - 頂点、アニメーションのキー、剛体、IKと付与の計算、物理演算の計算のどれかが多すぎるとき: [`ModelError::TooLarge`]
 /// - メモリが足りないとき: [`ModelError::OutOfMemory`]
 pub fn load_pmx(
     file_image: &[u8],
@@ -672,7 +744,10 @@ pub fn load_pmx(
     motions: &[VmdMotion],
     options: &LoadModelOptions,
 ) -> Result<ModelData> {
-    let mut pmx = Pmx::parse(file_image)?;
+    let mut pmx = Pmx::parse(
+        file_image,
+        options.use_physics_mode != UsePhysicsMode::Disable,
+    )?;
     let (mut materials, textures) = pmx.materials();
     add_missing_material(&mut materials, pmx.faces.len());
     let face_nums = pmx.materials.iter().map(|record| record.face_num);
@@ -698,6 +773,13 @@ pub fn load_pmx(
         ..Default::default()
     };
 
+    let physics = physics(
+        std::mem::take(&mut pmx.bodies),
+        std::mem::take(&mut pmx.joints),
+        true,
+        &skeleton,
+        options,
+    )?;
     if !motions.is_empty() {
         let bone_names: Vec<_> = (skeleton.bones.iter())
             .map(|bone| vmd_name(&bone.name))
@@ -709,7 +791,7 @@ pub fn load_pmx(
         let shape_names = (shape_names.iter().enumerate())
             .filter_map(|(shape, name)| Some((name.as_deref()?, shape)));
         let steps = if options.ignore_ik {
-            Vec::new()
+            PoseSteps::default()
         } else {
             pmx.pose_steps(&skeleton.frames)
         };
@@ -719,8 +801,12 @@ pub fn load_pmx(
             skeleton.name_table(&bone_names),
             NameTable::new(shape_names),
             steps,
+            physics.as_ref(),
             options,
         )?;
+    }
+    if options.use_physics_mode == UsePhysicsMode::RealTime {
+        model.physics = physics;
     }
     model.build(options)
 }

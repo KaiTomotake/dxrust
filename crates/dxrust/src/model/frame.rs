@@ -376,7 +376,7 @@ impl Dx {
     ///
     /// [`Dx::set_model_frame_user_local_matrix`]で設定した行列があれば、それを返します。なければ、
     /// [`Dx::attach_model_anim`]で取り付けたアニメーションの行列か、初期状態の行列を返します。
-    /// [`Dx::set_model_frame_user_local_world_matrix`]の行列は反映しません。
+    /// [`Dx::set_model_frame_user_local_world_matrix`]の行列と、物理演算の結果は反映しません。
     #[doc(alias = "MV1GetFrameLocalMatrix")]
     #[doc(alias = "MV1GetFrameLocalMatrixD")]
     pub fn model_frame_local_matrix(
@@ -392,7 +392,7 @@ impl Dx {
     /// フレームの座標をワールド座標に変える行列を返します。
     /// `MV1GetFrameLocalWorldMatrix`と`MV1GetFrameLocalWorldMatrixD`に当たります。
     ///
-    /// 親のフレームとモデルの行列を含む、描画に使う行列です。
+    /// 親のフレームとモデルの行列と、[`Dx::model_physics_calculation`]の結果を含む、描画に使う行列です。
     ///
     /// # Errors
     ///
@@ -405,13 +405,7 @@ impl Dx {
         frame_index: usize,
     ) -> Result<MatrixD, Error> {
         let (resource, data) = self.model_frame(model, frame_index)?;
-        let frames = &*resource.frames.borrow();
-        let locals = &*resource.locals(&data);
-        let matrix = data.frame_local_world_matrix(
-            frame_index,
-            |index| ModelResource::frame_matrix(frames, locals, index),
-            &resource.state.get().transform.local_world_matrix(),
-        );
+        let matrix = resource.frame_local_world_matrix(&data, frame_index);
         if matrix
             .m
             .as_flattened()

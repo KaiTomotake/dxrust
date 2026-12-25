@@ -1,0 +1,351 @@
+//! PMDとPMXの剛体とジョイントと、読み込むときの物理演算。
+
+use std::collections::HashMap;
+
+use dxrust_core::math::Vector;
+
+use super::{
+    Result,
+    mmd::Skeleton,
+    mmd_ik::{BakedPose, IkRig, PoseMotion},
+    vmd::KeyBudget,
+};
+use crate::{
+    DisablePhysicsNameWordMode,
+    Joint,
+    LoadModelOptions,
+    ModelError,
+    Physics,
+    RigidBody,
+    RigidBodyShape,
+    RigidBodyType,
+    UsePhysicsMode,
+    mv1::reader::Cursor,
+    physics::{PhysicsRig, STEPS_PER_SECOND},
+    rigid::Rigid,
+};
+
+/// ボーンの番号がない剛体が付くボーンと、剛体の動きを反映しないボーンの名前。
+const CENTER_BONE: &str = "センター";
+
+/// 計算の量の上限。[`PhysicsCalcPrecision::Fps60`](crate::PhysicsCalcPrecision::Fps60)のときの値で、
+/// 細かくすれば、その分だけ増やす。動きのファイルごとに数える。
+const MAX_WORK: u64 = 1 << 32;
+
+/// 動きの始めの姿勢で、剛体が落ち着くまで待つ時間。単位は秒。
+const SETTLING_TIME: u32 = 3;
+
+/// 繰り返す動きを、続けて計算する回数。最後の回の結果を使う。
+const LOOP_NUM: u32 = 3;
+
+/// 繰り返す動きの終わりを、始めの姿勢に近付けるコマ数。1秒60コマで数える。
+const LOOP_BLEND_NUM: u64 = 6;
+
+/// VMDの1コマを、物理演算のコマに分ける数。
+const FRAMES_PER_VMD_FRAME: u32 = 2;
+
+/// ファイルに記録された剛体。
+pub struct BodyRecord {
+    name: String,
+    bone: Option<usize>,
+    group_index: u8,
+    group_target: u16,
+    shape: u8,
+    /// 大きさ、位置、回転、質量、移動の減衰、回転の減衰、反発力、摩擦力。
+    values: [f32; 14],
+    body_type: u8,
+}
+
+impl BodyRecord {
+    /// ボーンの番号より後を読む。
+    pub fn read(cursor: &mut Cursor<'_, '_>, name: String, bone: Option<usize>) -> Result<Self> {
+        Ok(Self {
+            name,
+            bone,
+            group_index: cursor.u8()?,
+            group_target: cursor.u16()?,
+            shape: cursor.u8()?,
+            values: cursor.floats()?,
+            body_type: cursor.u8()?,
+        })
+    }
+
+    /// `center`は、番号のない剛体が付くボーン。
+    fn rigid_body(
+        self,
+        skeleton: &Skeleton,
+        center: Option<usize>,
+        is_absolute: bool,
+    ) -> Result<RigidBody> {
+        let bones = &skeleton.bones;
+        let bone = self.bone.or(center);
+        let [
+            width,
+            height,
+            depth,
+            x,
+            y,
+            z,
+            rotate_x,
+            rotate_y,
+            rotate_z,
+            weight,
+            position_damping,
+            rotation_damping,
+            recoil,
+            friction,
+        ] = self.values;
+        let mut position = Vector::new(x, y, z);
+        if is_absolute && let Some(bone) = bone {
+            position -= bones[bone].position;
+        }
+        // 表せない角度は、原典と同じく0とみなす。
+        let [x, y, z] =
+            [rotate_x, rotate_y, rotate_z].map(|angle| if angle.is_finite() { angle } else { 0.0 });
+        Ok(RigidBody {
+            name: self.name,
+            target_frame: bone.map(|bone| skeleton.frames[bone]),
+            group_index: self.group_index.into(),
+            group_target: self.group_target.into(),
+            shape: RigidBodyShape::from_code(self.shape.into())
+                .ok_or(ModelError::corrupted("剛体の形の番号が不正です"))?,
+            size: Vector::new(width, height, depth),
+            position,
+            rotation: Vector::new(x, y, z),
+            weight,
+            position_damping,
+            rotation_damping,
+            recoil,
+            friction,
+            body_type: RigidBodyType::from_code(self.body_type.into())
+                .ok_or(ModelError::corrupted("剛体の動かし方の番号が不正です"))?,
+            no_copy_to_bone: bone.is_some_and(|bone| bones[bone].name == CENTER_BONE),
+        })
+    }
+}
+
+/// ジョイントの、剛体の番号より後を読む。
+pub fn read_joint(
+    cursor: &mut Cursor<'_, '_>,
+    name: String,
+    [rigid_body_a, rigid_body_b]: [Option<usize>; 2],
+) -> Result<Joint> {
+    Ok(Joint {
+        name,
+        rigid_body_a,
+        rigid_body_b,
+        position: cursor.vector()?,
+        rotation: cursor.vector()?,
+        constrain_position: [cursor.vector()?, cursor.vector()?],
+        constrain_rotation: [cursor.vector()?, cursor.vector()?],
+        spring_position: cursor.vector()?,
+        // 原典は、回転のばねの値を、角度の単位と同じように変換してから使う。
+        spring_rotation: cursor.vector()? * std::f32::consts::PI * (1.0 / 180.0),
+    })
+}
+
+/// ファイルの剛体とジョイントを、フレームの番号で表す。剛体がなければ`None`を返す。
+///
+/// `is_absolute`は、剛体の位置が、ボーンからではなくモデルの原点からのものか。
+pub fn physics(
+    bodies: Vec<BodyRecord>,
+    joints: Vec<Joint>,
+    is_absolute: bool,
+    skeleton: &Skeleton,
+    options: &LoadModelOptions,
+) -> Result<Option<Physics>> {
+    if bodies.is_empty() {
+        return Ok(None);
+    }
+    let center = (skeleton.bones.iter()).position(|bone| bone.name == CENTER_BONE);
+    let rigid_bodies = (bodies.into_iter())
+        .map(|body| body.rigid_body(skeleton, center, is_absolute))
+        .collect::<Result<_>>()?;
+    Ok(Some(Physics {
+        world_gravity: options.physics_world_gravity,
+        rigid_bodies,
+        joints,
+    }))
+}
+
+/// VMDファイルの名前で指定する重力です。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VmdGravity {
+    /// [`LoadModelOptions::load_calc_physics_world_gravity`]での番号。
+    Number(usize),
+    /// 重力の向き。[`LoadModelOptions::physics_world_gravity`]の絶対値を掛けます。
+    Direction(Vector),
+}
+
+/// 読み込むときの物理演算の設定。
+pub struct MotionPhysics<'a> {
+    pub physics: &'a Physics,
+    pub options: &'a LoadModelOptions,
+}
+
+/// 1つの動きの物理演算。
+pub struct Simulation {
+    rig: PhysicsRig,
+    /// 物理演算で動くフレーム。
+    driven: Vec<usize>,
+    /// 60分の1秒を分ける回数。
+    division: u32,
+    is_loop: bool,
+}
+
+impl MotionPhysics<'_> {
+    /// 動きのファイルの指定に合わせて、物理演算を準備する。動くフレームがなければ`None`を返す。
+    pub fn simulation(
+        &self,
+        ik: &IkRig,
+        is_disabled: bool,
+        gravity: Option<VmdGravity>,
+        is_loop: bool,
+    ) -> Result<Option<Simulation>> {
+        let options = self.options;
+        let uses_words = match options.disable_physics_name_word_mode {
+            DisablePhysicsNameWordMode::Always if is_disabled => return Ok(None),
+            DisablePhysicsNameWordMode::Always => true,
+            DisablePhysicsNameWordMode::DisablePhysicsFileOnly => is_disabled,
+        };
+        if options.use_physics_mode != UsePhysicsMode::LoadCalc {
+            return Ok(None);
+        }
+        let is_enabled = |body: &RigidBody| {
+            let mut words = options.disable_physics_name_words.iter();
+            !(uses_words && words.any(|word| body.name.contains(word)))
+        };
+        let initial = ik.world_poses(&ik.initial_pose());
+        let mut rig = PhysicsRig::new(
+            self.physics,
+            |frame| frame.map_or(Rigid::IDENTITY, |frame| initial[frame]),
+            is_enabled,
+        )?;
+        let base = options.physics_world_gravity;
+        rig.world.gravity = match gravity {
+            None => Vector::new(0.0, base, 0.0),
+            Some(VmdGravity::Number(number)) => (options.load_calc_physics_world_gravity)
+                .get(number)
+                .copied()
+                .unwrap_or_default(),
+            Some(VmdGravity::Direction(direction)) => direction * base.abs(),
+        }
+        .into();
+        let mut driven: Vec<_> = rig.driven().map(|(frame, _)| frame).collect();
+        driven.sort_unstable();
+        driven.dedup();
+        Ok((!driven.is_empty()).then(|| Simulation {
+            rig,
+            driven,
+            division: options.physics_calc_precision.division(),
+            is_loop,
+        }))
+    }
+}
+
+impl Simulation {
+    /// 物理演算の結果を加えた、フレームごとの、コマごとの姿勢を計算する。IKと付与も計算する。
+    ///
+    /// 引数は[`IkRig::bake`]と同じ。`disable_rate`は、フレームの番号と時刻から、物理演算を使わない割合を返す関数。
+    pub fn bake(
+        mut self,
+        ik: &IkRig,
+        end_frame: u32,
+        steps: u32,
+        motion: &PoseMotion<'_>,
+        disable_rate: &dyn Fn(usize, f64) -> f64,
+        budget: &mut KeyBudget,
+    ) -> Result<HashMap<usize, BakedPose>> {
+        let frame_num = u64::from(end_frame) * u64::from(FRAMES_PER_VMD_FRAME) + 1;
+        // 計算に姿勢が要るフレーム。
+        let used = ik.with_ancestors((self.rig.frames()).chain(ik.used_frames().iter().copied()));
+        let max_work = MAX_WORK * u64::from(self.division);
+        let loop_num = if self.is_loop { LOOP_NUM } else { 1 };
+        let calc_num = frame_num * u64::from(loop_num);
+        let pose_work = calc_num.saturating_mul(ik.step_num() + used.len() as u64 * 10);
+        let check_work = |work: u64| {
+            if pose_work.saturating_add(work) > max_work {
+                return Err(ModelError::TooLarge {
+                    reason: "物理演算の計算の量",
+                });
+            }
+            Ok(())
+        };
+        // 途中で上限を超えることが分かっていれば、始めない。
+        check_work((self.rig.world).min_work(calc_num.saturating_mul(self.division.into())))?;
+        let mut keys = ik.keys(
+            &self.driven,
+            u64::from(end_frame) * u64::from(steps) + 1,
+            budget,
+        )?;
+        let mut pose = ik.initial_pose();
+        let mut world = pose.clone();
+        let mut is_driven = vec![false; pose.len()];
+        for &frame in &self.driven {
+            is_driven[frame] = true;
+        }
+        let mut first = Vec::new();
+        for loop_number in 0..loop_num {
+            for number in 0..frame_num {
+                check_work(self.rig.world.work())?;
+                let time = number as f64 / f64::from(FRAMES_PER_VMD_FRAME);
+                ik.set_motion(&used, time, motion, &mut pose);
+                ik.apply_before_physics(&mut pose);
+                ik.update_world(&used, &pose, &mut world);
+                self.advance(&world, loop_number == 0 && number == 0);
+
+                for (frame, result) in self.rig.driven() {
+                    world[frame] = result;
+                }
+                // 物理演算で動いた親に合わせて、ほかのフレームを動かし、結果を親の座標に変える。
+                for &frame in &used {
+                    let parent = ik.parent(frame).map(|parent| world[parent]);
+                    let parent = parent.unwrap_or(Rigid::IDENTITY);
+                    if is_driven[frame] {
+                        let animated = pose[frame];
+                        let local = world[frame].relative_to(&parent);
+                        let rate = disable_rate(frame, time);
+                        pose[frame] = if rate > 0.0 {
+                            local.lerp(&animated, rate)
+                        } else {
+                            local
+                        };
+                    }
+                    world[frame] = pose[frame].then(&parent);
+                }
+
+                if loop_number + 1 < loop_num || number * u64::from(steps) % 2 != 0 {
+                    continue;
+                }
+                if self.is_loop {
+                    if number == 0 {
+                        first = self.driven.iter().map(|&frame| pose[frame]).collect();
+                    }
+                    // 終わりから始めに戻るときに、姿勢が跳ばないようにする。
+                    let last = frame_num - 1;
+                    if last >= LOOP_BLEND_NUM && number + LOOP_BLEND_NUM > last {
+                        let rate = 1.0 - (last - number) as f64 / LOOP_BLEND_NUM as f64;
+                        for (&frame, first) in self.driven.iter().zip(&first) {
+                            pose[frame] = pose[frame].lerp(first, rate);
+                        }
+                    }
+                }
+                ik.apply_after_physics(&mut pose);
+                keys.push(&pose);
+            }
+        }
+        Ok(keys.finish())
+    }
+
+    /// 1コマ進める。`is_first`なら、剛体をフレームの姿勢に合わせてから、落ち着くまで進める。
+    fn advance(&mut self, world: &[Rigid], is_first: bool) {
+        let pose = |frame: Option<usize>| frame.map_or(Rigid::IDENTITY, |frame| world[frame]);
+        let (time, frame_num) = if is_first {
+            self.rig.reset(pose);
+            (f64::from(SETTLING_TIME), SETTLING_TIME * STEPS_PER_SECOND)
+        } else {
+            (1.0 / f64::from(STEPS_PER_SECOND), 1)
+        };
+        self.rig.advance(pose, time, frame_num * self.division);
+    }
+}

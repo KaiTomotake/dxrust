@@ -5,7 +5,12 @@ use std::{collections::HashMap, f64::consts::FRAC_PI_2};
 use dxrust_core::math::{Quaternion, QuaternionD, RotationOrder, Vector, VectorD};
 
 use super::{Result, vmd::KeyBudget};
-use crate::{ModelError, SourceFrame, animation::quaternion_matrix};
+use crate::{
+    ModelError,
+    SourceFrame,
+    animation::quaternion_matrix,
+    rigid::{Rigid, normalize, rotate},
+};
 
 /// 計算の手順の回数の上限。動きのファイルごとに数える。
 const MAX_STEP_NUM: u64 = 1 << 26;
@@ -21,42 +26,6 @@ const APPEND_STEP_NUM: u64 = 2;
 
 /// 目標とボーンの先端の向きの差が、これより小さければ回転しない。向きの差の2乗で、原典と同じ値。
 const ALIGNED_SQUARE_DISTANCE: f64 = 1e-7;
-
-/// 回転と平行移動だけの変換。平行移動は、回転の後にする。
-#[derive(Debug, Clone, Copy)]
-pub struct Rigid {
-    pub rotation: QuaternionD,
-    pub translation: VectorD,
-}
-
-impl Rigid {
-    const IDENTITY: Self = Self {
-        rotation: QuaternionD::IDENTITY,
-        translation: VectorD::new(0.0, 0.0, 0.0),
-    };
-
-    fn apply(&self, point: VectorD) -> VectorD {
-        rotate(self.rotation, point) + self.translation
-    }
-
-    fn apply_inverse(&self, point: VectorD) -> VectorD {
-        rotate(self.rotation.conjugate(), point - self.translation)
-    }
-
-    /// この変換の後に、`next`の変換をする。
-    fn then(&self, next: &Self) -> Self {
-        Self {
-            rotation: next.rotation * self.rotation,
-            translation: next.apply(self.translation),
-        }
-    }
-}
-
-fn rotate(rotation: QuaternionD, point: VectorD) -> VectorD {
-    let axis = VectorD::new(rotation.x, rotation.y, rotation.z);
-    let side = axis.cross(point) * 2.0;
-    point + side * rotation.w + axis.cross(side)
-}
 
 /// ファイルに記録されたIK。ボーンは、フレームの番号で表す。
 #[derive(Debug, Clone)]
@@ -107,6 +76,17 @@ pub enum PoseStep {
     Append(Append),
 }
 
+/// 姿勢を決める処理の、計算する順の並び。
+#[derive(Debug, Default)]
+pub struct PoseSteps {
+    /// 物理演算より前に計算するもの。物理演算をしなくても、こちらを先に計算する。
+    pub before_physics: Vec<PoseStep>,
+    pub after_physics: Vec<PoseStep>,
+}
+
+/// フレームの番号と時刻から、計算する前の、位置の変化と回転を返す関数。
+pub type PoseMotion<'a> = dyn Fn(usize, f64) -> (VectorD, QuaternionD) + 'a;
+
 /// 回転するボーン。
 struct Link {
     frame: usize,
@@ -136,12 +116,43 @@ pub struct BakedPose {
     pub rotates: Option<Vec<Quaternion>>,
 }
 
+/// 計算の結果を記録する、フレームの番号とキーの並び。
+#[derive(Default)]
+pub struct PoseKeys {
+    translates: Vec<(usize, Vec<Vector>)>,
+    rotates: Vec<(usize, Vec<Quaternion>)>,
+}
+
+impl PoseKeys {
+    pub fn push(&mut self, pose: &[Rigid]) {
+        for (frame, keys) in &mut self.rotates {
+            keys.push(pose[*frame].rotation.to_f32());
+        }
+        for (frame, keys) in &mut self.translates {
+            keys.push(pose[*frame].translation.to_f32());
+        }
+    }
+
+    pub fn finish(self) -> HashMap<usize, BakedPose> {
+        let mut results: HashMap<_, BakedPose> = HashMap::new();
+        for (frame, keys) in self.rotates {
+            results.entry(frame).or_default().rotates = Some(keys);
+        }
+        for (frame, keys) in self.translates {
+            results.entry(frame).or_default().translates = Some(keys);
+        }
+        results
+    }
+}
+
 /// モデルのIKと付与の処理と、計算に要るフレームの情報。
 pub struct IkRig {
     parents: Vec<Option<usize>>,
     /// 親の座標での、動かす前の位置。
     translates: Vec<VectorD>,
     operations: Vec<Operation>,
+    /// `operations`のうち、物理演算より前に計算するものの個数。
+    before_physics_num: usize,
     /// 計算に位置か回転が要るフレーム。
     used: Vec<usize>,
     /// 計算で回転が変わるフレーム。
@@ -153,8 +164,8 @@ pub struct IkRig {
 }
 
 impl IkRig {
-    /// `frames`は、親の直後に子孫が続く順に並ぶこと。`steps`は、計算する順に並べる。
-    pub fn new(frames: &[SourceFrame], steps: Vec<PoseStep>) -> Self {
+    /// `frames`は、親の直後に子孫が続く順に並ぶこと。
+    pub fn new(frames: &[SourceFrame], steps: PoseSteps) -> Self {
         let parents: Vec<_> = frames.iter().map(|frame| frame.parent).collect();
         // 子孫の範囲の終わり。子孫は親より後ろに続く。
         let mut ends: Vec<_> = (1..=frames.len()).collect();
@@ -176,7 +187,14 @@ impl IkRig {
         let mut is_rotated = vec![false; frames.len()];
         let mut is_translated = vec![false; frames.len()];
         let mut operations = Vec::new();
-        for step in steps {
+        let mut before_physics_num = 0;
+        let PoseSteps {
+            before_physics,
+            after_physics,
+        } = steps;
+        let steps = (before_physics.into_iter().map(|step| (step, true)))
+            .chain(after_physics.into_iter().map(|step| (step, false)));
+        for (step, is_before_physics) in steps {
             let ik = match step {
                 PoseStep::Ik(ik) => ik,
                 PoseStep::Append(append) => {
@@ -187,6 +205,7 @@ impl IkRig {
                         is_rotated[append.frame] |= append.rotates;
                         is_translated[append.frame] |= append.translates;
                         operations.push(Operation::Append(append));
+                        before_physics_num += usize::from(is_before_physics);
                     }
                     continue;
                 }
@@ -239,6 +258,7 @@ impl IkRig {
                 iterations: ik.iterations,
                 links,
             }));
+            before_physics_num += usize::from(is_before_physics);
         }
         for frame in appended {
             is_used[frame] = true;
@@ -251,6 +271,7 @@ impl IkRig {
             parents,
             translates: frames.iter().map(|frame| frame.translate.into()).collect(),
             operations,
+            before_physics_num,
             step_num: step_num.saturating_add(used.len() as u64 * POSE_STEP_NUM),
             used,
             rotated: numbers(is_rotated),
@@ -263,14 +284,114 @@ impl IkRig {
         &self.used
     }
 
+    /// 1コマのIKと付与の計算の、手順の回数。
+    pub fn step_num(&self) -> u64 {
+        self.step_num
+    }
+
+    pub fn parent(&self, frame: usize) -> Option<usize> {
+        self.parents[frame]
+    }
+
+    /// `frames`と、その祖先を、親が先になる順に並べる。
+    pub fn with_ancestors(&self, frames: impl Iterator<Item = usize>) -> Vec<usize> {
+        let mut is_used = vec![false; self.parents.len()];
+        for frame in frames {
+            let mut current = Some(frame);
+            while let Some(frame) = current.filter(|&frame| !is_used[frame]) {
+                is_used[frame] = true;
+                current = self.parents[frame];
+            }
+        }
+        (0..is_used.len()).filter(|&frame| is_used[frame]).collect()
+    }
+
+    /// 動かす前の、親の座標での姿勢。
+    pub fn initial_pose(&self) -> Vec<Rigid> {
+        (self.translates.iter())
+            .map(|&translation| Rigid {
+                translation,
+                ..Rigid::IDENTITY
+            })
+            .collect()
+    }
+
+    /// 親の座標での姿勢を、モデルの座標での姿勢に変える。
+    pub fn world_poses(&self, pose: &[Rigid]) -> Vec<Rigid> {
+        let mut world = pose.to_vec();
+        let all: Vec<_> = (0..pose.len()).collect();
+        self.update_world(&all, pose, &mut world);
+        world
+    }
+
+    /// `frames`の、モデルの座標での姿勢を、`world`に書く。`frames`は、親が先になる順に並べる。
+    pub fn update_world(&self, frames: &[usize], pose: &[Rigid], world: &mut [Rigid]) {
+        for &frame in frames {
+            world[frame] = match self.parents[frame] {
+                Some(parent) => pose[frame].then(&world[parent]),
+                None => pose[frame],
+            };
+        }
+    }
+
+    /// `frames`の、`time`での計算する前の姿勢を、`pose`に書く。
+    pub fn set_motion(
+        &self,
+        frames: &[usize],
+        time: f64,
+        motion: &PoseMotion<'_>,
+        pose: &mut [Rigid],
+    ) {
+        for &frame in frames {
+            let (offset, rotation) = motion(frame, time);
+            pose[frame] = Rigid {
+                rotation,
+                translation: self.translates[frame] + offset,
+            };
+        }
+    }
+
+    pub fn apply_before_physics(&self, pose: &mut [Rigid]) {
+        self.apply(&self.operations[..self.before_physics_num], pose);
+    }
+
+    pub fn apply_after_physics(&self, pose: &mut [Rigid]) {
+        self.apply(&self.operations[self.before_physics_num..], pose);
+    }
+
+    fn apply(&self, operations: &[Operation], pose: &mut [Rigid]) {
+        for operation in operations {
+            match operation {
+                Operation::Solve(solver) => self.solve(solver, pose),
+                Operation::Append(append) => self.append(append, pose),
+            }
+        }
+    }
+
+    /// 計算で変わるフレームと、移動も回転もする`moved`のフレームの、`num`個のキーを入れる場所を作る。
+    pub fn keys(&self, moved: &[usize], num: u64, budget: &mut KeyBudget) -> Result<PoseKeys> {
+        let mut keys = PoseKeys::default();
+        let frames = |changed: &[usize]| {
+            let mut frames = [changed, moved].concat();
+            frames.sort_unstable();
+            frames.dedup();
+            frames
+        };
+        for frame in frames(&self.rotated) {
+            keys.rotates.push((frame, budget.keys(num)?));
+        }
+        for frame in frames(&self.translated) {
+            keys.translates.push((frame, budget.keys(num)?));
+        }
+        Ok(keys)
+    }
+
     /// 0コマ目から`end_frame`コマ目までを、1コマを`steps`個に分けて計算し、変わる部分をフレームごとに返す。
-    ///
-    /// `motion`は、フレームの番号と時刻から、計算する前の、位置の変化と回転を返す関数。
     pub fn bake(
         &self,
         end_frame: u32,
         steps: u32,
-        motion: impl Fn(usize, f64) -> (VectorD, QuaternionD),
+        motion: &PoseMotion<'_>,
         budget: &mut KeyBudget,
     ) -> Result<HashMap<usize, BakedPose>> {
         if self.operations.is_empty() {
@@ -282,50 +403,15 @@ impl IkRig {
                 reason: "IKと付与の計算の量",
             });
         }
-        let mut rotates = Vec::with_capacity(self.rotated.len());
-        for &frame in &self.rotated {
-            rotates.push((frame, budget.keys(num)?));
-        }
-        let mut translates = Vec::with_capacity(self.translated.len());
-        for &frame in &self.translated {
-            translates.push((frame, budget.keys(num)?));
-        }
-        let mut pose: Vec<_> = (self.translates.iter())
-            .map(|&translation| Rigid {
-                translation,
-                ..Rigid::IDENTITY
-            })
-            .collect();
+        let mut keys = self.keys(&[], num, budget)?;
+        let mut pose = self.initial_pose();
         for index in 0..num {
             let time = index as f64 / f64::from(steps);
-            for &frame in &self.used {
-                let (offset, rotation) = motion(frame, time);
-                pose[frame] = Rigid {
-                    rotation,
-                    translation: self.translates[frame] + offset,
-                };
-            }
-            for operation in &self.operations {
-                match operation {
-                    Operation::Solve(solver) => self.solve(solver, &mut pose),
-                    Operation::Append(append) => self.append(append, &mut pose),
-                }
-            }
-            for (frame, keys) in &mut rotates {
-                keys.push(pose[*frame].rotation.to_f32());
-            }
-            for (frame, keys) in &mut translates {
-                keys.push(pose[*frame].translation.to_f32());
-            }
+            self.set_motion(&self.used, time, motion, &mut pose);
+            self.apply(&self.operations, &mut pose);
+            keys.push(&pose);
         }
-        let mut results: HashMap<_, BakedPose> = HashMap::new();
-        for (frame, keys) in rotates {
-            results.entry(frame).or_default().rotates = Some(keys);
-        }
-        for (frame, keys) in translates {
-            results.entry(frame).or_default().translates = Some(keys);
-        }
-        Ok(results)
+        Ok(keys.finish())
     }
 
     /// `append`の変形を、`pose`に加える。
@@ -538,11 +624,4 @@ fn scale_rotation(QuaternionD { x, y, z, w }: QuaternionD, ratio: f64) -> Option
         0.0
     };
     normalize(QuaternionD::new(x * scale, y * scale, z * scale, cos))
-}
-
-/// 長さを1にする。長さが0か、有限でなければ`None`を返す。
-pub fn normalize(QuaternionD { x, y, z, w }: QuaternionD) -> Option<QuaternionD> {
-    let size = (x * x + y * y + z * z + w * w).sqrt();
-    size.is_normal()
-        .then(|| QuaternionD::new(x / size, y / size, z / size, w / size))
 }

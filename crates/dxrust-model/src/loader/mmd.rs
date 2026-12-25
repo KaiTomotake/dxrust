@@ -6,7 +6,8 @@ use dxrust_core::math::{Matrix, Vector};
 
 use super::{
     Result,
-    mmd_ik::{IkRig, PoseStep},
+    mmd_ik::{IkRig, PoseSteps},
+    mmd_physics::{MotionPhysics, VmdGravity},
     vmd::{KeyBudget, Motion, MotionTarget, NameTable, steps_of},
 };
 use crate::{
@@ -16,6 +17,7 @@ use crate::{
     LoadModelOptions,
     Material,
     ModelError,
+    Physics,
     SkinBone,
     SourceCorner,
     SourceFace,
@@ -29,12 +31,16 @@ use crate::{
 };
 
 /// PMDかPMXのモデルと一緒に読み込む、VMDファイルの内容です。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct VmdMotion {
     /// ファイルの内容。
     pub file_image: Vec<u8>,
     /// 繰り返すアニメーションか。
     pub is_loop: bool,
+    /// 物理演算を使わない指定があるか。[`LoadModelOptions::disable_physics_name_word_mode`]で扱いを決めます。
+    pub disable_physics: bool,
+    /// 物理演算の重力。`None`なら、下向きに[`LoadModelOptions::physics_world_gravity`]です。
+    pub gravity: Option<VmdGravity>,
 }
 
 /// モデルの頂点。
@@ -352,36 +358,37 @@ impl Geometry<'_> {
     }
 }
 
-/// `motions`を、順にアニメーションとして`model`に加える。`steps`は、IKと付与を計算する順に並べる。
+/// `motions`を、順にアニメーションとして`model`に加える。`physics`は、モデルの剛体とジョイント。
 ///
 /// # Errors
 ///
 /// - VMDファイルでないときと、途中で終わるとき: [`ModelError::Corrupted`]
-/// - キーか、IKと付与の計算が多すぎるとき: [`ModelError::TooLarge`]
+/// - キー、剛体、IKと付与の計算、物理演算の計算のどれかが多すぎるとき: [`ModelError::TooLarge`]
 pub fn add_motions(
     model: &mut SourceModel,
     motions: &[VmdMotion],
     bones: NameTable<'_>,
     shapes: NameTable<'_>,
-    steps: Vec<PoseStep>,
+    steps: PoseSteps,
+    physics: Option<&Physics>,
     options: &LoadModelOptions,
 ) -> Result<()> {
     let target = MotionTarget {
         bones,
         shapes,
         ik: IkRig::new(&model.frames, steps),
+        physics: physics.map(|physics| MotionPhysics { physics, options }),
         steps: steps_of(options.pmd_pmx_animation_fps_mode),
     };
     let mut budget = KeyBudget::default();
-    for motion in motions {
-        let is_loop = motion.is_loop;
-        let motion = Motion::parse(&motion.file_image).map_err(|error| match error {
+    for file in motions {
+        let motion = Motion::parse(&file.file_image).map_err(|error| match error {
             ModelError::UnknownFormat => {
                 ModelError::corrupted("アニメーションのファイルが、VMDの形式ではありません")
             }
             error => error,
         })?;
-        target.add_motion(model, &motion, is_loop, &mut budget)?;
+        target.add_motion(model, &motion, file, &mut budget)?;
     }
     Ok(())
 }

@@ -6,7 +6,9 @@ use dxrust_core::math::{Quaternion, QuaternionD, RotationOrder, Vector, VectorD}
 
 use super::{
     Result,
-    mmd_ik::{IkRig, normalize},
+    mmd::VmdMotion,
+    mmd_ik::{IkRig, PoseMotion},
+    mmd_physics::MotionPhysics,
     trim_name,
 };
 use crate::{
@@ -24,6 +26,7 @@ use crate::{
     SourceModel,
     animation::{lerp, slerp},
     mv1::reader::{Cursor, File, to_vector},
+    rigid::normalize,
 };
 
 pub const MAGIC: &[u8] = b"Vocaloid Motion Data 0002\0";
@@ -149,6 +152,8 @@ struct BoneKey {
     rotation: Quaternion,
     offset_curves: [Curve; 3],
     rotation_curve: Curve,
+    /// 物理演算を使わないか。
+    disable_physics: bool,
 }
 
 #[derive(Debug)]
@@ -214,8 +219,8 @@ struct BoneTrack {
 }
 
 impl BoneTrack {
-    /// `time`の、初期状態からの移動と回転。
-    fn motion(&self, time: f64) -> (VectorD, QuaternionD) {
+    /// `time`の前後のキーと、その間の時間の割合。
+    fn keys_at(&self, time: f64) -> (&BoneKey, &BoneKey, f64) {
         let next = (self.keys).partition_point(|key| f64::from(key.frame) <= time);
         // 最初のキーより前では、`now`も`next`も最初のキーになる。
         let now = &self.keys[next.saturating_sub(1)];
@@ -226,7 +231,20 @@ impl BoneTrack {
         } else {
             0.0
         };
+        (now, next, rate)
+    }
+
+    /// `time`の、初期状態からの移動と回転。
+    fn motion(&self, time: f64) -> (VectorD, QuaternionD) {
+        let (now, next, rate) = self.keys_at(time);
         (now.offset_to(next, rate), now.rotation_to(next, rate))
+    }
+
+    /// `time`に、物理演算を使わない割合。
+    fn disable_physics_rate(&self, time: f64) -> f64 {
+        let (now, next, rate) = self.keys_at(time);
+        let [now, next] = [now, next].map(|key| f64::from(u8::from(key.disable_physics)));
+        lerp(now, next, rate)
     }
 
     /// 時刻と、`translate`からの位置のキー。
@@ -538,6 +556,7 @@ fn read_bone_key(record: [u8; 111]) -> (Vec<u8>, BoneKey) {
             .to_f32(),
         offset_curves: [curve(47), curve(63), curve(79)],
         rotation_curve: curve(95),
+        disable_physics: record[49..51] == [0x63, 0x0f],
     };
     (name_of(&record), key)
 }
@@ -596,7 +615,7 @@ pub fn steps_of(fps_mode: PmdPmxAnimationFpsMode) -> u32 {
     }
 }
 
-/// IKと付与で動くフレームのキー。変わらない部分は`None`になる。
+/// IK、付与、物理演算で動くフレームのキー。変わらない部分は`None`になる。
 #[derive(Default)]
 struct BakedKeySets {
     translate: Option<AnimKeySet>,
@@ -616,25 +635,27 @@ pub struct MotionTarget<'a> {
     /// 表情の名前と、0番のフレームでのシェイプの番号。
     pub shapes: NameTable<'a>,
     pub ik: IkRig,
+    /// 物理演算を使わなければ`None`。
+    pub physics: Option<MotionPhysics<'a>>,
     /// 1コマを分ける数。[`steps_of`]の値。
     pub steps: u32,
 }
 
 impl MotionTarget<'_> {
-    /// `motion`を、新しいアニメーションとして`model`に加える。
+    /// `file`の内容の`motion`を、新しいアニメーションとして`model`に加える。
     pub fn add_motion(
         &self,
         model: &mut SourceModel,
         motion: &Motion,
-        is_loop: bool,
+        file: &VmdMotion,
         budget: &mut KeyBudget,
     ) -> Result<()> {
         let index = model.anim_sets.len();
-        let mut set = motion.anim_set(index, is_loop);
+        let mut set = motion.anim_set(index, file.is_loop);
         let tracks: Vec<_> = (motion.bones.iter())
             .filter_map(|(name, track)| Some((self.bones.get(name)?, track)))
             .collect();
-        let mut baked = self.bake_poses(&tracks, budget)?;
+        let mut baked = self.bake_poses(motion, file, &tracks, budget)?;
         for &(frame, track) in &tracks {
             let baked = baked.remove(&frame).unwrap_or_default();
             let max_time = if baked.is_empty() {
@@ -658,7 +679,7 @@ impl MotionTarget<'_> {
             });
         }
         motion.add_camera(model, &mut set, index, budget)?;
-        // ファイルに動きのないボーンも、IKと付与で動く。
+        // ファイルに動きのないボーンも、IK、付与、物理演算で動く。
         let mut baked: Vec<_> = baked.into_iter().collect();
         baked.sort_unstable_by_key(|&(frame, _)| frame);
         for (frame, baked) in baked {
@@ -693,33 +714,54 @@ impl MotionTarget<'_> {
         Ok(())
     }
 
-    /// IKと付与で動くフレームのキーを計算する。
+    /// IK、付与、物理演算で動くフレームのキーを計算する。
     fn bake_poses(
         &self,
+        motion: &Motion,
+        file: &VmdMotion,
         tracks: &[(usize, &BoneTrack)],
         budget: &mut KeyBudget,
     ) -> Result<HashMap<usize, BakedKeySets>> {
         let tracks: HashMap<_, _> = tracks.iter().copied().collect();
-        // 最後のキーの後は、姿勢が変わらない。
+        let simulation = match &self.physics {
+            Some(physics) => {
+                physics.simulation(&self.ik, file.disable_physics, file.gravity, file.is_loop)?
+            }
+            None => None,
+        };
+        // 最後のキーの後は、IKと付与で決まる姿勢が変わらない。
         let end_frame = (self.ik.used_frames().iter())
             .filter_map(|frame| tracks.get(frame))
             .map(|track| last_frame(&track.keys))
             .max()
             .unwrap_or_default();
-        let motion = |frame: usize, time: f64| {
+        let pose_motion: &PoseMotion<'_> = &|frame, time| {
             tracks.get(&frame).map_or(
                 (VectorD::new(0.0, 0.0, 0.0), QuaternionD::IDENTITY),
                 |track| track.motion(time),
             )
         };
+        let poses = match simulation {
+            Some(simulation) => {
+                let disable_rate = |frame: usize, time: f64| {
+                    (tracks.get(&frame)).map_or(0.0, |track| track.disable_physics_rate(time))
+                };
+                simulation.bake(
+                    &self.ik,
+                    motion.end_frame,
+                    self.steps,
+                    pose_motion,
+                    &disable_rate,
+                    budget,
+                )?
+            }
+            None => (self.ik).bake(end_frame, self.steps, pose_motion, budget)?,
+        };
         let times = AnimTimes::Unit {
             start: 0.0,
             unit: 1.0 / self.steps as f32,
         };
-        Ok(self
-            .ik
-            .bake(end_frame, self.steps, motion, budget)?
-            .into_iter()
+        Ok((poses.into_iter())
             .map(|(frame, pose)| {
                 let key_sets = BakedKeySets {
                     translate: (pose.translates).map(|keys| AnimKeySet {

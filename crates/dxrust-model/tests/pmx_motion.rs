@@ -84,6 +84,7 @@ fn try_load(
     let motion = VmdMotion {
         file_image: vmd.bytes(),
         is_loop: false,
+        ..Default::default()
     };
     load_pmx(&pmx.bytes(), "", &[motion], options)
 }
@@ -808,6 +809,7 @@ fn 頂点のモーフだけを表情の動きに対応付ける() {
     let motion = VmdMotion {
         file_image: vmd.bytes(),
         is_loop: false,
+        ..Default::default()
     };
     let model = load_pmx(&pmx.bytes(), "", &[motion], &LoadModelOptions::default()).unwrap();
     let sets: Vec<_> = (model.anim_sets()[0].anims.iter())
