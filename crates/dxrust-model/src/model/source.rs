@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dxrust_core::{
     ColorF,
@@ -57,8 +57,8 @@ pub struct SourceModel {
     pub right_hand: bool,
     /// 材質の番号が小さいメッシュから描くか。
     pub material_number_order_draw: bool,
-    /// ディフューズカラーが不透明でない材質のメッシュは、裏の面も描くか。
-    pub double_sided_translucent: bool,
+    /// 裏の面も描く材質の番号。ほかの材質では、[`SourceMesh::back_culling`]に従います。
+    pub double_sided_materials: HashSet<usize>,
     /// フレーム。親の直後に子孫が続く順に並べます。
     pub frames: Vec<SourceFrame>,
     /// 材質。
@@ -253,6 +253,10 @@ impl SourceModel {
     /// - 番号の表す要素がないときや、フレームの順序が違うとき: [`ModelError::InvalidSource`]
     /// - 頂点か面か、シェイプで動かす頂点が多すぎるとき: [`ModelError::TooLarge`]
     pub fn build(self, options: &LoadModelOptions) -> Result<ModelData> {
+        let material_num = self.materials.len();
+        if (self.double_sided_materials.iter()).any(|&material| material >= material_num) {
+            return Err(invalid("裏の面も描く材質がありません"));
+        }
         let mut model = ModelData {
             name: self.name,
             right_hand: self.right_hand,
@@ -297,7 +301,7 @@ impl SourceModel {
                 used_bone_numbers: Numbers::new(),
                 options,
                 right_hand: self.right_hand,
-                double_sided_translucent: self.double_sided_translucent,
+                double_sided_materials: &self.double_sided_materials,
                 shape_vertex_num: &mut shape_vertex_num,
             };
             for mesh in source.meshes {
@@ -469,7 +473,7 @@ struct FrameBuilder<'a> {
     used_bone_numbers: Numbers<u32>,
     options: &'a LoadModelOptions,
     right_hand: bool,
-    double_sided_translucent: bool,
+    double_sided_materials: &'a HashSet<usize>,
     /// モデルのすべてのシェイプの、頂点の個数の合計。
     shape_vertex_num: &'a mut usize,
 }
@@ -791,7 +795,7 @@ impl FrameBuilder<'_> {
 
         let material = &self.model.materials[material_index];
         let uv_set_num = material.diffuse_layers.len().max(1);
-        let double_sided = self.double_sided_translucent && material.diffuse.a < 1.0;
+        let double_sided = self.double_sided_materials.contains(&material_index);
         let material_diffuse = to_color_u8(material.diffuse);
         let specular = to_color_u8(material.specular);
         let mut numbers = Numbers::new();

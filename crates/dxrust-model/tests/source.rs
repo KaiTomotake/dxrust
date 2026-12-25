@@ -1381,6 +1381,16 @@ fn 誤った番号をエラーにする() {
             "{name}: {result:?}"
         );
     }
+    let source = SourceModel {
+        double_sided_materials: [valid().materials.len()].into(),
+        ..valid()
+    };
+    assert_eq!(
+        source.build(&options()).unwrap_err(),
+        ModelError::InvalidSource {
+            reason: "裏の面も描く材質がありません"
+        }
+    );
     // 親の直後に子孫が続かない順。
     let mut source = SourceModel {
         frames: vec![SourceFrame::default(); 3],
@@ -1491,17 +1501,17 @@ fn 設定の範囲を確かめる() {
 }
 
 #[test]
-fn 半透明の材質のメッシュは設定により裏の面も描く() {
-    let culling = |double_sided_translucent, back_culling| {
-        let color = |alpha| material(ColorF::new(1.0, 1.0, 1.0, alpha));
+fn 指定した材質のメッシュは裏の面も描く() {
+    let culling = |double_sided: &[usize], back_culling| {
+        let material = || material(ColorF::new(1.0, 1.0, 1.0, 1.0));
         let mut mesh = mesh(
             &[v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(1.0, 0.0, 0.0)],
             (0..3).map(|material| face(material, &[0, 1, 2])).collect(),
         );
         mesh.back_culling = back_culling;
         let model = SourceModel {
-            double_sided_translucent,
-            ..single(mesh, vec![color(1.0), color(0.999), color(0.0)])
+            double_sided_materials: double_sided.iter().copied().collect(),
+            ..single(mesh, vec![material(), material(), material()])
         };
         let model = model.build(&options()).unwrap();
         let culling: Vec<_> = (model.meshes().iter())
@@ -1510,9 +1520,10 @@ fn 半透明の材質のメッシュは設定により裏の面も描く() {
         culling
     };
     use MeshCulling::{Left, None};
-    assert_eq!(culling(true, true), [Left, None, None]);
-    assert_eq!(culling(false, true), [Left; 3]);
-    assert_eq!(culling(true, false), [None; 3]);
+    assert_eq!(culling(&[], true), [Left; 3]);
+    assert_eq!(culling(&[1], true), [Left, None, Left]);
+    assert_eq!(culling(&[0, 2], true), [None, Left, None]);
+    assert_eq!(culling(&[0], false), [None; 3]);
 }
 
 #[test]

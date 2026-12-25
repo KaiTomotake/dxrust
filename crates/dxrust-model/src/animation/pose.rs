@@ -430,7 +430,7 @@ fn orthonormalize(matrix: &MatrixD) -> Option<MatrixD> {
 }
 
 /// 回転を表す行列。長さが1でなくても、同じ向きの回転にする。長さが0なら、回転しない。
-fn quaternion_matrix(QuaternionD { x, y, z, w }: QuaternionD) -> MatrixD {
+pub(crate) fn quaternion_matrix(QuaternionD { x, y, z, w }: QuaternionD) -> MatrixD {
     let square_size = x * x + y * y + z * z + w * w;
     if !(square_size.is_normal()) {
         return MatrixD::IDENTITY;

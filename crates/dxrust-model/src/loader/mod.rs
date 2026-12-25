@@ -1,15 +1,14 @@
 //! MV1以外の形式の読み込み。
 
+mod mmd;
 mod mmd_ik;
 mod pmd;
+mod pmx;
 mod vmd;
 
 use dxrust_core::CharCodeFormat;
 
-pub use self::{
-    pmd::{VmdMotion, load_pmd},
-    vmd::load_vmd,
-};
+pub use self::{mmd::VmdMotion, pmd::load_pmd, pmx::load_pmx, vmd::load_vmd};
 use crate::{ModelError, mv1::reader::decode_lossy};
 
 type Result<T> = std::result::Result<T, ModelError>;
@@ -22,6 +21,8 @@ pub enum ModelFormat {
     Mv1,
     /// PMD。[`load_pmd`]で読みます。
     Pmd,
+    /// PMX。[`load_pmx`]で読みます。
+    Pmx,
     /// VMD。[`load_vmd`]で読みます。
     Vmd,
 }
@@ -35,9 +36,10 @@ impl ModelFormat {
     /// assert_eq!(ModelFormat::detect(b"PNG"), None);
     /// ```
     pub fn detect(file_image: &[u8]) -> Option<Self> {
-        let formats: [(&[u8], Self); 3] = [
+        let formats: [(&[u8], Self); 4] = [
             (crate::mv1::layout::MAGIC, Self::Mv1),
             (pmd::MAGIC, Self::Pmd),
+            (pmx::MAGIC, Self::Pmx),
             (vmd::MAGIC, Self::Vmd),
         ];
         formats
