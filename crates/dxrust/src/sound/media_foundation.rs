@@ -6,6 +6,7 @@ use dxrust_core::{FileRead, PacketDecoder, SampleFormat, SoundDataError, SoundFo
 use windows::{
     Win32::Media::MediaFoundation::{
         IMFMediaType,
+        MF_E_END_OF_STREAM,
         MF_E_INVALIDMEDIATYPE,
         MF_E_TOPO_CODEC_NOT_FOUND,
         MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
@@ -66,6 +67,10 @@ impl From<OpenError> for SoundDataError {
                 read_error: Some(source),
                 ..
             } => Self::Read { source },
+            // 形式を判定できる長さがない。
+            OpenError::Open { error, .. } if error.code() == MF_E_END_OF_STREAM.0 => {
+                Self::UnknownFileFormat
+            }
             OpenError::Open { error, .. } => codec_error(error),
         }
     }
@@ -281,12 +286,14 @@ mod tests {
             }),
             SoundDataError::Read { source }
         );
-        assert_eq!(
-            SoundDataError::from(OpenError::Open {
-                error: error(MF_E_UNSUPPORTED_BYTESTREAM_TYPE),
-                read_error: None
-            }),
-            SoundDataError::UnknownFileFormat
-        );
+        for code in [MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_E_END_OF_STREAM] {
+            assert_eq!(
+                SoundDataError::from(OpenError::Open {
+                    error: error(code),
+                    read_error: None
+                }),
+                SoundDataError::UnknownFileFormat
+            );
+        }
     }
 }
