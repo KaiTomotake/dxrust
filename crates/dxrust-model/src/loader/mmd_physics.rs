@@ -32,6 +32,7 @@ const CENTER_BONE: &str = "センター";
 ///
 /// 剛体が300個、輪のあるスカートのようにジョイントが600個のモデルの、5分の動きの約2倍に当たる。
 /// [`PhysicsCalcPrecision`](crate::PhysicsCalcPrecision)で計算を細かくすれば、剛体の計算の上限は、その分だけ増やす。
+/// 繰り返す動きは[`LOOP_NUM`]回計算するので、その分だけ短い動きまでになる。
 const MAX_WORK: u64 = 1 << 35;
 
 /// 1つの動きの、計算の量の検査。
@@ -434,10 +435,15 @@ mod tests {
         }
     }
 
-    /// 重なった箱が押し合う、始めからは分からない計算の量を持つ動き。
-    fn crowd(max_work: u64) -> (Result<HashMap<usize, BakedPose>>, u64) {
-        const BODY_NUM: usize = 10;
-        let frames = vec![SourceFrame::default(); BODY_NUM];
+    /// `body_num`個の重なった箱が押し合う、始めからは分からない計算の量を持つ、1秒の動き。
+    ///
+    /// 接触がないときの、剛体の計算の量も返す。
+    fn crowd(
+        body_num: usize,
+        division: u32,
+        max_work: u64,
+    ) -> (Result<HashMap<usize, BakedPose>>, u64) {
+        let frames = vec![SourceFrame::default(); body_num];
         let ik = IkRig::new(&frames, PoseSteps::default());
         let boxed = |frame| RigidBody {
             name: String::new(),
@@ -458,15 +464,16 @@ mod tests {
         };
         let physics = Physics {
             world_gravity: 0.0,
-            rigid_bodies: (0..BODY_NUM).map(boxed).collect(),
+            rigid_bodies: (0..body_num).map(boxed).collect(),
             joints: Vec::new(),
         };
         let rig = PhysicsRig::new(&physics, |_| Rigid::IDENTITY, |_| true).expect("作れること");
+        // 落ち着くまでの180回と、始めの次のコマからの60回。
         let min_work = rig.world.min_work(240);
         let simulation = Simulation {
             rig,
-            driven: (0..BODY_NUM).collect(),
-            division: 1,
+            driven: (0..body_num).collect(),
+            division,
             is_loop: false,
             max_work,
         };
@@ -478,15 +485,70 @@ mod tests {
 
     #[test]
     fn 始めてから増えた計算の量も調べる() {
-        let (result, min_work) = crowd(u64::MAX);
+        let (result, min_work) = crowd(10, 1, u64::MAX);
         assert_eq!(result.expect("上限がなければ計算できること").len(), 10);
         // 接触のない場合の量は、上限の半分より少ない。
         let max_work = min_work * 2;
         assert!(matches!(
-            crowd(max_work).0,
+            crowd(10, 1, max_work).0,
             Err(ModelError::TooLarge {
                 reason: "物理演算の計算の量"
             })
         ));
+    }
+
+    #[test]
+    fn 上限ちょうどの計算の量なら終わりまで計算する() {
+        for division in [1, 32] {
+            // 1個だけなら接触しないので、始めに分かる量だけになる。姿勢の計算は、61コマで、1コマに1つのフレーム。
+            let (result, min_work) = crowd(1, division, u64::MAX);
+            assert!(result.is_ok());
+            let work = min_work + 61 * 20;
+            assert!(crowd(1, division, work).0.is_ok());
+            assert!(crowd(1, division, work - 1).0.is_err());
+        }
+    }
+
+    #[test]
+    fn 剛体300個とジョイント600個の5分の動きは余裕を持って計算できる() {
+        let body = RigidBody {
+            name: String::new(),
+            target_frame: None,
+            group_index: 0,
+            group_target: 0,
+            shape: RigidBodyShape::Sphere,
+            size: Vector::new(1.0, 0.0, 0.0),
+            position: Vector::default(),
+            rotation: Vector::default(),
+            weight: 1.0,
+            position_damping: 0.0,
+            rotation_damping: 0.0,
+            recoil: 0.0,
+            friction: 0.0,
+            body_type: RigidBodyType::Physics,
+            no_copy_to_bone: false,
+        };
+        // 縦に10個、横に30個の輪になるスカート。
+        let vertical = (0..270).map(|index| [index, index + 30]);
+        let around = (0..300).map(|index| [index, index / 30 * 30 + (index + 1) % 30]);
+        let joints = vertical.chain(around).map(|[a, b]| Joint {
+            name: String::new(),
+            rigid_body_a: Some(a),
+            rigid_body_b: Some(b),
+            position: Vector::default(),
+            rotation: Vector::default(),
+            constrain_position: [Vector::default(); 2],
+            constrain_rotation: [Vector::default(); 2],
+            spring_position: Vector::default(),
+            spring_rotation: Vector::default(),
+        });
+        let physics = Physics {
+            world_gravity: 0.0,
+            rigid_bodies: vec![body; 300],
+            joints: joints.collect(),
+        };
+        let rig = PhysicsRig::new(&physics, |_| Rigid::IDENTITY, |_| true).expect("作れること");
+        // 接触や、範囲の端に触れた関節で増える分と、姿勢の計算の分を残す。
+        assert!(rig.world.min_work(5 * 60 * 60) * 2 <= MAX_WORK);
     }
 }

@@ -286,6 +286,8 @@ fn 回転のばねは慣性モーメントで決まる周期で揺れる() {
         (RigidBodyShape::Sphere, f(0.5, 0.0, 0.0)),
         (RigidBodyShape::Box, f(0.3, 0.6, 1.1)),
         (RigidBodyShape::Capsule, f(0.4, 1.7, 0.0)),
+        // 髪のように細い形。
+        (RigidBodyShape::Capsule, f(0.05, 2.0, 0.0)),
     ];
     let omega = TAU;
     let amplitude = 0.3;

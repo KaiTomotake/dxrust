@@ -25,7 +25,8 @@ pub enum UsePhysicsMode {
     /// アニメーションを再生するだけで、髪や服が動きます。VMDがなければ、物理演算の情報を使いません。
     /// 計算にかかる時間は、剛体とジョイントの個数と、動きの長さに比例します。200個ずつのモデルでは、1分の動きに数秒から
     /// 十数秒かかります。量が多すぎるときは、読み込みが[`ModelError::TooLarge`](crate::ModelError::TooLarge)になります。
-    /// 上限はVMDのファイルごとで、上限まで使うと数分かかります。
+    /// 上限はVMDのファイルごとで、上限まで使うと数分かかります。長い動きでは、[`UsePhysicsMode::RealTime`]を使ってください。
+    /// 繰り返す動き(ファイル名の`L`)は、3回続けて計算するので、時間も量も3倍になります。
     /// [`LoadModelOptions::physics_calc_precision`]で細かく計算すると、上限も時間も、その倍率だけ増えます。
     /// MV1では、[`UsePhysicsMode::RealTime`]と同じです。
     #[default]

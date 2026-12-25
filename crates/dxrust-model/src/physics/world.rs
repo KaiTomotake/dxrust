@@ -32,7 +32,8 @@ const ZERO: VectorD = VectorD::new(0.0, 0.0, 0.0);
 /// 重い鎖のように、強く引かれるジョイントが並ぶと、短い周期の揺れが起きる。60分の1秒の刻みでは、この揺れが
 /// 収まらずに大きくなる。同じ計算の量なら、繰り返しの回数より、分ける回数を増やす方がずれが小さい。
 ///
-/// 小さな剛体が、重い剛体を長い腕で支える鎖では、この回数でも、揺れが収まらずに残ることがある。
+/// 小さな剛体が重い剛体を長い腕で支える鎖では、この回数でも、揺れが収まらずに残ることがある。隣り合う剛体の質量が
+/// 100倍より大きく違う鎖では、つなぎ目が離れることもある。
 const SUBSTEP_NUM: u32 = 4;
 
 /// 動かす前に、力積を加える繰り返しの回数。
@@ -588,7 +589,7 @@ impl World {
             .collect();
         ranges.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
         let mut pairs = Vec::new();
-        for (number, first) in ranges.iter().enumerate() {
+        'search: for (number, first) in ranges.iter().enumerate() {
             let body = &self.bodies[first.index];
             for second in &ranges[number + 1..] {
                 if second.min.x > first.max.x {
@@ -613,12 +614,12 @@ impl World {
                 let margin = (first.reach + second.reach).min(thickness);
                 let pair = [first.index.min(second.index), first.index.max(second.index)];
                 if pairs.len() == MAX_PAIR_NUM {
-                    return pairs;
+                    break 'search;
                 }
                 pairs.push((pair, margin));
             }
         }
-        // 計算の順が、剛体の位置で変わらないようにする。
+        // 計算の順が、剛体の位置で変わらないようにする。前の接点も、この順に並んでいるものとして探す。
         pairs.sort_unstable_by_key(|&(pair, _)| pair);
         pairs
     }
@@ -1166,8 +1167,12 @@ mod tests {
         let ball = setting(RigidBodyShape::Sphere, [1.0, 0.0, 0.0]);
         // 組の個数は、n * (n - 1) / 2。
         for (num, expected) in [(100, 4950), (257, MAX_PAIR_NUM)] {
-            let bodies = vec![(ball, Rigid::IDENTITY); num];
-            assert_eq!(world(bodies, ZERO).pairs(STEP).len(), expected);
+            // 位置の順は、番号の順と逆にする。
+            let bodies = (0..num).map(|index| (ball, at(index as f64 * -1e-3, 0.0, 0.0)));
+            let bodies = bodies.collect();
+            let pairs = world(bodies, ZERO).pairs(STEP);
+            assert_eq!(pairs.len(), expected);
+            assert!(pairs.is_sorted_by_key(|&(pair, _)| pair));
         }
     }
 
