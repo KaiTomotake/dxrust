@@ -712,6 +712,10 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 画素は、`dxrust::testing::read_back_screen`と`read_back_graph`で読み戻し、`common::assert_pixels`で比べます。
 16ビットの形式とキューブマップの面は、`read_back_graph_surface`で、テクスチャの形式のまま読み戻します。
 
+フォントの試験で、指定した太さの書体がないと、GDIが太字を合成することがあります(Arialでは、既定の太さの6で合成され、5と9では
+合成されません)。合成の時間は、文字の大きさのおよそ4乗で増えます。倍率を掛けた大きさが4096を超える文字は、合成されない太さ
+(Arialなら4か7)か、「.」のような枠の小さい文字で試験します。
+
 デバイスの復旧の試験では、`dxrust::testing::lose_device`でデバイスが失われたことにします。`fail_device_rebuilds`は、
 作り直しを決めた回数だけ失敗させます。
 

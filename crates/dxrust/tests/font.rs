@@ -626,23 +626,28 @@ fn 最も大きい文字を使える() {
     }
 
     // 座標があふれて、字形が崩れない。同じ大きさの、拡大しない字形と比べる。
-    // 左右と上下の端が、それぞれ拡大した画素の丸めで1画素ずれることがある。
-    let size = |font_type| {
-        let options = FontOptions {
-            font_type,
-            char_set: Some(CharSet::WesternEuropean),
-            ..options(ARIAL, 1024)
+    //
+    // Arialに太さ6を指定すると、GDIが太字を合成する。その時間は、文字の大きさのおよそ4乗で増え、最も大きい「W」では、
+    // `windows-latest`で400秒ほどかかることがある。そのため、枠の大きい字形は書体のある太さ7で、太字の合成は枠の小さい字形で調べる。
+    for (ch, thickness) in [('W', 7), ('.', 6)] {
+        let info = |font_type| {
+            let options = FontOptions {
+                font_type,
+                char_set: Some(CharSet::WesternEuropean),
+                thickness,
+                ..options(ARIAL, 1024)
+            };
+            let font = dx.create_font_to_handle(&options).unwrap();
+            dx.font_char_info(&font, &ch.to_string()).unwrap()
         };
-        let font = dx.create_font_to_handle(&options).unwrap();
-        let info = dx.font_char_info(&font, "W").unwrap();
-        (info.size_x, info.size_y)
-    };
-    let (plain_x, plain_y) = size(FontType::Normal);
-    let (x, y) = size(FontType::AntiAliasing16x16);
-    assert!(
-        x.abs_diff(plain_x) <= 2 && y.abs_diff(plain_y) <= 2,
-        "{x} {y} {plain_x} {plain_y}"
-    );
+        let plain = info(FontType::Normal);
+        let scaled = info(FontType::AntiAliasing16x16);
+        // 左右と上下の端が、それぞれ拡大した画素の丸めで1画素ずれることがある。
+        assert!(
+            scaled.size_x.abs_diff(plain.size_x) <= 2 && scaled.size_y.abs_diff(plain.size_y) <= 2,
+            "{ch} {scaled:?} {plain:?}"
+        );
+    }
 }
 
 #[test]
