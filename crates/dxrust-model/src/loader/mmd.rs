@@ -1,7 +1,5 @@
 //! PMDとPMXに共通する処理。
 
-use std::collections::{HashMap, hash_map::Entry};
-
 use dxrust_core::math::{Matrix, Vector};
 
 use super::{
@@ -11,9 +9,7 @@ use super::{
     vmd::{KeyBudget, Motion, MotionTarget, NameTable, steps_of},
 };
 use crate::{
-    AddressMode,
     BoneWeight,
-    FilterMode,
     LoadModelOptions,
     Material,
     ModelError,
@@ -26,7 +22,6 @@ use crate::{
     SourceModel,
     SourcePosition,
     SourceShape,
-    Texture,
     mv1::reader::Cursor,
 };
 
@@ -163,44 +158,6 @@ impl Skeleton {
         let names =
             (self.order.iter()).filter_map(|&bone| Some((bone_names[bone]?, self.frames[bone])));
         NameTable::new(names)
-    }
-}
-
-/// モデルのテクスチャ。同じ画像は1つにまとめる。
-#[derive(Default)]
-pub struct Textures {
-    pub textures: Vec<Texture>,
-    numbers: HashMap<(String, bool), usize>,
-}
-
-impl Textures {
-    /// `name`の画像のテクスチャの番号を返す。`is_toon`は、トゥーンのグラデーションに使うか。
-    pub fn add(&mut self, name: String, is_toon: bool) -> usize {
-        let vacant = match self.numbers.entry((name, is_toon)) {
-            Entry::Occupied(entry) => return *entry.get(),
-            Entry::Vacant(entry) => entry,
-        };
-        let (name, _) = vacant.key().clone();
-        let address_mode = if is_toon {
-            AddressMode::Clamp
-        } else {
-            AddressMode::Wrap
-        };
-        let number = self.textures.len();
-        self.textures.push(Texture {
-            name: name.clone(),
-            color_file_path: Some(name),
-            alpha_file_path: None,
-            bump_image_next_pixel_length: None,
-            address_mode_u: address_mode,
-            address_mode_v: address_mode,
-            filter_mode: FilterMode::Anisotropic,
-            // トゥーンの描画は、180度回転した画像を使う。
-            reverse: is_toon,
-            bmp32_all_zero_alpha_to_xrgb8: true,
-            scale: [1.0, 1.0],
-        });
-        *vacant.insert(number)
     }
 }
 

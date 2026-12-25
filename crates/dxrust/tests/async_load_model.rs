@@ -170,11 +170,18 @@ fn モデルを読み込む() {
         &Default::default(),
     )
     .unwrap();
-    let path = dir.write("m.x", &x);
-    let expected = dx.load_model(&path).unwrap();
-    assert!(state(&dx, &expected).1.iter().any(Option::is_some));
-    let actual = finish(&dx, load.load_model(&path)).unwrap();
-    assert_same(&dx, &actual, &expected);
+    let mqo = r#"Metasequoia Document
+        Format Text Ver 1.0
+        Material 1 { "m" tex("a.png") }
+        Object "o" { vertex 3 { 0 0 0  0 1 0  1 0 0 } face 1 { 3 V(0 1 2) M(0) } }
+        Eof"#;
+    for (name, content) in [("m.x", x), ("m.mqo", mqo.into())] {
+        let path = dir.write(name, content);
+        let expected = dx.load_model(&path).unwrap();
+        assert!(state(&dx, &expected).1.iter().any(Option::is_some));
+        let actual = finish(&dx, load.load_model(&path)).unwrap();
+        assert_same(&dx, &actual, &expected);
+    }
 
     let expected = dx.load_model_texture(dir.0.join("a.png")).unwrap();
     let actual = finish(&dx, load.load_model_texture(dir.0.join("a.png"))).unwrap();

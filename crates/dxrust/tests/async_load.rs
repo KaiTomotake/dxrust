@@ -130,7 +130,10 @@ fn 同時に使うスレッドの数を設定する() {
     let settle = || thread::sleep(Duration::from_millis(100));
     gate.wait_opened(2);
     settle();
-    assert_eq!(gate.opened(), blocked[..2]);
+    // 2つのスレッドが同時に始めるので、開く順は決まらない。
+    let mut first = gate.opened();
+    first.sort_unstable();
+    assert_eq!(first, blocked[..2]);
     // 増やすと、待っていた読み込みも始まる。
     assert_eq!(dx.set_async_load_thread_num(5), Ok(()));
     gate.wait_opened(5);

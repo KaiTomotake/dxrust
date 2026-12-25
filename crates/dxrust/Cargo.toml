@@ -72,6 +72,8 @@ windows-core = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 dxrust = { path = ".", features = ["testing"] }
+# 試験で使うMQOZファイルを組み立てる。
+flate2 = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_System_Kernel",
     "Win32_UI_Controls",

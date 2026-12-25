@@ -43,6 +43,7 @@ dependencies = [
  "dxrust-codec",
  "dxrust-core",
  "dxrust-model",
+ "flate2",
  "thiserror",
  "windows",
  "windows-core",
@@ -75,6 +76,7 @@ name = "dxrust-model"
 version = "0.1.0"
 dependencies = [
  "dxrust-core",
+ "flate2",
  "thiserror",
 ]
 

@@ -14,7 +14,12 @@ use self::{
     object::{AnimationKey, Data, Document, Mesh, ROOT, Template},
     token::{Binary, Text},
 };
-use super::{Result, decode_name, mmd::Textures};
+use super::{
+    Result,
+    budget::{Budget, MESH_COST},
+    decode_name,
+    textures::Textures,
+};
 use crate::{
     Anim,
     AnimKeySet,
@@ -36,16 +41,6 @@ use crate::{
 };
 
 pub const MAGIC: &[u8] = b"xof ";
-
-/// 頂点やキーなどの個数の合計の、ファイルの大きさを超えてよい分。
-///
-/// 同じものを名前で何度も参照しなければ、合計は、ファイルの大きさをほとんど超えない。
-const COPY_MAX_NUM: usize = 1 << 22;
-
-/// メッシュ1つを、頂点などの何個分と数えるか。
-///
-/// 内容が空でも、メッシュごとに材質などのメモリを使う。三角形が1つだけのメッシュも、ファイルでは100バイト程度になる。
-const MESH_COST: usize = 100;
 
 /// 頂点カラーの成分を、0から255までの値とみなす境目。
 const BYTE_COLOR_MIN: f32 = 2.0;
@@ -91,8 +86,7 @@ pub fn load_x(file_image: &[u8], name: &str, options: &LoadModelOptions) -> Resu
             reason: "テキスト形式とバイナリ形式のどちらでもないXファイル",
         }),
     }?;
-    let copy_limit = file_image.len().saturating_add(COPY_MAX_NUM);
-    let mut builder = Builder::new(&document, copy_limit)?;
+    let mut builder = Builder::new(&document, Budget::new(file_image.len()))?;
     builder.add_frames()?;
     builder.add_anim_sets()?;
     SourceModel {
@@ -108,13 +102,12 @@ struct Builder<'a> {
     model: SourceModel,
     /// オブジェクトの番号から引く、材質かフレームの番号。
     numbers: Vec<usize>,
-    /// これから加えられる、頂点やキーなどの個数。
-    remaining: usize,
+    budget: Budget,
 }
 
 impl<'a> Builder<'a> {
-    /// 全ての材質を持つモデルを作る。`copy_limit`は、加える頂点やキーなどの個数の合計の上限。
-    fn new(document: &'a Document<'a>, copy_limit: usize) -> Result<Self> {
+    /// 全ての材質を持つモデルを作る。`budget`は、加える頂点やキーなどの個数の上限。
+    fn new(document: &'a Document<'a>, budget: Budget) -> Result<Self> {
         let mut numbers = vec![0; document.objects.len()];
         let mut materials = Vec::new();
         let mut textures = Textures::default();
@@ -153,19 +146,8 @@ impl<'a> Builder<'a> {
                 ..Default::default()
             },
             numbers,
-            remaining: copy_limit,
+            budget,
         })
-    }
-
-    /// 頂点やキーなどを`num`個加えることを数える。
-    fn charge(&mut self, num: usize) -> Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(num)
-            .ok_or(ModelError::TooLarge {
-                reason: "メッシュの頂点や、アニメーションのキーなどの個数",
-            })?;
-        Ok(())
     }
 
     /// 全てのフレームと、そのメッシュを加える。
@@ -210,7 +192,7 @@ impl<'a> Builder<'a> {
                 let mut frame = number;
                 // 名前のあるメッシュは、その名前のフレームに付ける。
                 if !objects[mesh].name.is_empty() {
-                    self.charge(1 + objects[mesh].name.len())?;
+                    self.budget.charge(1 + objects[mesh].name.len())?;
                     frame = self.model.frames.len();
                     self.model.frames.push(SourceFrame {
                         name: decode_name(objects[mesh].name)?,
@@ -246,8 +228,10 @@ impl<'a> Builder<'a> {
 
     /// `object`番目のオブジェクトのメッシュを作る。フレームの番号は、全て決まっていること。
     fn mesh(&mut self, object: usize, source: &Mesh) -> Result<SourceMesh> {
-        self.charge(MESH_COST + self.document.link_num(object))?;
-        self.charge(source.positions.len() + source.faces.corner_num() + source.faces.len())?;
+        self.budget
+            .charge(MESH_COST + self.document.link_num(object))?;
+        self.budget
+            .charge(source.positions.len() + source.faces.corner_num() + source.faces.len())?;
         let mut mesh = SourceMesh {
             positions: source.positions.iter().map(|&p| p.into()).collect(),
             ..Default::default()
@@ -267,7 +251,8 @@ impl<'a> Builder<'a> {
             if normals.faces.len() != source.faces.len() {
                 return Err(ModelError::corrupted("面と、面の法線の個数が違います"));
             }
-            self.charge(normals.normals.len() + normals.faces.corner_num())?;
+            self.budget
+                .charge(normals.normals.len() + normals.faces.corner_num())?;
             mesh.normals.clone_from(&normals.normals);
         }
         let mut face_normals = normals.map(|normals| normals.faces.iter());
@@ -333,7 +318,7 @@ impl<'a> Builder<'a> {
             mesh.materials.push(material);
             return Ok(vec![material; face_num]);
         };
-        self.charge(document.link_num(list))?;
+        self.budget.charge(document.link_num(list))?;
         let materials: Vec<_> = document
             .linked(list, Template::Material)
             .map(|material| self.numbers[material])
@@ -344,7 +329,7 @@ impl<'a> Builder<'a> {
             ));
         }
         // 材質ごとにメッシュを作るので、頂点より多くのメモリを使う。
-        self.charge(materials.len().saturating_mul(16))?;
+        self.budget.charge(materials.len().saturating_mul(16))?;
         let to_number = |&index: &u32| {
             (materials.get(index as usize).copied())
                 .ok_or(ModelError::corrupted("面の材質がありません"))
@@ -385,7 +370,7 @@ impl<'a> Builder<'a> {
                 _ => None,
             });
         if let Some(colors) = colors {
-            self.charge(colors.len())?;
+            self.budget.charge(colors.len())?;
             // 仕様では0から1までの値だが、0から255までの値を書くソフトもある。
             let is_byte = colors
                 .iter()
@@ -409,7 +394,7 @@ impl<'a> Builder<'a> {
             let Data::SkinWeights(source) = &document.objects[weights].data else {
                 continue;
             };
-            self.charge(source.weights.len())?;
+            self.budget.charge(source.weights.len())?;
             let bone = mesh.bones.len();
             for &(vertex, weight) in &source.weights {
                 let vertex = check_vertex(vertex, mesh)?;
@@ -443,7 +428,7 @@ impl<'a> Builder<'a> {
                 ..Default::default()
             };
             for animation in document.linked(index, Template::Animation) {
-                self.charge(document.link_num(animation))?;
+                self.budget.charge(document.link_num(animation))?;
                 // 動かすフレームが見つからないものは、使わない。
                 let Some(frame) = document.linked(animation, Template::Frame).next() else {
                     continue;
@@ -475,7 +460,7 @@ impl<'a> Builder<'a> {
             else {
                 continue;
             };
-            self.charge(keys.len())?;
+            self.budget.charge(keys.len())?;
             let Some(&last_time) = times.last() else {
                 continue;
             };

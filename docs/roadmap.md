@@ -844,7 +844,7 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 | `zune-jpeg` | 0.5 | MIT OR Apache-2.0 OR Zlib | etemesi254 | 1.00億 | 2026-12 | JPEGの復号 |
 | `jpeg-encoder` | 0.7 | (MIT OR Apache-2.0) AND IJG | vstroebel | 618万 | 2026-07 | JPEGの符号化。色差の間引きを指定できる |
 | `weezl` | 0.2 | MIT OR Apache-2.0 | image-rs | 9805万 | 2026-05 | TIFFのLZW圧縮の展開 |
-| `flate2` | 1 | MIT OR Apache-2.0 | rust-lang | 3.17億 | 2026-11 | TIFFのDeflate圧縮の展開 |
+| `flate2` | 1 | MIT OR Apache-2.0 | rust-lang | 3.17億 | 2026-11 | TIFFとMQOZファイルのDeflate圧縮の展開 |
 | `fax` | 0.3 | MIT | pdf-rs | 6116万 | 2026-07 | TIFFのファクス圧縮の展開。G3の展開と、G4の符号表を使う |
 | `proptest` | 1 | MIT OR Apache-2.0 | proptest-rs | 1.07億 | 2026-10 | 試験用。解析処理への不正な入力の生成 |
 | `tempfile` | 3 | MIT OR Apache-2.0 | Stebalien | 3.30億 | 2026-03 | 試験用。一時ファイル |

@@ -1,10 +1,14 @@
 //! MV1以外の形式の読み込み。
 
+mod budget;
 mod mmd;
 mod mmd_ik;
 mod mmd_physics;
+mod mqo;
+mod number;
 mod pmd;
 mod pmx;
+mod textures;
 mod vmd;
 mod x;
 
@@ -13,6 +17,7 @@ use dxrust_core::CharCodeFormat;
 pub use self::{
     mmd::VmdMotion,
     mmd_physics::VmdGravity,
+    mqo::load_mqo,
     pmd::load_pmd,
     pmx::load_pmx,
     vmd::load_vmd,
@@ -28,6 +33,8 @@ type Result<T> = std::result::Result<T, ModelError>;
 pub enum ModelFormat {
     /// MV1。[`load_mv1`](crate::load_mv1)で読みます。
     Mv1,
+    /// MQOか、それを圧縮したMQOZ。[`load_mqo`]で読みます。
+    Mqo,
     /// PMD。[`load_pmd`]で読みます。
     Pmd,
     /// PMX。[`load_pmx`]で読みます。
@@ -41,14 +48,18 @@ pub enum ModelFormat {
 impl ModelFormat {
     /// ファイルの内容の先頭から、形式を判定します。対応する形式でなければ`None`を返します。
     ///
+    /// ZIPファイルは、MQOファイルが入っているかを調べずに、[`ModelFormat::Mqo`]とします。
+    ///
     /// ```
     /// # use dxrust_model::ModelFormat;
     /// assert_eq!(ModelFormat::detect(b"Pmd\0\0\x80\x3f"), Some(ModelFormat::Pmd));
     /// assert_eq!(ModelFormat::detect(b"PNG"), None);
     /// ```
     pub fn detect(file_image: &[u8]) -> Option<Self> {
-        let formats: [(&[u8], Self); 5] = [
+        let formats: [(&[u8], Self); 7] = [
             (crate::mv1::layout::MAGIC, Self::Mv1),
+            (mqo::MAGIC, Self::Mqo),
+            (mqo::ZIP_MAGIC, Self::Mqo),
             (pmd::MAGIC, Self::Pmd),
             (pmx::MAGIC, Self::Pmx),
             (vmd::MAGIC, Self::Vmd),
