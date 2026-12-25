@@ -6,6 +6,7 @@ mod mmd_physics;
 mod pmd;
 mod pmx;
 mod vmd;
+mod x;
 
 use dxrust_core::CharCodeFormat;
 
@@ -15,6 +16,7 @@ pub use self::{
     pmd::load_pmd,
     pmx::load_pmx,
     vmd::load_vmd,
+    x::load_x,
 };
 use crate::{ModelError, mv1::reader::decode_lossy};
 
@@ -32,6 +34,8 @@ pub enum ModelFormat {
     Pmx,
     /// VMD。[`load_vmd`]で読みます。
     Vmd,
+    /// Xファイル。[`load_x`]で読みます。
+    X,
 }
 
 impl ModelFormat {
@@ -43,11 +47,12 @@ impl ModelFormat {
     /// assert_eq!(ModelFormat::detect(b"PNG"), None);
     /// ```
     pub fn detect(file_image: &[u8]) -> Option<Self> {
-        let formats: [(&[u8], Self); 4] = [
+        let formats: [(&[u8], Self); 5] = [
             (crate::mv1::layout::MAGIC, Self::Mv1),
             (pmd::MAGIC, Self::Pmd),
             (pmx::MAGIC, Self::Pmx),
             (vmd::MAGIC, Self::Vmd),
+            (x::MAGIC, Self::X),
         ];
         formats
             .into_iter()

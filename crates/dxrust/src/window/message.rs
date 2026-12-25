@@ -66,6 +66,8 @@ const HANDLERS: &[Handler] = &[
     handle_lifecycle,
     handle_activation,
     handle_power,
+    super::menu::handle_command,
+    super::toolbar::handle_tool_bar,
     super::sizing::handle_sizing,
     super::sizing::handle_frame,
     super::basic::handle_command,
@@ -120,9 +122,11 @@ impl Inner {
             if self.window.takes_messages() {
                 self.pump_messages();
             }
+            self.window.release_retired_tool_bars();
             self.window.keep_hidden();
             self.process_net_message();
             self.update_display_mode()?;
+            self.update_menu_display()?;
             self.update_clip();
             self.update_joypad_vibration();
             if self.window.quit.get() {
@@ -161,6 +165,9 @@ impl Inner {
                 return;
             }
             if self.is_dialog_message(&message) {
+                continue;
+            }
+            if self.translate_accelerator(&message) {
                 continue;
             }
             // SAFETY: `message`は`PeekMessageW`が設定した値である。
@@ -216,9 +223,16 @@ pub(super) unsafe extern "system" fn window_proc(
             wparam,
             lparam,
         };
+        let window = &inner.window;
+        window.proc_depth.update(|depth| depth + 1);
+        // panicは、処理ごとに捕捉される。
         result = run_handlers(HANDLERS, &inner, &message);
+        window.proc_depth.update(|depth| depth - 1);
         if id == WM_NCDESTROY {
-            inner.window.hwnd.set(None);
+            window.hwnd.set(None);
+            // `WM_DESTROY`の後で、利用者の関数が加えたものを解放する。
+            window.detach_menu(hwnd);
+            window.destroy_tool_bars();
             // SAFETY: 破棄されるウィンドウとの対応を消すだけである。
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
         }
@@ -243,6 +257,8 @@ fn handle_lifecycle(inner: &Inner, message: &Message) -> Option<LRESULT> {
         }
         WM_DESTROY => {
             window.quit.set(true);
+            window.detach_menu(message.hwnd);
+            window.destroy_tool_bars();
             None
         }
         _ => None,

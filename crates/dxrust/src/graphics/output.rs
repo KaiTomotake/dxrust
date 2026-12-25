@@ -155,7 +155,7 @@ impl Inner {
     fn show_screen_once(&self, source: &Screen, wait_vsync: bool) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
         // ウィンドウがなくなっていれば、ここで`Error`になる。
-        let client = self.window.client_size()?;
+        let client = self.window.whole_client_size()?;
         // 呼び出す間に、メッセージの処理で設定が変わることがあるため、借用を残さない。
         let target = graphics.flip_target.borrow().clone();
         if let Some(target) = target {
@@ -173,10 +173,16 @@ impl Inner {
         }
 
         let target = graphics.swap_chain.buffer(&graphics.device, client)?;
+        let top = self.window.tool_bar_height();
+        let (width, height) = target.size();
+        let composition = Composition {
+            top,
+            ..self.composition((width, height.saturating_sub(top)))
+        };
         graphics.compose(
             source,
             &target,
-            &self.composition(target.size()),
+            &composition,
             &self.graphics.background_color(),
         )?;
         drop(target);

@@ -186,6 +186,7 @@ pub use dxrust_model::{
     ReferenceMesh,
     SaveMv1Options,
     SaveMv1Type,
+    SaveXOptions,
     SemiTransDrawMode,
     ShapeRateType,
     UsePhysicsMode,
@@ -424,6 +425,13 @@ pub use text_input::{
 };
 pub use window::{
     DefaultState,
+    KeyAccelModifiers,
+    MenuItemId,
+    MenuItemMark,
+    MenuParent,
+    ToolBarButtonState,
+    ToolBarButtonType,
+    ToolBarImage,
     WindowMaximizeButtonBehavior,
     WindowRgn,
     WindowStyleMode,

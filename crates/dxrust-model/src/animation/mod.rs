@@ -10,9 +10,10 @@ mod key;
 mod pose;
 mod shape;
 
+pub(crate) use attach::match_frames;
 pub use attach::{AnimPlayback, AnimPoseCache};
 pub use key::{AnimKey, AnimKeySetTable, AnimKeyTimeType, AnimKeyType};
 pub(crate) use key::{lerp, slerp};
-pub(crate) use pose::quaternion_matrix;
+pub(crate) use pose::{AnimValues, quaternion_matrix};
 pub use pose::{FramePose, blend_poses};
 pub use shape::{ShapeOffset, ShapeRate, ShapeRateType};

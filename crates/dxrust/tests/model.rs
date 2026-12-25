@@ -304,7 +304,7 @@ fn 読み込めないファイルはエラーにする() {
     };
     assert_eq!(error(b""), Error::Model(ModelError::UnknownFormat));
     assert_eq!(
-        error(b"xof 0302txt 0064"),
+        error(b"Kaydara FBX Binary  \0\x1a\0"),
         Error::Model(ModelError::UnknownFormat)
     );
     let mut file_image = mv1(source("f", vec![]));

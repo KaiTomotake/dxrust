@@ -123,7 +123,7 @@ struct EulerSpan {
 /// ある時刻の、1つのフレームの動きのキーの値。
 ///
 /// 動かすフレームの初期状態によらないので、同じ動きに対応する複数のフレームで使える。
-pub(super) struct AnimValues {
+pub(crate) struct AnimValues {
     rotate_order: RotationOrder,
     /// 初期状態に足すか。
     is_add: bool,
@@ -140,7 +140,7 @@ pub(super) struct AnimValues {
 
 impl AnimValues {
     /// `anim`は、`set`が持つ、1つのフレームの動き。
-    pub(super) fn new(set: &AnimSet, anim: &Anim, time: f32) -> Self {
+    pub(crate) fn new(set: &AnimSet, anim: &Anim, time: f32) -> Self {
         let mut values = Self {
             rotate_order: anim.rotate_order,
             is_add: set.is_add,
@@ -216,7 +216,7 @@ impl AnimValues {
     }
 
     /// `frame`の姿勢を返す。動かさない値は、`frame`の初期状態の値になる。
-    pub(super) fn pose(&self, frame: &Frame) -> FramePose {
+    pub(crate) fn pose(&self, frame: &Frame) -> FramePose {
         if let Some(matrix) = self.matrix {
             return FramePose::from_matrix(matrix, frame);
         }

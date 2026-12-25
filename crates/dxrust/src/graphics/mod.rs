@@ -425,6 +425,8 @@ impl GraphicsState {
 pub(crate) struct Composition {
     /// 描画画面のうち、表示する範囲。`None`なら全体。
     pub(crate) display_area: Option<Rect>,
+    /// 表示先の上端の、画面を表示しない高さ。
+    pub(crate) top: u32,
     /// `Some`なら、その大きさにして左上に合わせる。`None`なら、縦横比を保って収まる大きさにし、中央に置く。
     pub(crate) image: Option<(u32, u32)>,
     pub(crate) scaling: FullScreenScalingMode,
@@ -440,7 +442,11 @@ impl Composition {
             source.0 as i32,
             source.1 as i32,
         ));
-        (area, layout::image_rect(source, target, self.image))
+        let rest = (target.0, target.1.saturating_sub(self.top));
+        let image = layout::image_rect(source, rest, self.image);
+        let top = self.top as i32;
+        let dest = Rect::new(image.left, image.top + top, image.right, image.bottom + top);
+        (area, dest)
     }
 }
 
@@ -664,7 +670,7 @@ impl Inner {
         let main = Screen::new(&device, width, height, &main_desc)?;
         let batch = Batch::new(&device)?;
         let presenter = Presenter::new(&device)?;
-        let client = self.window.client_size()?;
+        let client = self.window.whole_client_size()?;
         let swap_chain = SwapChain::new(&device, hwnd, client, config.swap_effect)?;
         Ok(Graphics {
             device,
@@ -710,6 +716,7 @@ impl Inner {
     pub(crate) fn composition(&self, target: (u32, u32)) -> Composition {
         Composition {
             display_area: self.window.display_area(),
+            top: 0,
             image: self.window.fixed_image_size(target),
             scaling: self.graphics.scaling.get(),
         }

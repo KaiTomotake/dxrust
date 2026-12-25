@@ -25,7 +25,8 @@
 | `crates/dxrust-model/src/collision.rs` | 参照用メッシュの三角形と、線分、球、カプセル、三角形の当たり判定 |
 | `crates/dxrust-model/src/physics/` | 物理演算。剛体とフレームの対応と、実行中に計算する`ModelPhysics`は`mod.rs`、時間を進める処理は`world.rs`、木の形につながる関節の計算は`forest.rs`、1つの関節は`joint.rs`、形は`shape.rs`、接触の検出は`contact.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
-| `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、PMXは`pmx.rs`、両方に共通する処理は`mmd.rs`、VMDは`vmd.rs`、MMDの形式のIKと付与は`mmd_ik.rs`、剛体の読み込みと、読み込むときの物理演算は`mmd_physics.rs` |
+| `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、PMXは`pmx.rs`、両方に共通する処理は`mmd.rs`、VMDは`vmd.rs`、Xファイルは`x.rs`、MMDの形式のIKと付与は`mmd_ik.rs`、剛体の読み込みと、読み込むときの物理演算は`mmd_physics.rs` |
+| `crates/dxrust-model/src/saver/` | MV1以外の形式の保存。Xファイルは`x.rs` |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
 | `crates/dxrust/src/com.rs` | COMの寿命 |
@@ -149,6 +150,9 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 利用者のコールバックを保持する状態は、`Inner::shut_down`の中で、`panics.catch`で囲んで手放します。
 `Inner`の最後の解放は、ウィンドウプロシージャの中で起きることがあるためです。
 
+メニューの項目に割り当てたキーは、`Inner::pump_messages`が、`TranslateMessage`の前に
+`Inner::translate_accelerator`(`window/accelerator.rs`)で処理します。選ばれた項目は、メニューを押したときと同じ`WM_COMMAND`で届きます。
+
 `Dx::set_hook_win_proc`の関数は、`HANDLERS`の中で最初に呼びます。利用者の関数が`Dx`のどの関数も呼べるため、
 Win32の関数を呼んだ後は、設定、ウィンドウの状態、`Graphics`が変わっていることがあります。
 
@@ -180,6 +184,12 @@ GDIのデバイスコンテキストは、`gdi.rs`の`WindowDc`と`MemoryDc`を�
 マウスやタッチの座標を描画画面の座標に直すときは、`WindowState::image_view`が返す`ImageView`を使います。表示と
 同じ計算(`graphics/layout.rs`)で変換します。最小化などで表示していない間は`None`です。
 描画画面のうち表示する範囲は`Layout::visible_area`、比率が1のときの大きさは`Layout::base_size`が返します。
+
+メニュー(`window/menu.rs`)とツールバー(`window/toolbar.rs`)の表示は、`Layout`の`shows_menu`と`shown_tool_bar_height`が
+決め、`apply_placement`がウィンドウに反映します。
+ツールバーは、クライアント領域の上端に置いた子ウィンドウです。`WindowState::client_size`と`client_rect`は、
+ツールバーを除いた部分を返します。スワップチェインの大きさのように、全体が必要なときは`whole_client_size`を使います。
+ウィンドウメッセージの座標はツールバーを含むので、`tool_bar_height`を引きます。
 
 ディスプレイの画面モードは、`Inner::settle_display_mode`が、設定、アクティブ状態、表示の状態に合わせて変えます。
 これらに関わる設定を変えたら、`settle_display_mode`、`apply_placement`の順に呼びます。メッセージで変わった
@@ -282,6 +292,9 @@ MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel:
 VMDは、MMDの形式のモデルと一緒に読みます。ファイルを探すのは`model/motion.rs`、動きをアニメーションに変えるのは
 `loader/vmd.rs`の`MotionTarget`です。IKと、別のボーンの動きを加えるPMXの「付与」は、読み込むときに`IkRig`がコマごとに`PoseStep`の順に計算して、キーにします。
 再生では、ほかのアニメーションと同じように扱います。キーの個数は`KeyBudget`がモデルごとに、IKと付与の計算の量は`IkRig`が動きのファイルごとに数えて、上限を超えればエラーにします。
+
+Xファイルは、`x/token.rs`の`Tokens`が、テキスト形式とバイナリ形式の違いを吸収します。`x/object.rs`の`Document`が、使うテンプレートの
+オブジェクトだけを、番号で親子をたどれる並びにし、`x.rs`の`Builder`がそれを`SourceModel`にします。
 
 モデルの描画は、次の順に進みます。
 

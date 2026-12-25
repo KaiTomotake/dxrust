@@ -69,6 +69,12 @@ pub(super) struct Layout {
     pub(super) use_layered: bool,
     /// 透明な部分を持つウィンドウで、マウスの操作を後ろのウィンドウに渡すか。
     pub(super) mouse_transparent: bool,
+    /// 項目があり、表示する設定のメニューがあるか。
+    pub(super) menu: bool,
+    /// フルスクリーンでも、今、メニューを表示するか。
+    pub(super) menu_in_full_screen: bool,
+    /// ツールバーの高さ。なければ0。
+    pub(super) tool_bar_height: u32,
 }
 
 impl Layout {
@@ -131,6 +137,26 @@ impl Layout {
         self.window_mode && (self.trans_color.is_some() || self.use_layered)
     }
 
+    /// メニューを、ウィンドウに付けるか。
+    pub(super) fn shows_menu(&self) -> bool {
+        // 枠を隠すか、画像で内容を決めるウィンドウでは、メニューは見えない。
+        self.menu
+            && if self.window_mode {
+                !self.borderless && !self.is_layered()
+            } else {
+                self.menu_in_full_screen
+            }
+    }
+
+    /// クライアント領域のうち、ツールバーが使う高さを返す。表示していなければ0を返す。
+    pub(super) fn shown_tool_bar_height(&self) -> u32 {
+        if self.window_mode && !self.is_layered() {
+            self.tool_bar_height
+        } else {
+            0
+        }
+    }
+
     pub(super) fn window_style(&self) -> WINDOW_STYLE {
         if !self.window_mode {
             return WS_POPUP;
@@ -177,7 +203,7 @@ impl Layout {
         style
     }
 
-    /// クライアント領域を(0, 0)から始まる`client`の大きさにする、枠を含めた矩形を返す。
+    /// クライアント領域を(0, 0)から始まる`client`の大きさにする、枠と1行のメニューを含めた矩形を返す。
     pub(super) fn frame(&self, client: (u32, u32)) -> Result<Rect, OsError> {
         let mut rect = RECT {
             left: 0,
@@ -188,7 +214,7 @@ impl Layout {
         if !(self.window_mode && self.borderless) {
             let (style, ex_style) = (self.window_style(), self.window_ex_style());
             // SAFETY: `rect`は読み書き可能で、呼び出しの間だけ使われる。
-            unsafe { AdjustWindowRectEx(&mut rect, style, false, ex_style) }
+            unsafe { AdjustWindowRectEx(&mut rect, style, self.shows_menu(), ex_style) }
                 .os("AdjustWindowRectEx")?;
         }
         Ok(Rect::new(rect.left, rect.top, rect.right, rect.bottom))
@@ -343,7 +369,8 @@ impl Placement {
         work: Rect,
     ) -> Result<Self, OsError> {
         let rect = if layout.window_mode {
-            let client = layout.target_client();
+            let (width, height) = layout.target_client();
+            let client = (width, height + layout.shown_tool_bar_height());
             let frame = layout.frame(client)?;
             match origin {
                 Some((left, top)) => {
@@ -449,6 +476,49 @@ mod tests {
     }
 
     #[test]
+    fn メニューとツールバーを表示する条件() {
+        let window = Layout {
+            window_mode: true,
+            borderless: false,
+            menu: true,
+            menu_in_full_screen: false,
+            tool_bar_height: 28,
+            ..layout()
+        };
+        let shown = |layout: Layout| (layout.shows_menu(), layout.shown_tool_bar_height());
+        assert_eq!(shown(window), (true, 28));
+        let empty = Layout {
+            menu: false,
+            menu_in_full_screen: true,
+            tool_bar_height: 0,
+            ..window
+        };
+        assert_eq!(shown(empty), (false, 0));
+        let borderless = Layout {
+            borderless: true,
+            ..window
+        };
+        assert_eq!(shown(borderless), (false, 28));
+        let layered = Layout {
+            use_layered: true,
+            ..window
+        };
+        assert_eq!(shown(layered), (false, 0));
+        let full_screen = Layout {
+            window_mode: false,
+            ..window
+        };
+        assert_eq!(shown(full_screen), (false, 0));
+        // 境界なし表示の設定は、フルスクリーンでは使わない。
+        let with_menu = Layout {
+            menu_in_full_screen: true,
+            borderless: true,
+            ..full_screen
+        };
+        assert_eq!(shown(with_menu), (true, 0));
+    }
+
+    #[test]
     fn 作業領域の中央に置く() {
         let monitor = Rect::new(-1920, 100, 0, 1180);
         // 左: -1920 + (1920 - 656) / 2、上: 100 + (1080 - 519) / 2
@@ -498,6 +568,9 @@ mod tests {
             max_size: None,
             maximize_box: false,
             trans_color: None,
+            menu: false,
+            menu_in_full_screen: false,
+            tool_bar_height: 0,
             use_layered: false,
             mouse_transparent: false,
         }
