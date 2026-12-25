@@ -68,6 +68,15 @@ impl ArchiveState {
         }
     }
 
+    /// 今の設定を写した、既定の読み込み方法。
+    pub(crate) fn stream_function_copy(&self) -> Arc<dyn StreamFunction> {
+        if self.use_flag.get() {
+            Arc::new(self.archive.copy_settings())
+        } else {
+            Arc::clone(&self.file_access)
+        }
+    }
+
     pub(crate) fn release_all(&self) {
         self.archive.release_all();
     }

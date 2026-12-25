@@ -4,21 +4,30 @@ mod loader;
 
 use std::{
     cell::{Ref, RefMut},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use dxrust_core::{Error as CoreError, FileError};
 use dxrust_model::{AddressMode, FilterMode, Texture};
 
-pub(super) use self::loader::{ImageFiles, ReadFile, TextureLoader};
+pub(super) use self::loader::{ImageFiles, PreparedTexture, TextureLoader};
 use super::{Model, draw::check_index};
 use crate::{
+    AsyncLoad,
+    AsyncLoadTask,
     DrawMode,
     Dx,
     Error,
     Graph,
     TextureAddressMode,
-    graphics::{filter_draw_mode, to_address_mode, to_filter_mode, to_texture_address_mode},
+    graphics::{
+        GraphSupport,
+        filter_draw_mode,
+        to_address_mode,
+        to_filter_mode,
+        to_texture_address_mode,
+    },
+    loader::Loader,
 };
 
 /// モデルのテクスチャに使う画像。
@@ -219,24 +228,23 @@ impl Dx {
     }
 
     /// `directory`(`None`なら、現在のフォルダー)を基準に、テクスチャの画像を読み込む。
-    pub(super) fn load_model_texture_image(
+    fn load_model_texture_image(
         &self,
         directory: Option<&Path>,
         texture: &Texture,
         required: ImageFiles,
     ) -> Result<ModelTexture, Error> {
-        let mut read_file = |name: &Path| {
-            // 独自の読み込み関数だけが扱える、フルパスにできない名前は、そのまま使う。
-            let path = (self.convert_full_path(name, directory)).unwrap_or_else(|_| {
-                directory.map_or_else(|| name.to_owned(), |directory| directory.join(name))
-            });
-            match self.file_read_fully_load(path) {
-                Ok(file_image) => Ok(Ok(file_image)),
-                Err(Error::Core(CoreError::File(error @ FileError::Open { .. }))) => Ok(Err(error)),
-                Err(error) => Err(error),
-            }
-        };
-        TextureLoader::new(self, &mut read_file, required).load(texture)
+        let support = self.graph_support()?;
+        let directory = (directory.map(Path::to_owned)).or_else(|| self.file_current_dir());
+        let loader = self.loader();
+        let prepared = load_texture_in(&loader, &support, directory.as_deref(), texture, required);
+        self.write_logs(loader.take_logs());
+        prepared?.texture(self)
+    }
+
+    /// ファイルのパスの基準になる、現在のフォルダー。独自の読み込み関数が対応していなければ、`None`を返す。
+    fn file_current_dir(&self) -> Option<PathBuf> {
+        self.stream_function().current_dir().ok()
     }
 
     /// テクスチャの情報を変え、画像を読み込み直す。失敗したら、何も変えない。
@@ -674,25 +682,68 @@ impl Dx {
     #[doc(alias = "MV1LoadTextureWithStrLen")]
     pub fn load_model_texture(&self, path: impl AsRef<Path>) -> Result<Graph, Error> {
         let path = path.as_ref();
-        let Some(color_file_path) = path.to_str() else {
-            let error = std::io::ErrorKind::InvalidFilename.into();
-            return Err(CoreError::from(FileError::open(path, error)).into());
-        };
-        let texture = Texture {
-            color_file_path: Some(color_file_path.to_owned()),
-            ..new_texture("")
-        };
-        let required = ImageFiles {
-            color: true,
-            ..Default::default()
-        };
-        match self.load_model_texture_image(None, &texture, required)? {
-            ModelTexture::Loaded { graph, .. } | ModelTexture::User(graph) => Ok(graph),
-            // 色の画像のファイルがあれば、必ず画像ができる。
-            ModelTexture::None => {
-                let error = std::io::ErrorKind::NotFound.into();
-                Err(CoreError::from(FileError::open(path, error)).into())
-            }
+        let texture = texture_of_file(path)?;
+        loaded_graph(
+            self.load_model_texture_image(None, &texture, COLOR_FILE)?,
+            path,
+        )
+    }
+}
+
+/// 色の画像のファイルだけが要る設定。
+const COLOR_FILE: ImageFiles = ImageFiles {
+    color: true,
+    alpha: false,
+};
+
+/// `path`の画像を使うテクスチャ。
+fn texture_of_file(path: &Path) -> Result<Texture, Error> {
+    let Some(color_file_path) = path.to_str() else {
+        let error = std::io::ErrorKind::InvalidFilename.into();
+        return Err(CoreError::from(FileError::open(path, error)).into());
+    };
+    Ok(Texture {
+        color_file_path: Some(color_file_path.to_owned()),
+        ..new_texture("")
+    })
+}
+
+fn loaded_graph(texture: ModelTexture, path: &Path) -> Result<Graph, Error> {
+    match texture {
+        ModelTexture::Loaded { graph, .. } | ModelTexture::User(graph) => Ok(graph),
+        // 色の画像のファイルがあれば、必ず画像ができる。
+        ModelTexture::None => {
+            let error = std::io::ErrorKind::NotFound.into();
+            Err(CoreError::from(FileError::open(path, error)).into())
         }
+    }
+}
+
+/// `directory`(`None`なら、名前をそのまま使う)を基準に、テクスチャの画像を読み込む。
+pub(super) fn load_texture_in(
+    loader: &Loader,
+    support: &GraphSupport,
+    directory: Option<&Path>,
+    texture: &Texture,
+    required: ImageFiles,
+) -> Result<PreparedTexture, Error> {
+    let mut read_file = |name: &Path| loader.read_file_in(name, directory);
+    TextureLoader::new(loader, support, &mut read_file, required).load(texture)
+}
+
+impl AsyncLoad<'_> {
+    /// [`Dx::load_model_texture`]の、別のスレッドで行う版です。
+    pub fn load_model_texture(&self, path: impl AsRef<Path>) -> AsyncLoadTask<Graph> {
+        let path = path.as_ref().to_owned();
+        let prepared =
+            texture_of_file(&path).and_then(|texture| Ok((self.dx.graph_support()?, texture)));
+        let directory = self.dx.file_current_dir();
+        self.start(
+            prepared,
+            move |loader, (support, texture)| {
+                load_texture_in(loader, &support, directory.as_deref(), &texture, COLOR_FILE)
+            },
+            move |dx, prepared| loaded_graph(prepared.texture(dx)?, &path),
+        )
     }
 }

@@ -31,6 +31,7 @@ use windows::Win32::{
     },
 };
 
+pub(crate) use self::cursor::cursor_position;
 use self::{
     cursor::Clip,
     direct_input::{DirectInput, DirectInputConfig},
@@ -108,6 +109,8 @@ pub(crate) struct InputState {
     mouse_point: Cell<(i32, i32)>,
     /// マウスカーソルを表示するか。`None`なら、ウィンドウモードのときだけ表示する。
     mouse_visible: Cell<Option<bool>>,
+    /// メニューを表示していても、カーソルを隠すか。
+    ignores_menu: Cell<bool>,
     /// マウスカーソルを、クライアント領域の外に出さないか。
     confine_mouse: Cell<bool>,
     clip: Cell<Option<Clip>>,
@@ -132,6 +135,7 @@ impl InputState {
             registered_touch: Cell::default(),
             mouse_point: Cell::default(),
             mouse_visible: Cell::new(config.mouse_visible),
+            ignores_menu: Cell::new(false),
             confine_mouse: Cell::new(config.confine_mouse),
             clip: Cell::default(),
             joypad: JoypadState::new(config.joypad),

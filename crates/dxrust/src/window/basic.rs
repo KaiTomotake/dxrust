@@ -176,8 +176,23 @@ fn client_rect_of(hwnd: HWND) -> Result<Rect, WindowError> {
 }
 
 impl WindowState {
-    /// 描画画面を表示するクライアント領域の矩形を、画面座標で返す。
+    /// クライアント領域のうち、描画画面を表示する、ツールバーを除いた部分の矩形を、画面座標で返す。
     pub(crate) fn client_rect(&self) -> Result<Rect, WindowError> {
+        let rect = client_rect_of(self.display_hwnd()?)?;
+        let height = self.tool_bar_height().min(rect.height());
+        Ok(Rect::new(
+            rect.left,
+            rect.top + height as i32,
+            rect.right,
+            rect.bottom,
+        ))
+    }
+
+    /// ツールバーと、フルスクリーンのメニューを含めた、マウスで操作する範囲の矩形を、画面座標で返す。
+    pub(crate) fn mouse_area(&self) -> Result<Rect, WindowError> {
+        if !self.window_mode() && self.shows_menu() {
+            return self.window_rect();
+        }
         client_rect_of(self.display_hwnd()?)
     }
 
@@ -525,6 +540,8 @@ impl Dx {
     /// クライアント領域の矩形を、画面座標で返します。
     /// `GetWindowClientRect`と、その旧名称の`GetWindowCRect`に当たります。
     ///
+    /// ツールバー([`Dx::setup_tool_bar`])の部分は含みません。
+    ///
     /// # Errors
     ///
     /// ウィンドウがないときと、取得に失敗したときは[`Error::Window`]を返します。
@@ -755,7 +772,7 @@ impl Dx {
 
     /// クライアント領域の大きさを、幅、高さの順に返します。`GetWindowSize`に当たります。
     ///
-    /// 最小化しているときは、どちらも0です。
+    /// ツールバー([`Dx::setup_tool_bar`])の部分は含みません。最小化しているときは、どちらも0です。
     ///
     /// # Errors
     ///
@@ -831,7 +848,7 @@ impl Dx {
 
     /// ウィンドウの枠の幅を、左、右、上、下の順に返します。`GetWindowEdgeWidth`に当たります。
     ///
-    /// 上には、タイトルバーの高さを含みます。フルスクリーンと境界なし表示では、すべて0です。
+    /// 上には、タイトルバーの高さを含み、メニューとツールバーの高さを含みません。フルスクリーンと境界なし表示では、すべて0です。
     ///
     /// # Errors
     ///
@@ -848,7 +865,10 @@ impl Dx {
                 Rect::new(0, client.bottom, 1, outer.bottom).height(),
             ));
         }
-        let layout = window.layout.get();
+        let layout = Layout {
+            menu: false,
+            ..window.layout.get()
+        };
         let (width, height) = layout.screen_size;
         let frame = layout.frame((width, height)).map_err(WindowError::from)?;
         Ok((

@@ -19,6 +19,7 @@ use crate::{
     LoadImageOptions,
     ResourceId,
     conv_bitmap_to_graph_image,
+    loader::Loader,
 };
 
 /// [`GraphSource`]が返す、画像の画素と、それに付く情報です。
@@ -156,24 +157,30 @@ macro_rules! impl_pointer_source {
 }
 impl_pointer_source!(&T, Rc<T>);
 
+/// 画像ファイルと、設定によっては、対になるアルファマスクを読む。
+pub(super) fn load_graph_file(
+    loader: &Loader,
+    path: &Path,
+    options: &GraphOptions,
+) -> Result<(GraphImage, Option<BaseImage>), Error> {
+    let load_options = LoadImageOptions::default();
+    let image = loader.create_graph_image_to_file(path, &load_options)?;
+    // ブレンド画像では、マスクより赤の成分を優先するため、読む必要がない。
+    let alpha_mask = if options.alpha_image_load && !options.blend_graph {
+        loader.create_alpha_mask(path, &load_options)?
+    } else {
+        None
+    };
+    Ok((image, alpha_mask))
+}
+
 impl GraphSource for Path {
     fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error> {
-        let load_options = LoadImageOptions::default();
-        let image = dx.create_graph_image_to_file(self, &load_options)?;
-        // ブレンド画像では、マスクより赤の成分を優先するため、読む必要がない。
-        let alpha_mask = if options.alpha_image_load && !options.blend_graph {
-            dx.create_alpha_mask(self, &load_options)?
-        } else {
-            None
-        };
-        // 独自の読み込み関数だけが扱える、フルパスにできない名前は、そのまま覚える。
-        let full_path = dx
-            .convert_full_path(self, None)
-            .unwrap_or_else(|_| self.to_owned());
+        let (image, alpha_mask) = load_graph_file(&dx.loader(), self, options)?;
         Ok(GraphData {
             image,
             alpha_mask,
-            file_path: Some(full_path),
+            file_path: Some(dx.full_path_or_same(self)),
         })
     }
 
@@ -183,8 +190,7 @@ impl GraphSource for Path {
         dx: &Dx,
         _: &GraphOptions,
     ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
-        let full_path = dx.convert_full_path(self, None);
-        Ok(Some(Rc::new(full_path.unwrap_or_else(|_| self.to_owned()))))
+        Ok(Some(Rc::new(dx.full_path_or_same(self))))
     }
 }
 
@@ -207,6 +213,16 @@ macro_rules! impl_path_source {
 }
 impl_path_source!(PathBuf, str, String);
 
+/// ファイルの内容を複製する。
+pub(super) fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut copy = Vec::new();
+    let bytes = source.len();
+    copy.try_reserve_exact(bytes)
+        .map_err(|_| image_error(ImageError::OutOfMemory { bytes }))?;
+    copy.extend_from_slice(source);
+    Ok(copy)
+}
+
 impl GraphSource for [u8] {
     fn graph_data(&self, dx: &Dx, _: &GraphOptions) -> Result<GraphData, Error> {
         let image = dx.create_graph_image_to_mem(self, &LoadImageOptions::default())?;
@@ -219,12 +235,7 @@ impl GraphSource for [u8] {
         _: &Dx,
         _: &GraphOptions,
     ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
-        let mut copy = Vec::new();
-        let bytes = self.len();
-        copy.try_reserve_exact(bytes)
-            .map_err(|_| image_error(ImageError::OutOfMemory { bytes }))?;
-        copy.extend_from_slice(self);
-        Ok(Some(Rc::new(copy)))
+        Ok(Some(Rc::new(copy_bytes(self)?)))
     }
 }
 
@@ -289,7 +300,7 @@ pub(super) fn copy_base_image<D: ImageData>(image: &BaseImage<D>) -> Result<Base
     Ok(copy)
 }
 
-fn copy_texture_image(image: &TextureImage) -> Result<TextureImage, ImageError> {
+pub(super) fn copy_texture_image(image: &TextureImage) -> Result<TextureImage, ImageError> {
     let mut data = Vec::new();
     let bytes = image.data().len();
     data.try_reserve_exact(bytes)
@@ -384,10 +395,11 @@ pub enum ResourceGraph<'a> {
     },
 }
 
+/// `RT_BITMAP`の値。
+pub(super) const RT_BITMAP: ResourceId<'_> = ResourceId::Id(2);
+
 impl GraphSource for ResourceGraph<'_> {
     fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error> {
-        /// `RT_BITMAP`の値。
-        const RT_BITMAP: ResourceId<'_> = ResourceId::Id(2);
         match *self {
             Self::Bitmap(name) => Ok(bmp::load_dib(dx.resource_info(name, RT_BITMAP)?)?.into()),
             Self::File { name, kind } => dx.resource_info(name, kind)?.graph_data(dx, options),

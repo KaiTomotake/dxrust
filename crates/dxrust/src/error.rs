@@ -77,6 +77,9 @@ pub enum Error {
     /// 通信のエラーです。
     #[error(transparent)]
     Network(#[from] NetworkError),
+    /// 非同期読み込みのエラーです。
+    #[error(transparent)]
+    AsyncLoad(#[from] crate::AsyncLoadError),
     /// 日時を変換できません。
     #[error("日時を変換できません")]
     DateTime(#[source] OsError),
@@ -137,6 +140,17 @@ pub enum WindowError {
     /// していないか、フルスクリーンです。
     #[error("透明な部分を持つウィンドウの設定になっていません")]
     NotLayered,
+    /// 指定したメニューの項目がないか、メニューを使っていません。
+    #[error("指定したメニューの項目がありません")]
+    MenuItemNotFound,
+    /// ツールバーを準備していません。
+    ///
+    /// 先に、[`Dx::setup_tool_bar`](crate::Dx::setup_tool_bar)を呼んでください。
+    #[error("ツールバーがありません")]
+    ToolBarNotCreated,
+    /// 指定した番号のツールバーのボタンがありません。
+    #[error("指定したツールバーのボタンがありません")]
+    ToolBarButtonNotFound,
     /// ディスプレイの画面モードを変えられません。
     #[error("ディスプレイの画面モードを変えられません(ChangeDisplaySettingsExWの戻り値: {code})")]
     ChangeDisplayMode {

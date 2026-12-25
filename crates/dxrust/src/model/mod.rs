@@ -8,6 +8,7 @@ mod collision;
 mod control;
 mod draw;
 mod frame;
+mod load;
 mod material;
 mod mesh;
 mod motion;
@@ -61,11 +62,19 @@ use self::{
     control::ModelState,
     frame::FrameState,
     material::MaterialStates,
-    motion::{load_model_data, read_motions},
+    motion::{load_model_file, load_model_mem},
     physics::PhysicsState,
     reference_mesh::ModelReferences,
     shape::ModelShapes,
-    texture::{ImageFiles, ModelTexture, ReadFile, TextureLoader, TextureState, new_texture},
+    texture::{
+        ImageFiles,
+        ModelTexture,
+        PreparedTexture,
+        TextureLoader,
+        TextureState,
+        load_texture_in,
+        new_texture,
+    },
 };
 use crate::{
     ColorF,
@@ -78,6 +87,7 @@ use crate::{
     app::Inner,
     graphics::ModelBuffers,
     handle::{Handle, HandleType, Resource},
+    loader::Loader,
 };
 
 /// 3Dモデルです。DxLibのモデルハンドルに当たります。
@@ -215,6 +225,18 @@ impl ModelResource {
     }
 }
 
+/// 法線マップを使うモデルの頂点に、接線がなければ加える。
+fn make_missing_tangents(data: &mut ModelData) {
+    let materials = data.materials();
+    if (materials.iter()).any(|material| !material.normal_layers.is_empty()) {
+        data.make_missing_tangents();
+    }
+}
+
+fn not_found(name: &Path) -> FileError {
+    FileError::open(name, std::io::ErrorKind::NotFound.into())
+}
+
 /// 複製したモデルが共有する部分。原典の`MV1_MODEL_BASE`に当たる。
 ///
 /// 材質とテクスチャは、読み込んだ直後の内容。描画には、モデルごとの`ModelResource`の値を使う。
@@ -240,10 +262,7 @@ impl ModelBase {
         directory: Option<PathBuf>,
         use_pack_draw: bool,
     ) -> Rc<Self> {
-        let materials = data.materials();
-        if (materials.iter()).any(|material| !material.normal_layers.is_empty()) {
-            data.make_missing_tangents();
-        }
+        make_missing_tangents(&mut data);
         Rc::new(Self {
             data: RefCell::new(data),
             textures,
@@ -440,20 +459,20 @@ impl Dx {
     ) -> Result<Model, Error> {
         let path = path.as_ref();
         self.check_create_model(options)?;
-        let file_image = self.file_read_fully_load(path)?;
-        let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        let data = load_model_data(&file_image, &name, options, || {
-            let mut motions = self.load_option_motions(options)?;
-            motions.extend(self.load_motions(path)?);
-            Ok(motions)
-        })?;
-        // 独自の読み込み関数だけが扱える、フルパスにできない名前は、そのまま使う。
-        let full_path = self
-            .convert_full_path(path, None)
-            .unwrap_or_else(|_| path.to_owned());
+        let support = self.graph_support()?;
+        let loader = self.loader();
+        let data = load_model_file(&loader, path, options);
+        self.write_logs(loader.take_logs());
+        let full_path = self.full_path_or_same(path);
         let directory = full_path.parent().unwrap_or(Path::new(""));
-        self.create_model(data, Some(directory), options, |texture| {
-            self.load_model_texture_image(Some(directory), texture, ImageFiles::default())
+        self.create_model(data?, Some(directory), options, &loader, |texture| {
+            load_texture_in(
+                &loader,
+                &support,
+                Some(directory),
+                texture,
+                ImageFiles::default(),
+            )
         })
     }
 
@@ -493,17 +512,16 @@ impl Dx {
         options: &LoadModelOptions,
     ) -> Result<Model, Error> {
         self.check_create_model(options)?;
-        let data = load_model_data(file_image, "", options, || {
-            let mut motions = self.load_option_motions(options)?;
-            motions.extend(read_motions(&mut read_file));
-            Ok(motions)
-        })?;
-        let read_file: &mut ReadFile<'_> = &mut |name| {
-            let not_found = || FileError::open(name, std::io::ErrorKind::NotFound.into());
-            Ok(read_file(name).ok_or_else(not_found))
-        };
-        let mut loader = TextureLoader::new(self, read_file, ImageFiles::default());
-        self.create_model(data, None, options, |texture| loader.load(texture))
+        let support = self.graph_support()?;
+        let loader = self.loader();
+        let data = load_model_mem(&loader, file_image, &mut read_file, options);
+        self.write_logs(loader.take_logs());
+        let mut read_file = |name: &Path| Ok(read_file(name).ok_or_else(|| not_found(name)));
+        let mut textures =
+            TextureLoader::new(&loader, &support, &mut read_file, ImageFiles::default());
+        self.create_model(data?, None, options, &loader, |texture| {
+            textures.load(texture)
+        })
     }
 
     /// 同じデータを共有する、別のモデルを作ります。`MV1DuplicateModel`に当たります。
@@ -741,17 +759,19 @@ impl Dx {
         data: ModelData,
         directory: Option<&Path>,
         options: &LoadModelOptions,
-        mut load_texture: impl FnMut(&Texture) -> Result<ModelTexture, Error>,
+        loader: &Loader,
+        mut load_texture: impl FnMut(&Texture) -> Result<PreparedTexture, Error>,
     ) -> Result<Model, Error> {
         let textures = data
             .textures()
             .iter()
             .map(|texture| {
-                if options.texture_load {
-                    load_texture(texture)
-                } else {
-                    Ok(ModelTexture::None)
+                if !options.texture_load {
+                    return Ok(ModelTexture::None);
                 }
+                let prepared = load_texture(texture);
+                self.write_logs(loader.take_logs());
+                prepared?.texture(self)
             })
             .collect::<Result<_, _>>()?;
         let directory = directory.map(Path::to_owned);

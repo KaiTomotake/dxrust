@@ -6,7 +6,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{SIZE_RESTORED, WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_SIZE, WM_SIZING},
 };
 
-use super::{message::Message, monitor_areas, to_rect, to_win32};
+use super::{Dragged, message::Message, monitor_areas, to_rect, to_win32};
 use crate::{Rect, WindowError, app::Inner};
 
 /// 枠をつかんで大きさを変える操作と、OSによる大きさの変更を扱う。
@@ -24,6 +24,8 @@ pub(super) fn handle_sizing(inner: &Inner, message: &Message) -> Option<LRESULT>
             Some(LRESULT(1))
         }
         WM_SIZE if message.wparam.0 == SIZE_RESTORED as usize && window.placing.get() == 0 => {
+            // 失敗しても、今の大きさのまま使える。
+            let _ = inner.settle_client_height();
             if let Ok(size) = window.client_size()
                 && size.0 != 0
                 && size.1 != 0
@@ -34,10 +36,20 @@ pub(super) fn handle_sizing(inner: &Inner, message: &Message) -> Option<LRESULT>
         }
         WM_EXITSIZEMOVE => {
             // 取り消した場合と、最後にディスプレイの端へ吸着させた場合は、大きさが異なるため比率を変えない。
-            if let Some((size, rate)) = window.dragged.take()
-                && window.client_size() == Ok(size)
+            if let Some(dragged) = window.dragged.take()
+                && let (Ok(outer), Ok(client)) = (window.window_rect(), window.client_size())
             {
-                window.update_layout(|layout| layout.extend_rate = (rate, rate));
+                // 許した大きさでも、メニューの行数が変わると、その分だけクライアント領域の高さが変わる。
+                let is_allowed = (outer.width(), outer.height()) == dragged.outer;
+                if is_allowed || client == dragged.client {
+                    let rate = dragged.rate;
+                    window.update_layout(|layout| {
+                        layout.extend_rate = (rate, rate);
+                        layout.client_size = dragged.client;
+                    });
+                    // 失敗しても、今の大きさのまま使える。
+                    let _ = inner.settle_height(dragged.client.1 + window.tool_bar_height());
+                }
             }
             None
         }
@@ -60,9 +72,11 @@ fn drag(inner: &Inner, message: &Message, edge: u32, rect: Rect) -> Result<Rect,
         .layout
         .get()
         .drag(edge, rect, frame, (area.width(), area.height()));
-    window
-        .dragged
-        .set(drag.rate.map(|rate| (drag.client, rate)));
+    window.dragged.set(drag.rate.map(|rate| Dragged {
+        outer: (drag.rect.width(), drag.rect.height()),
+        client: drag.client,
+        rate,
+    }));
     Ok(drag.rect)
 }
 

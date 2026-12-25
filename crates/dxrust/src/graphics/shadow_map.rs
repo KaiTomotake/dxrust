@@ -31,12 +31,13 @@ use super::{
     render_target::{ScreenOptions, Target, ZBufferBitDepth},
     transform::Transform,
 };
-#[cfg(feature = "testing")]
-use crate::app::Inner;
 use crate::{
+    AsyncLoad,
+    AsyncLoadTask,
     Dx,
     Error,
     GraphicsError,
+    app::Inner,
     handle::{Handle, HandleType, Resource},
 };
 
@@ -255,6 +256,53 @@ fn check_slot(slot: usize) -> Result<usize, CoreError> {
     }
 }
 
+/// 深度を記録する画像を作る設定。
+fn shadow_map_options() -> Result<GraphOptions, Error> {
+    Ok(GraphOptions {
+        draw_valid: Some(ScreenOptions {
+            alpha_channel: false,
+            channel_format: ChannelFormat::new(1, ChannelType::F16).map_err(image_error)?,
+            z_buffer: Some(ZBufferBitDepth::Bit16),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+impl ShadowMap {
+    /// `texture`は、`shadow_map_options`で作ったもの。
+    fn new(inner: &Inner, texture: GraphTexture) -> Self {
+        let resource = ShadowMapResource {
+            texture: Rc::new(texture),
+            setting: Cell::default(),
+        };
+        Self(Handle::new(inner, resource))
+    }
+}
+
+impl AsyncLoad<'_> {
+    /// [`Dx::make_shadow_map`]の、別のスレッドで行う版です。
+    pub fn make_shadow_map(&self, width: u32, height: u32) -> AsyncLoadTask<ShadowMap> {
+        let prepare = || {
+            let level = self.dx.enter().graphics.get()?.device.feature_level;
+            check_feature_level(level)?;
+            Ok((self.dx.graph_support()?, shadow_map_options()?))
+        };
+        self.start(
+            prepare(),
+            move |_, (support, options)| {
+                let surfaces = support.empty_surfaces(width, height, &options)?;
+                Ok((surfaces, options))
+            },
+            |dx, (surfaces, options)| {
+                let inner = dx.enter();
+                let texture = GraphTexture::new(&*inner.graphics.get()?, &surfaces, &options)?;
+                Ok(ShadowMap::new(inner, texture))
+            },
+        )
+    }
+}
+
 /// シャドウマップを使えるデバイスかを確かめる。影の計算が、機能レベル9のシェーダーの命令数の上限に収まらない。
 fn check_feature_level(level: FeatureLevel) -> Result<(), GraphicsError> {
     let required = FeatureLevel::Level10_0;
@@ -438,21 +486,9 @@ impl Dx {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
         check_feature_level(graphics.device.feature_level)?;
-        let options = GraphOptions {
-            draw_valid: Some(ScreenOptions {
-                alpha_channel: false,
-                channel_format: ChannelFormat::new(1, ChannelType::F16).map_err(image_error)?,
-                z_buffer: Some(ZBufferBitDepth::Bit16),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let options = shadow_map_options()?;
         let texture = GraphTexture::empty(&graphics, width, height, &options)?;
-        let resource = ShadowMapResource {
-            texture: Rc::new(texture),
-            setting: Cell::default(),
-        };
-        Ok(ShadowMap(Handle::new(inner, resource)))
+        Ok(ShadowMap::new(inner, texture))
     }
 
     /// 影を作る光の進む向きを設定します。`SetShadowMapLightDirection`に当たります。

@@ -32,7 +32,7 @@ use windows::Win32::{
     },
 };
 
-use crate::{WindowError, app::Inner, error::OsError};
+use crate::{Dx, WindowError, app::Inner, error::OsError};
 
 /// 停止中に、次のメッセージを待つ最長の時間(ミリ秒)。
 ///
@@ -66,6 +66,8 @@ const HANDLERS: &[Handler] = &[
     handle_lifecycle,
     handle_activation,
     handle_power,
+    super::menu::handle_command,
+    super::toolbar::handle_tool_bar,
     super::sizing::handle_sizing,
     super::sizing::handle_frame,
     super::basic::handle_command,
@@ -101,12 +103,13 @@ pub(super) fn handle_user_message(inner: &Inner, message: &Message) -> Option<LR
 }
 
 impl Inner {
-    pub(super) fn process_message(&self) -> Result<bool, WindowError> {
+    /// `dx`は、`self`を持つ`Dx`。
+    pub(super) fn process_message(&self, dx: &Dx) -> Result<bool, WindowError> {
         if self.window.not_win {
             self.process_net_message();
             return Ok(true);
         }
-        let result = self.wait_until_active();
+        let result = self.wait_until_active(dx);
         self.graphics.waiting.set(false);
         self.sound.set_paused(false);
         self.movie.set_paused(false);
@@ -115,14 +118,16 @@ impl Inner {
 
     /// メッセージを処理し、ウィンドウが非アクティブなら、アクティブになるまで音と動画を止めて待つ。
     /// 終了が決まれば`false`を返す。
-    fn wait_until_active(&self) -> Result<bool, WindowError> {
+    fn wait_until_active(&self, dx: &Dx) -> Result<bool, WindowError> {
         loop {
             if self.window.takes_messages() {
                 self.pump_messages();
             }
+            self.window.release_retired_tool_bars();
             self.window.keep_hidden();
             self.process_net_message();
             self.update_display_mode()?;
+            self.update_menu_display()?;
             self.update_clip();
             self.update_joypad_vibration();
             if self.window.quit.get() {
@@ -141,6 +146,8 @@ impl Inner {
             self.movie.set_paused(true);
             self.window.paused.set(true);
             self.show_pause_graph();
+            // 待つ間も、非同期読み込みを終わらせる。panicは、次の繰り返しで見つけて、待つのをやめる。
+            self.panics.catch(|| dx.process_async_load());
             // SAFETY: ハンドルを渡さず、このスレッドのメッセージだけを待つ。
             let waited = unsafe {
                 MsgWaitForMultipleObjectsEx(None, PAUSE_INTERVAL, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
@@ -161,6 +168,9 @@ impl Inner {
                 return;
             }
             if self.is_dialog_message(&message) {
+                continue;
+            }
+            if self.translate_accelerator(&message) {
                 continue;
             }
             // SAFETY: `message`は`PeekMessageW`が設定した値である。
@@ -216,9 +226,16 @@ pub(super) unsafe extern "system" fn window_proc(
             wparam,
             lparam,
         };
+        let window = &inner.window;
+        window.proc_depth.update(|depth| depth + 1);
+        // panicは、処理ごとに捕捉される。
         result = run_handlers(HANDLERS, &inner, &message);
+        window.proc_depth.update(|depth| depth - 1);
         if id == WM_NCDESTROY {
-            inner.window.hwnd.set(None);
+            window.hwnd.set(None);
+            // `WM_DESTROY`の後で、利用者の関数が加えたものを解放する。
+            window.detach_menu(hwnd);
+            window.destroy_tool_bars();
             // SAFETY: 破棄されるウィンドウとの対応を消すだけである。
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
         }
@@ -243,6 +260,8 @@ fn handle_lifecycle(inner: &Inner, message: &Message) -> Option<LRESULT> {
         }
         WM_DESTROY => {
             window.quit.set(true);
+            window.detach_menu(message.hwnd);
+            window.destroy_tool_bars();
             None
         }
         _ => None,

@@ -53,13 +53,13 @@ impl PanicStore {
 
     /// 保管したpanicがあれば、取り出さずにメッセージを返す。
     pub(crate) fn message(&self) -> Option<String> {
-        self.payload.borrow().as_deref().map(message)
+        self.payload.borrow().as_deref().map(panic_message)
     }
 
     /// 保管したpanicがあれば取り出し、メッセージを返す。
     pub(crate) fn take_message(&self) -> Option<String> {
         let payload = self.payload.borrow_mut().take()?;
-        let message = message(payload.as_ref());
+        let message = panic_message(payload.as_ref());
         // ペイロードの`Drop`がpanicしても、終了処理を続ける。
         if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
             std::mem::forget(second);
@@ -85,7 +85,8 @@ impl Drop for PanicStore {
     }
 }
 
-fn message(payload: &(dyn Any + Send)) -> String {
+/// panicのメッセージ。文字列でなければ、その旨を表す文。
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_owned()
     } else if let Some(message) = payload.downcast_ref::<String>() {

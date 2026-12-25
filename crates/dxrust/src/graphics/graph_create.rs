@@ -2,10 +2,10 @@
 
 use std::rc::Rc;
 
-use dxrust_core::Error as CoreError;
+use dxrust_core::{Error as CoreError, TextureFormat};
 
 use super::{
-    contents::{keep_data, keep_source},
+    contents::keep_source,
     graph::{Graph, GraphTexture, image_error},
     graph_options::GraphOptions,
     graph_source::{GraphData, GraphSource},
@@ -123,10 +123,7 @@ impl Dx {
     ) -> Result<(), Error> {
         let mut data = self.transfer_source(graph, source, options)?;
         let resource = graph.get(self.enter())?;
-        if (data.image.width(), data.image.height()) != resource.size() {
-            let reason = "画像と同じ大きさの作成元が必要です";
-            return Err(CoreError::invalid_argument("source", reason).into());
-        }
+        check_same_size(&data, resource.size())?;
         let file_path = data.file_path.take().map(Rc::from);
         self.transfer(graph, source, data, (0, 0), options)?;
         resource.file_path.replace(file_path);
@@ -175,22 +172,7 @@ impl Dx {
         self.transfer(graph, source, data, (x, y), options)
     }
 
-    /// 3Dモデルに貼る画像を作る。圧縮していない画像にミップマップがなければ、最も小さいものまで作る。
-    pub(crate) fn create_graph_with_mip_maps(
-        &self,
-        data: GraphData,
-        options: &GraphOptions,
-    ) -> Result<Graph, Error> {
-        let inner = self.enter();
-        let graphics = inner.graphics.get()?;
-        let kept = keep_data(&data)?;
-        let texture = GraphTexture::from_data_with_mip_maps(&graphics, data, options)?;
-        texture.set_source(kept, options);
-        texture.set_library();
-        Ok(Graph::from_texture(inner, texture, None))
-    }
-
-    /// 同じ内容の、別のテクスチャを使う画像を作る。`create_graph_with_mip_maps`で作った画像だけに使える。
+    /// 同じ内容の、別のテクスチャを使う画像を作る。`PreparedModelGraph`から作った画像だけに使える。
     pub(crate) fn clone_graph(&self, graph: &Graph) -> Result<Graph, Error> {
         let inner = self.enter();
         let resource = graph.get(inner)?;
@@ -231,14 +213,23 @@ impl Dx {
         let kept = is_whole
             .then(|| keep_source(self, source, &data, options))
             .transpose()?;
-        let source_options = options;
-        let options = GraphOptions {
-            cube_map: texture.cube_map,
-            draw_valid: None,
-            ..options.clone()
-        };
-        let surfaces = Surfaces::for_texture(data.image, data.alpha_mask, &options, texture.format)
-            .map_err(image_error)?;
+        let surfaces = surfaces_for(texture.format, texture.cube_map, data, options)?;
+        self.transfer_surfaces(graph, &surfaces, position, kept, options)
+    }
+
+    /// `surfaces`を、画像の`position`に書き込む。`kept`は、テクスチャの全体を置き換えるときの作成元。
+    pub(super) fn transfer_surfaces(
+        &self,
+        graph: &Graph,
+        surfaces: &Surfaces,
+        position: (i32, i32),
+        kept: Option<Rc<dyn GraphSource>>,
+        options: &GraphOptions,
+    ) -> Result<(), Error> {
+        // 作成元を用意するときに、利用者のコードがデバイスを作り直していることがある。
+        let inner = self.enter();
+        let resource = graph.get(inner)?;
+        let texture = &resource.texture;
         let area = resource.area.pixels;
         let columns = clip(position.0, surfaces.width, area.width());
         let rows = clip(position.1, surfaces.height, area.height());
@@ -247,23 +238,47 @@ impl Dx {
         };
         let (left, top) = (area.left + x, area.top + y);
         let rect = Rect::new(left, top, left + width, top + height);
-        // `keep_source`が利用者のコードを呼ぶ間に、デバイスを作り直していることがある。
-        let graphics = self.enter().graphics.get()?;
+        let graphics = inner.graphics.get()?;
         // このテクスチャを使う、先に呼ばれた描画を済ませる。
         graphics.render_vertex()?;
         if kept.is_none() {
             // 失敗しうるため、画像を変える前に記録する。
             texture
-                .record_part(&surfaces, (src_x, src_y), rect)
+                .record_part(surfaces, (src_x, src_y), rect)
                 .map_err(image_error)?;
         }
-        if texture.transfer(&graphics, &surfaces, (src_x, src_y), rect)? {
+        if texture.transfer(&graphics, surfaces, (src_x, src_y), rect)? {
             texture.finish(&graphics)?;
         }
         if let Some(kept) = kept {
-            texture.set_source(kept, source_options);
+            texture.set_source(kept, options);
         }
         Ok(())
+    }
+}
+
+/// `data`の画素を、`format`のテクスチャに書き込む形に変換する。
+pub(super) fn surfaces_for(
+    format: TextureFormat,
+    cube_map: bool,
+    data: GraphData,
+    options: &GraphOptions,
+) -> Result<Surfaces, Error> {
+    let options = GraphOptions {
+        cube_map,
+        draw_valid: None,
+        ..options.clone()
+    };
+    Surfaces::for_texture(data.image, data.alpha_mask, &options, format).map_err(image_error)
+}
+
+/// 書き込む画像と作成元の大きさが等しいかを確かめる。
+pub(super) fn check_same_size(data: &GraphData, size: (u32, u32)) -> Result<(), Error> {
+    if (data.image.width(), data.image.height()) == size {
+        Ok(())
+    } else {
+        let reason = "画像と同じ大きさの作成元が必要です";
+        Err(CoreError::invalid_argument("source", reason).into())
     }
 }
 

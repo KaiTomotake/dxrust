@@ -3,6 +3,7 @@
 //! ウィンドウの機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
 //! ウィンドウメッセージを扱う場合は、`message::HANDLERS`に関数を1つ登録する。
 
+mod accelerator;
 mod basic;
 mod capture;
 mod desktop;
@@ -11,11 +12,13 @@ mod drag_drop;
 mod full_screen;
 mod hook;
 mod layered;
+mod menu;
 mod message;
 mod placement;
 mod region;
 mod sizing;
 mod task_switch;
+mod toolbar;
 mod user_window;
 
 use std::{
@@ -65,6 +68,7 @@ use windows::{
             SW_SHOWNOACTIVATE,
             SWP_FRAMECHANGED,
             SWP_NOACTIVATE,
+            SWP_NOMOVE,
             SWP_NOZORDER,
             SetForegroundWindow,
             SetWindowLongPtrW,
@@ -78,6 +82,7 @@ use windows::{
             WINDOWPLACEMENT,
             WNDCLASSEXW,
             WPF_RESTORETOMAXIMIZED,
+            WS_CLIPCHILDREN,
             WS_EX_LAYERED,
             WS_EX_TOOLWINDOW,
             WS_EX_TRANSPARENT,
@@ -89,19 +94,24 @@ use windows::{
     core::PCWSTR,
 };
 
+pub use self::{
+    accelerator::KeyAccelModifiers,
+    basic::{WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder},
+    desktop::DefaultState,
+    menu::{MenuItemId, MenuItemMark, MenuParent},
+    region::WindowRgn,
+    toolbar::{ToolBarButtonState, ToolBarButtonType, ToolBarImage},
+};
 use self::{
     basic::WindowIcon,
     drag_drop::DragFiles,
     full_screen::{FullScreen, FullScreenConfig, find_monitor},
     hook::SpecialState,
+    menu::MenuState,
     placement::{Layout, Placement, Position},
     task_switch::TaskSwitchBlock,
+    toolbar::ToolBar,
     user_window::UserWindowConfig,
-};
-pub use self::{
-    basic::{WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder},
-    desktop::DefaultState,
-    region::WindowRgn,
 };
 pub(crate) use self::{
     message::Message,
@@ -274,6 +284,9 @@ impl WindowConfig {
             trans_color: self.trans_color.filter(|_| !is_user_window),
             use_layered: self.use_layered && !is_user_window,
             mouse_transparent: self.mouse_transparent,
+            menu: false,
+            menu_in_full_screen: false,
+            tool_bar_height: 0,
         };
         layout.client_size = layout.image_size();
         if let Some(size) = self.client_size {
@@ -336,6 +349,22 @@ struct ShowState {
     maximized: bool,
 }
 
+/// 枠をつかんで変えるのを許した大きさ。
+#[derive(Clone, Copy)]
+struct Dragged {
+    /// 枠を含めた大きさ。
+    outer: (u32, u32),
+    client: (u32, u32),
+    rate: f64,
+}
+
+/// メニューを変える前の、クライアント領域の高さ。
+struct KeptHeight {
+    height: u32,
+    /// 高さを調べたときの`WindowState::placement_state`。
+    state: (u32, bool, bool),
+}
+
 /// 初期化後の、ウィンドウとメッセージ処理の状態。
 pub(crate) struct WindowState {
     hwnd: Cell<Option<HWND>>,
@@ -349,8 +378,10 @@ pub(crate) struct WindowState {
     revision: Cell<u32>,
     /// ライブラリがウィンドウを配置している深さ。
     placing: Cell<u32>,
-    /// 枠をつかんで大きさを変えている間の、最後に許した大きさと比率。
-    dragged: Cell<Option<((u32, u32), f64)>>,
+    /// 配置するウィンドウの、元の大きさでの左上。`Position::Keep`で使う。
+    origin: Cell<(i32, i32)>,
+    /// 枠をつかんで大きさを変えている間の、最後に許した大きさ。
+    dragged: Cell<Option<Dragged>>,
     z_order: Cell<WindowZOrder>,
     visible: Cell<bool>,
     /// 隠れている間に変えた、次に表示するときの状態。変えていなければ`None`。
@@ -371,6 +402,15 @@ pub(crate) struct WindowState {
     user_close_enabled: Cell<bool>,
     user_close_requested: Cell<bool>,
     special: SpecialState,
+    menu: MenuState,
+    /// ツールバー。準備していなければ`None`。
+    tool_bar: RefCell<Option<Rc<ToolBar>>>,
+    /// 使わなくなり、まだ破棄していないツールバー。
+    retired_tool_bars: RefCell<Vec<Rc<ToolBar>>>,
+    /// 処理中の、メインウィンドウのウィンドウプロシージャの数。
+    proc_depth: Cell<u32>,
+    /// 元の大きさに戻ったときに、メニューの行数に合わせて高さを直すか。
+    height_pending: Cell<bool>,
     user_window: UserWindowConfig,
     drag_valid: Cell<bool>,
     /// 利用者のウィンドウが、使う前からドロップを受け付けていたか。
@@ -392,6 +432,7 @@ impl WindowState {
             }),
             revision: Cell::new(0),
             placing: Cell::new(0),
+            origin: Cell::new((0, 0)),
             dragged: Cell::new(None),
             z_order: Cell::new(config.z_order),
             visible: Cell::new(config.visible),
@@ -409,6 +450,11 @@ impl WindowState {
             user_close_enabled: Cell::new(config.user_close_enabled),
             user_close_requested: Cell::new(false),
             special: SpecialState::new(),
+            menu: MenuState::new(),
+            tool_bar: RefCell::default(),
+            retired_tool_bars: RefCell::default(),
+            proc_depth: Cell::new(0),
+            height_pending: Cell::new(false),
             user_window: config.user_window,
             drag_valid: Cell::new(false),
             accepted_files: Cell::new(false),
@@ -470,6 +516,21 @@ impl WindowState {
         self.hwnd
             .get()
             .is_some_and(|hwnd| unsafe { IsZoomed(hwnd) }.as_bool())
+    }
+
+    /// 次の配置で、ウィンドウの今の位置を保つようにする。
+    ///
+    /// フルスクリーンの間と、画面モードを変えている間は、これから使う位置を変えない。ウィンドウがまだ画面全体に
+    /// あることや、別の画面モードの大きさで配置されていることがあるためである。
+    fn keep_position(&self) {
+        if self.window_mode() && !self.full_screen.is_settling() {
+            self.position.set(Position::Keep);
+        }
+    }
+
+    /// 大きさを決める設定と、表示の状態。変わっていないかを比べるために使う。
+    fn placement_state(&self) -> (u32, bool, bool) {
+        (self.revision.get(), self.is_minimized(), self.is_zoomed())
     }
 
     /// 表示の状態を変えるのを、後で行うか。隠れている間と、表示している途中では、目標の状態だけを変える。
@@ -592,8 +653,14 @@ impl WindowState {
         self.layout.set(layout);
     }
 
-    /// クライアント領域の大きさを返す。
+    /// クライアント領域のうち、描画画面を表示する、ツールバーを除いた部分の大きさを返す。
     pub(crate) fn client_size(&self) -> Result<(u32, u32), WindowError> {
+        let (width, height) = self.whole_client_size()?;
+        Ok((width, height.saturating_sub(self.tool_bar_height())))
+    }
+
+    /// ツールバーを含めた、クライアント領域の大きさを返す。
+    pub(crate) fn whole_client_size(&self) -> Result<(u32, u32), WindowError> {
         Ok(client_size_of(self.display_hwnd()?)?)
     }
 }
@@ -754,6 +821,8 @@ impl Inner {
         self.window.task_switch.replace(None);
         let callback = self.window.active_callback.replace(None);
         self.panics.catch(|| drop(callback));
+        let callback = self.window.menu.take_callback();
+        self.panics.catch(|| drop(callback));
         self.release_special_callbacks();
         self.release_recovery_callbacks();
     }
@@ -770,6 +839,8 @@ impl Inner {
                 .os("DestroyWindow")
                 .map_err(WindowError::from);
             if result.is_err() {
+                self.window.detach_menu(hwnd);
+                self.window.destroy_tool_bars();
                 // ウィンドウが残っても、解放後の`Inner`を参照しないようにする。
                 // SAFETY: このウィンドウのユーザーデータは、`window_proc`だけが使う。
                 unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
@@ -808,11 +879,15 @@ impl Inner {
             return Ok(());
         }
         // フルスクリーンの間は、ウィンドウモードに戻すときの位置だけを覚える。
-        if old.window_mode || matches!(position, Position::At(..)) {
+        if matches!(position, Position::Keep) {
+            self.window.keep_position();
+        } else if old.window_mode || matches!(position, Position::At(..)) {
             self.window.position.set(position);
         }
         let result = self.settle_display_mode().and_then(|changed| {
-            if old.window_mode || changed {
+            // フルスクリーンでメニューの表示を変えると、クライアント領域の大きさが変わる。
+            let menu_changed = old.shows_menu() != self.window.shows_menu();
+            if old.window_mode || changed || menu_changed {
                 self.apply_placement()
             } else {
                 Ok(())
@@ -822,6 +897,7 @@ impl Inner {
         if result.is_err() && self.window.revision.get() == revision {
             self.window.layout.set(old);
             self.recover_display_mode();
+            self.window.update_tool_bar();
         }
         result
     }
@@ -830,12 +906,20 @@ impl Inner {
     ///
     /// 途中で呼ばれたコールバックが設定を変えると、古い設定で上書きしてしまうため、やり直す。
     fn apply_placement(&self) -> Result<(), WindowError> {
+        self.remember_origin()?;
         self.window.placing.update(|depth| depth + 1);
         let mut result = Ok(());
         for _ in 0..MAX_ATTEMPTS {
-            let revision = self.window.revision.get();
+            let state = || (self.window.revision.get(), self.window.is_minimized());
+            let before = state();
+            let was_zoomed = self.window.is_zoomed();
             result = self.place_window();
-            if result.is_err() || revision == self.window.revision.get() {
+            // 最大化したままにするのは、そのように設定したウィンドウを配置し直したときだけである。
+            // 失敗すると、元の最大化に戻す。
+            let keeps_maximized = result.is_err() || self.window.layout.get().keeps_maximized();
+            let is_remaximized = self.window.is_zoomed() && !(was_zoomed && keeps_maximized);
+            // 失敗しても、途中で設定か表示の状態が変わっていれば、新しい状態で試す。
+            if before == state() && !is_remaximized {
                 break;
             }
         }
@@ -860,18 +944,12 @@ impl Inner {
         let origin = match self.window.position.get() {
             Position::Center => None,
             Position::At(x, y) => Some((x, y)),
-            Position::Keep if zoomed || minimized => {
-                let normal = window_placement(hwnd)?.rcNormalPosition;
-                let (x, y) = placement::workspace_offset(WINDOW_EX_STYLE(old_ex_style), area, work);
-                Some((normal.left + x, normal.top + y))
-            }
-            Position::Keep => {
-                let rect = self.window.window_rect()?;
-                Some((rect.left, rect.top))
-            }
+            Position::Keep => Some(self.window.origin.get()),
         };
         let place = Placement::new(&layout, origin, area, work)?;
         if layout.window_mode {
+            // 途中で呼ばれたコールバックが位置を保つ設定を変えても、この位置に置く。
+            self.window.origin.set((place.rect.left, place.rect.top));
             // 画面を合わせない設定に変えたときと、次に配置するときは、この大きさから始める。
             self.window
                 .update_layout(|current| current.client_size = layout.target_client());
@@ -881,44 +959,245 @@ impl Inner {
             self.window.defer_show(|state| state.maximized = false)?;
         }
 
+        let old_menu = self.window.menu.attached();
+        let old_rect = self.window.window_rect()?;
         let managed = WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT;
         let ex_style = place.ex_style.0 | (old_ex_style & !managed.0);
-        if ex_style != old_ex_style {
-            set_window_long(hwnd, GWL_EXSTYLE, ex_style)?;
+        // 表示と最小化の状態は、OSが様式に記録しているため、そのまま残す。メニューを変える途中で呼ばれた
+        // コールバックが変えることがあるため、様式を変える直前に調べる。
+        let state = WS_VISIBLE.0 | WS_MINIMIZE.0;
+        // SAFETY: 様式を読むだけである。
+        let shown_state = || unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 } & state;
+        let mut kept = 0;
+        if self.window.tool_bar.borrow().is_some() {
+            // 画面を表示するときに、ツールバーを塗りつぶさないようにする。
+            kept |= WS_CLIPCHILDREN.0;
         }
-        // 表示と最小化の状態は、OSが様式に記録しているため、そのまま残す。
-        let kept = old_style & (WS_VISIBLE.0 | WS_MINIMIZE.0);
-        let moved = set_window_long(hwnd, GWL_STYLE, place.style.0 | kept).and_then(|()| {
-            if minimized {
-                return set_restored_rect(
+        let change = || -> Result<(), WindowError> {
+            self.window.attach_menu(hwnd, layout.shows_menu())?;
+            if ex_style != old_ex_style {
+                set_window_long(hwnd, GWL_EXSTYLE, ex_style)?;
+            }
+            set_window_long(hwnd, GWL_STYLE, place.style.0 | kept | shown_state())?;
+            #[cfg(feature = "testing")]
+            crate::testing::check_placement()?;
+            if self.window.is_minimized() {
+                set_restored_rect(
                     hwnd,
                     &place,
                     layout.keeps_maximized(),
                     self.window.is_show_deferred(),
-                );
+                )?;
+            } else {
+                // SAFETY: このスレッドが作ったウィンドウである。
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        place.rect.left,
+                        place.rect.top,
+                        place.rect.width() as i32,
+                        place.rect.height() as i32,
+                        SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                }
+                .os("SetWindowPos")?;
             }
+            self.window.update_tool_bar();
+            if layout.window_mode && layout.shows_menu() {
+                let (_, height) = layout.target_client();
+                self.set_client_height(height + layout.shown_tool_bar_height())?;
+            }
+            Ok(())
+        };
+        let result = change();
+        if result.is_err() {
+            // 返すのは最初の原因なので、戻せなかったことは伝えない。
+            let _ = set_window_long(hwnd, GWL_STYLE, (old_style & !state) | shown_state());
+            let _ = set_window_long(hwnd, GWL_EXSTYLE, old_ex_style);
+            let _ = self.window.set_attached_menu(hwnd, old_menu);
+            let is_normal = !minimized && !zoomed && !self.window.is_minimized();
+            if is_normal && self.window.window_rect() != Ok(old_rect) {
+                // SAFETY: このスレッドが作ったウィンドウである。
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        old_rect.left,
+                        old_rect.top,
+                        old_rect.width() as i32,
+                        old_rect.height() as i32,
+                        SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            return result;
+        }
+        if maximize {
+            self.maximize()?;
+        }
+        Ok(())
+    }
+
+    /// 位置を保つときの左上を覚える。
+    ///
+    /// 配置の途中では、OSの処理が古い位置に戻していることがあるため、配置する位置を覚えたままにする。
+    fn remember_origin(&self) -> Result<(), WindowError> {
+        if self.window.placing.get() == 0 {
+            self.window.origin.set(self.normal_origin()?);
+        }
+        Ok(())
+    }
+
+    /// ウィンドウの左上を、画面座標で返す。最小化や最大化しているときは、元の大きさに戻ったときの位置を返す。
+    fn normal_origin(&self) -> Result<(i32, i32), WindowError> {
+        let window = &self.window;
+        if !window.is_minimized() && !window.is_zoomed() {
+            let rect = window.window_rect()?;
+            return Ok((rect.left, rect.top));
+        }
+        let hwnd = window.library_hwnd()?;
+        let (area, work) = monitor_areas(window.target_monitor()?)?;
+        // SAFETY: 様式を読むだけである。
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let normal = window_placement(hwnd)?.rcNormalPosition;
+        let (x, y) = placement::workspace_offset(WINDOW_EX_STYLE(ex_style), area, work);
+        Ok((normal.left + x, normal.top + y))
+    }
+
+    /// ツールバーを含めたクライアント領域の高さが、`height`になるようにする。
+    ///
+    /// メニューが1行に収まらないと、その分だけクライアント領域が低くなるため、ウィンドウを高くする。最小化や
+    /// 最大化しているときは、元の大きさに戻ったときに直す。フルスクリーンでは、何もしない。
+    fn set_client_height(&self, height: u32) -> Result<(), WindowError> {
+        let window = &self.window;
+        let hwnd = window.library_hwnd()?;
+        if !window.window_mode() {
+            return Ok(());
+        }
+        let revision = window.revision.get();
+        let mut last = None;
+        // 途中で呼ばれたコールバックがメニューの行数を変えると、高さが合わないため、測り直す。
+        for _ in 0..MAX_ATTEMPTS {
+            // 途中で変わった設定には、呼び出し元が合わせ直す。
+            if window.revision.get() != revision {
+                break;
+            }
+            let is_normal = !window.is_minimized() && !window.is_zoomed();
+            window.height_pending.set(!is_normal);
+            let current = window.whole_client_size()?.1;
+            let rect = window.window_rect()?;
+            let size = (rect.height(), current);
+            // OSが大きさを制限しているときは、繰り返しても変わらない。
+            if !is_normal || current == height || last == Some(size) {
+                break;
+            }
+            last = Some(size);
+            #[cfg(feature = "testing")]
+            crate::testing::check_placement()?;
+            let height = i64::from(rect.height()) + i64::from(height) - i64::from(current);
             // SAFETY: このスレッドが作ったウィンドウである。
             unsafe {
                 SetWindowPos(
                     hwnd,
                     None,
-                    place.rect.left,
-                    place.rect.top,
-                    place.rect.width() as i32,
-                    place.rect.height() as i32,
-                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+                    0,
+                    0,
+                    rect.width() as i32,
+                    height.clamp(0, i32::MAX.into()) as i32,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             }
-            .os("SetWindowPos")
-        });
-        if moved.is_err() {
-            // 返すのは最初の原因なので、様式を戻せなかったことは伝えない。
-            let _ = set_window_long(hwnd, GWL_STYLE, old_style);
-            let _ = set_window_long(hwnd, GWL_EXSTYLE, old_ex_style);
-        } else if maximize {
+            .os("SetWindowPos")?;
+        }
+        Ok(())
+    }
+
+    /// 最小化や最大化の間にメニューの行数が変わっていれば、元の大きさに戻ったときに、高さを合わせる。
+    fn settle_client_height(&self) -> Result<(), WindowError> {
+        let window = &self.window;
+        let layout = window.layout.get();
+        if !window.height_pending.get()
+            || !layout.window_mode
+            || window.is_minimized()
+            || window.is_zoomed()
+        {
+            return Ok(());
+        }
+        window.height_pending.set(false);
+        let (width, height) = layout.target_client();
+        // OSが大きさを変えたウィンドウは、そのまま残す。
+        if !layout.shows_menu() || window.client_size()?.0 != width {
+            return Ok(());
+        }
+        self.settle_height(height + layout.shown_tool_bar_height())
+    }
+
+    /// `set_client_height`と同じ。途中で呼ばれたコールバックが設定を変えると、新しい設定に合わせる。
+    fn settle_height(&self, height: u32) -> Result<(), WindowError> {
+        let state = self.window.placement_state();
+        self.keep_client_height(&KeptHeight { height, state }, || Ok(()))
+    }
+
+    /// 今のクライアント領域の高さを、`keep_client_height`に渡すために覚える。
+    fn kept_height(&self) -> Result<KeptHeight, WindowError> {
+        Ok(KeptHeight {
+            height: self.window.whole_client_size()?.1,
+            state: self.window.placement_state(),
+        })
+    }
+
+    /// メニューの行数が変わるかもしれない`change`の後も、クライアント領域の高さを`kept`に保つ。
+    ///
+    /// `kept`を覚えた後に設定か表示の状態が変わっていれば、その高さは使えないため、今の設定に合わせる。
+    fn keep_client_height(
+        &self,
+        kept: &KeptHeight,
+        change: impl FnOnce() -> Result<(), OsError>,
+    ) -> Result<(), WindowError> {
+        let window = &self.window;
+        self.remember_origin()?;
+        let is_kept = || window.placement_state() == kept.state;
+        // 途中で呼ばれたコールバックが変えた位置は、そのまま残す。
+        if is_kept() {
+            window.keep_position();
+        }
+        window.placing.update(|depth| depth + 1);
+        let mut result = change().map_err(WindowError::from);
+        if result.is_ok() && is_kept() {
+            result = self.set_client_height(kept.height);
+        }
+        // 高さを合わせる途中にも、コールバックが呼ばれる。
+        let is_kept = is_kept();
+        let result = if result.is_err() || is_kept {
+            result
+        } else {
+            self.settle_placement(kept)
+        };
+        window.placing.update(|depth| depth - 1);
+        window.keep_hidden();
+        result
+    }
+
+    /// メニューを変える途中で設定か表示の状態が変わったウィンドウを、今の設定に合わせる。
+    ///
+    /// OSの処理が、途中で変わった矩形を古い大きさに戻していることがある。
+    fn settle_placement(&self, kept: &KeptHeight) -> Result<(), WindowError> {
+        let window = &self.window;
+        let (revision, _, was_zoomed) = kept.state;
+        let maximized = window.is_zoomed() && window.window_mode();
+        // 最大化は解除しない。
+        if (maximized && was_zoomed) || (window.is_minimized() && window.revision.get() == revision)
+        {
+            window.height_pending.set(true);
+            return Ok(());
+        }
+        let revision = window.revision.get();
+        self.apply_placement()?;
+        if maximized && window.revision.get() == revision {
             self.maximize()?;
         }
-        Ok(moved?)
+        Ok(())
     }
 
     /// ウィンドウを最大化する。最小化しているときは元に戻したとき、隠れているときは次に表示したときに
@@ -978,6 +1257,7 @@ impl Inner {
                 self.window.position.set(position);
             }
             self.recover_display_mode();
+            self.window.update_tool_bar();
             return Err(error.into());
         }
         // フルスクリーンでは、奥行きの設定によらず手前に出す。
@@ -1212,6 +1492,7 @@ impl Dx {
     /// `ProcessMessage`に当たります。
     /// 入力された文字をアクティブな入力欄([`Dx::set_active_key_input`])に渡し、
     /// 再生中の動画([`Movie`](crate::Movie))を今の時刻のフレームまで進めます。
+    /// 別のスレッドで読み込んだもの([`AsyncLoad`](crate::AsyncLoad))を使えるようにします。
     ///
     /// 続けてよいときは`true`、ウィンドウが閉じられるなどして終了するときは`false`を返します。
     /// 一度`false`を返した後は、常に`false`を返します。
@@ -1231,12 +1512,13 @@ impl Dx {
     ///   2つ以上の動画が失敗したときは、最初のエラーだけを返します。
     pub fn process_message(&self) -> Result<bool, Error> {
         self.process_async_change()?;
-        let running = self.enter().process_message();
+        let running = self.enter().process_message(self);
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。
         let inner = self.enter();
         if !running? {
             return Ok(false);
         }
+        self.process_async_load();
         inner.update_input()?;
         let input = inner.process_key_input();
         let updated = self.enter().update_movies();

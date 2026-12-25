@@ -13,7 +13,16 @@ use super::{
     data_file::{DataFile, DataFileBuilder, FontInfo},
     source::Source,
 };
-use crate::{Dx, Error, FontError, OsError, handle::Handle};
+use crate::{
+    AsyncLoad,
+    AsyncLoadTask,
+    Dx,
+    Error,
+    FontError,
+    OsError,
+    handle::Handle,
+    loader::Loader,
+};
 
 /// フォントデータファイルの関数です。
 ///
@@ -76,9 +85,13 @@ impl Dx {
     }
 
     fn create_data_font(&self, data: Vec<u8>, options: &FontDataOptions) -> Result<Font, Error> {
-        let inner = self.enter();
+        self.enter();
         options.validate()?;
-        let file = DataFile::parse(data)?;
+        self.create_font_of(DataFile::parse(data)?, options)
+    }
+
+    fn create_font_of(&self, file: DataFile, options: &FontDataOptions) -> Result<Font, Error> {
+        let inner = self.enter();
         // 名前などの、`source`で決まる項目は、`with_source`が置き換える。
         let font_options = FontOptions {
             size: file.size,
@@ -175,5 +188,55 @@ impl Dx {
                 }
                 .into()
             })
+    }
+}
+
+/// フォントの作成です。
+impl AsyncLoad<'_> {
+    /// [`Dx::create_font_to_handle`]を、[`Dx::process_message`]の中で行います。
+    pub fn create_font_to_handle(&self, options: &FontOptions) -> AsyncLoadTask<Font> {
+        let options = options.clone();
+        self.defer(move |dx| dx.create_font_to_handle(&options))
+    }
+
+    /// [`Dx::load_font_data_to_handle`]の、別のスレッドで行う版です。
+    pub fn load_font_data_to_handle(
+        &self,
+        path: impl AsRef<Path>,
+        options: &FontDataOptions,
+    ) -> AsyncLoadTask<Font> {
+        self.load_data_font(
+            self.dx.async_load_path(path.as_ref()),
+            options,
+            |loader, path| loader.file_read_fully_load(&path),
+        )
+    }
+
+    /// [`Dx::load_font_data_from_mem_to_handle`]の、別のスレッドで行う版です。
+    pub fn load_font_data_from_mem_to_handle(
+        &self,
+        data: impl Into<Vec<u8>>,
+        options: &FontDataOptions,
+    ) -> AsyncLoadTask<Font> {
+        self.load_data_font(data.into(), options, |_, data| Ok(data))
+    }
+
+    fn load_data_font<P: Send + 'static>(
+        &self,
+        source: P,
+        options: &FontDataOptions,
+        read: fn(&Loader, P) -> Result<Vec<u8>, Error>,
+    ) -> AsyncLoadTask<Font> {
+        let options = options.clone();
+        let work_options = options.clone();
+        self.start(
+            Ok(source),
+            move |loader, source| {
+                let data = read(loader, source)?;
+                work_options.validate()?;
+                DataFile::parse(data)
+            },
+            move |dx, file| dx.create_font_of(file, &options),
+        )
     }
 }
