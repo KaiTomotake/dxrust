@@ -285,8 +285,7 @@ fn 二次元の頂点のすべての値を渡す() {
             assert_near(actual, expected, &format!("{value} {index}"));
         }
     };
-    // SV_Positionの4番目は、視点からの奥行きの逆数。
-    let position = ("input.pos", [10.5, 20.5, 0.25, 0.5]);
+    let position = ("float4(input.pos.xyz, 0)", [10.5, 20.5, 0.25, 0.0]);
     let diffuse = ("input.diffuse", bytes([18.0, 19.0, 20.0, 21.0]));
     let uv = ("float4(input.uv, 0, 0)", [1.5, 2.5, 0.0, 0.0]);
     let specular = ("input.specular", bytes([22.0, 23.0, 24.0, 25.0]));
@@ -869,7 +868,7 @@ fn 二次元の頂点の奥行きに合わせて補間する() {
     use_pixel(
         &dx,
         &format!(
-            "{INPUT} float4 main(Input input) : SV_Target {{ return float4(input.uv, input.pos.zw); }}"
+            "{INPUT} float4 main(Input input) : SV_Target {{ return float4(input.uv, input.pos.z, 0); }}"
         ),
     );
     let (w, h) = (WIDTH as f32, HEIGHT as f32);
@@ -892,10 +891,33 @@ fn 二次元の頂点の奥行きに合わせて補間する() {
         let ratio = s * 0.25 / rhw;
         let actual = read_float(&dx, &target, x, 10);
         // Z値は、画面の上でまっすぐ変わる。
-        for (a, e) in [(actual[0], ratio), (actual[2], s), (actual[3], rhw)] {
+        for (a, e) in [(actual[0], ratio), (actual[2], s)] {
             assert!((f64::from(a) - e).abs() < 1e-4, "{x} {actual:?} {e}");
         }
     }
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+}
+
+/// ピクセルシェーダーが読む`SV_Position`の4番目は、視点からの奥行き(`rhw`の逆数)になる。
+///
+/// Direct3D 11の仕様では、クリップ座標のWになる。Wineは、この逆数を渡すので失敗する。
+#[test]
+fn 画素の位置から奥行きを読める() {
+    let _lock = common::lock();
+    let dx = init();
+    let target = float_target(&dx);
+    dx.set_draw_screen(&target).unwrap();
+    use_pixel(
+        &dx,
+        "float4 main(float4 pos : SV_Position) : SV_Target { return pos; }",
+    );
+    let vertices = FULL.map(|point| Vertex2d {
+        rhw: 0.5,
+        ..vertex_2d(point, WHITE)
+    });
+    dx.draw_polygon_2d_to_shader(&vertices).unwrap();
+    let actual = read_float(&dx, &target, 10, 20);
+    assert_near(actual, [10.5, 20.5, 0.5, 2.0], "SV_Position");
     dx.set_draw_screen(DrawScreen::Back).unwrap();
 }
 
