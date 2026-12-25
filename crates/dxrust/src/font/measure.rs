@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use super::{Font, draw::to_text};
-use crate::{CoreError, Dx, Error};
+use super::{ArrangeOptions, Font, draw::to_text};
+use crate::{CoreError, Dx, Error, app::Inner};
 
 /// 文字列を描いたときの大きさです。[`Dx::draw_string_size`]などが返します。
 ///
@@ -58,6 +58,14 @@ fn check_ex_rate(ex_rate: &[f64]) -> Result<(), CoreError> {
     }
 }
 
+/// 描く関数と同じ並べ方。
+fn arrange_options(inner: &Inner) -> ArrangeOptions {
+    ArrangeOptions {
+        ignore_lf: inner.font.ignore_lf(),
+        uses_images: true,
+    }
+}
+
 impl Dx {
     fn measure_width(
         &self,
@@ -72,7 +80,7 @@ impl Dx {
         let inner = self.enter();
         let end = font
             .get(inner)?
-            .arrange(&text, inner.font.ignore_lf(), |_| Ok(()))?;
+            .arrange(&text, arrange_options(inner), |_| Ok(()))?;
         Ok(scaled(end.length, ex_rate))
     }
 
@@ -92,13 +100,12 @@ impl Dx {
             return Ok(DrawStringSize::default());
         }
         let mut line_count = 1;
-        let end = resource.arrange(&text, inner.font.ignore_lf(), |arranged| {
-            line_count += usize::from(arranged.glyph.is_none());
+        let end = resource.arrange(&text, arrange_options(inner), |arranged| {
+            line_count += usize::from(arranged.found.is_none());
             Ok(())
         })?;
         // 最後の行には、行間によらず、1行分の高さがある。行間が負なら、行は逆の向きに進む。
-        let height = i64::from(resource.height - resource.gdi.add_height);
-        let lines = end.line.abs() + height;
+        let lines = end.line.abs() + end.line_height;
         let (x, y) = if vertical {
             (lines, end.length)
         } else {
@@ -124,12 +131,9 @@ impl Dx {
         let inner = self.enter();
         let resource = font.get(inner)?;
         let line_space = i64::from(resource.line_space());
-        let space = i64::from(resource.space.get());
         let mut infos = Vec::new();
-        resource.arrange(&text, inner.font.ignore_lf(), |arranged| {
-            let width = arranged
-                .glyph
-                .map_or(0, |glyph| i64::from(glyph.advance) + space);
+        resource.arrange(&text, arrange_options(inner), |arranged| {
+            let width = arranged.found.map_or(0, |found| found.width(resource));
             let (position, size) = if vertical {
                 ((-arranged.line, arranged.position), (line_space, width))
             } else {
@@ -195,7 +199,7 @@ impl Dx {
     /// # Errors
     ///
     /// - `text`の[`Display`](fmt::Display)が失敗を返したとき: [`CoreError::InvalidArgument`]
-    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)
+    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)。フォントデータファイルに字形がないときは[`FontError::GlyphNotFound`](crate::FontError::GlyphNotFound)
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`](crate::ImageError::OutOfMemory)
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったフォントのとき: [`Error::HandleOwnerMismatch`]
     #[doc(alias = "GetDrawStringWidthToHandle")]
@@ -436,7 +440,9 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// [`Dx::font_state_to_handle`]と同じです。
+    /// - フォントデータファイルと代替フォントに、`first`の字形がないとき: [`FontError::GlyphNotFound`](crate::FontError::GlyphNotFound)
+    /// - 字形の有無を調べられないとき: [`FontError::Os`](crate::FontError::Os)
+    /// - ほかは、[`Dx::font_state_to_handle`]と同じです。
     #[doc(alias = "GetDrawStringKerningPairInfoToHandle")]
     #[doc(alias = "GetDrawStringKerningPairInfoToHandleWithStrLen")]
     pub fn draw_string_kerning_pair_info_to_handle(
@@ -445,6 +451,8 @@ impl Dx {
         second: char,
         font: &Font,
     ) -> Result<i32, Error> {
-        Ok(font.get(self.enter())?.kerning(first, second))
+        let resource = font.get(self.enter())?;
+        let found = resource.find(first, None, true)?;
+        Ok(found.kerning(resource, first, second))
     }
 }

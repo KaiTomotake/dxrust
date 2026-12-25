@@ -579,6 +579,15 @@ fn set_anims(i: &mut Image) -> (Vec<At>, Vec<At>, Vec<At>) {
     (sets, anims, key_sets)
 }
 
+/// アニメーションのキーの行列。ほかの行列と違い、行と列を入れ替えずに、4列目を除いて並んでいる。
+pub fn key_matrix(start: f32) -> Matrix {
+    let mut matrix = Matrix::IDENTITY;
+    for n in 0..12 {
+        matrix.m[n / 3][n % 3] = start + n as f32;
+    }
+    matrix
+}
+
 /// 行と列を入れ替え、4列目を(0, 0, 0, 1)にした行列。
 pub fn matrix(start: f32) -> Matrix {
     let mut matrix = Matrix::IDENTITY;
@@ -1050,7 +1059,7 @@ pub fn expected_anim_sets() -> Vec<AnimSet> {
                 key_sets: vec![key_set(
                     AnimTarget::Matrix,
                     one,
-                    AnimKeys::Matrix4x4(vec![matrix(0.0)]),
+                    AnimKeys::Matrix4x4(vec![key_matrix(0.0)]),
                 )],
             }],
         },

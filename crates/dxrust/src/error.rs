@@ -262,6 +262,32 @@ pub enum FontError {
         /// 原因。
         source: OsError,
     },
+    /// フォントデータファイルに、文字の字形がありません。
+    ///
+    /// [`Dx::load_font_data_to_handle`](crate::Dx::load_font_data_to_handle)などで作ったフォントで起きます。
+    /// [`Dx::add_substitution_font_to_handle`](crate::Dx::add_substitution_font_to_handle)で、代わりのフォントを登録できます。
+    #[error("フォントデータファイルに、文字`{ch}`の字形がありません")]
+    GlyphNotFound {
+        /// なかった文字。
+        ch: char,
+    },
+    /// フォントデータファイルではないか、データが壊れています。
+    #[error("フォントデータファイルを読めません: {reason}")]
+    InvalidDataFile {
+        /// 理由。
+        reason: &'static str,
+    },
+    /// 字形の大きさやデータの量が、フォントデータファイルで表せる範囲を超えています。
+    #[error("字形の大きさかデータの量が、フォントデータファイルで表せる範囲を超えています")]
+    DataFileTooLarge,
+    /// フォントデータファイルを書き込めません。
+    #[error("フォントデータファイル`{}`を書き込めません", path.display())]
+    Save {
+        /// 保存しようとしたファイル。
+        path: std::path::PathBuf,
+        /// 原因。
+        source: OsError,
+    },
     /// OSの機能が失敗しました。
     #[error(transparent)]
     Os(#[from] OsError),

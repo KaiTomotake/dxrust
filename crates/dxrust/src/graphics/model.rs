@@ -26,6 +26,7 @@ use dxrust_model::{
     MeshCulling,
     ModelData,
     SemiTransDrawMode,
+    ShapeOffset,
     multiply_color,
 };
 use windows::Win32::Graphics::Direct3D11::{
@@ -159,10 +160,21 @@ pub(crate) struct ModelSource<'a> {
     pub(crate) material_extras: &'a [MaterialExtra],
     pub(crate) textures: Vec<ModelTextureSource<'a>>,
     pub(crate) buffers: &'a ModelBuffers,
+    /// メッシュの番号ごとの、シェイプによる頂点の変化。変形しないメッシュは含まない。
+    pub(crate) shape_offsets: &'a HashMap<usize, Vec<ShapeOffset>>,
+    /// 変形したメッシュの頂点から作ったバッファ。
+    pub(crate) shape_buffers: &'a ModelBuffers,
     /// フレームの座標をワールド座標に変える行列。
     pub(crate) frames: &'a [MatrixD],
     /// フレームごとの、メッシュの画像の座標の変換。
     pub(crate) texture_transforms: &'a [TextureTransform],
+}
+
+impl<'a> ModelSource<'a> {
+    /// `index`番目の三角形のリスト。
+    fn list(&self, index: usize) -> ListData<'a> {
+        ListData::new(self.data, index, self.shape_offsets)
+    }
 }
 
 /// モデルを描くために集めたもの。
@@ -670,12 +682,17 @@ impl<'a> ModelPainter<'a> {
 
     /// `list`番目の三角形のリストを描く準備をする。
     fn prepare_list(&mut self, draw: &MeshDraw, list: usize) -> Result<(), Error> {
-        let data = self.source.data;
         let device = &self.graphics.device;
-        let Some(buffers) = self.source.buffers.get(device, data, list)? else {
+        let index = list;
+        let list = self.source.list(index);
+        let buffers = if list.is_deformed() {
+            self.source.shape_buffers
+        } else {
+            self.source.buffers
+        };
+        let Some(buffers) = buffers.get(device, index, list)? else {
             return Ok(());
         };
-        let list = ListData::new(data, list);
         let bones = self.bone_matrices(list.triangles.mesh);
         let use_height = self.setting.depth_fog.uses_height();
         let view = &self.transform.camera.view;
@@ -856,7 +873,7 @@ impl<'a> ModelPainter<'a> {
         let mut normal_lines = Vec::new();
         let mut polygon_lines = Vec::new();
         for list in 0..data.triangle_lists().len() {
-            let list = ListData::new(data, list);
+            let list = self.source.list(list);
             let bones = self.bone_matrices(list.triangles.mesh);
             let points: Vec<_> = list
                 .vertices()
@@ -865,7 +882,7 @@ impl<'a> ModelPainter<'a> {
                         Movement::Rigid => self.source.frames[list.mesh.frame],
                         Movement::Skin { .. } | Movement::FreeSkin => vertex.blend_bones(&bones),
                     };
-                    let position = VectorD::from(vertex.position()).transform(&matrix);
+                    let position = vertex.position().transform(&matrix);
                     let [normal, ..] = vertex.directions();
                     let normal = NormalTransform::new(&matrix, &MatrixD::IDENTITY).apply(normal);
                     (position, normal)
@@ -1063,7 +1080,7 @@ fn moved_points(
         .map(|vertex| {
             let matrix = vertex.blend_bones(bones);
             let [normal, tangent, binormal] = vertex.directions();
-            let mut world = VectorD::from(vertex.position()).transform(&matrix);
+            let mut world = vertex.position().transform(&matrix);
             if let Some(Outline {
                 width, min_width, ..
             }) = outline

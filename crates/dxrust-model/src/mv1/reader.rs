@@ -373,6 +373,17 @@ pub fn to_matrix(elements: [f32; 12]) -> Matrix {
     matrix
 }
 
+/// 最後の列を除いて並べた、アニメーションのキーの行列にする。
+///
+/// ほかの行列の[`to_matrix`]とは、行と列の並びが逆になる。
+pub fn to_key_matrix(elements: [f32; 12]) -> Matrix {
+    let mut matrix = Matrix::IDENTITY;
+    for (index, element) in elements.into_iter().enumerate() {
+        matrix.m[index / 3][index % 3] = element;
+    }
+    matrix
+}
+
 /// 4バイトずつに分け、`f32`にする。
 pub fn to_floats<const N: usize>(bytes: &[u8]) -> [f32; N] {
     let (chunks, _) = bytes.as_chunks();

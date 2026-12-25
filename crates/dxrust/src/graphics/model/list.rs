@@ -1,7 +1,18 @@
 //! 三角形のリストの頂点。
 
-use dxrust_core::math::{MatrixD, Vector, VectorD};
-use dxrust_model::{BoneWeight, Frame, Mesh, MeshVertex, ModelData, TriangleList, VertexType};
+use std::collections::HashMap;
+
+use dxrust_core::math::{MatrixD, VectorD};
+use dxrust_model::{
+    BoneWeight,
+    Frame,
+    Mesh,
+    MeshVertex,
+    ModelData,
+    ShapeOffset,
+    TriangleList,
+    VertexType,
+};
 
 use super::{
     super::{
@@ -32,17 +43,30 @@ pub(super) struct ListData<'a> {
     pub(super) triangles: &'a TriangleList,
     pub(super) mesh: &'a Mesh,
     pub(super) frame: &'a Frame,
+    /// シェイプによる、メッシュの頂点ごとの変化。変形しなければ`None`。
+    offsets: Option<&'a [ShapeOffset]>,
 }
 
 impl<'a> ListData<'a> {
-    pub(super) fn new(data: &'a ModelData, list: usize) -> Self {
+    /// `offsets`は、メッシュの番号ごとの、シェイプによる頂点の変化。
+    pub(super) fn new(
+        data: &'a ModelData,
+        list: usize,
+        offsets: &'a HashMap<usize, Vec<ShapeOffset>>,
+    ) -> Self {
         let triangles = &data.triangle_lists()[list];
         let mesh = &data.meshes()[triangles.mesh];
         Self {
             triangles,
             mesh,
             frame: &data.frames()[mesh.frame],
+            offsets: offsets.get(&triangles.mesh).map(Vec::as_slice),
         }
+    }
+
+    /// シェイプで変形しているか。
+    pub(super) const fn is_deformed(&self) -> bool {
+        self.offsets.is_some()
     }
 
     pub(super) fn movement(&self) -> Movement<'a> {
@@ -78,6 +102,7 @@ impl<'a> ListData<'a> {
                 list: self,
                 vertex: &self.mesh.vertices[index],
                 uvs: self.mesh.vertex_uvs(index),
+                offset: self.offsets.map(|offsets| offsets[index]),
             }
         })
     }
@@ -119,30 +144,39 @@ pub(super) struct ListVertex<'a> {
     list: ListData<'a>,
     vertex: &'a MeshVertex,
     uvs: &'a [[f32; 2]],
+    /// シェイプによる変化。
+    offset: Option<ShapeOffset>,
 }
 
 impl<'a> ListVertex<'a> {
-    pub(super) fn position(&self) -> Vector {
-        self.list.frame.positions[self.vertex.position as usize].position
+    /// シェイプで変形した位置。
+    pub(super) fn position(&self) -> VectorD {
+        let position = &self.list.frame.positions[self.vertex.position as usize];
+        let position = to_f64(position.position);
+        self.offset
+            .map_or(position, |offset| position + offset.position)
     }
 
-    /// 長さを1にした、法線、接線、従法線。長さが0なら、0のままにする。
+    /// シェイプで変形して、長さを1にした、法線、接線、従法線。長さが0なら、0のままにする。
+    ///
+    /// シェイプは、接線と従法線の変化を持たない。
     pub(super) fn directions(&self) -> [VectorD; 3] {
-        let normal = &self.list.frame.normals[self.vertex.normal as usize];
+        let source = &self.list.frame.normals[self.vertex.normal as usize];
         // 長さによる誤差が出ないように、`f64`で計算する。
-        [normal.normal, normal.tangent, normal.binormal].map(|vector| {
-            to_f64(vector)
-                .normalize()
-                .unwrap_or(VectorD::new(0.0, 0.0, 0.0))
-        })
+        let [mut normal, tangent, binormal] =
+            [source.normal, source.tangent, source.binormal].map(to_f64);
+        if let Some(offset) = self.offset {
+            normal += offset.normal;
+        }
+        [normal, tangent, binormal]
+            .map(|vector| vector.normalize().unwrap_or(VectorD::new(0.0, 0.0, 0.0)))
     }
 
     /// 動かす前の値。
     pub(super) fn point(&self) -> Point {
-        let Vector { x, y, z } = self.position();
         let [normal, tangent, binormal] = self.directions().map(to_floats);
         Point {
-            position: [x, y, z],
+            position: to_floats(self.position()),
             height: 1.0,
             normal,
             tangent,

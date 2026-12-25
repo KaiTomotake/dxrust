@@ -62,6 +62,32 @@ impl Quad {
         }
     }
 
+    /// 画像の範囲の4つの角の位置から作る。角は、画像の座標が縦横にそろっていれば、どの順でもよい。
+    pub(super) fn from_points(points: &[Point; 4]) -> Self {
+        let bound = |axis: usize, pick: fn(f64, f64) -> f64| {
+            let values = points.map(|point| point.image[axis]);
+            values.into_iter().reduce(pick).unwrap_or_default()
+        };
+        let [left, top] = [0, 1].map(|axis| bound(axis, f64::min));
+        let [right, bottom] = [0, 1].map(|axis| bound(axis, f64::max));
+        let at = |image: [f64; 2]| {
+            let distance = |point: &Point| {
+                (point.image[0] - image[0]).abs() + (point.image[1] - image[1]).abs()
+            };
+            let mut nearest = points[0];
+            for point in points {
+                if distance(point) < distance(&nearest) {
+                    nearest = *point;
+                }
+            }
+            nearest.position
+        };
+        Self {
+            corners: [[left, top], [right, top], [right, bottom], [left, bottom]].map(at),
+            image: [left, top, right, bottom],
+        }
+    }
+
     /// 画像の`center`を`position`に置き、そこを中心に拡大してから、右回りに`angle`だけ回転した四角形。
     pub(super) fn rotated(
         [x, y]: [f64; 2],

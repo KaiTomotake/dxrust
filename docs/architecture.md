@@ -19,6 +19,7 @@
 | `crates/dxrust-codec/src/vorbis/` | Vorbisのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う |
 | `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す。RGBへの変換は`rgb.rs`、映像の時刻に合わせた音声の読み取りは`sound.rs` |
 | `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、フレームの検索や範囲は`frame.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
+| `crates/dxrust-model/src/animation/` | アニメーションとシェイプの計算。取り付けたアニメーションの状態は`attach.rs`、キーの補間は`key.rs`、フレームの姿勢と合成は`pose.rs`、シェイプの強さと頂点の変化は`shape.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
@@ -77,7 +78,12 @@
 | `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs`、周りの画素を使う種類は`spatial.rs`。2つの画像の合成は`graph_blend.rs` |
 | `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`model_material.hlsl`がモデルの材質の画像の計算、`shadow.hlsl`が影の計算、`mask.hlsl`がマスクを使った描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルター、`graph_blend.hlsl`が2つの画像の合成に使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
-| `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`だけがGDIを使う |
+| `crates/dxrust/src/font/source.rs` | 字形の取得元`Source`(GDIのフォントか、フォントデータファイル) |
+| `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`、`font_file.rs`だけがGDIを使う |
+| `crates/dxrust/src/font/data_file.rs` | フォントデータファイルの解析と作成。OSの機能を使わない |
+| `crates/dxrust/src/font/data_font.rs` | フォントデータファイルを読み書きする関数 |
+| `crates/dxrust/src/font/image_font.rs` | 文字の代わりの画像と、代替フォント |
+| `crates/dxrust/src/font/font_file.rs` | インストールしていないフォントの登録`FontFile` |
 | `crates/dxrust/src/font/raster.rs` | 字形の縮小、縁取り、画像への変換。OSの機能を使わない |
 | `crates/dxrust/src/font/atlas.rs` | 字形をテクスチャに並べる`Atlas` |
 | `crates/dxrust/src/font/placement.rs` | 拡大、回転、自由変形した文字列の、字形の四角形の計算。OSの機能を使わない |
@@ -85,7 +91,7 @@
 | `crates/dxrust/src/font/mask.rs` | マスク画面への文字列の描画 |
 | `crates/dxrust/src/font/measure.rs` | 文字列の大きさと、文字ごとの位置を調べる関数 |
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
-| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、描画する関数は`draw.rs` |
+| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、アニメーションは`animation.rs`、シェイプは`shape.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、描画する関数は`draw.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。ストリーム再生のスレッドと、音をつなぐ関数は`stream.rs`、機器への出力は`backend/` |
 | `crates/dxrust/src/music/` | 曲のハンドル`Music`と、MIDIの演奏。演奏するスレッドは`player.rs`、OSの音源への出力は`midi_out.rs` |
@@ -232,7 +238,16 @@ MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel:
 3. `ModelPainter::draw`で、溜めたものを順に描きます。途中で失敗して、モデルの一部だけが描かれるのを防ぐための順序です。
 
 フレームの行列は、`ModelResource::frame_matrix`が決めます。利用者が設定した、親の座標への行列、ワールド座標への行列、
-初期状態の行列(`locals`)の順に、あるものを使います。`ModelData::frame_matrices`が、それを親から順に掛けます。
+アニメーションの結果(`locals`)の順に、あるものを使います。`ModelData::frame_matrices`が、それを親から順に掛けます。
+
+`locals`は、`ModelData::anim_local_matrices`が、初期状態と、取り付けたアニメーション(`AnimPlayback`)から計算します。
+計算した結果は、時間や合成率を変えるまで持ち続けます。`AnimPlayback`はキーを持たないので、`ModelAnimation`が、
+キーを持つモデルの`ModelBase`を`Rc`で共有し、元のモデルを解放した後も使えるようにします。
+1つのアニメーションだけの姿勢を調べる関数は、`locals`ではなく、取り付けたものごとの`AnimPoseCache`を使います。
+キーセットの番号は、`ModelBase`に1回だけ作る`AnimKeySetTable`で引きます。
+
+シェイプで変形するメッシュは、`ModelData::shape_offsets`の変化を加えた頂点バッファ(`DeformedMeshes`)を、モデルごとに持ちます。
+強さか共有する頂点を変えると、次に描くときに作り直します。変形しないメッシュは、`ModelBuffers`の共有の頂点バッファで描きます。CPUで動かす頂点には、ボーンで動かす前に変化を加えます。
 
 行列は`f64`で計算し、頂点をビュー座標に変える行列まで掛けてから`f32`にします。1つの頂点に影響するボーンが8個以下で、
 リスト全体で使うボーンが54個以下の三角形のリストは、GPUで頂点を動かします。それより多いものと、機能レベルが10.0より
@@ -402,8 +417,12 @@ DxLibのシェーダーは、設定していない定数バッファの0から3�
 
 ### フォント
 
-`FontResource::glyph`で、1文字の字形`Glyph`を得ます。キャッシュになければ、`gdi.rs`で得た画像を`raster.rs`で加工して作ります。
+`FontResource::glyph`で、1文字の字形`Glyph`を得ます。キャッシュになければ、`Source`(`gdi.rs`か`data_file.rs`)から得た画像を`raster.rs`で加工して作ります。
 `Glyph`は、本体と縁の画像、置く位置、次の文字までの幅を持ちます。`Rc`で持つので、キャッシュから追い出されても使い続けられます。
+
+文字を使うフォントは、`FontResource::find`で決めます。文字の代わりの画像と、代替フォントも、ここで探します。
+結果の`FoundFont`から、描くもの(`CharShape`)と、間隔の調整を得ます。字間と縁、大きさの補正による位置のずれ、最後の行の高さには、見つけたフォントのものを使い、改行の間隔には、元のフォントのものを使います。
+代替フォントは、登録したフォントが`Font`として持つので、循環すると解放されません。そのため、登録するときに循環を拒みます。
 
 文字列を並べる位置は、`FontResource::arrange`で計算します。描画と計測が同じ結果になるように、どちらもこの関数を使います。`arrange`は、改行も含む文字ごとの位置と、並べ終えた位置を渡します。描画では、字形の画像の位置に直して渡す`layout`を使い、計測(`measure.rs`)では`arrange`を直接使います。
 

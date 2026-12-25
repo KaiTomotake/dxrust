@@ -1,24 +1,30 @@
 //! フォントハンドルと字形。
 //!
-//! `gdi.rs`がGDIから字形を得て、`raster.rs`が濃さを計算し、`cache.rs`が保存する。
-//! 文字の位置の計算は、`FontResource::arrange`にまとめる。描画では、`atlas.rs`が字形をテクスチャに置き、
+//! `gdi.rs`がGDIから、`data_file.rs`がフォントデータファイルから字形を得て、`raster.rs`が濃さを計算し、`cache.rs`が保存する。
+//! `image_font.rs`が、文字の代わりの画像と代替フォントを探す。文字の位置の計算は、`FontResource::arrange`にまとめる。描画では、`atlas.rs`が字形をテクスチャに置き、
 //! `placement.rs`が拡大や回転をした位置を計算し、`draw.rs`が描く。`measure.rs`は、描かずに位置と大きさを返す。
 
 mod atlas;
 mod base_image;
 mod cache;
+mod data_file;
+mod data_font;
 mod default_font;
 mod draw;
 mod enumerate;
+mod font_file;
 mod gdi;
+mod image_font;
 mod mask;
 mod measure;
 mod options;
 mod placement;
 mod raster;
+mod source;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     fmt,
     rc::Rc,
 };
@@ -28,8 +34,10 @@ use dxrust_core::ColorData;
 use self::{
     atlas::Atlas,
     cache::{Glyph, GlyphCache},
-    gdi::{GdiFont, OutlineFormat},
-    raster::{Bitmap, Coverage, EdgePattern, Scale},
+    gdi::GdiFont,
+    image_font::{CharShape, FontImage, FoundFont, Substitution},
+    raster::EdgePattern,
+    source::{FontMetrics, Source},
 };
 pub(crate) use self::{
     default_font::{FontConfig, FontState},
@@ -38,8 +46,17 @@ pub(crate) use self::{
 pub use self::{
     draw::{RotaStringOptions, StringColor},
     enumerate::{check_font_name, enum_font_name, enum_font_name_ex},
+    font_file::FontFile,
     measure::{DrawCharInfo, DrawStringSize},
-    options::{CharSet, FontDrawType, FontOptions, FontType},
+    options::{
+        CharSet,
+        FontDataFileOptions,
+        FontDataOptions,
+        FontDrawType,
+        FontImageBitDepth,
+        FontOptions,
+        FontType,
+    },
 };
 use crate::{
     CoreError,
@@ -52,7 +69,7 @@ use crate::{
 
 /// 文字を描くためのフォントです。DxLibのフォントハンドルに当たります。
 ///
-/// [`Dx::create_font_to_handle`]で作ります。複製すると、字間などの設定も含めて、同じフォントを共有します。
+/// [`Dx::create_font_to_handle`]か[`Dx::load_font_data_to_handle`]などで作ります。複製すると、字間などの設定も含めて、同じフォントを共有します。
 /// すべての複製を破棄すると、フォントを解放します。`DeleteFontToHandle`に当たる関数はありません。
 #[derive(Clone)]
 #[doc(alias = "DeleteFontToHandle")]
@@ -69,7 +86,7 @@ impl fmt::Debug for Font {
 
 /// フォントの資源。
 struct FontResource {
-    gdi: GdiFont,
+    source: Source,
     /// 実際に使っている設定。
     options: FontOptions,
     /// 縁のないフォントでは`None`。
@@ -85,6 +102,10 @@ struct FontResource {
     line_space: Cell<Option<i32>>,
     cache: RefCell<GlyphCache>,
     atlas: RefCell<Atlas>,
+    /// 文字の代わりに描く画像。
+    images: RefCell<HashMap<char, Rc<FontImage>>>,
+    /// 代替フォント。たどっても、自身には戻らない。
+    substitutions: RefCell<Vec<Substitution>>,
 }
 
 /// 文字を並べ終えた位置。
@@ -96,6 +117,17 @@ struct LayoutEnd {
     length: i64,
     /// 最初の行から見た、最後の行の位置。
     line: i64,
+    /// 最後の行の高さ。最後の文字に使ったフォントの、1行分の高さ。
+    line_height: i64,
+}
+
+/// 文字の並べ方。
+#[derive(Debug, Clone, Copy)]
+struct ArrangeOptions {
+    /// 改行を無視するか。
+    ignore_lf: bool,
+    /// 文字の代わりの画像を使うか。
+    uses_images: bool,
 }
 
 /// 並べた1文字。位置は、文字の並ぶ向きと、行の並ぶ向きで表す。
@@ -109,15 +141,50 @@ struct ArrangedChar {
     /// 最初の行から見た、行の位置。
     line: i64,
     /// 改行では`None`。
-    glyph: Option<Rc<Glyph>>,
+    found: Option<FoundChar>,
+}
+
+/// 並べた文字に使うもの。
+struct FoundChar {
+    font: FoundFont,
+    shape: CharShape,
+}
+
+impl FoundChar {
+    /// 字間を含み、文字の組ごとの調整を含まない、次の文字までの間隔。`main`は、文字列に指定したフォント。
+    fn width(&self, main: &FontResource) -> i64 {
+        i64::from(self.shape.advance()) + i64::from(self.font.resource(main).space.get())
+    }
+}
+
+/// 描く位置を決めた1文字。
+struct PlacedChar<'a> {
+    /// 文字列の始まりから見た、左上の位置。
+    x: i64,
+    y: i64,
+    /// 最初の行から見た、行の位置。
+    line: i64,
+    /// 使うフォント。
+    font: &'a FontResource,
+    shape: &'a CharShape,
 }
 
 impl Resource for FontResource {
     const HANDLE_TYPE: Option<HandleType> = Some(HandleType::Font);
 
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "名前 {}、大きさ {}", self.gdi.name, self.options.size)
+        write!(
+            f,
+            "名前 {}、大きさ {}",
+            self.metrics().name,
+            self.options.size
+        )
     }
+}
+
+/// `i32`に収まらない位置を、端に寄せる。
+fn clamp(value: i64) -> i32 {
+    value.clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
 /// 異体字の番号を表す文字か。
@@ -128,16 +195,22 @@ pub(crate) fn is_variation(ch: char) -> bool {
 impl FontResource {
     fn new(inner: &Inner, options: &FontOptions) -> Result<Self, Error> {
         options.validate()?;
-        let gdi = GdiFont::new(options)?;
+        let source = Source::Gdi(GdiFont::new(options)?);
+        Self::with_source(inner, source, options)
+    }
+
+    /// `options`のうち、`source`で決まる項目は、その値に置き換える。
+    fn with_source(inner: &Inner, source: Source, options: &FontOptions) -> Result<Self, Error> {
+        let metrics = source.metrics();
         let edge = match options.edge_size {
             0 => None,
             size => Some(EdgePattern::new(size)?),
         };
         let edge_size = i32::from(options.edge_size) * 2;
-        let height = (gdi.height + edge_size + 1) / 2 * 2;
-        let max_width = ((gdi.max_width + edge_size + 7) / 8 * 8).max(height);
+        let height = (metrics.height + edge_size + 1) / 2 * 2;
+        let max_width = ((metrics.max_width + edge_size + 7) / 8 * 8).max(height);
 
-        let color_data = match (gdi.font_type, options.cache_color_bit_depth) {
+        let color_data = match (metrics.font_type, options.cache_color_bit_depth) {
             (FontType::Normal, _) => ColorData::A1R5G5B5,
             (_, GraphColorBitDepth::Bit16) => ColorData::ARGB4,
             (_, GraphColorBitDepth::Bit32) => ColorData::ARGB8,
@@ -152,12 +225,12 @@ impl FontResource {
         );
         Ok(Self {
             options: FontOptions {
-                name: Some(gdi.name.clone()),
-                font_type: gdi.font_type,
-                char_set: Some(gdi.char_set),
+                name: Some(metrics.name.clone()),
+                font_type: metrics.font_type,
+                char_set: Some(metrics.char_set),
                 ..options.clone()
             },
-            gdi,
+            source,
             edge,
             color_data,
             max_width,
@@ -166,16 +239,25 @@ impl FontResource {
             line_space: Cell::new(None),
             cache: RefCell::new(GlyphCache::new(capacity)),
             atlas: RefCell::default(),
+            images: RefCell::default(),
+            substitutions: RefCell::default(),
         })
     }
 
-    fn line_space(&self) -> i32 {
-        self.line_space
-            .get()
-            .unwrap_or(self.height - self.gdi.add_height)
+    fn metrics(&self) -> &FontMetrics {
+        self.source.metrics()
     }
 
-    /// 字形を返す。キャッシュになければ、作って加える。
+    /// 1行分の高さ。
+    fn line_height(&self) -> i32 {
+        self.height - self.metrics().add_height
+    }
+
+    fn line_space(&self) -> i32 {
+        self.line_space.get().unwrap_or(self.line_height())
+    }
+
+    /// このフォントの字形を返す。代替フォントは使わない。キャッシュになければ、作って加える。
     fn glyph(&self, ch: char, variation: Option<char>) -> Result<Rc<Glyph>, Error> {
         let key = (ch, variation);
         if let Some(glyph) = self.cache.borrow().get(key) {
@@ -186,77 +268,20 @@ impl FontResource {
         Ok(glyph)
     }
 
-    fn create_glyph(&self, ch: char, variation: Option<char>) -> Result<Glyph, Error> {
-        let bit16 = self.color_data != ColorData::ARGB8;
-        let format = match (self.gdi.font_type, bit16) {
-            (FontType::AntiAliasing, true) => OutlineFormat::Gray16,
-            (FontType::AntiAliasing, false) => OutlineFormat::Gray64,
-            _ => OutlineFormat::Mono,
-        };
-        let outline = self.gdi.outline(ch, variation, format)?;
-        let scale = self.gdi.scale;
-        let size = scale.size() as i32;
-        // 4分の1画素を加えてから切り捨てる。
-        let shrink = |value: i32| (value + size / 4).div_euclid(size);
-        let edge_size = i32::from(self.options.edge_size) * 2;
-        let advance = shrink(outline.advance) + edge_size;
-        let bitmap = Bitmap {
-            width: outline.width,
-            pitch: outline.pitch,
-            data: &outline.data,
-        };
-        if outline.width == 0 || outline.data.len() < outline.pitch {
-            return Ok(Glyph {
-                x: 0,
-                y: 0,
-                advance,
-                body: None,
-                edge: None,
-                slot: Cell::default(),
-            });
-        }
-        let coverage = match (scale, format) {
-            _ if self.gdi.uses_text_out() => Coverage::from_gray(&bitmap, 1)?,
-            (Scale::X1, OutlineFormat::Mono) => Coverage::from_mono(&bitmap)?,
-            (Scale::X1, OutlineFormat::Gray16) => Coverage::from_gray(&bitmap, 16)?,
-            (Scale::X1, OutlineFormat::Gray64) => Coverage::from_gray(&bitmap, 64)?,
-            _ => {
-                let skip_y = outline.y.rem_euclid(size) as usize;
-                Coverage::from_scaled_mono(&bitmap, scale, skip_y, bit16)?
-            }
-        };
-        let (body, edge) = match &self.edge {
-            Some(pattern) => {
-                let (body, edge) = coverage.with_edge(pattern)?;
-                (body, Some(edge))
-            }
-            None => (coverage, None),
-        };
-        let to_image =
-            |coverage: &Coverage| coverage.to_image(self.color_data, self.options.premul_alpha);
-        Ok(Glyph {
-            x: shrink(outline.x),
-            y: outline.y.div_euclid(size),
-            advance,
-            body: Some(to_image(&body)?),
-            edge: edge.as_ref().map(to_image).transpose()?,
-            slot: Cell::default(),
-        })
-    }
-
-    /// `text`の文字を順に並べ、`place`に渡す。`ignore_lf`なら、改行を無視し、`place`にも渡さない。
+    /// `text`の文字を順に並べ、`place`に渡す。改行を無視するなら、`place`にも渡さない。
     fn arrange(
         &self,
         text: &str,
-        ignore_lf: bool,
+        options: ArrangeOptions,
         mut place: impl FnMut(ArrangedChar) -> Result<(), Error>,
     ) -> Result<LayoutEnd, Error> {
         let line_space = i64::from(self.line_space());
-        let space = i64::from(self.space.get());
+        let line_height = i64::from(self.line_height());
         let mut end = LayoutEnd {
             position: 0,
             length: 0,
             line: 0,
+            line_height,
         };
         let mut chars = text.char_indices().peekable();
         while let Some((index, ch)) = chars.next() {
@@ -266,67 +291,85 @@ impl FontResource {
                 variation: None,
                 position: end.position,
                 line: end.line,
-                glyph: None,
+                found: None,
             };
             if ch == '\n' {
-                if !ignore_lf {
+                if !options.ignore_lf {
                     place(arranged)?;
                     end.position = 0;
                     end.line += line_space;
+                    end.line_height = line_height;
                 }
                 continue;
             }
             let variation = chars
                 .next_if(|(_, ch)| is_variation(*ch))
                 .map(|(_, variation)| variation);
-            let glyph = self.glyph(ch, variation)?;
-            end.position += i64::from(glyph.advance) + space;
+            let font = self.find(ch, variation, options.uses_images)?;
+            let shape = font.shape(self, ch, variation)?;
+            let found = FoundChar { font, shape };
+            end.position += found.width(self);
+            end.line_height = i64::from(found.font.resource(self).line_height());
             if let Some((_, next)) = chars.peek() {
-                end.position += i64::from(self.kerning(ch, *next));
+                end.position += i64::from(found.font.kerning(self, ch, *next));
             }
             end.length = end.length.max(end.position);
             place(ArrangedChar {
                 variation,
-                glyph: Some(glyph),
+                found: Some(found),
                 ..arranged
             })?;
         }
         Ok(end)
     }
 
-    /// 2つの文字を続けて並べるときの、間隔の調整。
+    /// このフォントで、2つの文字を続けて並べるときの、間隔の調整。
     fn kerning(&self, first: char, second: char) -> i32 {
-        self.gdi
+        self.metrics()
             .kerning
             .get(&(first, second))
             .copied()
             .unwrap_or_default()
     }
 
-    /// `text`の文字ごとに、文字列の始まりから見た画像の左上の位置と字形を、`place`に渡す。
+    /// 大きさの補正に合わせて、文字を行の始まりの側に寄せる距離。
+    fn line_shift(&self) -> i32 {
+        self.metrics().add_height / 2
+    }
+
+    /// `text`の文字ごとに、描くものとその位置を、`place`に渡す。
     ///
-    /// `vertical`なら、文字を上から下へ、行を右から左へ並べる。`ignore_lf`なら、改行を無視する。
-    /// 見えない文字も、画像のない字形として渡す。改行は渡さない。
+    /// `vertical`なら、文字を上から下へ、行を右から左へ並べる。文字の向きは変えない。
+    /// 見えない文字も渡す。改行は渡さない。
     fn layout(
         &self,
         text: &str,
         vertical: bool,
-        ignore_lf: bool,
-        mut place: impl FnMut(i64, i64, &Glyph) -> Result<(), Error>,
+        options: ArrangeOptions,
+        mut place: impl FnMut(PlacedChar<'_>) -> Result<(), Error>,
     ) -> Result<LayoutEnd, Error> {
-        // 大きさの補正で増えた高さの半分だけ、行の始まりの側に寄せる。
-        let offset = i64::from(self.gdi.add_height / 2);
-        self.arrange(text, ignore_lf, |arranged| {
-            let Some(glyph) = arranged.glyph else {
+        self.arrange(text, options, |arranged| {
+            let Some(FoundChar { font, shape }) = &arranged.found else {
                 return Ok(());
             };
+            let (offset_x, offset_y) = font.offset();
+            let font = font.resource(self);
+            // 大きさの補正で増えた高さの半分だけ、行の始まりの側に寄せる。
+            let shift = i64::from(font.line_shift());
             let (position, line) = (arranged.position, arranged.line);
             let (x, y) = if vertical {
-                (-line - offset, position)
+                (-line - shift, position)
             } else {
-                (position, line - offset)
+                (position, line - shift)
             };
-            place(x + i64::from(glyph.x), y + i64::from(glyph.y), &glyph)
+            let (shape_x, shape_y) = shape.position();
+            place(PlacedChar {
+                x: x + offset_x + i64::from(shape_x),
+                y: y + offset_y + i64::from(shape_y),
+                line,
+                font,
+                shape,
+            })
         })
     }
 }
@@ -362,9 +405,11 @@ impl Font {
 
     /// 改行のない`text`の次に、文字を並べる位置。
     pub(crate) fn line_width(&self, inner: &Inner, text: &str) -> Result<i64, Error> {
-        let end = self
-            .get(inner)?
-            .layout(text, false, true, |_, _, _| Ok(()))?;
+        let options = ArrangeOptions {
+            ignore_lf: true,
+            uses_images: true,
+        };
+        let end = self.get(inner)?.arrange(text, options, |_| Ok(()))?;
         Ok(end.position)
     }
 
@@ -430,7 +475,7 @@ impl Dx {
     ///
     /// [`Dx::font_state_to_handle`]と同じです。
     pub fn font_name_to_handle(&self, font: &Font) -> Result<String, Error> {
-        Ok(font.get(self.enter())?.gdi.name.clone())
+        Ok(font.get(self.enter())?.metrics().name.clone())
     }
 
     /// 文字の大きさを返します。`GetFontSizeToHandle`に当たります。作るときに指定した値です。
@@ -478,7 +523,7 @@ impl Dx {
     ///
     /// [`Dx::font_state_to_handle`]と同じです。
     pub fn font_ascent_to_handle(&self, font: &Font) -> Result<i32, Error> {
-        Ok(font.get(self.enter())?.gdi.ascent)
+        Ok(font.get(self.enter())?.metrics().ascent)
     }
 
     /// 字間を設定します。`SetFontSpaceToHandle`に当たります。既定値は0です。負の値で狭くなります。
@@ -524,11 +569,12 @@ impl Dx {
     /// 1つの文字を描くときの情報を返します。`GetFontCharInfo`に当たります。
     ///
     /// `text`の最初の文字を調べます。続きに異体字の番号を表す文字(U+E0100からU+E01EF)があれば、その異体字を調べます。
+    /// 文字の代わりの画像や、代替フォントの文字を使う場合は、その位置と大きさを返します。
     ///
     /// # Errors
     ///
     /// - `text`が空のとき: [`CoreError::InvalidArgument`]
-    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)
+    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)。フォントデータファイルに字形がないときは[`FontError::GlyphNotFound`](crate::FontError::GlyphNotFound)
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`](crate::ImageError::OutOfMemory)
     /// - ほかは、[`Dx::font_state_to_handle`]と同じです。
     #[doc(alias = "GetFontCharInfoWithStrLen")]
@@ -538,12 +584,18 @@ impl Dx {
         let ch = chars
             .next()
             .ok_or(CoreError::invalid_argument("text", "文字がありません"))?;
-        let glyph = resource.glyph(ch, chars.next().filter(|ch| is_variation(*ch)))?;
-        let (size_x, size_y) = glyph.size();
+        let variation = chars.next().filter(|ch| is_variation(*ch));
+        let font = resource.find(ch, variation, true)?;
+        let shape = font.shape(resource, ch, variation)?;
+        let (x, y) = shape.position();
+        let (offset_x, offset_y) = font.offset();
+        let (size_x, size_y) = shape.size();
         Ok(FontCharInfo {
-            draw_x: glyph.x,
-            draw_y: glyph.y - resource.gdi.add_height / 2,
-            next_char_x: glyph.advance,
+            draw_x: clamp(i64::from(x) + offset_x),
+            draw_y: clamp(
+                i64::from(y) + offset_y - i64::from(font.resource(resource).line_shift()),
+            ),
+            next_char_x: shape.advance(),
             size_x,
             size_y,
         })
