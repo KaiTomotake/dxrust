@@ -5,6 +5,11 @@ use dxrust_core::math::{Vector, VectorD};
 use super::math::Basis;
 use crate::RigidBodyShape;
 
+/// 最も大きい慣性モーメントに対する、ほかの軸の慣性モーメントの割合の下限。
+///
+/// 長さが半径の30倍ほどのカプセルの割合に当たる。これより細い形だけに影響する。
+const MIN_INERTIA_RATIO: f64 = 1e-3;
+
 /// 剛体の形。中心が原点にある。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Shape {
@@ -37,7 +42,15 @@ impl Shape {
     }
 
     /// 質量が1のときの、各軸の慣性モーメント。
+    ///
+    /// 太さのない形では、長さの方向の軸だけが0になり、どんな力でも無限に速く回る。[`MIN_INERTIA_RATIO`]で下限を決める。
     pub fn inertia(&self) -> [f64; 3] {
+        let inertia = self.exact_inertia();
+        let min = inertia.into_iter().fold(0.0, f64::max) * MIN_INERTIA_RATIO;
+        inertia.map(|value| value.max(min))
+    }
+
+    fn exact_inertia(&self) -> [f64; 3] {
         match *self {
             Self::Round {
                 radius,

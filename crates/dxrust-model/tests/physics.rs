@@ -586,6 +586,35 @@ fn 摩擦の係数の積で滑るか止まるかが決まる() {
 }
 
 #[test]
+fn 摩擦が斜面の傾きにわずかに足りなければ滑る() {
+    let angle = 0.3_f64;
+    let slope = turn(2, angle);
+    // 傾きの正接が、滑り始める係数になる。その5%下と5%上。
+    for (rate, slides) in [(0.95, true), (1.05, false)] {
+        let sliding = RigidBody {
+            friction: (angle.tan() * rate) as f32,
+            group_target: ALL,
+            ..body(
+                RigidBodyShape::Box,
+                f(0.5, 0.25, 0.5),
+                RigidBodyType::Physics,
+            )
+        };
+        let start = at(0.0, 0.25, 0.0) * slope;
+        let bodies = vec![(floor().0, at(0.0, -1.0, 0.0) * slope), (sliding, start)];
+        let mut scene = Scene::new(bodies, vec![], f(0.0, -G as f32, 0.0));
+        scene.run(180);
+        let moved = (scene.position(1) - position(&start)).size();
+        if slides {
+            let expected = G * angle.sin() * (1.0 - rate) * 3.0 * 3.0 / 2.0;
+            assert!((moved - expected).abs() <= G * angle.sin() * (1.0 - rate) * 3.0 * H * 2.0);
+        } else {
+            assert!(moved <= G * H * H, "{moved}");
+        }
+    }
+}
+
+#[test]
 fn 反発力の積の割合の速さで跳ね返る() {
     for (recoil, other) in [(0.5_f32, 1.0_f32), (1.0, 0.8), (0.0, 1.0)] {
         let (floor, floor_pose) = floor();
@@ -1816,8 +1845,9 @@ fn 二つの剛体の間の力は運動量と角運動量を変えない() {
             momentum += middle.cross(velocity).z * mass + 0.4 * 0.25 * mass * spin;
             moved = moved.max(velocity.size());
         }
-        // 加わる力は、始めに伸びた長さとばねの固さの積以下で、腕の長さは2.5以下。
-        assert!(momentum.abs() <= 30.0 * 0.5 * 2.5 * H, "{momentum}");
+        // 力は2つの剛体の間だけに働くので、始めの0のまま変わらない。前後の姿勢の差から求める値の誤差は、
+        // それぞれの剛体の角運動量に、1回に回る角度の2乗を掛けた程度。
+        assert!(momentum.abs() <= 0.02, "{momentum}");
     }
     assert!(moved > 1.0);
 }
@@ -2203,5 +2233,141 @@ fn 固いばねで網の形につないだ剛体は揺れが収まる() {
                 assert_near(scene.position(index), position(before), tolerance);
             }
         }
+    }
+}
+
+/// 棒のように、1つの軸の周りの慣性がないか、とても小さい形。
+#[test]
+fn 太さのない剛体をつないだ鎖も離れない() {
+    let shapes = [
+        (RigidBodyShape::Capsule, f(0.0, 1.0, 0.0)),
+        (RigidBodyShape::Capsule, f(1e-6, 1.0, 0.0)),
+        (RigidBodyShape::Capsule, f(-1.0, 1.0, 0.0)),
+        (RigidBodyShape::Box, f(0.5, 0.0, 0.0)),
+        (RigidBodyShape::Box, f(0.0, 0.5, 0.0)),
+        (RigidBodyShape::Box, f(0.0, 0.0, 0.5)),
+        (RigidBodyShape::Box, f(0.0, 0.0, 0.0)),
+        (RigidBodyShape::Sphere, f(0.0, 0.0, 0.0)),
+    ];
+    for (shape, size) in shapes {
+        for range in [0.0_f32, 0.3, 0.5, 1.0] {
+            let part = body(shape, size, RigidBodyType::Physics);
+            let mut bodies = vec![(fixed_ball(), MatrixD::IDENTITY)];
+            bodies.extend((1..4).map(|index| (part.clone(), at(0.0, -f64::from(index), 0.0))));
+            let joints = (1..4)
+                .map(|index| Joint {
+                    constrain_rotation: [f(-range, -range, -range), f(range, range, range)],
+                    ..joint(index - 1, index, f(0.0, 0.5 - index as f32, 0.0))
+                })
+                .collect();
+            let mut scene = Scene::new(bodies, joints, f(0.0, -G as f32, 0.0));
+            for step in 0..600_u32 {
+                let phase = f64::from(step) * 0.05;
+                scene.frames[0] =
+                    turn(1, phase.cos()) * turn(2, phase.sin()) * at(phase.sin() * 3.0, 0.0, 0.0);
+                scene.advance(H);
+                for index in 1..4 {
+                    let distance = (scene.position(index) - scene.position(0)).size();
+                    // つなぎ目が開かなければ、根から剛体の中心までの長さは、初めの姿勢の長さを超えない。
+                    // 根の速さ9で、1回の計算の間に動く長さだけ、開いてもよい。
+                    assert!(
+                        distance <= index as f64 + 9.0 * H,
+                        "{shape:?} {size:?} {range} {step}回 {index} {distance}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn 接触したまま初期化しても前の力を残さない() {
+    let scene = || {
+        let held = RigidBody {
+            group_target: ALL,
+            friction: 0.5,
+            ..body(
+                RigidBodyShape::Box,
+                f(0.5, 0.5, 0.5),
+                RigidBodyType::Physics,
+            )
+        };
+        Scene::new(
+            vec![floor(), (held, at(0.0, 0.5, 0.0))],
+            vec![],
+            f(3.0, -G as f32, 1.0),
+        )
+    };
+    let mut used = scene();
+    // 床に強く押し付ける。
+    used.physics.set_world_gravity(f(300.0, -5000.0, 0.0));
+    used.run(2);
+    used.physics.set_world_gravity(f(3.0, -G as f32, 1.0));
+    used.physics.reset_state();
+    let mut fresh = scene();
+    for _ in 0..30 {
+        used.run(1);
+        fresh.run(1);
+        assert_eq!(used.poses, fresh.poses);
+    }
+}
+
+#[test]
+fn 減衰は0から1までに収める() {
+    for (damping, limited) in [(-0.5_f32, 0.0_f32), (1.5, 1.0)] {
+        let scene = |damping| {
+            let part = RigidBody {
+                position_damping: damping,
+                rotation_damping: damping,
+                ..ball(0.5)
+            };
+            let spring = Joint {
+                constrain_position: [f(-9.0, -9.0, -9.0), f(9.0, 9.0, 9.0)],
+                constrain_rotation: [f(-1.0, 0.0, 0.0), f(1.0, 0.0, 0.0)],
+                spring_position: f(5.0, 0.0, 0.0),
+                spring_rotation: f(1.0, 0.0, 0.0),
+                ..joint(0, 1, Vector::default())
+            };
+            let bodies = vec![(fixed_ball(), MatrixD::IDENTITY), (part, MatrixD::IDENTITY)];
+            let mut scene = Scene::new(bodies, vec![spring], f(0.0, -G as f32, 0.0));
+            scene.frames[1] = turn(0, 0.5) * at(1.0, 0.0, 0.0);
+            scene.run(30);
+            scene.poses
+        };
+        assert_eq!(scene(damping), scene(limited));
+    }
+}
+
+#[test]
+fn ないフレームや剛体の番号はエラーになる() {
+    let physics = |frame, pair: [Option<usize>; 2]| Physics {
+        world_gravity: 0.0,
+        rigid_bodies: vec![
+            RigidBody {
+                target_frame: frame,
+                ..ball(0.5)
+            };
+            2
+        ],
+        joints: vec![Joint {
+            rigid_body_a: pair[0],
+            rigid_body_b: pair[1],
+            ..joint(0, 1, Vector::default())
+        }],
+    };
+    let frames = [MatrixD::IDENTITY; 3];
+    let create = |frame, pair| ModelPhysics::new(&physics(frame, pair), &frames);
+    for pair in [[Some(0), Some(1)], [None, Some(1)], [Some(1), None]] {
+        assert!(create(Some(2), pair).is_ok());
+        assert!(create(None, pair).is_ok());
+    }
+    let reason = |frame, pair| match create(frame, pair) {
+        Err(ModelError::Corrupted { reason }) => reason,
+        result => panic!("{result:?}"),
+    };
+    let pair = [Some(0), Some(1)];
+    assert_eq!(reason(Some(3), pair), "剛体のフレームが不正です");
+    for pair in [[Some(2), Some(1)], [Some(0), Some(2)], [None, Some(2)]] {
+        assert_eq!(reason(Some(2), pair), "ジョイントの剛体が不正です");
     }
 }

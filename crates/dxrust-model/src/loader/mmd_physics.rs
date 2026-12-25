@@ -28,15 +28,45 @@ use crate::{
 /// ボーンの番号がない剛体が付くボーンと、剛体の動きを反映しないボーンの名前。
 const CENTER_BONE: &str = "センター";
 
-/// 計算の量の上限。最も時間のかかる内容で、約1分半に当たる。動きのファイルごとに数える。
+/// 計算の量の上限。最も時間のかかる内容で、6分から8分に当たる。動きのファイルごとに数える。
 ///
-/// 剛体とジョイントが300個ずつのモデルの、5分の動きを計算できる。[`PhysicsCalcPrecision`](crate::PhysicsCalcPrecision)で
-/// 計算を細かくすれば、剛体の計算の上限は、その分だけ増やす。
-const MAX_WORK: u64 = 1 << 33;
+/// 剛体が300個、輪のあるスカートのようにジョイントが600個のモデルの、5分の動きの約2倍に当たる。
+/// [`PhysicsCalcPrecision`](crate::PhysicsCalcPrecision)で計算を細かくすれば、剛体の計算の上限は、その分だけ増やす。
+const MAX_WORK: u64 = 1 << 35;
 
-/// `pose_work`は、ボーンの姿勢の計算の量、`work`は、`division`倍に細かくした剛体の計算の量。
-fn is_too_much(pose_work: u64, work: u64, division: u64) -> bool {
-    pose_work.saturating_add(work / division) > MAX_WORK
+/// 1つの動きの、計算の量の検査。
+struct WorkLimit {
+    max: u64,
+    /// ボーンの姿勢の計算の量。
+    pose_work: u64,
+    /// 剛体の計算を細かくする倍率。
+    division: u64,
+    /// 剛体の計算を進める回数。細かくする前の、60分の1秒ごとの回数。
+    step_num: u64,
+}
+
+impl WorkLimit {
+    /// `work`は、`division`倍に細かくした剛体の計算の量。
+    fn check(&self, work: u64) -> Result<()> {
+        if self.pose_work.saturating_add(work / self.division) > self.max {
+            return Err(ModelError::TooLarge {
+                reason: "物理演算の計算の量",
+            });
+        }
+        Ok(())
+    }
+
+    /// `done`回進めるまでの計算の量`work`から、上限を超えるかを調べる。
+    ///
+    /// 上限の16分の1を使った後は、それまでの平均のまま進むと上限の2倍を超えるときも、待たせずにエラーにする。
+    fn check_progress(&self, work: u64, done: u64) -> Result<()> {
+        self.check(work)?;
+        if work / self.division < self.max / 16 {
+            return Ok(());
+        }
+        let expected = u128::from(work) * u128::from(self.step_num) / u128::from(done.max(1));
+        self.check(u64::try_from(expected / 2).unwrap_or(u64::MAX))
+    }
 }
 
 /// 動きの始めの姿勢で、剛体が落ち着くまで待つ時間。単位は秒。
@@ -198,6 +228,7 @@ pub struct Simulation {
     /// 60分の1秒を分ける回数。
     division: u32,
     is_loop: bool,
+    max_work: u64,
 }
 
 impl MotionPhysics<'_> {
@@ -246,6 +277,7 @@ impl MotionPhysics<'_> {
             driven,
             division: options.physics_calc_precision.division(),
             is_loop,
+            max_work: MAX_WORK,
         }))
     }
 }
@@ -269,18 +301,16 @@ impl Simulation {
         let loop_num = if self.is_loop { LOOP_NUM } else { 1 };
         let calc_num = frame_num * u64::from(loop_num);
         let pose_work = calc_num.saturating_mul(ik.step_num() * 8 + used.len() as u64 * 20);
-        let division = u64::from(self.division);
-        let check_work = |work: u64| {
-            if is_too_much(pose_work, work, division) {
-                return Err(ModelError::TooLarge {
-                    reason: "物理演算の計算の量",
-                });
-            }
-            Ok(())
+        let limit = WorkLimit {
+            max: self.max_work,
+            pose_work,
+            division: self.division.into(),
+            step_num: u64::from(SETTLING_TIME * STEPS_PER_SECOND) + calc_num - 1,
         };
         // 途中で上限を超えることが分かっていれば、始めない。
-        let step_num = u64::from(SETTLING_TIME * STEPS_PER_SECOND) + calc_num;
-        check_work((self.rig.world).min_work(step_num.saturating_mul(division)))?;
+        let step_num = limit.step_num.saturating_mul(limit.division);
+        limit.check(self.rig.world.min_work(step_num))?;
+        let mut done = 0;
         let mut keys = ik.keys(
             &self.driven,
             u64::from(end_frame) * u64::from(steps) + 1,
@@ -311,7 +341,8 @@ impl Simulation {
                 for _ in 0..step_num {
                     let time = 1.0 / f64::from(STEPS_PER_SECOND);
                     self.rig.advance(base, time, self.division);
-                    check_work(self.rig.world.work())?;
+                    done += 1;
+                    limit.check_progress(self.rig.world.work(), done)?;
                 }
 
                 for (frame, result) in self.rig.driven() {
@@ -360,16 +391,102 @@ impl Simulation {
 
 #[cfg(test)]
 mod tests {
+    use dxrust_core::math::{QuaternionD, VectorD};
+
     use super::*;
+    use crate::{SourceFrame, loader::mmd_ik::PoseSteps};
 
     #[test]
     fn 細かく計算するときは剛体の計算の量の上限だけが増える() {
         for division in [1, 32] {
-            let work = (MAX_WORK - 100) * division;
-            assert!(!is_too_much(100, work, division));
-            assert!(is_too_much(101, work, division));
-            assert!(is_too_much(100, work + division, division));
-            assert!(is_too_much(u64::MAX, work, division));
+            let limit = |pose_work| WorkLimit {
+                max: 10_000,
+                pose_work,
+                division,
+                step_num: 1,
+            };
+            let work = 9_900 * division;
+            assert!(limit(100).check(work).is_ok());
+            assert!(limit(101).check(work).is_err());
+            assert!(limit(100).check(work + division).is_err());
+            assert!(limit(u64::MAX).check(work).is_err());
         }
+    }
+
+    #[test]
+    fn 平均のまま進むと上限の2倍を超えるときは早くエラーにする() {
+        for division in [1, 32] {
+            let limit = WorkLimit {
+                max: 16_000,
+                pose_work: 1_000,
+                division,
+                step_num: 300,
+            };
+            // 残りも同じ量なら、剛体の計算は、`1000 * 300 / done`になる。
+            let work = 1_000 * division;
+            assert!(limit.check_progress(work, 10).is_ok());
+            assert!(limit.check_progress(work, 9).is_err());
+            // 上限の16分の1までは、始めだけ多いかもしれないので待つ。
+            assert!(limit.check_progress(work - 1, 1).is_ok());
+            // 終わりまで進んだときの上限は、`max`のまま。
+            assert!(limit.check_progress(15_000 * division, 300).is_ok());
+            assert!(limit.check_progress(15_001 * division, 300).is_err());
+        }
+    }
+
+    /// 重なった箱が押し合う、始めからは分からない計算の量を持つ動き。
+    fn crowd(max_work: u64) -> (Result<HashMap<usize, BakedPose>>, u64) {
+        const BODY_NUM: usize = 10;
+        let frames = vec![SourceFrame::default(); BODY_NUM];
+        let ik = IkRig::new(&frames, PoseSteps::default());
+        let boxed = |frame| RigidBody {
+            name: String::new(),
+            target_frame: Some(frame),
+            group_index: 0,
+            group_target: 1,
+            shape: RigidBodyShape::Box,
+            size: Vector::new(1.0, 1.0, 1.0),
+            position: Vector::new(0.1 * frame as f32, 0.0, 0.0),
+            rotation: Vector::default(),
+            weight: 1.0,
+            position_damping: 1.0,
+            rotation_damping: 1.0,
+            recoil: 0.0,
+            friction: 0.0,
+            body_type: RigidBodyType::Physics,
+            no_copy_to_bone: false,
+        };
+        let physics = Physics {
+            world_gravity: 0.0,
+            rigid_bodies: (0..BODY_NUM).map(boxed).collect(),
+            joints: Vec::new(),
+        };
+        let rig = PhysicsRig::new(&physics, |_| Rigid::IDENTITY, |_| true).expect("作れること");
+        let min_work = rig.world.min_work(240);
+        let simulation = Simulation {
+            rig,
+            driven: (0..BODY_NUM).collect(),
+            division: 1,
+            is_loop: false,
+            max_work,
+        };
+        let motion = |_, _| (VectorD::new(0.0, 0.0, 0.0), QuaternionD::IDENTITY);
+        let mut budget = KeyBudget::default();
+        let result = simulation.bake(&ik, 30, 1, &motion, &|_, _| 0.0, &mut budget);
+        (result, min_work)
+    }
+
+    #[test]
+    fn 始めてから増えた計算の量も調べる() {
+        let (result, min_work) = crowd(u64::MAX);
+        assert_eq!(result.expect("上限がなければ計算できること").len(), 10);
+        // 接触のない場合の量は、上限の半分より少ない。
+        let max_work = min_work * 2;
+        assert!(matches!(
+            crowd(max_work).0,
+            Err(ModelError::TooLarge {
+                reason: "物理演算の計算の量"
+            })
+        ));
     }
 }

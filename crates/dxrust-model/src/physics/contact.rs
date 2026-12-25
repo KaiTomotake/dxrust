@@ -825,4 +825,45 @@ mod tests {
         assert!((point.distance + 0.1).abs() < 1e-9);
         assert!((point.position - VectorD::new(3.0, SQRT_2 - 0.05, 5.0)).size() < 1e-9);
     }
+
+    #[test]
+    fn 減らした後の接点もすべての向きを支える() {
+        let boxed = |height: f64, turn: f64| Collider {
+            shape: Shape::new(RigidBodyShape::Box, Vector::new(1.0, 1.0, 1.0)),
+            position: VectorD::new(0.0, height, 0.0),
+            basis: Basis::new(rotation_vector(VectorD::new(0.0, turn, 0.0))),
+        };
+        let mut points = Points::default();
+        // 重なる面は正八角形で、頂点が8個ある。
+        let upper = boxed(1.99, std::f64::consts::FRAC_PI_4);
+        collide(&boxed(0.0, 0.0), &upper, 0.0, &mut points);
+        assert_eq!(points.points.len(), MAX_POINT_NUM);
+        for step in 0..16 {
+            let (sin, cos) = (f64::from(step) * std::f64::consts::FRAC_PI_8).sin_cos();
+            let reach = (points.points.iter())
+                .map(|point| point.position.x * cos + point.position.z * sin)
+                .fold(f64::NEG_INFINITY, f64::max);
+            // 4個を90度ごとに選べば、どの向きにも、中心から頂点までの長さの`cos(45度)`倍まで届く。
+            let corner = (4.0 - 2.0 * 2.0_f64.sqrt()).sqrt() * 2.0_f64.sqrt() / 2.0;
+            assert!(corner > 0.76);
+            assert!(reach >= corner - 1e-6, "{step} {reach}");
+        }
+    }
+
+    #[test]
+    fn 接点を減らしても最も深いものを残す() {
+        // 1つだけ深い接点を、外側の点に囲まれた、最も選ばれにくい位置に置く。
+        for deepest in 0..9 {
+            let mut points: Vec<_> = (0..8)
+                .map(|index| {
+                    let (sin, cos) = (f64::from(index) * std::f64::consts::FRAC_PI_4).sin_cos();
+                    ([cos, 0.0, sin], -0.1)
+                })
+                .collect();
+            points.insert(deepest, ([0.0; 3], -0.2));
+            reduce(&mut points);
+            assert_eq!(points.len(), MAX_POINT_NUM);
+            assert!(points.contains(&([0.0; 3], -0.2)));
+        }
+    }
 }

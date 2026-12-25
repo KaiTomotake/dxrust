@@ -484,6 +484,32 @@ fn 一つのフレームに付く剛体のうち最後の結果を使う() {
 }
 
 #[test]
+fn 剛体の並ぶ順によらず複数のフレームが動く() {
+    let _lock = common::lock();
+    let dx = builder().init().unwrap();
+    // 子の剛体は動かない。どちらが先に並んでいても、親だけが落ちる。
+    let bodies = [
+        falling_body(FALLING),
+        RigidBody {
+            position_damping: 1.0,
+            ..falling_body(CHILD)
+        },
+    ];
+    for order in [[0, 1], [1, 0]] {
+        let mut source = source(true);
+        let physics = source.physics.as_mut().unwrap();
+        physics.rigid_bodies = order.map(|index: usize| bodies[index].clone()).to_vec();
+        let model = load(&dx, source);
+        let child = dx.model_frame_position(&model, CHILD).unwrap();
+        dx.model_physics_calculation(&model, 1000.0).unwrap();
+        assert_fallen(position(&dx, &model), START, DOWN, 1.0);
+        let moved = dx.model_frame_position(&model, CHILD).unwrap();
+        assert!((moved - child).size() < 1e-3, "{moved:?}");
+    }
+    dx.end().unwrap();
+}
+
+#[test]
 fn ジョイントは初期状態の姿勢でつなぐ() {
     let _lock = common::lock();
     let dx = builder().init().unwrap();

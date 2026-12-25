@@ -31,6 +31,8 @@ const ZERO: VectorD = VectorD::new(0.0, 0.0, 0.0);
 ///
 /// 重い鎖のように、強く引かれるジョイントが並ぶと、短い周期の揺れが起きる。60分の1秒の刻みでは、この揺れが
 /// 収まらずに大きくなる。同じ計算の量なら、繰り返しの回数より、分ける回数を増やす方がずれが小さい。
+///
+/// 小さな剛体が、重い剛体を長い腕で支える鎖では、この回数でも、揺れが収まらずに残ることがある。
 const SUBSTEP_NUM: u32 = 4;
 
 /// 動かす前に、力積を加える繰り返しの回数。
@@ -1254,6 +1256,50 @@ mod tests {
             assert!(axis.position.is_finite());
             assert!((axis.angular[0].size() - 1.0).abs() < 1e-9);
             assert!(axis.rate > 0.0);
+        }
+    }
+
+    /// ジョイントの各軸の`position`が変わる速さを、剛体をわずかに動かした差から求めて比べる。
+    #[test]
+    fn ジョイントの軸は位置と角度が変わる速さと合う() {
+        const DIFFERENCE: f64 = 1e-6;
+        let mut numbers = Numbers(7);
+        for _ in 0..300 {
+            let mut bodies = random_rows(&mut numbers).0;
+            let mut frame = || Rigid {
+                rotation: rotation_vector(numbers.vector() * 0.3),
+                translation: numbers.vector(),
+            };
+            let setting = JointSetting {
+                bodies: [0, 1],
+                frames: [frame(), frame()],
+                limits: [None; 6],
+                springs: [0.0; 6],
+            };
+            for body in &mut bodies {
+                // 2番目に回す角度が直角に近付くと、ほかの角度が決まらない。
+                body.pose.rotation = rotation_vector(numbers.vector() * 0.5);
+                body.update_basis();
+            }
+            let positions = |time: f64| {
+                let mut bodies = bodies.clone();
+                for body in &mut bodies {
+                    body.pose.translation += body.linear * time;
+                    body.pose.rotation = rotation_vector(body.angular * time) * body.pose.rotation;
+                }
+                joint_axes(&bodies, &setting).map(|axis| axis.position)
+            };
+            let (before, after) = (positions(-DIFFERENCE), positions(DIFFERENCE));
+            for (index, axis) in joint_axes(&bodies, &setting).iter().enumerate() {
+                let expected = (after[index] - before[index]) / (DIFFERENCE * 2.0);
+                let row = Row::new(&bodies, [0, 1], axis.linear, axis.angular);
+                let speed = row.velocity(&bodies) / axis.rate;
+                // 差から求める速さの誤差は、差の2乗と、丸め誤差を差で割った値の、合計の程度。
+                assert!(
+                    (speed - expected).abs() < 1e-6,
+                    "軸{index} {speed} {expected}"
+                );
+            }
         }
     }
 }

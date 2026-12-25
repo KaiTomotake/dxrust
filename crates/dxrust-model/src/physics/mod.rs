@@ -339,12 +339,19 @@ impl ModelPhysics {
     ///
     /// # Errors
     ///
-    /// 剛体が2048個か、ジョイントが8192個を超えるとき: [`ModelError::TooLarge`]
-    ///
-    /// # Panics
-    ///
-    /// 剛体のフレームが`initial`にないときと、ジョイントの剛体が`physics`にないとき。
+    /// - 剛体が2048個か、ジョイントが8192個を超えるとき: [`ModelError::TooLarge`]
+    /// - 剛体のフレームが`initial`にないときと、ジョイントの剛体が`physics`にないとき: [`ModelError::Corrupted`]
     pub fn new(physics: &Physics, initial: &[MatrixD]) -> Result<Self, ModelError> {
+        let mut frames = physics.rigid_bodies.iter().map(|body| body.target_frame);
+        if frames.any(|frame| frame.is_some_and(|frame| frame >= initial.len())) {
+            return Err(ModelError::corrupted("剛体のフレームが不正です"));
+        }
+        let mut bodies = (physics.joints.iter())
+            .flat_map(|joint| [joint.rigid_body_a, joint.rigid_body_b])
+            .flatten();
+        if bodies.any(|body| body >= physics.rigid_bodies.len()) {
+            return Err(ModelError::corrupted("ジョイントの剛体が不正です"));
+        }
         let initial = |frame: Option<usize>| {
             frame.map_or(Rigid::IDENTITY, |frame| Rigid {
                 rotation: decompose(&initial[frame]).rotation,
