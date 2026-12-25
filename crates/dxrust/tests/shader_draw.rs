@@ -97,6 +97,9 @@ Output main(float3 position : POSITION, float4 diffuse : COLOR0)
 
 type Point = (f32, f32);
 
+/// 1つの描き方で描く関数。
+type Draw<'a> = &'a dyn Fn() -> Result<(), Error>;
+
 /// 画面の全体を覆う三角形。
 const FULL: [Point; 3] = [(-1.0, -1.0), (200.0, -1.0), (-1.0, 200.0)];
 
@@ -611,7 +614,7 @@ fn 三角形を描く() {
     let full_2d = make(first, second, vertex_2d_shader);
     let small_3d = make(first, second, vertex_3d);
     let full_3d = make(first, second, vertex_3d_shader);
-    let draws: [&dyn Fn() -> Result<(), Error>; 4] = [
+    let draws: [Draw; 4] = [
         &|| dx.draw_polygon_2d_to_shader(&small_2d),
         &|| dx.draw_polygon_2d_to_shader(&full_2d),
         &|| dx.draw_polygon_3d_to_shader(&small_3d),
@@ -629,7 +632,7 @@ fn 三角形を描く() {
         });
     }
     let (numbers, large) = ([4_u16, 5, 3], [4_u32, 5, 3]);
-    let draws: [&dyn Fn() -> Result<(), Error>; 6] = [
+    let draws: [Draw; 6] = [
         &|| dx.draw_polygon_indexed_2d_to_shader(&small_2d, &numbers),
         &|| dx.draw_polygon_indexed_2d_to_shader(&full_2d, &large),
         &|| dx.draw_polygon_indexed_3d_to_shader(&small_3d, &numbers),
@@ -991,10 +994,9 @@ fn 描画の設定に従う() {
     let solid = [200, 100, 50, 51];
     let vertices_2d = FULL.map(|point| vertex_2d_shader(point, solid));
     let vertices_3d = FULL.map(|point| vertex_3d_shader(point, solid));
-    let draws: [&dyn Fn() -> Result<(), Error>; 2] =
-        [&|| dx.draw_polygon_2d_to_shader(&vertices_2d), &|| {
-            dx.draw_polygon_3d_to_shader(&vertices_3d)
-        }];
+    let draws: [Draw; 2] = [&|| dx.draw_polygon_2d_to_shader(&vertices_2d), &|| {
+        dx.draw_polygon_3d_to_shader(&vertices_3d)
+    }];
     for draw in draws {
         // 輝度や足す色を使うかは、シェーダーが決める。
         dx.set_draw_bright(0, 0, 0);
@@ -1046,7 +1048,7 @@ fn マスクが働く() {
         .collect();
     let mask = Mask::from_data(WIDTH, HEIGHT, data).unwrap();
     dx.draw_mask(0, 0, &mask, MaskTransMode::None).unwrap();
-    let draws: [&dyn Fn() -> Result<(), Error>; 3] = [
+    let draws: [Draw; 3] = [
         &|| dx.draw_polygon_2d_to_shader(&vertices_2d),
         &|| dx.draw_polygon_3d_to_shader(&vertices_3d),
         &|| {
@@ -1099,7 +1101,7 @@ fn ジオメトリシェーダーを使う() {
         let shader = dx.load_geometry_shader_from_mem(&code).unwrap();
         dx.set_use_geometry_shader(Some(&shader)).unwrap();
     };
-    let draws: [(&str, &dyn Fn() -> Result<(), Error>); 6] = [
+    let draws: [(&str, Draw); 6] = [
         (INPUT, &|| dx.draw_polygon_2d_to_shader(&vertices_2d)),
         (INPUT, &|| {
             dx.draw_polygon_indexed_2d_to_shader(&vertices_2d, &SEQUENCE)
