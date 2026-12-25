@@ -625,6 +625,19 @@ fn 音を使わない設定では映像だけを再生する() {
 }
 
 #[test]
+fn キャプチャの間に開いた動画の音声を元に戻した後に鳴らす() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    dx.set_enable_sound_capture_flag(true).unwrap();
+    let sound = sound(SECOND);
+    let samples = samples(&sound);
+    let movie = open(&dx, &mux(&[&video(0, 3), &sound]));
+    dx.set_enable_sound_capture_flag(false).unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    assert_sound(&output, &samples[..3 * FRAME], 0);
+}
+
+#[test]
 fn 音声だけを使えなければ原因をログに出力する() {
     let _lock = common::lock();
     let dir = TempDir::new();

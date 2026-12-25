@@ -24,6 +24,7 @@ use dxrust::{
     SoundFormat,
     SoundOutput,
     SoundReverbParam,
+    math::Vector,
     testing::{ManualMidiOutput, ManualSoundOutput, use_missing_sound_device},
 };
 
@@ -70,6 +71,13 @@ fn values(captured: &SoftSound) -> Vec<[f32; 2]> {
 /// 左右とも`samples`と同じ値の音。
 fn both(samples: impl IntoIterator<Item = i16>) -> Vec<[f32; 2]> {
     samples.into_iter().map(|value| [value.into(); 2]).collect()
+}
+
+/// 長さが0のMIDIファイル。
+fn empty_song() -> Vec<u8> {
+    let header = [0, 0, 0, 6, 0, 0, 0, 1, 1, 0xF4];
+    let end = [0, 0, 0, 4, 0, 0xFF, 0x2F, 0];
+    [b"MThd", &header[..], b"MTrk", &end].concat()
 }
 
 fn capturing() -> (Dx, ManualSoundOutput) {
@@ -395,6 +403,28 @@ fn 機器がなければ無音で続け見つかれば鳴らす() {
 }
 
 #[test]
+fn 機器を探し直す間も時間に遅れない() {
+    let _lock = common::lock();
+    let (dx, output) = manual_with(&[SoundOutput::XAudio2, SoundOutput::Silent]);
+    output.disconnect_unopened();
+    let sound = load(&dx, &[0; 10 * 44100]);
+    dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+    let start = Instant::now();
+    let first = dx.current_position_sound_mem(&sound).unwrap();
+    // 約1秒ごとに探し直す。
+    wait_until("探し直すのを待てません", || {
+        output.attempts() >= 5
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let position = dx.current_position_sound_mem(&sound).unwrap() - first;
+    let elapsed = start.elapsed().as_millis() as u64 * 441 / 10;
+    assert!(
+        elapsed.abs_diff(position) < 44100 / 20,
+        "{position} {elapsed}"
+    );
+}
+
+#[test]
 fn 本物の機器がなくても無音で続ける() {
     let _lock = common::lock();
     let outputs = [SoundOutput::XAudio2, SoundOutput::Silent];
@@ -417,9 +447,7 @@ fn 音を使わない設定で音を作れない() {
     let disabled = Error::Sound(SoundError::Disabled);
     let image = mono(&[1; 10]);
     let format = SoundFormat::new(44100, 1, SampleFormat::I16);
-    let header = [0, 0, 0, 6, 0, 0, 0, 1, 1, 0xF4];
-    let end = [0, 0, 0, 4, 0, 0xFF, 0x2F, 0];
-    let song = [b"MThd", &header[..], b"MTrk", &end].concat();
+    let song = empty_song();
     let missing = "dxrustの試験のための、存在しないファイル.mid";
     for (name, result) in [
         ("sound", dx.load_sound_mem_by_mem_image(&image).map(drop)),
@@ -553,16 +581,20 @@ fn 設定を変えると音を止め読み込んだ音は残す() {
     assert_eq!(output.opened(), 2);
     dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
     assert_eq!(output.render(1), [[100.0 / 32768.0; 2]; BLOCK]);
-    assert_eq!(dx.current_position_sound_mem(&sound), Ok(BLOCK as u64));
+    wait_until("再生位置が進むのを待てません", || {
+        dx.current_position_sound_mem(&sound) == Ok(BLOCK as u64)
+    });
 }
 
 #[test]
 fn キャプチャを始める前に音を作っていなくても元に戻せる() {
     let _lock = common::lock();
     let (dx, output) = capturing();
+    // スレッドを始めていれば、終えるまでに、機器を開く。
     dx.set_enable_sound_capture_flag(false).unwrap();
-    assert_eq!(output.attempts(), 0);
+    std::thread::sleep(Duration::from_millis(100));
     dx.set_enable_sound_capture_flag(true).unwrap();
+    assert_eq!(output.attempts(), 0);
     // キャプチャの間に作った音も、元に戻すと機器で鳴らせる。
     let sound = load(&dx, &[7; BLOCK]);
     dx.set_enable_sound_capture_flag(false).unwrap();
@@ -609,6 +641,36 @@ fn キャプチャの間は終わるまで待つ再生を拒否する() {
     assert_eq!(dx.play_music_mem(&music, PlayType::Normal), capturing);
     // 鳴っていた曲を止めず、新しい音も鳴らさない。
     assert_eq!(values(&dx.capture_sound(1).unwrap()), [[4.0; 2]]);
+}
+
+#[test]
+fn キャプチャの間もmidiを終わるまで待つ() {
+    let _lock = common::lock();
+    let midi = ManualMidiOutput::default();
+    let dx = midi.apply(builder()).init().unwrap();
+    dx.set_enable_sound_capture_flag(true).unwrap();
+    // 長さが0の曲は、時計を進めなくても終わる。
+    let music = dx.load_music_mem_by_mem_image(&empty_song()).unwrap();
+    assert_eq!(dx.play_music_mem(&music, PlayType::Normal), Ok(()));
+}
+
+#[test]
+fn 三d音響の変化を一度に受け取る数によらず滑らかにする() {
+    let _lock = common::lock();
+    let capture = |sizes: &[usize]| {
+        let (dx, _output) = capturing();
+        dx.set_create_3d_sound_flag(true);
+        let sound = load(&dx, &[16384; 44100]);
+        dx.play_sound_mem(&sound, PlayType::Loop, true).unwrap();
+        dx.capture_sound(BLOCK as u64).unwrap();
+        let position = Vector::new(5.0, 0.0, 0.0);
+        dx.set_3d_position_sound_mem(position, &sound).unwrap();
+        let parts = (sizes.iter()).map(|&len| dx.capture_sound(len as u64).unwrap());
+        parts.flat_map(|part| values(&part)).collect::<Vec<_>>()
+    };
+    let whole = capture(&[4 * BLOCK]);
+    assert_ne!(whole[0], whole[BLOCK]);
+    assert_eq!(capture(&[BLOCK, 3 * BLOCK]), whole);
 }
 
 #[test]

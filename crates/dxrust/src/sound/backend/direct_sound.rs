@@ -1,6 +1,7 @@
 //! DirectSoundによる出力。
 
 use std::{
+    fmt,
     ptr::null_mut,
     slice,
     sync::{Arc, Mutex, PoisonError},
@@ -66,6 +67,12 @@ pub(crate) struct DirectSoundSlot(Arc<Mutex<Option<Shared>>>);
 
 struct Shared(IDirectSound8);
 
+impl fmt::Debug for DirectSoundSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DirectSoundSlot({:p})", self.0)
+    }
+}
+
 // SAFETY: `DirectSoundCreate8`が返すオブジェクトは、アパートメントに属さず、どのスレッドからも呼べる
 // (`dsound.dll`のクラスの`ThreadingModel`は`Both`で、内部で排他制御をする)。
 unsafe impl Send for Shared {}
@@ -82,6 +89,7 @@ impl DirectSoundSlot {
 }
 
 /// OSの既定の機器に、DirectSoundで出力する。
+#[derive(Debug)]
 pub(crate) struct DirectSound {
     /// OSがソフトウェアで混ぜるバッファを使うか。
     pub(crate) software_mixing: bool,

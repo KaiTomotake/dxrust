@@ -45,6 +45,7 @@ const BUFFERS: usize = 2;
 const HEADER_SIZE: u32 = size_of::<WAVEHDR>() as u32;
 
 /// OSの既定の機器に、`waveOut…`関数で出力する。
+#[derive(Debug)]
 pub(crate) struct WaveOut {
     /// バッファ1つのフレームの数。`None`なら、1/30秒分とする。原典と同じ。
     pub(crate) buffer_samples: Option<u32>,
@@ -68,8 +69,15 @@ impl Backend for WaveOut {
             )
         };
         check("waveOutOpen", result)?;
-        let frames = self.buffer_samples.unwrap_or(samples_per_sec / 30);
-        body(&mut Stream::new(OsDevice(device), &event, frames as usize)?)
+        let frames = self.buffer_frames(samples_per_sec);
+        body(&mut Stream::new(OsDevice(device), &event, frames)?)
+    }
+}
+
+impl WaveOut {
+    /// バッファ1つのフレームの数。
+    fn buffer_frames(&self, samples_per_sec: u32) -> usize {
+        self.buffer_samples.unwrap_or(samples_per_sec / 30) as usize
     }
 }
 
@@ -187,6 +195,21 @@ impl Buffer {
         self.header.as_ptr().cast()
     }
 
+    /// メモリを解放する。
+    ///
+    /// # Safety
+    ///
+    /// 機器が使っておらず、この後に`self`を使わないときに、1回だけ呼ぶ。
+    unsafe fn free(&self) {
+        #[cfg(test)]
+        tests::FREED.set(tests::FREED.get() + 1);
+        // SAFETY: `new`で`Box`から作り、呼び出し側の約束により、ここで1回だけ戻す。
+        unsafe {
+            drop(Box::from_raw(self.header.as_ptr()));
+            drop(Box::from_raw(self.data.as_ptr()));
+        }
+    }
+
     /// 機器が使っていないか。
     fn is_free(&self) -> bool {
         const { assert!(offset_of!(WAVEHDR, dwFlags).is_multiple_of(align_of::<u32>())) };
@@ -264,7 +287,8 @@ impl<D: Device> OutputStream for Stream<'_, D> {
 
     fn played(&mut self) -> Result<u64, OsError> {
         let mut time = MMTIME {
-            wType: TIME_SAMPLES,
+            // 機器はバイト数で数えている。サンプル数を頼むと、換算の途中で桁があふれ、早く1周することがある。
+            wType: TIME_BYTES,
             ..Default::default()
         };
         // 機器が取り外されると、ここで失敗する。
@@ -285,12 +309,8 @@ impl<D: Device> Drop for Stream<'_, D> {
             let result = unsafe { self.device.unprepare(buffer.as_ptr()) };
             // 機器がまだ使っているかもしれないときは、解放せずに残す。
             if result == 0 {
-                // SAFETY: `Buffer::new`で`Box`から作り、ここで1回だけ戻す。`unprepare`が成功したので、
-                // 機器はもう使わない。
-                unsafe {
-                    drop(Box::from_raw(buffer.header.as_ptr()));
-                    drop(Box::from_raw(buffer.data.as_ptr()));
-                }
+                // SAFETY: `unprepare`が成功したので、機器はもう使わない。この後は使わない。
+                unsafe { buffer.free() };
             }
         }
         self.device.close();
@@ -311,13 +331,13 @@ impl Position {
     /// 再生し終えたフレームの数を返す。
     fn update(&mut self, time: &MMTIME) -> u64 {
         let frame = match time.wType {
-            TIME_SAMPLES => 1,
-            // 頼んだ単位に対応しない機器は、バイト数で返す。
             TIME_BYTES => I16_FRAME as u64,
+            // 頼んだ単位に対応しない機器は、ほかの単位で返す。
+            TIME_SAMPLES => 1,
             _ => return self.frames,
         };
         // SAFETY: `sample`と`cb`は同じ場所にあり、どのビットの値も正しい32ビット整数である。
-        let value = unsafe { time.u.sample };
+        let value = unsafe { time.u.cb };
         let advanced = value.wrapping_sub(self.last);
         // わずかに戻ったときは、1周したと数えない。
         if advanced <= u32::MAX / 2 {

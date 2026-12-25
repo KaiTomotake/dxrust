@@ -23,13 +23,13 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Default)]
 pub struct ManualSoundOutput(Arc<Manual>);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Manual {
     state: Mutex<State>,
     changed: Condvar,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct State {
     disconnected: bool,
     /// 受け取ると約束したブロックの数。

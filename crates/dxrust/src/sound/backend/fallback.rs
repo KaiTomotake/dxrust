@@ -10,6 +10,7 @@ use crate::error::OsError;
 /// 並んだ順に試し、初めに使えたもので出力する。
 ///
 /// 出力している途中で使えなくなったときも、次の方式に移る。すべて使えないときは、最初の方式の失敗の原因を返す。
+#[derive(Debug)]
 pub(crate) struct Fallback(pub(crate) Vec<Arc<dyn Backend>>);
 
 impl Backend for Fallback {

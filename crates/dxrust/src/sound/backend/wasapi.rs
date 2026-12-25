@@ -12,7 +12,7 @@ use std::{
 use dxrust_core::{RateConverter, SampleFormat};
 use windows::{
     Win32::{
-        Foundation::{ERROR_TIMEOUT, S_OK},
+        Foundation::{E_UNEXPECTED, ERROR_TIMEOUT, S_OK},
         Media::Audio::{
             AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
             AUDCLNT_E_DEVICE_IN_USE,
@@ -81,10 +81,11 @@ const SAMPLES: [Sample; 5] = [
 ];
 
 /// OSの既定の機器に、WASAPIで出力する。
+#[derive(Debug)]
 pub(crate) struct Wasapi {
     /// 機器を占有する、排他モードを使うか。
     pub(crate) exclusive: bool,
-    /// 機器に音を渡す周期。`None`なら、機器の既定の周期とする。
+    /// 排他モードでは音を渡す周期、共有モードではためておく音の長さ。`None`なら、機器の既定の周期とする。
     pub(crate) device_period: Option<Duration>,
 }
 
@@ -541,6 +542,9 @@ impl OutputStream for Stream {
     }
 
     fn submit(&mut self, frames: &[[f32; 2]]) -> Result<(), OsError> {
+        if self.requested == 0 {
+            return Err(OsError::new("IAudioRenderClient::GetBuffer", E_UNEXPECTED));
+        }
         let requested = self.requested as usize;
         let frames = match &mut self.converter {
             Some(converter) => {

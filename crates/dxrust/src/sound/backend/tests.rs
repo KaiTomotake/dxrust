@@ -7,6 +7,12 @@ use super::*;
 /// `run`のたびに、決めた処理をする出力方式。
 struct Scripted<F>(F);
 
+impl<F> fmt::Debug for Scripted<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Scripted")
+    }
+}
+
 impl<F> Backend for Scripted<F>
 where
     F: Fn(Body<'_>) -> Result<(), OsError> + Send + Sync,
@@ -140,7 +146,7 @@ fn 開き直す間も使えなくならない() {
 #[test]
 fn 終えた後に始め直せる() {
     let shared = Arc::new(Shared::new(44100));
-    let silent: Arc<dyn Backend> = Arc::new(Silent { retry: None });
+    let silent: Arc<dyn Backend> = Arc::new(Silent::new(None));
     for _ in 0..2 {
         let thread = OutputThread::start(Arc::clone(&shared), Arc::clone(&silent)).unwrap();
         assert_eq!(shared.check_output(), Ok(()));
@@ -203,4 +209,43 @@ fn 途中で使えなくなると次の方式に移る() {
     });
     assert_eq!(result, Ok(()));
     assert_eq!(received, [100, 200]);
+}
+
+#[test]
+fn 周波数に合わせて混ぜて数える() {
+    let shared = Shared::new(48000);
+    let mut received = Vec::new();
+    let demands = vec![Demand::Frames(1), Demand::Reopen];
+    let result = shared.pump(&mut Demands {
+        demands: demands.into_iter(),
+        received: &mut received,
+    });
+    assert_eq!(result, Ok(()));
+    // 1/100秒ずつ混ぜる。
+    assert_eq!(shared.mixer().mixed(), 480);
+    // 再生し終えた数も、同じ周波数で推定する。
+    let clock = lock(&shared.clock).clone();
+    let start = shared.epoch.elapsed();
+    let [now, later] = [0, 1000].map(|ms| {
+        let time = start + Duration::from_millis(ms);
+        clock.clone().played(time, u64::MAX)
+    });
+    assert!((47999..=48001).contains(&(later - now)), "{now} {later}");
+}
+
+#[test]
+fn 機器がない間も周波数に合わせて進める() {
+    let shared = Arc::new(Shared::new(192_000));
+    let backend = Scripted(|_: Body<'_>| Err(error(E_FAIL)));
+    let start = Instant::now();
+    let thread = OutputThread::start(Arc::clone(&shared), Arc::new(backend)).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let mixed = shared.mixer().mixed();
+    let elapsed = start.elapsed().as_millis() as u64 * 192;
+    drop(thread);
+    // 遅い環境では、混ぜる処理が遅れることがある。44100Hzなら、4分の1より少なくなる。
+    assert!(
+        mixed > 300 * 192 / 3 && mixed <= elapsed + 1920,
+        "{mixed} {elapsed}"
+    );
 }

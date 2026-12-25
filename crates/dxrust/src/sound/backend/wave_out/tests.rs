@@ -5,6 +5,11 @@ use std::{
 
 use super::*;
 
+thread_local! {
+    /// このスレッドで解放したバッファの数。
+    pub(super) static FREED: Cell<usize> = const { Cell::new(0) };
+}
+
 /// 渡されたバッファを、求めたときに再生し終える、偽の機器。
 #[derive(Clone, Default)]
 struct Fake(Rc<State>);
@@ -73,8 +78,8 @@ unsafe impl Device for Fake {
     }
 
     fn position(&self, time: &mut MMTIME) -> u32 {
-        assert_eq!({ time.wType }, TIME_SAMPLES);
-        time.u.sample = self.0.position.get();
+        assert_eq!({ time.wType }, TIME_BYTES);
+        time.u.cb = self.0.position.get();
         self.0.position_result.get()
     }
 
@@ -133,7 +138,9 @@ fn 止めてから片付ける() {
     let mut stream = Stream::new(fake.clone(), &event, 3).unwrap();
     stream.submit(&[[0.0; 2]; 3]).unwrap();
     fake.take_log();
+    let freed = FREED.get();
     drop(stream);
+    assert_eq!(FREED.get(), freed + 2);
     assert_eq!(
         fake.take_log(),
         ["reset", "unprepare", "unprepare", "close"]
@@ -147,9 +154,11 @@ fn 機器が手放さないバッファを解放しない() {
     let headers = fake.0.prepared.borrow().clone();
     // WAVERR_STILLPLAYING
     fake.0.unprepare_result.set(33);
+    let freed = FREED.get();
     drop(stream);
+    assert_eq!(FREED.get(), freed);
     for header in headers {
-        // SAFETY: `unprepare`が失敗したので、残っている。
+        // SAFETY: 上で確かめたとおり、解放していない。
         assert_eq!({ unsafe { (*header).dwBufferLength } }, 12);
     }
 }
@@ -188,7 +197,7 @@ fn 再生し終えた数を返す() {
     let (fake, event) = (Fake::default(), Event::new().unwrap());
     let mut stream = Stream::new(fake.clone(), &event, 3).unwrap();
     assert_eq!(stream.played(), Ok(0));
-    fake.0.position.set(1234);
+    fake.0.position.set(1234 * 4);
     assert_eq!(stream.played(), Ok(1234));
 }
 
@@ -209,19 +218,32 @@ fn time(kind: u32, value: u32) -> MMTIME {
 fn 再生位置が1周しても数え続ける() {
     let mut position = Position::default();
     for value in [0x7FFF_FFFF, 0xE000_0000] {
-        assert_eq!(position.update(&time(TIME_SAMPLES, value)), value.into());
+        assert_eq!(
+            position.update(&time(TIME_BYTES, value)),
+            u64::from(value) / 4
+        );
     }
-    assert_eq!(position.update(&time(TIME_SAMPLES, 9)), (1 << 32) + 9);
+    assert_eq!(position.update(&time(TIME_BYTES, 8)), (1 << 30) + 2);
     // わずかに戻っても、1周したと数えない。
-    assert_eq!(position.update(&time(TIME_SAMPLES, 4)), (1 << 32) + 9);
-    assert_eq!(position.update(&time(TIME_SAMPLES, 10)), (1 << 32) + 10);
+    assert_eq!(position.update(&time(TIME_BYTES, 4)), (1 << 30) + 2);
+    assert_eq!(position.update(&time(TIME_BYTES, 12)), (1 << 30) + 3);
 }
 
 #[test]
-fn バイト数で返る再生位置を換算する() {
+fn ほかの単位で返る再生位置を使う() {
     let mut position = Position::default();
-    assert_eq!(position.update(&time(TIME_BYTES, 403)), 100);
-    assert_eq!(position.update(&time(TIME_BYTES, 408)), 102);
+    assert_eq!(position.update(&time(TIME_SAMPLES, 403)), 403);
     // 分からない単位の値は使わない。TIME_MS
-    assert_eq!(position.update(&time(1, 9999)), 102);
+    assert_eq!(position.update(&time(1, 9999)), 403);
+    let mut position = Position::default();
+    position.update(&time(TIME_BYTES, 403));
+    assert_eq!(position.update(&time(1, 9999)), 100);
+}
+
+#[test]
+fn 一つのバッファの大きさを決める() {
+    let frames = |buffer_samples, rate| WaveOut { buffer_samples }.buffer_frames(rate);
+    assert_eq!(frames(None, 44100), 1470);
+    assert_eq!(frames(None, 48000), 1600);
+    assert_eq!(frames(Some(1), 48000), 1);
 }

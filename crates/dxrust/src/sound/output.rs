@@ -51,7 +51,9 @@ pub enum SoundOutput {
         /// 許可されていないときは、使えません。機器が[`DxBuilder::sound_samples_per_sec`]の周波数に対応して
         /// いなければ、ほかの周波数に変換します。
         exclusive: bool,
-        /// 機器に音を渡す周期。1秒まで設定できます。短いほど遅れが小さくなり、途切れやすくなります。
+        /// 排他モードでは機器に音を渡す周期、共有モードではためておく音の長さ。1秒まで設定できます。
+        ///
+        /// 短いほど遅れが小さくなり、途切れやすくなります。共有モードでは、OSが決めた長さより短くなりません。
         ///
         /// 機器が対応する最短の周期より短ければ、最短の周期を使います。`None`なら、機器の既定の周期を使います。
         device_period: Option<Duration>,
@@ -126,7 +128,7 @@ impl SoundConfig {
             if *output == SoundOutput::Silent {
                 // 先に試した方式があれば、使えるようになったかを調べ直す。
                 let retry = (!backends.is_empty()).then_some(RETRY);
-                backends.push(Arc::new(Silent { retry }));
+                backends.push(Arc::new(Silent::new(retry)));
                 // 無音での続行は必ず成功するため、後の方式は使わない。
                 break;
             }
@@ -240,5 +242,63 @@ impl Dx {
         let sound = &self.enter().sound;
         sound.check_output()?;
         Ok(sound.direct_sound.get())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 設定を出力方式に伝える() {
+        let backend = |outputs: &[SoundOutput], slot| {
+            let config = SoundConfig {
+                outputs: outputs.to_vec(),
+                ..SoundConfig::default()
+            };
+            format!("{:?}", config.create_backend(slot))
+        };
+        let period = Some(Duration::from_millis(7));
+        let slot = DirectSoundSlot::default();
+        let outputs = [
+            SoundOutput::Wasapi {
+                exclusive: true,
+                device_period: period,
+            },
+            SoundOutput::Wasapi {
+                exclusive: false,
+                device_period: None,
+            },
+            SoundOutput::DirectSound {
+                software_mixing: true,
+            },
+            SoundOutput::DirectSound {
+                software_mixing: false,
+            },
+            SoundOutput::WaveOut {
+                buffer_samples: Some(123),
+            },
+            SoundOutput::WaveOut {
+                buffer_samples: None,
+            },
+            SoundOutput::XAudio2,
+        ];
+        let expected = [
+            "Wasapi { exclusive: true, device_period: Some(7ms) }".to_owned(),
+            "Wasapi { exclusive: false, device_period: None }".to_owned(),
+            format!("DirectSound {{ software_mixing: true, slot: {slot:?} }}"),
+            format!("DirectSound {{ software_mixing: false, slot: {slot:?} }}"),
+            "WaveOut { buffer_samples: Some(123) }".to_owned(),
+            "WaveOut { buffer_samples: None }".to_owned(),
+            "XAudio2 { device_id: None }".to_owned(),
+        ];
+        assert_eq!(
+            backend(&outputs, &slot),
+            format!("Fallback([{}])", expected.join(", "))
+        );
+        assert_eq!(
+            backend(&[SoundOutput::default()], &slot),
+            "Fallback([XAudio2 { device_id: None }])"
+        );
     }
 }

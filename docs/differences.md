@@ -2236,11 +2236,11 @@ MP3、WMA、AACなどと、WAVファイルの中の圧縮した音を読む機�
 |---|---|---|
 | 方式ごとのフラグで選ぶ。いくつも設定したときに使う方式は、決まった優先順位による | `DxBuilder::sound_output`に、`SoundOutput`を試す順に並べて渡す | 組み合わせの意味を、覚えなくて済むようにするため |
 | 既定では、WASAPIの共有モードを使う | XAudio2を使う | 周波数の変換と、既定の機器が変わったときの切り替えを、OSに任せられるため。WASAPIは、`SoundOutput::Wasapi`で選べる |
-| 選んだ方式が使えないと、排他モードなら共有モード、WASAPIならXAudio2、XAudio2ならDirectSoundのように、自動でほかの方式に変える | `sound_output`に並べた方式だけを試す。すべて使えなければ`SoundError::OutputUnavailable`を返す | 使う方式を、利用者が決められるようにするため |
+| 選んだ方式が使えないと、排他モードなら共有モード、ほかの方式ならDirectSoundに、自動で変える | `sound_output`に並べた方式だけを試す。すべて使えなければ`SoundError::OutputUnavailable`を返す | 使う方式を、利用者が決められるようにするため |
 | 機器がないと、音の機能がすべて失敗する | 既定では、再生が`Error`を返す。最後に`SoundOutput::Silent`を加えると、無音のまま再生を進め、機器が見つかれば鳴らす | 機器がないことに気付けるようにし、気にせずに続けることも選べるようにするため |
 | WASAPIのほかは、使っている途中で機器が使えなくなっても、開き直さない | どの方式でも開き直す | 途中で機器を抜き差ししても、使い続けられるようにするため |
 | `SetEnableWASAPIFlag`と`SetEnableMMEwaveOutFlag`の`SamplePerSec`は、その方式だけに使う。WASAPIの共有モードでは無視し、機器の周波数で混ぜる | `DxBuilder::sound_samples_per_sec`で、すべての方式に使う値を設定する。機器の周波数が異なれば、OSかdxrustが変換する | 機器によって結果が変わらないようにするため |
-| `SetEnableWASAPIFlag`の`DevicePeriod`は、100ナノ秒の単位で指定し、負の値を既定とする。`SetEnableMMEwaveOutFlag`の`BufferSamples`も、負の値を既定とする | `Option<Duration>`と`Option<u32>`で指定する | 特別な数を覚えなくて済むようにするため |
+| `SetEnableWASAPIFlag`の`DevicePeriod`は、遅れの長さを100ナノ秒の単位で指定し、負の値を既定とする。`SetEnableMMEwaveOutFlag`の`BufferSamples`も、負の値を既定とする | `Option<Duration>`と`Option<u32>`で指定する | 特別な数を覚えなくて済むようにするため |
 | 誤った周期やバッファの大きさを渡すと、初期化の途中で失敗して、ほかの方式に変わる | `DxBuilder::init`が`Error`を返す | 指定の誤りに気付けるようにするため |
 | 排他モードで、機器を開いた後にイベントが来なくなると、音が止まったままになる | 2秒来なければ、使えないものとして、次の方式に移るか、開き直す | 動かない機器で、止まったままにならないようにするため |
 | DirectSoundでは、1つの音ごとにバッファを作る | 混ぜ終えた音を渡すバッファを1つだけ作る | どの方式でも同じ結果にするため |

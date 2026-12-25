@@ -54,7 +54,7 @@ use crate::{
 type CreateFn = unsafe extern "system" fn(*mut Option<IXAudio2>, u32, u32) -> HRESULT;
 
 /// Windows 10以降に含まれるXAudio2 2.9で出力する。
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct XAudio2 {
     /// 出力機器の識別子。`None`なら、OSの既定の機器を使い、既定が変われば追従する。
     pub(crate) device_id: Option<HSTRING>,

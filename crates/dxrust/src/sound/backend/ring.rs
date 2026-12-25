@@ -30,12 +30,17 @@ impl Ring {
 
     /// 機器が知らせた、バッファの中の再生位置と、書き込める位置を反映する。
     ///
-    /// 前に呼んでから、バッファの長さの時間が過ぎる前に呼ばなければならない。
+    /// 前に呼んでから、バッファの長さの9割の時間が過ぎる前に呼ばなければならない。
     /// 新しく再生し終えた範囲を返す。
     pub(super) fn advance(&mut self, play: u32, write: u32) -> std::ops::Range<u64> {
         let distance = |from: u64, to: u64| (to % self.len + self.len - from % self.len) % self.len;
         let before = self.played;
-        self.played += distance(before, play.into());
+        let advanced = distance(before, play.into());
+        // わずかに戻ったときは、1周したとみなさない。
+        if advanced > self.len * 9 / 10 {
+            return before..before;
+        }
+        self.played += advanced;
         self.safe = self.played + distance(play.into(), write.into());
         if self.written < self.safe {
             self.skipped += self.safe - self.written;
@@ -102,8 +107,22 @@ mod tests {
         }
         // 再生位置が終わりの近くで、書き込める位置が先頭に戻っているとき。
         ring.write(20);
-        assert_eq!(ring.advance(95, 5), 1500..1595);
+        assert_eq!(ring.advance(50, 50), 1500..1550);
+        assert_eq!(ring.advance(95, 5), 1550..1595);
         assert_eq!(ring.write(1), 1605..1606);
+    }
+
+    #[test]
+    fn わずかに戻っても1周したとみなさない() {
+        let mut ring = Ring::new(100);
+        ring.advance(0, 5);
+        ring.write(40);
+        ring.advance(20, 25);
+        assert_eq!(ring.advance(18, 23), 20..20);
+        assert_eq!(ring.demand(20), Demand::Wait);
+        assert_eq!(ring.advance(30, 35), 20..30);
+        // 大きさの9割までは、進んだとみなす。
+        assert_eq!(ring.advance(20, 25), 30..120);
     }
 
     #[test]

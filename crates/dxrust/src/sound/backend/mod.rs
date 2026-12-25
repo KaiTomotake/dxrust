@@ -13,6 +13,7 @@ mod wave_out;
 mod xaudio2;
 
 use std::{
+    fmt,
     sync::{
         Arc,
         Condvar,
@@ -68,6 +69,11 @@ pub(crate) enum Demand {
 
 /// 開いた機器。
 pub(crate) trait OutputStream {
+    /// 音を渡し始める前に、それまでに混ぜたフレームの数を受け取る。
+    fn start(&mut self, mixed: u64) {
+        let _ = mixed;
+    }
+
     /// 機器が次に求めることを返す。機器が使えなくなっていれば`Error`を返す。
     fn demand(&mut self) -> Result<Demand, OsError>;
 
@@ -77,7 +83,9 @@ pub(crate) trait OutputStream {
     /// 開いてから、機器が再生し終えたフレームの数を返す。渡したフレームの数で数える。
     fn played(&mut self) -> Result<u64, OsError>;
 
-    /// `demand`が変わりうるまで、`timeout`を上限として待つ。`unpark`でも戻る。
+    /// `demand`が変わりうるまで、`timeout`を上限として待つ。
+    ///
+    /// `unpark`で戻らない方式もあるため、終了は、最長で`timeout`だけ遅れる。
     fn wait(&mut self, timeout: Duration) {
         thread::park_timeout(timeout);
     }
@@ -87,7 +95,7 @@ pub(crate) trait OutputStream {
 pub(crate) type Body<'a> = &'a mut dyn FnMut(&mut dyn OutputStream) -> Result<(), OsError>;
 
 /// 出力方式。
-pub(crate) trait Backend: Send + Sync {
+pub(crate) trait Backend: fmt::Debug + Send + Sync {
     /// 機器を開いて`body`に渡し、`body`が戻ったら閉じる。音を出力するスレッドで呼ぶ。
     ///
     /// `body`には、`samples_per_sec`の音を渡させる。`body`の結果は、そのまま返す。
@@ -205,6 +213,7 @@ impl Shared {
 
     fn feed(&self, stream: &mut dyn OutputStream) -> Result<(), OsError> {
         let opened_at = self.mixer().mixed();
+        stream.start(opened_at);
         let mut blocks = Blocks::new(self.samples_per_sec);
         let mut frames = Vec::new();
         while !self.is_stopping() {
@@ -229,12 +238,12 @@ impl Shared {
         // SAFETY: 擬似ハンドルを、同じスレッドで使う。
         // 失敗しても、混んでいるときに途切れやすくなるだけなので、続ける。
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+        let silent = Silent::new(Some(RETRY));
         while !self.is_stopping() {
             let result = backend.run(self.samples_per_sec, &mut |stream| self.pump(stream));
             if let Err(error) = result {
                 self.set_status(Status::Unavailable(error));
                 // 機器がない間も、時間に合わせて再生位置を進める。
-                let silent = Silent { retry: Some(RETRY) };
                 // 音を捨てるだけなので、失敗しない。
                 let _ = silent.run(self.samples_per_sec, &mut |stream| self.feed(stream));
             }

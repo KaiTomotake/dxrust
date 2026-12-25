@@ -38,7 +38,10 @@ struct State {
     /// サンプリング周波数、チャンネル数、ビット数、1フレームのバイト数。
     format: (u32, u16, u16, u16),
     memory: Vec<u8>,
-    is_locked: bool,
+    /// `Lock`が返した範囲。
+    locked: Option<[(usize, u32); 2]>,
+    /// `Play`が返す失敗。
+    play_error: Option<HRESULT>,
     /// 再生位置と、書き込める位置のフレーム。
     position: (u32, u32),
     status: u32,
@@ -185,9 +188,8 @@ impl IDirectSoundBuffer_Impl for FakeBuffer_Impl {
         flags: u32,
     ) -> WindowsResult<()> {
         let mut state = self.0.lock();
-        assert!(!state.is_locked);
+        assert_eq!(state.locked, None);
         assert_eq!(flags, 0);
-        state.is_locked = true;
         let (offset, len, size) = (offset as usize, len as usize, state.memory.len());
         assert!(offset < size && (1..=size).contains(&len));
         let head = len.min(size - offset);
@@ -198,6 +200,10 @@ impl IDirectSoundBuffer_Impl for FakeBuffer_Impl {
             *first_len = head as u32;
             *second = if head < len { start.cast() } else { null_mut() };
             *second_len = (len - head) as u32;
+            state.locked = Some([
+                (*first as usize, *first_len),
+                (*second as usize, *second_len),
+            ]);
         }
         Ok(())
     }
@@ -207,6 +213,9 @@ impl IDirectSoundBuffer_Impl for FakeBuffer_Impl {
         state.log.push("play");
         // 始める前に、全体を無音にしてある。
         assert!(state.memory.iter().all(|&byte| byte == 0));
+        if let Some(error) = state.play_error {
+            return Err(error.into());
+        }
         state.play_flags = flags;
         state.status = DSBSTATUS_PLAYING;
         Ok(())
@@ -237,10 +246,15 @@ impl IDirectSoundBuffer_Impl for FakeBuffer_Impl {
         Ok(())
     }
 
-    fn Unlock(&self, _: *const c_void, _: u32, _: *const c_void, _: u32) -> WindowsResult<()> {
-        let mut state = self.0.lock();
-        assert!(state.is_locked);
-        state.is_locked = false;
+    fn Unlock(
+        &self,
+        first: *const c_void,
+        first_len: u32,
+        second: *const c_void,
+        second_len: u32,
+    ) -> WindowsResult<()> {
+        let range = [(first as usize, first_len), (second as usize, second_len)];
+        assert_eq!(self.0.lock().locked.take(), Some(range));
         Ok(())
     }
 
@@ -358,4 +372,22 @@ fn 長く止まった後は開き直す() {
     let mut stream = open(&fake);
     stream.advanced_at -= Duration::from_millis(900);
     assert_eq!(stream.demand(), Ok(Demand::Reopen));
+
+    // 調べるたびに数え直すので、続けて使う間は開き直さない。
+    let mut stream = open(&fake);
+    for _ in 0..4 {
+        stream.advanced_at -= Duration::from_millis(300);
+        assert_ne!(stream.demand(), Ok(Demand::Reopen));
+    }
+}
+
+#[test]
+fn 再生を始められなければエラーにする() {
+    let fake = Fake::default();
+    fake.lock().play_error = Some(E_FAIL);
+    let result = Stream::new(&fake.device(), false, RATE).map(drop);
+    assert_eq!(
+        result,
+        Err(OsError::new("IDirectSoundBuffer::Play", E_FAIL))
+    );
 }

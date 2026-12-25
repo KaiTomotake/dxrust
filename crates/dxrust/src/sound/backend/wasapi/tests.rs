@@ -60,6 +60,10 @@ struct State {
     padding: Option<u32>,
     memory: Vec<u8>,
     released: Vec<u32>,
+    /// `ReleaseBuffer`が返す失敗。
+    release_error: Option<HRESULT>,
+    /// `Start`が返す失敗。
+    start_error: Option<HRESULT>,
     event: usize,
     position: u64,
     frequency: u64,
@@ -327,8 +331,9 @@ impl IAudioClient_Impl for FakeClient_Impl {
     }
 
     fn Start(&self) -> WindowsResult<()> {
-        self.fake.lock().log.push("start");
-        Ok(())
+        let mut state = self.fake.lock();
+        state.log.push("start");
+        state.start_error.map_or(Ok(()), |error| Err(error.into()))
     }
 
     fn Stop(&self) -> WindowsResult<()> {
@@ -377,7 +382,9 @@ impl IAudioRenderClient_Impl for FakeRender_Impl {
         let mut state = self.0.lock();
         state.released.push(frames);
         state.log.push("release");
-        Ok(())
+        state
+            .release_error
+            .map_or(Ok(()), |error| Err(error.into()))
     }
 }
 
@@ -474,6 +481,50 @@ fn 再生し終えた数を換算する() {
 }
 
 #[test]
+fn 再生し終えた数を混ぜる周波数で数える() {
+    let fake = Fake::new();
+    {
+        let mut state = fake.lock();
+        state.supported = vec![(88200, 16, 16, false)];
+        state.frequency = 88200;
+        state.position = 88200 * 3;
+    }
+    let result = fake.run(&EXCLUSIVE, 44100, |stream| {
+        assert_eq!(stream.played(), Ok(44100 * 3));
+        Ok(())
+    });
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn 音を渡せなければエラーにする() {
+    let fake = Fake::new();
+    let result = fake.run(&SHARED, 44100, |stream| {
+        // 求める前と、空きがないときは、渡さない。
+        let error = OsError::new("IAudioRenderClient::GetBuffer", E_UNEXPECTED);
+        assert_eq!(stream.submit(&[]), Err(error.clone()));
+        fake.lock().padding = Some(100);
+        stream.demand().unwrap();
+        assert_eq!(stream.submit(&[]), Err(error));
+
+        fake.lock().padding = Some(0);
+        stream.demand().unwrap();
+        fake.lock().start_error = Some(E_FAIL);
+        assert_eq!(
+            stream.submit(&ramp(100)),
+            Err(OsError::new("IAudioClient::Start", E_FAIL))
+        );
+        fake.lock().release_error = Some(E_FAIL);
+        assert_eq!(
+            stream.submit(&ramp(100)),
+            Err(OsError::new("IAudioRenderClient::ReleaseBuffer", E_FAIL))
+        );
+        Ok(())
+    });
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn 周期を設定する() {
     for (period, expected) in [
         (Duration::from_millis(5), 50_000),
@@ -532,11 +583,12 @@ fn 排他モードで知らせが来なければエラーにする() {
     let fake = Fake::new();
     fake.lock().supported = vec![(44100, 16, 16, false)];
     let result = fake.run(&EXCLUSIVE, 44100, |stream| {
-        stream.submit(&[]).map(drop).unwrap();
+        // 知らせがあれば、待った時間を数え直す。
         for count in 0..2 {
-            // 知らせがあれば、待った時間を数え直す。
-            assert_ne!(stream.demand(), Err(timeout()), "{count}回目");
-            stream.wait(Duration::from_millis(1));
+            for _ in 0..120 {
+                assert_ne!(stream.demand(), Err(timeout()), "{count}回目");
+                stream.wait(Duration::from_millis(10));
+            }
             fake.set_event();
             stream.wait(Duration::from_secs(10));
         }
@@ -679,6 +731,14 @@ fn 排他モードを使えない原因を返す() {
         assert_eq!(result, Err(OsError::new("IAudioClient::Initialize", code)));
         // ほかの形式は試さない。
         assert_eq!(fake.lock().initialized.len(), 1);
+
+        // 対応しているかを調べるときも、同じように扱う。
+        let fake = Fake::new();
+        fake.lock().unsupported = code;
+        let result = fake.run(&EXCLUSIVE, 44100, |_| unreachable!());
+        let error = OsError::new("IAudioClient::IsFormatSupported", code);
+        assert_eq!(result, Err(error));
+        assert_eq!(fake.lock().checked.len(), 1);
     }
 }
 
