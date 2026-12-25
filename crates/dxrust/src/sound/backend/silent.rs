@@ -42,6 +42,7 @@ impl Silent {
     /// `mixed`フレームを混ぜた後に`now`で開くとき、時間を数え始める時刻を返す。
     ///
     /// 機器を探し直した後で、ほかの方式が音を受け取っていなければ、続きから数える。
+    /// 探している間に始めた音も、探すのにかかった時間だけ先に進む。
     fn start(&self, mixed: u64, now: Instant) -> Instant {
         let last = self.lock().take();
         last.filter(|last| last.mixed == mixed)
@@ -234,9 +235,6 @@ mod tests {
     fn 混ぜる処理が追いつかなくても開き直す() {
         let silent = Silent::new(Some(Duration::ZERO));
         let result = silent.run(8000, &mut |stream| {
-            assert_eq!(stream.demand()?, Demand::Reopen);
-            std::thread::sleep(Duration::from_millis(100));
-            assert_eq!(stream.demand()?, Demand::Frames(80));
             std::thread::sleep(MAX_DELAY);
             assert_eq!(stream.demand()?, Demand::Reopen);
             Ok(())

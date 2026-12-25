@@ -431,18 +431,26 @@ fn 機器を探し直す間も時間に遅れない() {
     output.disconnect_unopened();
     let sound = load(&dx, &[0; 10 * 44100]);
     dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
-    let start = Instant::now();
-    let first = dx.current_position_sound_mem(&sound).unwrap();
+    // 測る間に止まっても失敗しないように、位置を調べる前後の時刻で挟む。
+    let measure = || {
+        let before = Instant::now();
+        let position = dx.current_position_sound_mem(&sound).unwrap();
+        (before, position, Instant::now())
+    };
+    let first = measure();
     // 約1秒ごとに探し直す。
     wait_until("探し直すのを待てません", || {
         output.attempts() >= 5
     });
     std::thread::sleep(Duration::from_millis(100));
-    let position = dx.current_position_sound_mem(&sound).unwrap() - first;
-    let elapsed = start.elapsed().as_millis() as u64 * 441 / 10;
+    let last = measure();
+    let position = last.1 - first.1;
+    let samples = |time: Duration| time.as_millis() as u64 * 441 / 10;
+    let (min, max) = (samples(last.0 - first.2), samples(last.2 - first.0));
+    let margin = 44100 / 20;
     assert!(
-        elapsed.abs_diff(position) < 44100 / 20,
-        "{position} {elapsed}"
+        position + margin > min && position < max + margin,
+        "{min} {position} {max}"
     );
 }
 
