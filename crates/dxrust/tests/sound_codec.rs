@@ -572,6 +572,10 @@ fn osの符号化器で作ったファイルを復号する() {
             ("a.wma", &MFAudioFormat_WMAudioV9, WMA_LIMIT),
             ("a.flac", &MFAudioFormat_FLAC, exact),
         ] {
+            if (name, channels) == ("a.wma", 1) {
+                // Windowsの符号化器には、44100Hzのモノラルの設定がない。
+                continue;
+            }
             let image = encode(&dir, &wave, subtype, name);
             let sound = dx.load_soft_sound(dir.0.join(name)).unwrap();
             if limit.ratio == f64::INFINITY {
