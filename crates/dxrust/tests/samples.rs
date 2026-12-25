@@ -36,6 +36,7 @@ use std::{
 use common::{
     TempDir,
     graph::{clear, screen},
+    input::{foreground, settle_cursor},
 };
 use dxrust::{
     Dx,
@@ -147,6 +148,9 @@ impl Drop for Keyboard {
 fn activate(dx: &Dx) {
     assert!(dx.process_message().unwrap());
     let window = dx.main_window_handle().unwrap();
+    // 前面のウィンドウが、試験の途中で変わらないようにする。
+    foreground(window);
+    assert!(dx.process_message().unwrap());
     // SAFETY: ポインターを含まないメッセージだけを送る。
     unsafe { SendMessageW(window, WM_ACTIVATE, Some(WPARAM(1)), Some(LPARAM(0))) };
 }
@@ -267,7 +271,7 @@ fn 入力のサンプルはキーとマウスに従う() {
     let area = [0, 60, 640, 480];
     activate(&dx);
     // カーソルを、四角形から離しておく。
-    dx.set_mouse_point(100, 400).unwrap();
+    settle_cursor(|| dx.set_mouse_point(100, 400).unwrap());
 
     let _keyboard = Keyboard::press(&[]);
     let image = run(&dx, 1, BLACK, |dx| sample.update(dx));
@@ -389,7 +393,11 @@ fn 図形のサンプルは図形と影を描きカメラを回す() {
     let front = dx
         .conv_world_pos_to_screen_pos(Vector::new(-150.0, 50.0, 0.0))
         .unwrap();
-    let image = run(&dx, 314, sky, |dx| sample.update(dx));
+    // その半分では、+Xの側から見る。
+    run(&dx, 157, sky, |dx| sample.update(dx));
+    let camera = dx.camera_position();
+    assert!(camera.x > 100.0 && camera.z.abs() < 10.0, "{camera:?}");
+    let image = run(&dx, 157, sky, |dx| sample.update(dx));
     let back = dx
         .conv_world_pos_to_screen_pos(Vector::new(-150.0, 50.0, 0.0))
         .unwrap();
@@ -517,6 +525,7 @@ fn サンプルの実行ファイルは閉じるまで動き正常に終わる()
         assert_eq!(status, None, "{name}は、閉じる前に終わった");
         // SAFETY: ポインターを含まないメッセージだけを送る。
         unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+        let limit = Instant::now() + Duration::from_secs(60);
 
         let status = loop {
             if let Some(status) = process.child.try_wait().unwrap() {

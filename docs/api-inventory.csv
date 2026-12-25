@@ -404,8 +404,8 @@ LoadBmpToGraph,DxLib.h,2673,1,実装,u21-graph-create,Dx::load_graph
 LoadBmpToGraphWithStrLen,DxLib.h,2674,1,統合,u21-graph-create,Dx::load_graph
 LoadGraph,DxLib.h,2675,1,実装,u19-draw2d,Dx::load_graph
 LoadGraphWithStrLen,DxLib.h,2676,1,統合,u19-draw2d,Dx::load_graph
-LoadReverseGraph,DxLib.h,2677,1,実装,u21-graph-create,Dx::load_graph GraphOptions::reverse
-LoadReverseGraphWithStrLen,DxLib.h,2678,1,統合,u21-graph-create,Dx::load_graph GraphOptions::reverse
+LoadReverseGraph,DxLib.h,2677,1,実装,u21-graph-create,Dx::load_graph_with_options GraphOptions::reverse
+LoadReverseGraphWithStrLen,DxLib.h,2678,1,統合,u21-graph-create,Dx::load_graph_with_options GraphOptions::reverse
 LoadDivGraph,DxLib.h,2679,1,実装,u21-graph-create,Dx::load_div_graph
 LoadDivGraphWithStrLen,DxLib.h,2680,1,統合,u21-graph-create,Dx::load_div_graph
 LoadDivGraphF,DxLib.h,2681,1,実装,u21-graph-create,Dx::load_div_graph GraphDivision::new_f
@@ -414,10 +414,10 @@ LoadDivBmpToGraph,DxLib.h,2683,1,実装,u21-graph-create,Dx::load_div_graph
 LoadDivBmpToGraphWithStrLen,DxLib.h,2684,1,統合,u21-graph-create,Dx::load_div_graph
 LoadDivBmpToGraphF,DxLib.h,2685,1,実装,u21-graph-create,Dx::load_div_graph GraphDivision::new_f
 LoadDivBmpToGraphFWithStrLen,DxLib.h,2686,1,統合,u21-graph-create,Dx::load_div_graph GraphDivision::new_f
-LoadReverseDivGraph,DxLib.h,2687,1,実装,u21-graph-create,Dx::load_div_graph GraphOptions::reverse
-LoadReverseDivGraphWithStrLen,DxLib.h,2688,1,統合,u21-graph-create,Dx::load_div_graph GraphOptions::reverse
-LoadReverseDivGraphF,DxLib.h,2689,1,実装,u21-graph-create,Dx::load_div_graph GraphOptions::reverse GraphDivision::new_f
-LoadReverseDivGraphFWithStrLen,DxLib.h,2690,1,統合,u21-graph-create,Dx::load_div_graph GraphOptions::reverse GraphDivision::new_f
+LoadReverseDivGraph,DxLib.h,2687,1,実装,u21-graph-create,Dx::create_div_graph GraphOptions::reverse
+LoadReverseDivGraphWithStrLen,DxLib.h,2688,1,統合,u21-graph-create,Dx::create_div_graph GraphOptions::reverse
+LoadReverseDivGraphF,DxLib.h,2689,1,実装,u21-graph-create,Dx::create_div_graph GraphOptions::reverse GraphDivision::new_f
+LoadReverseDivGraphFWithStrLen,DxLib.h,2690,1,統合,u21-graph-create,Dx::create_div_graph GraphOptions::reverse GraphDivision::new_f
 LoadBlendGraph,DxLib.h,2691,1,実装,u21-graph-create,GraphOptions::blend_graph
 LoadBlendGraphWithStrLen,DxLib.h,2692,1,統合,u21-graph-create,GraphOptions::blend_graph
 CreateGraphFromMem,DxLib.h,2694,1,実装,u21-graph-create,Dx::create_graph
@@ -631,10 +631,10 @@ DrawRotaGraphFast3F,DxLib.h,2935,1,実装,u22-sprite,Dx::draw_rota_graph_f
 DrawModiGraphF,DxLib.h,2936,1,実装,u22-sprite,Dx::draw_modi_graph_f
 DrawTurnGraphF,DxLib.h,2937,1,実装,u22-sprite,Dx::draw_reverse_graph_f
 DrawReverseGraphF,DxLib.h,2938,1,実装,u22-sprite,Dx::draw_reverse_graph_f
-DrawChipMap,DxLib.h,2940,2,実装,u22-sprite,Dx::draw_chip_map_rect
+DrawChipMap,DxLib.h,2940,2,実装,u22-sprite,Dx::draw_chip_map Dx::draw_chip_map_rect
 DrawChipMap2,DxLib.h,2944,1,実装,u22-sprite,Dx::draw_chip_map_rect
 DrawTile,DxLib.h,2945,1,実装,u22-sprite,Dx::draw_tile
-DrawRectGraph,DxLib.h,2947,1,実装,u22-sprite,Dx::draw_rect_graph
+DrawRectGraph,DxLib.h,2947,1,実装,u22-sprite,Dx::draw_rect_graph Dx::draw_rect_reverse_graph
 DrawRectExtendGraph,DxLib.h,2948,1,実装,u22-sprite,Dx::draw_rect_extend_graph
 DrawRectRotaGraph,DxLib.h,2949,1,実装,u22-sprite,Dx::draw_rect_rota_graph
 DrawRectRotaGraph2,DxLib.h,2950,1,実装,u22-sprite,Dx::draw_rect_rota_graph
@@ -643,7 +643,7 @@ DrawRectRotaGraphFast,DxLib.h,2952,1,実装,u22-sprite,Dx::draw_rect_rota_graph
 DrawRectRotaGraphFast2,DxLib.h,2953,1,実装,u22-sprite,Dx::draw_rect_rota_graph
 DrawRectRotaGraphFast3,DxLib.h,2954,1,実装,u22-sprite,Dx::draw_rect_rota_graph
 DrawRectModiGraph,DxLib.h,2955,1,実装,u22-sprite,Dx::draw_rect_modi_graph
-DrawRectGraphF,DxLib.h,2957,1,実装,u22-sprite,Dx::draw_rect_reverse_graph_f
+DrawRectGraphF,DxLib.h,2957,1,実装,u22-sprite,Dx::draw_rect_graph_f Dx::draw_rect_reverse_graph_f
 DrawRectGraphF2,DxLib.h,2958,1,実装,u22-sprite,Dx::draw_rect_graph_f Dx::draw_rect_reverse_graph_f
 DrawRectExtendGraphF,DxLib.h,2959,1,実装,u22-sprite,Dx::draw_rect_extend_graph_f
 DrawRectExtendGraphF2,DxLib.h,2960,1,実装,u22-sprite,Dx::draw_rect_extend_graph_f
@@ -1638,8 +1638,8 @@ MGetTranslate,DxLib.h,4171,1,実装,u02-math,Matrix4::translation
 MGetTranslateD,DxLib.h,4172,1,実装,u02-math,Matrix4::translation
 MGetAxis1,DxLib.h,4173,1,実装,u02-math,Matrix4::from_axes
 MGetAxis1D,DxLib.h,4174,1,実装,u02-math,Matrix4::from_axes
-MGetAxis2,DxLib.h,4175,1,実装,u02-math,Matrix4::from_axes
-MGetAxis2D,DxLib.h,4176,1,実装,u02-math,Matrix4::from_axes
+MGetAxis2,DxLib.h,4175,1,実装,u02-math,Matrix4::to_axes
+MGetAxis2D,DxLib.h,4176,1,実装,u02-math,Matrix4::to_axes
 MTranspose,DxLib.h,4177,1,実装,u02-math,Matrix4::transpose
 MTransposeD,DxLib.h,4178,1,実装,u02-math,Matrix4::transpose
 MInverse,DxLib.h,4179,1,実装,u02-math,Matrix4::inverse
@@ -2716,7 +2716,7 @@ GetDesktopScreenGraph,DxFunctionWin.h,326,1,実装,u15-window-special,Dx::get_de
 GetDesktopScreenGraphMemImage,DxFunctionWin.h,327,1,実装,u15-window-special,Dx::get_desktop_screen_base_image
 GetOtherWindowGraph,DxFunctionWin.h,328,1,実装,u15-window-special,Dx::get_other_window_graph
 SetMultiThreadFlag,DxFunctionWin.h,331,1,代替:Rust標準,,SendとSync
-SetUseDirectDrawDeviceIndex,DxFunctionWin.h,332,1,対象外:Direct3D 11以外の描画経路,,
+SetUseDirectDrawDeviceIndex,DxFunctionWin.h,332,1,統合,u16-display,Dx::set_use_display_index
 SetAeroDisableFlag,DxFunctionWin.h,333,1,対象外:現行のWindowsで無意味,,
 SetUseDirect3D9Ex,DxFunctionWin.h,334,1,対象外:Direct3D 11以外の描画経路,,
 SetUseDirect3D11,DxFunctionWin.h,335,1,対象外:Direct3D 11以外の描画経路,,

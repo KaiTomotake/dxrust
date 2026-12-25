@@ -10,6 +10,7 @@ pub mod device;
 pub mod font;
 pub mod font_data;
 pub mod graph;
+pub mod input;
 pub mod joypad;
 pub mod model;
 pub mod movie;

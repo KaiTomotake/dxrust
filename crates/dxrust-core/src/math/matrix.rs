@@ -148,7 +148,6 @@ impl<T: Real> Matrix4<T> {
     ///
     /// 変換後の座標は`x_axis * x + y_axis * y + z_axis * z + position`です。
     #[doc(alias = "MGetAxis1")]
-    #[doc(alias = "MGetAxis2")]
     pub const fn from_axes(
         x_axis: Vector3<T>,
         y_axis: Vector3<T>,
@@ -168,6 +167,7 @@ impl<T: Real> Matrix4<T> {
     ///
     /// 変換後の各成分は、`座標 - position`と各軸の内積です。
     /// 軸が互いに垂直で長さが1なら、[`from_axes`](Self::from_axes)の逆行列です。
+    #[doc(alias = "MGetAxis2")]
     pub fn to_axes(
         x_axis: Vector3<T>,
         y_axis: Vector3<T>,

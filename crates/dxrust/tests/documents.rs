@@ -388,15 +388,17 @@ fn 実装しない関数の代わりになる項目がない() {
 #[test]
 fn 第三者の著作権表示が依存クレートと一致する() {
     let lock = read("Cargo.lock");
-    let crates: BTreeSet<_> = lock
+    let mut expected: BTreeSet<_> = lock
         .split("[[package]]")
         .filter(|package| package.contains("\nsource = "))
         .map(|package| package.split('"').nth(1).unwrap())
         .collect();
-    assert!(crates.contains("windows"), "依存クレートを読めていない");
+    assert!(expected.contains("windows"), "依存クレートを読めていない");
+    // クレートではないが、コードや計算の方法を参考にしたもの。
+    expected.extend(["DxLib", "Mersenne Twister"]);
 
     let notices = read("THIRD_PARTY_NOTICES.md");
-    // 見出しか、表の1列目に名前を書く。DxLibとMersenne Twisterは、クレートではない。
+    // 見出しか、表の1列目に名前を書く。
     let listed: BTreeSet<_> = notices
         .lines()
         .filter_map(|line| {
@@ -404,9 +406,8 @@ fn 第三者の著作権表示が依存クレートと一致する() {
                 .and_then(|row| row.split('`').next())
                 .or_else(|| line.strip_prefix("## ").filter(|name| name.is_ascii()))
         })
-        .filter(|name| !["DxLib", "Mersenne Twister"].contains(name))
         .collect();
-    assert_eq!(listed, crates);
+    assert_eq!(listed, expected);
 }
 
 #[test]

@@ -51,6 +51,7 @@ impl Sample {
 
         // 既定のフォントで描く。値は`format_args!`で埋め込む。
         dx.draw_string(40, 140, "改行を含む文字列も\n描けます", white)?;
+        // 1秒に60フレームのディスプレイで動かしたときの秒数。
         let seconds = f64::from(self.frame) / 60.0;
         dx.draw_string(
             40,
@@ -66,6 +67,7 @@ impl Sample {
         };
         dx.draw_rota_string(320, 340, &style, "回転", white)?;
 
+        // 名前が`@`で始まる縦書き用のフォントを使うと、文字も縦書きの向きになる。
         dx.draw_v_string(600, 140, "縦書きの文字列", white)
     }
 }

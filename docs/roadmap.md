@@ -22,13 +22,13 @@ DxLib(Ver 3.25a)を参考に、dxrustを69の作業単位に分けて実装す�
 | 区分 | 数 | 意味 |
 |---|---:|---|
 | 実装 | 2330 | 割り当て先の単位で、対応する機能を提供する |
-| 統合 | 220 | 文字列長を渡す版や旧名の別名など。`&str`とスライスで不要になるため、対応する関数にまとめる |
+| 統合 | 221 | 文字列長を渡す版や旧名の別名など。`&str`とスライスで不要になるため、対応する関数にまとめる |
 | 代替:Rust標準 | 79 | Rustの標準機能がそのまま役割を果たすため、独自の関数を作らない |
 | 保留:ライセンス | 2 | ASIO。理由は「ライセンス」を参照 |
 | 対象外:Live2D | 61 | プロジェクトの対象外 |
 | 対象外:HTTP | 14 | `HTTP_…`と、同じ箇所で「使用不可」とされているURL処理など。プロジェクトの対象外 |
 | 対象外:モバイル専用 | 2 | `MailApp_Send`。AndroidとiOSでだけ宣言される |
-| 対象外:Direct3D 11以外の描画経路 | 75 | Direct3D 9、DirectDraw、ソフトウェア描画だけに効果がある設定と取得。`SetVSConstF`などのレジスタ定数も、D3D11では何もしないため含む。D3D11では定数バッファを使う |
+| 対象外:Direct3D 11以外の描画経路 | 74 | Direct3D 9、DirectDraw、ソフトウェア描画だけに効果がある設定と取得。`SetVSConstF`などのレジスタ定数も、D3D11では何もしないため含む。D3D11では定数バッファを使う |
 | 対象外:現行のWindowsで無意味 | 1 | `SetAeroDisableFlag`。Windows 8以降はデスクトップの合成を止められない |
 | 対象外:原典でも無効 | 8 | 原典の実装が、何もせず固定値を返す |
 
@@ -120,7 +120,7 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 | [u13-window](#u13-window) | ウィンドウの基本操作 | 34 | `u01-foundation` |
 | [u14-window-ui](#u14-window-ui) | メニュー・ツールバー・アクセラレータ | 65 | `u10-image-basic`、`u13-window`、`u17-input` |
 | [u15-window-special](#u15-window-special) | 特殊なウィンドウと画面取得 | 46 | `u12-soft-image`、`u13-window`、`u21-graph-create`、`u25-screen-readback` |
-| [u16-display](#u16-display) | 画面モードとディスプレイ情報 | 23 | `u04-base-image`、`u13-window` |
+| [u16-display](#u16-display) | 画面モードとディスプレイ情報 | 24 | `u04-base-image`、`u13-window` |
 | [u17-input](#u17-input) | キーボード・マウス・タッチ | 39 | `u13-window` |
 | [u18-joypad](#u18-joypad) | ジョイパッド | 23 | `u17-input` |
 | [u19-draw2d](#u19-draw2d) | 2D描画の基礎 | 37 | `u04-base-image`、`u10-image-basic` |

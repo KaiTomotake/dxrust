@@ -15,6 +15,8 @@ use dxrust::{
 };
 
 /// 32×48のコマが、横に4つ並んだ画像。
+///
+/// どのフォルダーからでも実行できるように、このPCでの絶対パスを使う。配布するプログラムでは、実行ファイルと一緒に置いて相対パスで開く。
 const CHARACTER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/character.png");
 /// 1つのコマを表示するフレームの数。
 const FRAMES_PER_IMAGE: usize = 8;
