@@ -170,8 +170,8 @@ impl IkRig {
             }
         }
         let mut step_num = 0_u64;
-        // 親から順にたどる必要があるフレームと、それだけの値が要るフレーム。
         let mut is_used = vec![false; frames.len()];
+        // 付与に要るフレーム。IKで祖先をたどる処理は`is_used`が真の所で止まるので、祖先が要らないこれらは、最後に加える。
         let mut appended = Vec::new();
         let mut is_rotated = vec![false; frames.len()];
         let mut is_translated = vec![false; frames.len()];
@@ -180,9 +180,9 @@ impl IkRig {
             let ik = match step {
                 PoseStep::Ik(ik) => ik,
                 PoseStep::Append(append) => {
-                    // 自身から写す指定は、原典と同じく使わない。
+                    // 自身から写す指定は、原典の回転の付与と同じく使わない。
                     if append.source != append.frame && append.ratio.is_finite() {
-                        step_num += APPEND_STEP_NUM;
+                        step_num = step_num.saturating_add(APPEND_STEP_NUM);
                         appended.extend([append.frame, append.source]);
                         is_rotated[append.frame] |= append.rotates;
                         is_translated[append.frame] |= append.translates;

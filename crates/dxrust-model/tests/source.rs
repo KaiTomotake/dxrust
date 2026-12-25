@@ -1381,6 +1381,16 @@ fn 誤った番号をエラーにする() {
             "{name}: {result:?}"
         );
     }
+    let source = SourceModel {
+        double_sided_materials: [valid().materials.len()].into(),
+        ..valid()
+    };
+    assert_eq!(
+        source.build(&options()).unwrap_err(),
+        ModelError::InvalidSource {
+            reason: "裏の面も描く材質がありません"
+        }
+    );
     // 親の直後に子孫が続かない順。
     let mut source = SourceModel {
         frames: vec![SourceFrame::default(); 3],

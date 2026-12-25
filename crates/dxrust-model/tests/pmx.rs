@@ -294,6 +294,59 @@ fn 頂点の番号には符号がない() {
 }
 
 #[test]
+fn 大きい番号をすべてのバイトから読む() {
+    // 2バイトでは256以上、4バイトでは65536以上の番号。
+    for (size, num) in [(2, 300_u32), (4, 70000)] {
+        let last = num - 1;
+        let mut bones = vec![bone("", -1, Vector::default()); num as usize];
+        bones[num as usize - 2].names[0] = "根";
+        bones[num as usize - 1] = bone("葉", num as i32 - 2, f(1.0, 0.0, 0.0));
+        let model = load(&Pmx {
+            sizes: Sizes::all(size),
+            vertices: vertices(num as usize),
+            indices: vec![0, 1, last],
+            bones,
+            ..with_materials(vec![PmxMaterial::default()])
+        });
+        assert_eq!(
+            corners(&model, &model.meshes()[0]),
+            [[0.0, 1.0, last as f32]]
+        );
+        let frame = |name| {
+            (model.frames().iter())
+                .position(|frame| frame.name == name)
+                .unwrap()
+        };
+        assert_eq!(model.frames()[frame("葉")].parent, Some(frame("根")));
+    }
+}
+
+#[test]
+fn 長い名前の画像を多くの材質で使える() {
+    // 材質ごとに名前の全体を調べると、数十GBの読み取りになる。
+    let name: &'static str = "a".repeat(1 << 20).leak();
+    let mut pmx = with_materials(vec![PmxMaterial::default()]);
+    pmx.is_utf8 = true;
+    pmx.textures = vec![name];
+    let material = PmxMaterial {
+        names: ["", ""],
+        texture: 0,
+        sphere: 0,
+        sphere_mode: 1,
+        toon: PmxToon::Texture(0),
+        index_num: 0,
+        ..Default::default()
+    };
+    pmx.materials.resize(20000, material);
+    let model = load(&pmx);
+    assert_eq!(model.textures().len(), 2);
+    let last = model.materials().last().unwrap();
+    assert_eq!(last.diffuse_layers[0].texture, Some(1));
+    assert_eq!(last.toon.sphere_map_texture, Some(1));
+    assert_eq!(last.toon.diffuse_grad_texture, GradTexture::Texture(0));
+}
+
+#[test]
 fn ヘッダーの後ろに加わった項目を読み飛ばす() {
     let pmx = full(Sizes::all(2), true, 1);
     let mut bytes = pmx.bytes();
@@ -640,6 +693,17 @@ fn 画像の番号からテクスチャを決める() {
             MaterialBlendType::None
         ]
     );
+    // スフィアマップの画像がなければ、指定によらず、既定の合成方法のままにする。
+    let mut pmx = with_materials(vec![
+        material(-1, -1, 0, PmxToon::Texture(-1)),
+        material(-1, -1, 2, PmxToon::Texture(-1)),
+        material(-1, 0, 2, PmxToon::Texture(-1)),
+    ]);
+    pmx.textures = vec![""];
+    for material in load(&pmx).materials() {
+        assert_eq!(material.toon.sphere_map_texture, None);
+        assert_eq!(material.toon.sphere_map_blend_type, Modulate);
+    }
 }
 
 #[test]

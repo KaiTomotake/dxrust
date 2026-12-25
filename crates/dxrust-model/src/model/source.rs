@@ -57,7 +57,7 @@ pub struct SourceModel {
     pub right_hand: bool,
     /// 材質の番号が小さいメッシュから描くか。
     pub material_number_order_draw: bool,
-    /// 裏の面も描く材質の番号。
+    /// 裏の面も描く材質の番号。ほかの材質では、[`SourceMesh::back_culling`]に従います。
     pub double_sided_materials: HashSet<usize>,
     /// フレーム。親の直後に子孫が続く順に並べます。
     pub frames: Vec<SourceFrame>,
@@ -253,6 +253,10 @@ impl SourceModel {
     /// - 番号の表す要素がないときや、フレームの順序が違うとき: [`ModelError::InvalidSource`]
     /// - 頂点か面か、シェイプで動かす頂点が多すぎるとき: [`ModelError::TooLarge`]
     pub fn build(self, options: &LoadModelOptions) -> Result<ModelData> {
+        let material_num = self.materials.len();
+        if (self.double_sided_materials.iter()).any(|&material| material >= material_num) {
+            return Err(invalid("裏の面も描く材質がありません"));
+        }
         let mut model = ModelData {
             name: self.name,
             right_hand: self.right_hand,

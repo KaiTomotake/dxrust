@@ -4,7 +4,7 @@ use dxrust_core::Error;
 
 /// PMDかPMXとともに読み込むVMDのアニメーションの、1秒当たりのコマ数です。
 ///
-/// 曲線で変わる動きとIKの結果を、この細かさのキーにします。アニメーションの時間は、どちらでも1秒が30です。
+/// 曲線で変わる動きと、IKと付与の結果を、この細かさのキーにします。アニメーションの時間は、どちらでも1秒が30です。
 /// カメラの動きは、いつも1秒30コマです。
 #[doc(alias = "DX_LOADMODEL_PMD_PMX_ANIMATION_FPSMODE_30")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

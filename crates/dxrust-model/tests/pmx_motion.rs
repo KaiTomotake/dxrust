@@ -857,3 +857,222 @@ fn 付与と角度の制限を計算の量に数える() {
     assert_eq!(load(1015, 16384).unwrap_err(), error);
     assert_eq!(load(1016, 16383).unwrap_err(), error);
 }
+
+/// 移動を加える付与。
+fn append_translate(source: i32, ratio: f32) -> PmxAppend {
+    PmxAppend {
+        source,
+        ratio,
+        rotates: false,
+        translates: true,
+    }
+}
+
+#[test]
+fn 移動の付与を六十コマのキーにする() {
+    let options = LoadModelOptions {
+        pmd_pmx_animation_fps_mode: PmdPmxAnimationFpsMode::Fps60,
+        ..Default::default()
+    };
+    let bones = vec![
+        moved("元", Vector::default()),
+        VmdBone {
+            frame: 4,
+            ..moved("元", f(4.0, 0.0, 8.0))
+        },
+        moved("先", Vector::default()),
+    ];
+    let model = try_load(&append_model(append_translate(0, -2.0)), bones, &options).unwrap();
+    let target = frame(&model, "先");
+    let anim = (model.anim_sets()[0].anims.iter())
+        .find(|anim| anim.frame == target)
+        .unwrap();
+    // 自身の記録の長さではなく、計算したコマの長さになる。
+    assert_eq!(anim.max_time, 4.0);
+    let set = (anim.key_sets.iter())
+        .find(|set| set.target == AnimTarget::Translate)
+        .unwrap();
+    let unit = AnimTimes::Unit {
+        start: 0.0,
+        unit: 0.5,
+    };
+    assert_eq!(set.times, unit);
+    let AnimKeys::Vector(keys) = &set.keys else {
+        panic!("{set:?}");
+    };
+    assert_eq!(keys.len(), 9);
+    for (index, &key) in keys.iter().enumerate() {
+        let time = index as f32 / 2.0;
+        let expected = f(1.0 - 2.0 * time, 2.0, 3.0 - 4.0 * time);
+        assert_position(key.into(), expected, 1e-5);
+    }
+}
+
+#[test]
+fn 元のボーンの親の動きは加えない() {
+    let mut pmx = append_model(PmxAppend {
+        translates: true,
+        ..append(0, 1.0)
+    });
+    pmx.bones[0].parent = 3;
+    pmx.bones.extend([
+        bone("親", -1, Vector::default()),
+        // 親も、計算に使われる。
+        PmxBone {
+            append: Some(append(3, 1.0)),
+            ..bone("他", -1, Vector::default())
+        },
+    ]);
+    let bones = vec![
+        key("親", f(0.0, 5.0, 0.0), &[(Z, 0.7)]),
+        key("元", f(1.0, 0.0, 0.0), &[(X, 0.4)]),
+    ];
+    let model = load(&pmx, bones);
+    assert_rotation(rotation(&model, "先"), &[(X, 0.4)]);
+    assert_position(position(&model, "先"), f(2.0, 2.0, 3.0), 1e-5);
+    assert_rotation(rotation(&model, "他"), &[(Z, 0.7)]);
+}
+
+#[test]
+fn ikで回るボーンに移動を加えても回転を残す() {
+    let goal = apply(turns(&[(Z, 0.8)]), side(Z));
+    let mut pmx = joint(side(Z), goal, 1, UNLIMITED, link(0));
+    pmx.bones[0].layer = 1;
+    pmx.bones[0].append = Some(append_translate(3, 1.0));
+    pmx.bones.push(bone("元", -1, Vector::default()));
+    let model = load(&pmx, vec![moved("元", f(0.0, 0.0, 2.0))]);
+    assert_rotation(rotation(&model, "関節"), &[(Z, 0.8)]);
+    assert_position(position(&model, "関節"), f(0.0, 0.0, 2.0), 1e-5);
+}
+
+#[test]
+fn 付与を受ける目標の親の動きをikに使う() {
+    let mut pmx = joint(side(Z), side(Z), 1, UNLIMITED, link(0));
+    pmx.bones[2].parent = 4;
+    pmx.bones[2].append = Some(append(3, 1.0));
+    pmx.bones.extend([
+        bone("元", -1, Vector::default()),
+        bone("目標の親", -1, Vector::default()),
+    ]);
+    let model = load(&pmx, vec![rotated("目標の親", Z, 0.5)]);
+    assert_rotation(rotation(&model, "関節"), &[(Z, 0.5)]);
+}
+
+#[test]
+fn 二つの軸を回せる制限でも前半は折り返す() {
+    // 1回目は-0.2を0.8に折り返し、2回目はそこから0.2戻る。
+    for axis in [X, Y, Z] {
+        let mut limits = [[0.0; 3]; 2];
+        limits[0][axis] = 0.3;
+        limits[1][axis] = 1.5;
+        limits[1][(axis + 1) % 3] = 1.0;
+        let goal = apply(turns(&[(axis, -1.0)]), side(axis));
+        let limit = limited(0, limits[0], limits[1]);
+        let model = load(&joint(side(axis), goal, 2, 0.2, limit), moving());
+        assert_rotation(rotation(&model, "関節"), &[(axis, 0.6)]);
+    }
+}
+
+#[test]
+fn 零でない角度に固定した軸があれば前半も最も短い回転をする() {
+    let goal = apply(turns(&[(X, 0.5), (Z, 0.5)]), side(X));
+    let limit = limited(0, [-1.0, 0.0, 0.2], [1.0, 0.0, 0.2]);
+    let load = |iterations, recorded: Quaternion| {
+        let pmx = joint(side(X), goal, iterations, 0.125, limit.clone());
+        let Quaternion { x, y, z, w } = recorded;
+        let joint = VmdBone {
+            rotation: [x, y, z, w],
+            ..moved("関節", Vector::default())
+        };
+        let bones = vec![joint, moved("目標", Vector::default())];
+        rotation(&load(&pmx, bones), "関節")
+    };
+    // 折り返しの起こらない姿勢なので、前半と後半の2回は、後半だけの1回を2度行うのと同じ。
+    let once = load(1, Quaternion::IDENTITY);
+    let [twice, expected] = [load(2, Quaternion::IDENTITY), load(1, once)];
+    assert!((twice.x - expected.x).abs() < 1e-6);
+    assert!((twice.w - expected.w).abs() < 1e-6);
+}
+
+#[test]
+fn 九十度より少し狭い軸を二番目に回す() {
+    for (order, limits) in [
+        ([Z, X, Y], [1.5, 0.5, 0.5]),
+        // 90度を超えれば、次の軸を使う。
+        ([X, Y, Z], [1.6, 1.5, 0.5]),
+        ([Y, Z, X], [1.6, 1.6, 0.5]),
+    ] {
+        let parts = [(order[0], 0.7), (order[1], 1.2), (order[2], 0.9)];
+        let direction = side(order[2]);
+        let tip = apply(turns(&parts[..2]).conjugate(), direction);
+        let goal = apply(turns(&parts[2..]), direction);
+        let limit = limited(0, limits.map(|limit: f64| -limit), limits);
+        let bones = vec![
+            key("関節", Vector::default(), &parts[..2]),
+            moved("目標", Vector::default()),
+        ];
+        let model = load(&joint(tip, goal, 1, UNLIMITED, limit), bones);
+        let expected = parts.map(|(axis, angle): (usize, f64)| (axis, angle.min(limits[axis])));
+        assert_rotation(rotation(&model, "関節"), &expected);
+    }
+}
+
+#[test]
+fn 多くの付与も同じ階層では番号の順に計算する() {
+    let mut bones: Vec<_> = (0..40)
+        .map(|index| PmxBone {
+            append: (index > 0).then(|| append(index - 1, 1.0)),
+            ..bone("途中", -1, Vector::default())
+        })
+        .collect();
+    bones[0].names[0] = "元";
+    bones[39].names[0] = "終わり";
+    // 順に並んでいないボーンも加える。
+    bones.push(PmxBone {
+        layer: -1,
+        ..bone("前", -1, Vector::default())
+    });
+    let pmx = Pmx {
+        bones,
+        ..Default::default()
+    };
+    let model = load(&pmx, vec![rotated("元", X, 1.0)]);
+    assert_rotation(rotation(&model, "終わり"), &[(X, 1.0)]);
+}
+
+#[test]
+fn ローカル付与の指定を区別しない() {
+    let mut pmx = append_model(append(0, 0.5));
+    pmx.bones[1].flags |= 0x0080;
+    let model = load(&pmx, vec![rotated("元", X, 1.0)]);
+    assert_rotation(rotation(&model, "先"), &[(X, 0.5)]);
+}
+
+#[test]
+fn 付与の移動と回転のキーを個数の上限に数える() {
+    let pmx = Pmx {
+        bones: (0..=128)
+            .map(|index| PmxBone {
+                append: (index > 0).then(|| PmxAppend {
+                    translates: true,
+                    ..append(0, 0.5)
+                }),
+                ..bone(if index == 0 { "元" } else { "先" }, -1, Vector::default())
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let load = |frame| {
+        let bones = vec![VmdBone {
+            frame,
+            ..moved("元", Vector::default())
+        }];
+        try_load(&pmx, bones, &LoadModelOptions::default())
+    };
+    // 1コマ当たり256個なので、65536コマで上限の2の24乗個になる。「元」のキーは別に数える。
+    assert!(load(60000).is_ok());
+    let error = ModelError::TooLarge {
+        reason: "アニメーションのキーの個数",
+    };
+    assert_eq!(load(65536).unwrap_err(), error);
+}

@@ -116,6 +116,7 @@ struct MaterialRecord {
     face_num: usize,
     texture: Option<usize>,
     sphere: Option<usize>,
+    sphere_blend_type: MaterialBlendType,
     toon: Toon,
 }
 
@@ -301,7 +302,7 @@ impl Header {
         let outline_dot_width = if flags & 0x10 != 0 { edge_size } else { 0.0 };
         let diffuse_texture = texture(cursor)?;
         let sphere = texture(cursor)?;
-        let sphere_map_blend_type = match cursor.u8()? {
+        let sphere_blend_type = match cursor.u8()? {
             1 => MaterialBlendType::Modulate,
             2 => MaterialBlendType::Additive,
             // 使わない指定と、追加のテクスチャ座標で重ねる指定。
@@ -323,7 +324,6 @@ impl Header {
                 power,
                 toon: MaterialToon {
                     material_type: MaterialType::Toon2,
-                    sphere_map_blend_type,
                     outline_width: outline_dot_width / 100.0,
                     outline_dot_width,
                     outline_color,
@@ -334,6 +334,7 @@ impl Header {
             is_double_sided: flags & 0x01 != 0,
             texture: diffuse_texture,
             sphere,
+            sphere_blend_type,
             toon,
             face_num: to_usize(cursor.u32()?).div_ceil(3),
         })
@@ -540,10 +541,12 @@ impl Pmx {
     /// 材質と、材質が使うテクスチャを作る。
     fn materials(&self) -> (Vec<Material>, Textures) {
         let mut textures = Textures::default();
-        let name = |index: Option<usize>| {
-            index
-                .map(|index| self.textures[index].clone())
-                .filter(|name| !name.is_empty())
+        // 画像の番号と用途から引く、テクスチャの番号。長い名前を材質ごとに調べ直さない。
+        let mut numbers = vec![[None; 2]; self.textures.len()];
+        let mut add = |textures: &mut Textures, index: Option<usize>, is_toon: bool| {
+            let index = index.filter(|&index| !self.textures[index].is_empty())?;
+            let number = &mut numbers[index][usize::from(is_toon)];
+            Some(*number.get_or_insert_with(|| textures.add(self.textures[index].clone(), is_toon)))
         };
         let materials = (self.materials.iter().enumerate())
             .map(|(index, record)| {
@@ -552,21 +555,26 @@ impl Pmx {
                     material.name = format!("Mat_{index}");
                 }
                 let toon = match record.toon {
-                    Toon::Texture(texture) => name(texture),
-                    Toon::Shared(number) => Some(format!("toon{:02}.bmp", u32::from(number) + 1)),
+                    Toon::Texture(texture) => add(&mut textures, texture, true),
+                    Toon::Shared(number) => {
+                        Some(textures.add(format!("toon{:02}.bmp", u32::from(number) + 1), true))
+                    }
                 };
                 if let Some(toon) = toon {
-                    material.toon.diffuse_grad_texture =
-                        GradTexture::Texture(textures.add(toon, true));
+                    material.toon.diffuse_grad_texture = GradTexture::Texture(toon);
                 }
-                if let Some(texture) = name(record.texture) {
+                let texture = add(&mut textures, record.texture, false);
+                if texture.is_some() {
                     material.diffuse_layers.push(MaterialLayer {
-                        texture: Some(textures.add(texture, false)),
+                        texture,
                         blend_type: LayerBlendType::Translucent,
                     });
                 }
-                material.toon.sphere_map_texture =
-                    name(record.sphere).map(|sphere| textures.add(sphere, false));
+                let sphere = add(&mut textures, record.sphere, false);
+                if sphere.is_some() {
+                    material.toon.sphere_map_texture = sphere;
+                    material.toon.sphere_map_blend_type = record.sphere_blend_type;
+                }
                 material
             })
             .collect();
