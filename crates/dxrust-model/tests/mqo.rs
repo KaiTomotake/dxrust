@@ -918,13 +918,13 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
             assert_eq!(num, expected, "{axis} {sign} {distance}");
         }
     }
-    // 回転したオブジェクトでは、鏡の面に沿った座標の大きさにも比例する。
-    // 距離はY座標とZ座標の差の0.7071倍、合計は2000の0.7071倍になる。
+    // 回転したオブジェクトでは、鏡の面に沿った座標の大きさと、行列の大きさ(回転だけなら√3)にも比例する。
+    // 距離はY座標とZ座標の差の0.7071倍、許容する距離は2000 × √3の100万分の1なので、差が0.0049まで。
     for (z, expected) in [
-        ("1000.0018", 5),
-        ("1000.0022", 6),
-        ("999.9982", 5),
-        ("999.9978", 6),
+        ("1000.0047", 5),
+        ("1000.0051", 6),
+        ("999.9953", 5),
+        ("999.9949", 6),
     ] {
         let vertices = format!("0 1000 {z}  3 5 0  0 7 0");
         assert_eq!(position_num(4, turned, &vertices), expected, "{z}");
@@ -964,6 +964,42 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
     ] {
         assert_eq!(position_num(axis, transform, vertices), 4, "{transform}");
     }
+    // 90度の回転でも、角度の誤差を見込む。鏡の面に沿った座標は、行列のほぼ0の成分を通って、面からの距離になる。
+    for (axis, transform, vertices) in [
+        (4, "rotation 0 90 0", "0 0 100  3 0 50  0 5 0"),
+        (4, "rotation 0 -90 0", "0 0 1  3 0 2  0 5 0"),
+        (4, "rotation 0 180 0", "0 100 0  3 50 0  0 0 5"),
+        (1, "rotation 90 0 0", "100 0 0  50 3 0  0 0 5"),
+        (1, "rotation 180 0 0", "0 0 100  0 3 50  5 0 0"),
+        (1, "rotation 0 0 90", "100 0 0  50 0 3  0 5 0"),
+        (1, "rotation 0 0 180", "0 100 0  0 50 3  5 0 0"),
+    ] {
+        assert_eq!(position_num(axis, transform, vertices), 4, "{transform}");
+        // 親の回転も同じように扱う。
+        let parent = object("a", transform);
+        assert_eq!(count(&parent, axis, "depth 1", vertices), 4, "{transform}");
+    }
+    // 拡大率が負でも、許容する距離は変わらない。
+    for (axis, transform, vertices) in [
+        (
+            1,
+            "scale -2 1 1 translation 1000 0 0",
+            "1000.0018 0 0  1000 3 0  1005 0 1",
+        ),
+        (
+            4,
+            "rotation 0 45 0 scale 4 8 -0.5",
+            "0 1.1 1.1  3 0.7 0.7  0 5 0",
+        ),
+    ] {
+        assert_eq!(position_num(axis, transform, vertices), 4, "{transform}");
+    }
+    // 親の拡大率が軸ごとに違っても、角度の誤差で混ざる座標の大きさを見込む。
+    let parent = object("a", "scale 1 0.001 1");
+    let vertices = "0 0 1  3 0 2  0 0.005 0";
+    assert_eq!(count(&parent, 4, "depth 1 rotation 0 90 0", vertices), 4);
+    let vertices = "0 1 0  3 2 0  0 0 5";
+    assert_eq!(count(&parent, 4, "depth 1 rotation 0 180 0", vertices), 4);
     // 親子の平行移動が打ち消し合っても、それぞれの誤差を見込む。
     for (parents, axis, transform, vertices) in [
         (
@@ -997,6 +1033,18 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
             "0 0 0  3 1 -1  0 5 0",
         ),
         (
+            object("a", "rotation 0 90 0"),
+            4,
+            "depth 1 translation 0 100 0",
+            "0 0 -100  3 0 -100  0 5 0",
+        ),
+        (
+            object("a", "rotation 0 30 0") + &object("b", "depth 1 rotation 0 60 0"),
+            4,
+            "depth 2 rotation 0 -90 0",
+            "0 100 0  3 1 0  0 0 5",
+        ),
+        (
             object("a", "translation 0 100 100"),
             4,
             "depth 1 rotation 0 45 0",
@@ -1013,9 +1061,25 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
         let num = count(&parents, 1, "depth 2 translation 400 0 0", &vertices);
         assert_eq!(num, expected, "{x}");
     }
+    // 親の回転と拡大率は、子の平行移動の誤差を、打ち消し合わない向きで足す。
+    // 子の平行移動の誤差は、モデルの座標でY = 100 × 3cos30° + 100 × sin30°、Z = 100 × 3sin30° + 100 × cos30°。
+    // 頂点の座標の50と86.6を足すと、合計は683.0。行列の大きさは√(1 + 1/9 + 1)なので、0.000992まで。
+    for angle in [30, -30] {
+        let parents = object("a", &format!("rotation 0 {angle} 0 scale 1 3 1"));
+        for (distance, expected) in [(0.00096, 4), (0.00102, 6)] {
+            let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+            let point = |x: f64, away: f64| format!("{x} {} {} ", -away * sin, away * cos);
+            let away = 100.0 + distance;
+            let vertices = point(0.0, away) + &point(3.0, away) + &point(0.0, 105.0);
+            let num = count(&parents, 4, "depth 1 translation 0 100 100", &vertices);
+            assert_eq!(num, expected, "{angle} {distance}");
+        }
+    }
     // 映す軸の座標に誤差がなければ、ほかの軸の座標がどれほど大きくても、離れた頂点は共有しない。
     assert_eq!(position_num(1, "", "0 0 0  0 2000000 0  1 0 0"), 4);
     assert_eq!(position_num(1, "", "0 0 0  1 2000000 0  1 0 0"), 5);
+    let along = "depth 1 translation 0 2000000 0";
+    assert_eq!(count(&object("a", ""), 1, along, "1 0 0  1 1 0  3 0 0"), 6);
     assert_eq!(position_num(2, "scale 1e-7 1 1", "0 0 0  0 1 0  1 0 0"), 4);
     assert_eq!(position_num(1, "", "0 0 0  0 1 0  1e-9 0 0"), 4);
 }

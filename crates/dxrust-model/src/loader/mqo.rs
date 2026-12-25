@@ -3,6 +3,8 @@
 mod archive;
 mod text;
 
+use std::array;
+
 use dxrust_core::{
     CharCodeFormat,
     ColorF,
@@ -494,6 +496,8 @@ struct Parent {
     ///
     /// 平行移動が打ち消し合っても、元の値にあった誤差は残るので、`matrix`からは分からない。
     translate_size: [f64; 3],
+    /// 自分か親が、回転しているか。
+    is_rotated: bool,
 }
 
 /// オブジェクトから、モデルを組み立てる。
@@ -546,10 +550,12 @@ impl<'a> Builder<'a> {
         )?;
         let mut matrix = local_matrix(&frame);
         let mut translate_size = [matrix.m[3][0], matrix.m[3][1], matrix.m[3][2]].map(f64::abs);
+        let mut is_rotated = object.rotation != [0.0; 3];
         if let Some(parent) = self.parents.last() {
+            is_rotated |= parent.is_rotated;
             frame.parent = Some(parent.frame);
             let size = translate_size;
-            translate_size = std::array::from_fn(|axis| {
+            translate_size = array::from_fn(|axis| {
                 let turned = size
                     .iter()
                     .zip(&parent.matrix.m)
@@ -570,11 +576,13 @@ impl<'a> Builder<'a> {
             frame: self.model.frames.len(),
             matrix,
             translate_size,
+            is_rotated,
         });
 
         if let Some(mut mesh) = self.mesh(&object)? {
             // ファイルの頂点は、親や、このオブジェクトの変換を済ませた、モデルの座標で書かれている。
             let inverse = matrix.inverse().ok_or(BAD_POSITION)?;
+            let error_ratios = error_ratios(&inverse, frame.scale, is_rotated);
             // 頂点ごとの、鏡の面から離れている軸。ほかの軸の向きに映しても、同じ位置とみなす。
             let mut movable = Vec::with_capacity(mesh.positions.len());
             for SourcePosition { position, .. } in &mut mesh.positions {
@@ -592,10 +600,8 @@ impl<'a> Builder<'a> {
                     let terms = [source.x, source.y, source.z]
                         .into_iter()
                         .zip(translate_size)
-                        .zip(&inverse.m)
-                        .map(|((value, translate), row)| {
-                            (value.abs() + translate) * row[axis].abs()
-                        });
+                        .zip(&error_ratios)
+                        .map(|((value, translate), row)| (value.abs() + translate) * row[axis]);
                     let tolerance = terms.sum::<f64>() * MIRROR_TOLERANCE;
                     u32::from(value.abs() > tolerance) << axis
                 };
@@ -770,6 +776,29 @@ impl<'a> Builder<'a> {
             ..self.model
         })
     }
+}
+
+/// モデルの座標の誤差が、オブジェクトの座標で何倍になるか。行がモデルの軸、列がオブジェクトの軸を表す。
+///
+/// `inverse`はモデルの座標からの変換、`scale`は、その最後に割るオブジェクトの拡大率。
+fn error_ratios(inverse: &MatrixD, scale: Vector, is_rotated: bool) -> [[f64; 3]; 3] {
+    let scale = [scale.x, scale.y, scale.z].map(|scale| f64::from(scale).abs());
+    // 回転の角度にも誤差があるので、90度の回転などで成分がほぼ0でも、ほかの軸の座標が混ざる。
+    // 回転していれば、どの成分も、拡大率で割る前の行列全体の大きさとみなす。
+    let size = (inverse.m.iter().take(3))
+        .flat_map(|row| row.iter().zip(scale))
+        .map(|(value, scale)| (value * scale).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    array::from_fn(|row| {
+        array::from_fn(|axis| {
+            if is_rotated {
+                size / scale[axis]
+            } else {
+                inverse.m[row][axis].abs()
+            }
+        })
+    })
 }
 
 /// 名前かパスを`String`にする。
