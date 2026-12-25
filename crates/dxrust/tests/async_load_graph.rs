@@ -565,7 +565,7 @@ fn 設定と画像の種類に合わせて置き換える() {
     };
     let cube = |seed: u8| {
         let data = (0..6 * 4 * 4).map(|index| seed + index).collect::<Vec<_>>();
-        TextureImage::new(ColorData::ARGB8.into(), 2, 2, 1, true, data.into()).unwrap()
+        TextureImage::new(ColorData::ARGB8.into(), 2, 2, 1, true, data).unwrap()
     };
     let [cube_actual, cube_expected] =
         [(); 2].map(|()| dx.create_graph(&cube(0), &cube_options).unwrap());
@@ -573,7 +573,7 @@ fn 設定と画像の種類に合わせて置き換える() {
     for (options, seed) in options.into_iter().zip([50, 100]) {
         dx.re_create_graph(&cube_expected, &cube(seed), options)
             .unwrap();
-        let task = load.re_create_graph(&cube_actual, &cube(seed), options);
+        let task = load.re_create_graph(&cube_actual, cube(seed), options);
         finish(&dx, task).unwrap();
         for recovers in [false, true] {
             if recovers {
