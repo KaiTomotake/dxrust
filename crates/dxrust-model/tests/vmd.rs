@@ -229,7 +229,7 @@ fn 曲線の動きを1コマごとに記録する() {
             VmdBone {
                 position: f(0.0, 10.0, 100.0),
                 // 前のキーの曲線は使わない。
-                curves: [CURVE_D; 4],
+                curves: [CURVE_B, CURVE_A, CURVE_D, CURVE_C],
                 ..key("腕", 8)
             },
             VmdBone {
@@ -880,6 +880,50 @@ fn ikの結果を次のikに使う() {
         let distance = (position(&model, "指", 0.0) - VectorD::new(2.0, 2.0, 2.0)).size();
         assert!(distance < REACH, "{distance}");
         pmd.iks.reverse();
+    }
+}
+
+#[test]
+fn 鎖の先端が同じikはファイルで前のものを後に計算する() {
+    // 後に計算したIKが、同じボーンを別の目標に向け直す。
+    let mut pmd = chain("関節", 1.0, 200);
+    pmd.bones.push(bone("目標2", NO_PARENT, f(0.0, 0.0, 0.0)));
+    pmd.iks.push(PmdIk {
+        goal: 5,
+        ..pmd.iks[0].clone()
+    });
+    let at = |name, position| VmdBone {
+        position,
+        ..key(name, 0)
+    };
+    let (first, second) = (f(2.0, 2.0, 1.0), f(-1.0, 3.0, 2.0));
+    let vmd = Vmd {
+        bones: vec![at("目標", first), at("目標2", second)],
+        ..Default::default()
+    };
+    for expected in [first, second] {
+        let model = load(&pmd, &vmd);
+        let distance = (position(&model, "先端", 0.0) - VectorD::from(expected)).size();
+        assert!(distance < REACH, "{distance}");
+        pmd.iks.reverse();
+    }
+}
+
+#[test]
+fn 最初のキーより前では最初のキーの姿勢でikを計算する() {
+    let at = |frame, position| VmdBone {
+        position,
+        ..key("目標", frame)
+    };
+    let start = f(2.0, 2.0, 1.0);
+    let vmd = Vmd {
+        bones: vec![at(4, start), at(8, f(-1.0, 3.0, 2.0))],
+        ..Default::default()
+    };
+    let model = load(&chain("関節", 1.0, 200), &vmd);
+    for time in [0.0, 3.0, 4.0] {
+        let distance = (position(&model, "先端", time) - VectorD::from(start)).size();
+        assert!(distance < REACH, "{time} {distance}");
     }
 }
 

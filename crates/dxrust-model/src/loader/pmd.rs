@@ -45,8 +45,6 @@ pub const MAGIC: &[u8] = b"Pmd";
 
 /// 番号の欄で、対象がないことを表す値。
 const NO_INDEX: u16 = 0xffff;
-/// 材質の欄で、トゥーンの画像を選んでいないことを表す値。
-const NO_TOON: u8 = 0xff;
 const TOON_NUM: usize = 10;
 /// トゥーンの画像が決まらない材質で使う画像。
 const DEFAULT_TOON: &[u8] = b"toon0.bmp";
@@ -232,7 +230,7 @@ fn read_vertex(record: [u8; 38]) -> Vertex {
         normal: Vector::new(normal_x, normal_y, normal_z),
         uv: [u, v],
         bones: to_u16s(&record[32..]),
-        weight: record[36].min(100),
+        weight: record[36],
         is_edge_hidden: record[37] != 0,
     }
 }
@@ -409,8 +407,8 @@ fn set_textures<'a>(
     toons: &[&'a [u8]],
     textures: &mut Textures<'a>,
 ) -> Result<()> {
+    // 画像を選んでいない材質の番号は255なので、一覧にない。
     let toon = (toons.get(usize::from(record.toon)))
-        .filter(|_| record.toon != NO_TOON)
         .map(|name| split_star(name).0)
         .filter(|name| !name.is_empty())
         .unwrap_or(DEFAULT_TOON);
@@ -460,6 +458,7 @@ impl Pmd<'_> {
             let weights = if first == second {
                 [(first, 1.0), (second, 0.0)]
             } else {
+                // 強さが100を超えると、2つ目は負になるので、下で除く。
                 [(first, weight), (second, 1.0 - weight)]
             };
             weights
