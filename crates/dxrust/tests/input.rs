@@ -14,6 +14,7 @@ use std::{
 
 use dxrust::{
     CheckInput,
+    ColorData,
     DirectInputMouseMode,
     Dx,
     Error,
@@ -21,11 +22,13 @@ use dxrust::{
     HitKeyCounts,
     InputError,
     KeyInput,
+    MenuParent,
     MouseButton,
     MouseInputLog,
     MouseInputLog2,
     MouseLogType,
     Rect,
+    ToolBarImage,
     TouchInputData,
     TouchInputPoint,
     WindowError,
@@ -922,6 +925,43 @@ fn カーソルをクライアント領域に閉じ込める() {
     dx.set_valid_mouse_pointer_window_out_client_area_move_flag(true)
         .unwrap();
     assert_eq!(clip(), free);
+}
+
+#[test]
+fn 閉じ込めてもツールバーとメニューを操作できる() {
+    let _lock = common::lock();
+    // SAFETY: 制限を解除するだけで、前提条件はない。
+    unsafe { ClipCursor(None) }.unwrap();
+    let dx = active();
+    let image = common::graph::base_image(ColorData::XRGB8, 16, &[[0, 0, 0, 255]; 256]);
+    dx.setup_tool_bar(ToolBarImage::BaseImage(&image), 1)
+        .unwrap();
+    dx.add_menu_item(MenuParent::Top, "a", None).unwrap();
+    bring_to_front(&dx);
+    dx.set_valid_mouse_pointer_window_out_client_area_move_flag(false)
+        .unwrap();
+    let client = client_rect(&dx);
+    assert!(client.top < dx.window_client_rect().unwrap().top);
+    move_cursor(client.left + 10, client.top + 1);
+    process(&dx);
+    assert_eq!(clip(), client);
+
+    // フルスクリーンでは、メニューを表示している間だけ、その上に動かせる。
+    dx.change_window_mode(false).unwrap();
+    bring_to_front(&dx);
+    let screen = dx.window_client_rect().unwrap();
+    move_cursor(screen.left + 10, screen.bottom - 1);
+    process(&dx);
+    assert_eq!(clip(), screen);
+    move_cursor(screen.left + 10, screen.top);
+    process(&dx);
+    assert!(client_rect(&dx).top > screen.top);
+    assert_eq!(clip(), screen);
+    move_cursor(screen.left + 10, screen.top);
+    process(&dx);
+    assert!(client_rect(&dx).top > screen.top);
+    dx.set_valid_mouse_pointer_window_out_client_area_move_flag(true)
+        .unwrap();
 }
 
 /// 破棄すると消える、ほかのアプリの代わりのウィンドウ。

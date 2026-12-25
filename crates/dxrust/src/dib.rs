@@ -233,6 +233,15 @@ pub struct DibGraphOptions {
 pub struct DibGraph(HBITMAP);
 
 impl DibGraph {
+    /// ビットマップの所有権を受け取る。
+    ///
+    /// # Safety
+    ///
+    /// `bitmap`は有効なDIBセクションで、ほかに解放するものがあってはならない。
+    pub(crate) unsafe fn from_handle(bitmap: HBITMAP) -> Self {
+        Self(bitmap)
+    }
+
     /// イメージからビットマップを作ります。
     ///
     /// 作るのは、上の行から順に並んだDIBセクションです。[`ColorData::ARGB8`]を指定すると、アルファも書き込みます。
