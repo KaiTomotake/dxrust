@@ -456,11 +456,17 @@ fn 使わない読み込み処理を設定する() {
     let (dx, _output) = manual();
     assert_eq!(dx.disable_read_sound_function_mask(), []);
     let image = mono(&[1]);
+    // OSのコーデックもWAVファイルを読めるので、使わないようにする。読めることは`sound_codec`で試す。
+    const OS: [ReadSoundFunction; 2] = [ReadSoundFunction::Acm, ReadSoundFunction::MediaFoundation];
+    let disable = |functions: &[ReadSoundFunction]| {
+        dx.set_disable_read_sound_function_mask(&[functions, &OS].concat());
+    };
     dx.set_disable_read_sound_function_mask(&[ReadSoundFunction::Pcm]);
     assert_eq!(
         dx.disable_read_sound_function_mask(),
         [ReadSoundFunction::Pcm]
     );
+    disable(&[ReadSoundFunction::Pcm]);
     assert_eq!(
         data_error(dx.load_sound_mem_by_mem_image(&image)),
         SoundDataError::UnknownFileFormat
@@ -477,13 +483,13 @@ fn 使わない読み込み処理を設定する() {
     );
     // 使わない処理の形式だけを読めなくなる。
     dx.load_sound_mem_by_mem_image(OGG).unwrap();
-    dx.set_disable_read_sound_function_mask(&[ReadSoundFunction::Ogg]);
+    disable(&[ReadSoundFunction::Ogg]);
     dx.load_sound_mem_by_mem_image(&image).unwrap();
     assert_eq!(
         data_error(dx.load_sound_mem_by_mem_image(OGG)),
         SoundDataError::UnknownFileFormat
     );
-    dx.set_disable_read_sound_function_mask(&[ReadSoundFunction::Ogg, ReadSoundFunction::Pcm]);
+    disable(&[ReadSoundFunction::Ogg, ReadSoundFunction::Pcm]);
     for image in [&image, OGG] {
         assert_eq!(
             data_error(dx.load_sound_mem_by_mem_image(image)),

@@ -36,6 +36,22 @@ pub enum SoundDataError {
         /// 対応していない機能の説明。
         reason: &'static str,
     },
+    /// OSに、この音声ファイルを復号する機能(コーデック)がありません。
+    #[error("OSに、音声ファイルを復号する機能がありません({operation}の戻り値: 0x{code:08X})")]
+    CodecUnavailable {
+        /// 失敗したOSの処理の名前。
+        operation: &'static str,
+        /// OSのエラーコード。Media Foundationでは`HRESULT`、ACMでは`MMRESULT`の値です。
+        code: i32,
+    },
+    /// OSの復号の機能(コーデック)が失敗しました。多くは、ファイルの内容が壊れているときに起きます。
+    #[error("OSの機能で音声ファイルを復号できません({operation}の戻り値: 0x{code:08X})")]
+    Codec {
+        /// 失敗したOSの処理の名前。
+        operation: &'static str,
+        /// OSのエラーコード。[`Self::CodecUnavailable`]と同じです。
+        code: i32,
+    },
     /// 音声ファイルの読み取りに失敗しました。
     #[error("音声ファイルの読み取りに失敗しました")]
     Read {

@@ -45,6 +45,7 @@ mod callback;
 mod com;
 mod date;
 mod dib;
+mod dll;
 mod error;
 mod file;
 mod font;
@@ -58,6 +59,7 @@ mod instance;
 mod loader;
 mod log;
 mod log_draw;
+mod media_foundation;
 mod model;
 mod movie;
 mod music;
@@ -85,6 +87,7 @@ pub use dib::{
     conv_graph_image_to_bitmap,
 };
 pub use dxrust_codec::{
+    id3::Mp3TagInfo,
     image::{
         GraphImage,
         ImageFileError,

@@ -28,7 +28,21 @@ pub fn wav(rate: u32, channels: u16, samples: &[i16], smpl: Option<(u32, u32)>) 
     format.extend(block.to_le_bytes());
     format.extend(16_u16.to_le_bytes());
     let data: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let mut body = [chunk(b"fmt ", &format), chunk(b"data", &data)].concat();
+    wav_file(&format, &data, &[], smpl)
+}
+
+/// WAVファイルの内容を作る。`format`は`fmt `チャンクの内容で、`chunks`は、`data`の前に置くチャンク。
+pub fn wav_file(
+    format: &[u8],
+    data: &[u8],
+    chunks: &[(&[u8; 4], &[u8])],
+    smpl: Option<(u32, u32)>,
+) -> Vec<u8> {
+    let mut body = chunk(b"fmt ", format);
+    for (id, data) in chunks {
+        body.extend(chunk(id, data));
+    }
+    body.extend(chunk(b"data", data));
     if let Some((first, last)) = smpl {
         let mut values = [0_u32; 15];
         (values[7], values[11], values[12]) = (1, first, last);

@@ -264,22 +264,7 @@ impl Source {
 
     /// OSの符号化器で、H.264とAACのMP4ファイルを作る。幅と高さは偶数でなければならない。
     pub fn write_mp4(&self, path: &Path) -> Result<()> {
-        // `Dx`は、呼んだスレッドでCOMを別の方式に初期化しているので、別のスレッドで書く。
-        std::thread::scope(|scope| scope.spawn(|| self.encode(path)).join().unwrap())
-    }
-
-    fn encode(&self, path: &Path) -> Result<()> {
-        // SAFETY: 成功したときだけ、同じスレッドで1回終了する。
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
-        // SAFETY: 同上。
-        let result = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.and_then(|()| {
-            let result = self.write_samples(path);
-            // SAFETY: `write_samples`が作ったオブジェクトは、すべて解放されている。
-            unsafe { MFShutdown() }.and(result)
-        });
-        // SAFETY: 同上。
-        unsafe { CoUninitialize() };
-        result
+        with_media_foundation(|| self.write_samples(path))
     }
 
     fn write_samples(&self, path: &Path) -> Result<()> {
@@ -335,6 +320,27 @@ impl Source {
     }
 }
 
+/// Media Foundationを使える状態で、`action`を呼ぶ。`action`が作ったオブジェクトは、戻るまでに解放する。
+pub(super) fn with_media_foundation<T: Send>(
+    action: impl FnOnce() -> Result<T> + Send,
+) -> Result<T> {
+    let run = || {
+        // SAFETY: 成功したときだけ、同じスレッドで1回終了する。
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        // SAFETY: 同上。
+        let result = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.and_then(|()| {
+            let result = action();
+            // SAFETY: `action`が作ったオブジェクトは、すべて解放されている。
+            unsafe { MFShutdown() }.and(result)
+        });
+        // SAFETY: 同上。
+        unsafe { CoUninitialize() };
+        result
+    };
+    // `Dx`は、呼んだスレッドでCOMを別の方式に初期化しているので、別のスレッドで呼ぶ。
+    std::thread::scope(|scope| scope.spawn(run).join().unwrap())
+}
+
 /// # Safety
 ///
 /// Media Foundationを使える状態で呼ぶ。
@@ -364,7 +370,7 @@ unsafe fn add_sound_stream(writer: &IMFSinkWriter, sound: &Sound) -> Result<u32>
 /// # Safety
 ///
 /// Media Foundationを使える状態で呼ぶ。`time`の単位は100ナノ秒とする。
-unsafe fn write_sample(
+pub(super) unsafe fn write_sample(
     writer: &IMFSinkWriter,
     stream: u32,
     data: &[u8],

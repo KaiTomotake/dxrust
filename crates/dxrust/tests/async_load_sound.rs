@@ -13,6 +13,7 @@ use common::{
     async_load::{CountOpened, Gate, Hold, failed, finish, result},
     movie::{self, Source},
     sound::{area, manual, mono, wav},
+    sound_codec::{G711_MU, g711, ima_adpcm, ms_adpcm},
 };
 use dxrust::{
     AsyncLoadTask,
@@ -142,6 +143,59 @@ fn 音を読み込む() {
     let expected = dx.load_sound_mem_by_mem_image2(&bytes, format).unwrap();
     let actual = finish(&dx, load.load_sound_mem_by_mem_image2(bytes, format)).unwrap();
     assert_same(&dx, &output, &actual, &expected);
+}
+
+/// OSのコーデックも別のスレッドで使い、続きは音のスレッドで復号する。
+#[test]
+fn osのコーデックで音を読み込む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let (dx, output) = manual();
+    let load = dx.async_load();
+    let acm = [
+        ReadSoundFunction::Pcm,
+        ReadSoundFunction::Ogg,
+        ReadSoundFunction::MediaFoundation,
+    ];
+    let media_foundation = [
+        ReadSoundFunction::Pcm,
+        ReadSoundFunction::Ogg,
+        ReadSoundFunction::Acm,
+    ];
+    let compressed = [g711(G711_MU, 2, 5000), ima_adpcm(1, 20), ms_adpcm(2, 20)];
+    let mut files = compressed
+        .map(|sound| (sound.wav(None, Some((300, 2000))), &acm))
+        .to_vec();
+    // Media Foundationは、圧縮していないWAVファイルも読める。
+    files.push((wav(44100, 2, &samples(8000, 3), None), &media_foundation));
+    for (file, disabled) in files {
+        let path = dir.write("a.wav", &file);
+        dx.set_disable_read_sound_function_mask(disabled);
+        for data_type in TYPES {
+            dx.set_create_sound_data_type(data_type);
+            let expected = dx.load_sound_mem(&path).unwrap();
+            let gate = Gate::install(&dx, &[]);
+            let actual = finish(&dx, load.load_sound_mem(&path)).unwrap();
+            assert!(!gate.threads().contains(&thread::current().id()));
+            dx.change_stream_function(None);
+            assert_same(&dx, &output, &actual, &expected);
+            let task = load.load_sound_mem_by_mem_image(&file[..]);
+            assert_same(&dx, &output, &finish(&dx, task).unwrap(), &expected);
+            let expected = dx.load_sound_mem2(&path, &path).unwrap();
+            let actual = finish(&dx, load.load_sound_mem2(&path, &path)).unwrap();
+            assert_same(&dx, &output, &actual, &expected);
+            // 受け取る前に捨てる。
+            drop(load.load_sound_mem(&path));
+        }
+        let expected = dx.load_soft_sound(&path).unwrap();
+        let actual = finish(&dx, load.load_soft_sound(&path)).unwrap();
+        assert_eq!(actual.format(), expected.format());
+        assert_eq!(actual.data_image(), expected.data_image());
+        let expected = dx.load_music_mem(&path).unwrap();
+        let actual = finish(&dx, load.load_music_mem(&path)).unwrap();
+        let sound = |music: &Music| music_sound(&dx, music).unwrap().unwrap();
+        assert_same(&dx, &output, &sound(&actual), &sound(&expected));
+    }
 }
 
 #[test]
@@ -389,7 +443,11 @@ fn 始めたときの設定で音を作る() {
     let bgm = dx.async_load().load_music_mem_by_mem_image(&file[..]);
     dx.set_create_3d_sound_flag(false);
     let sound = load();
-    dx.set_disable_read_sound_function_mask(&[ReadSoundFunction::Pcm]);
+    dx.set_disable_read_sound_function_mask(&[
+        ReadSoundFunction::Pcm,
+        ReadSoundFunction::Acm,
+        ReadSoundFunction::MediaFoundation,
+    ]);
     let unsupported = load();
     let soft_sound = dx.async_load().load_soft_sound_from_mem_image(&file[..]);
     let expected = dx.load_sound_mem_by_mem_image(&file).map(drop);

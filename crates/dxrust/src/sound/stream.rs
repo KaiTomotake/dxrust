@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use dxrust_codec::vorbis::VorbisStream;
+use dxrust_codec::vorbis::{self, VorbisStream};
 use dxrust_core::{
     FileRead,
     LoopArea,
@@ -31,6 +31,7 @@ use dxrust_core::{
 use super::{
     ReadSoundFunction,
     Sound,
+    codec::{CodecFile, CodecStream},
     load::SoundInput,
     prepare::{PreparedSound, SoundLoadSettings},
 };
@@ -47,6 +48,10 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(1);
 /// - 重ねて再生できません。`buffer_num`の指定は無視します
 /// - [`Dx::duplicate_sound_mem`]で複製できません
 /// - 用意が再生に間に合わないと、その部分が無音になります
+///
+/// MP3など、Windowsのコーデックで読むファイルでは、正確な長さを調べるために、読み込むときに全体を1度復号します。
+/// また、前の位置に戻ると、先頭から復号し直します(ADPCMなど、途中から正しく復号できる形式を除きます)。長い曲を後ろの
+/// 位置から繰り返すと、用意が間に合わないことがあります。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SoundDataType {
     /// 読み込むときに、すべての標本を展開してメモリに置きます。短い効果音に向きます。
@@ -321,18 +326,28 @@ impl SoundLoadSettings {
             SoundDataType::File => {}
         }
         let disabled = &self.disabled_functions;
-        if !disabled.contains(&ReadSoundFunction::Pcm) {
-            let mut header = [0; 12];
-            let read = file.read(&mut header)?;
-            file.seek(SeekFrom::Current(-(read as i64)));
-            if PcmSound::is_wav(&header[..read]) {
-                return Ok(OpenedSound::Wav(WavReader::new(file)?));
+        let mut unsupported = None;
+        let start = SeekFrom::Start(file.tell());
+        let mut header = [0; 12];
+        let read = file.read(&mut header)?;
+        file.seek(start);
+        if !disabled.contains(&ReadSoundFunction::Pcm) && PcmSound::is_wav(&header[..read]) {
+            match WavReader::new(&mut file) {
+                Err(error @ SoundDataError::UnsupportedSampleFormat { .. }) => {
+                    unsupported = Some(error);
+                }
+                Err(error) => return Err(error.into()),
+                Ok(_) => return Ok(OpenedSound::Wav(WavReader::new(file)?)),
+            }
+        } else if !disabled.contains(&ReadSoundFunction::Ogg) {
+            let comments = vorbis::read_comments(&mut file);
+            file.seek(start);
+            if comments != Err(SoundDataError::UnknownFileFormat) {
+                return Ok(OpenedSound::Ogg(Box::new(VorbisStream::new(file)?)));
             }
         }
-        if !disabled.contains(&ReadSoundFunction::Ogg) {
-            return Ok(OpenedSound::Ogg(Box::new(VorbisStream::new(file)?)));
-        }
-        Err(SoundDataError::UnknownFileFormat.into())
+        let sound = CodecFile::open(file, disabled, unsupported)?.into_stream()?;
+        Ok(OpenedSound::Codec(sound))
     }
 }
 
@@ -341,6 +356,7 @@ pub(super) enum OpenedSound {
     Pcm(PcmSound),
     Wav(WavReader<FileRead>),
     Ogg(Box<VorbisStream<FileRead>>),
+    Codec(CodecStream),
 }
 
 impl OpenedSound {
@@ -350,6 +366,7 @@ impl OpenedSound {
             Self::Pcm(sound) => sound.loop_area(),
             Self::Wav(sound) => sound.loop_area(),
             Self::Ogg(sound) => sound.loop_area(),
+            Self::Codec(sound) => sound.loop_area(),
         }
     }
 
@@ -362,6 +379,7 @@ impl OpenedSound {
             Self::Pcm(sound) => parts.add(sound, loop_num),
             Self::Wav(sound) => parts.add(sound, loop_num),
             Self::Ogg(sound) => parts.add(*sound, loop_num),
+            Self::Codec(sound) => parts.add(sound, loop_num),
         }
     }
 
