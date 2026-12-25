@@ -21,6 +21,7 @@ use std::{
 use common::{
     TempDir,
     graph::{Rgba, base_image, clear, screen},
+    joypad::{Joypads, buttons},
     movie::{Sound, Source},
 };
 use dxrust::{
@@ -1886,6 +1887,8 @@ const RELEASE: u32 = WM_APP + 1;
 const PRESS: u32 = WM_APP + 2;
 /// 動画を表示する処理が、メッセージを処理し始めたことを知るために送る。
 const START: u32 = WM_APP + 3;
+/// `wparam`の番号の、XInputのボタンだけを押した状態にする。
+const PAD: u32 = WM_APP + 4;
 
 const KEY: usize = VK_Z.0 as usize;
 
@@ -1914,6 +1917,8 @@ fn move_cursor_inside(dx: &Dx) {
 /// 前のメッセージが処理されてから300ミリ秒後に次を送るので、間に必ず表示の処理が行われる。
 /// 動画は終わらないので、中断したときだけ戻る。戻るまでに処理した、`WM_ACTIVATE`以外の`messages`の数を返す。
 fn play_with_messages(play_type: MoviePlayType, messages: &[(u32, usize)]) -> usize {
+    let joypads = Joypads::install();
+    joypads.plug_xinput(0);
     let (dx, _output) = manual();
     let dir = TempDir::new();
     let path = dir.write("movie.avi", STILL.avi(32));
@@ -1939,6 +1944,7 @@ fn play_with_messages(play_type: MoviePlayType, messages: &[(u32, usize)]) -> us
             }
             RELEASE => set_key(None),
             PRESS => set_key(Some(wparam)),
+            PAD => joypads.set_xinput(0, buttons(wparam as u16)),
             WM_CLOSE => {}
             _ => return,
         }
@@ -1989,6 +1995,13 @@ fn キーを押し直すと表示を中断する() {
 fn マウスのボタンを押すと表示を中断する() {
     let _lock = common::lock();
     let messages = [(PRESS, VK_LBUTTON.0.into()), (WM_CLOSE, 0)];
+    assert_eq!(play_with_messages(MoviePlayType::BCancel, &messages), 1);
+}
+
+#[test]
+fn ジョイパッドを操作すると表示を中断する() {
+    let _lock = common::lock();
+    let messages = [(PAD, 0x1000), (WM_CLOSE, 0)];
     assert_eq!(play_with_messages(MoviePlayType::BCancel, &messages), 1);
 }
 

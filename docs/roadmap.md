@@ -329,7 +329,7 @@ PNG・JPEG・TIFFとOSの画像コーデック
 
 - 対象機能: `GetJoypadNum`、`GetJoypadButtonNum`、`GetJoypadInputState`、`GetJoypadAnalogInput`、`GetJoypadAnalogInputRight`、`GetJoypadDirectInputState`など。全体は割り当て表の`u18-joypad`を参照
 - 原典: `DxInput.cpp`、`Windows/DxInputWin.cpp`
-- 主なファイル: `crates/dxrust/src/input/joypad.rs`
+- 主なファイル: `crates/dxrust/src/input/joypad/`
 - 完了条件: DirectInputとXInputの生の値から公開値への変換を純粋関数にし、無効範囲と端の値を試験する。実機での確認手順をPRに書く。
 
 ### u19-draw2d

@@ -13,7 +13,7 @@ pub enum MoviePlayType {
     /// 終わりまで再生します。
     #[doc(alias = "DX_MOVIEPLAYTYPE_NORMAL")]
     Normal,
-    /// キーかマウスのボタンを押すと、再生を終えます。
+    /// キー、ジョイパッド、マウスのボタンのどれかを押すと、再生を終えます。
     #[doc(alias = "DX_MOVIEPLAYTYPE_BCANCEL")]
     BCancel,
 }
@@ -42,14 +42,16 @@ impl Dx {
     /// 再生する間、裏画面に描き、[`Dx::screen_flip`]と[`Dx::process_message`]を呼びます。
     /// `process_message`が`false`を返したときは、再生を終えます。戻る前に、描画先を元に戻します。
     ///
-    /// [`MoviePlayType::BCancel`]では、ウィンドウがアクティブな間に、キーかマウスのボタンを押すと、再生を終えます。
+    /// [`MoviePlayType::BCancel`]では、ウィンドウがアクティブな間にキーかマウスのボタンを押すか、ジョイパッドを操作すると、
+    /// 再生を終えます。
     /// 呼んだときに押されていたものは、すべて離した後に押したときに判定します。
     ///
     /// # Errors
     ///
     /// - `ex_rate`が0か、表示する範囲を`i32`で表せないときは[`CoreError::InvalidArgument`]。
     /// - 動画を開けないときは、[`Dx::open_movie_to_graph`]と同じエラー。
-    /// - 途中で失敗したときは、その原因。[`MoviePlayType::BCancel`]では、入力を使わない設定のときも失敗します。
+    /// - 途中で失敗したときは、その原因。[`MoviePlayType::BCancel`]では、入力を使わない設定のときと、
+    ///   状態を取得できないジョイパッドがあり、ほかに何も入力されていないときも失敗します。
     ///   この場合も、描画先を元に戻します。
     #[doc(alias = "PlayMovieWithStrLen")]
     pub fn play_movie(

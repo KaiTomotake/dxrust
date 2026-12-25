@@ -1,10 +1,11 @@
-//! キーボード、マウス、タッチの入力。
+//! キーボード、マウス、タッチ、ジョイパッドの入力。
 //!
 //! 状態は、メインループの1回ごとに`Inner::update_input`がまとめて取得する。履歴とホイールの回転量は、
 //! ウィンドウメッセージが届いたときに記録する。
 
 mod cursor;
 mod direct_input;
+pub(crate) mod joypad;
 mod keyboard;
 mod mouse;
 mod touch;
@@ -20,18 +21,38 @@ use windows::Win32::{
     Foundation::LRESULT,
     UI::{
         Input::KeyboardAndMouse::GetKeyboardState,
-        WindowsAndMessaging::{WM_ACTIVATE, WM_ACTIVATEAPP, WM_TOUCH},
+        WindowsAndMessaging::{
+            DBT_DEVNODES_CHANGED,
+            WM_ACTIVATE,
+            WM_ACTIVATEAPP,
+            WM_DEVICECHANGE,
+            WM_TOUCH,
+        },
     },
 };
 
 use self::{
     cursor::Clip,
     direct_input::{DirectInput, DirectInputConfig},
+    joypad::{JoypadConfig, JoypadState},
     mouse::{ButtonHistory, Wheel},
     touch::TouchState,
 };
 pub use self::{
     direct_input::DirectInputMouseMode,
+    joypad::{
+        Joypad,
+        JoypadDirectInputState,
+        JoypadGuid,
+        JoypadInput,
+        JoypadInputType,
+        JoypadMotor,
+        JoypadName,
+        JoypadType,
+        JoypadXInputState,
+        XInputButton,
+        XInputButtons,
+    },
     keyboard::{HitKeyCounts, HitKeys, KeyInput},
     mouse::{MouseButton, MouseButtons, MouseInputLog, MouseInputLog2, MouseLogType},
     touch::{TouchInputData, TouchInputPoint},
@@ -57,6 +78,13 @@ pub(crate) struct InputConfig {
     mouse_mode: DirectInputMouseMode,
     mouse_visible: Option<bool>,
     confine_mouse: bool,
+    joypad: JoypadConfig,
+}
+
+impl InputConfig {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        Ok(self.joypad.validate()?)
+    }
 }
 
 /// 初期化後の、入力の状態。
@@ -81,6 +109,7 @@ pub(crate) struct InputState {
     /// マウスカーソルを、クライアント領域の外に出さないか。
     confine_mouse: Cell<bool>,
     clip: Cell<Option<Clip>>,
+    joypad: JoypadState,
 }
 
 impl InputState {
@@ -102,6 +131,7 @@ impl InputState {
             mouse_visible: Cell::new(config.mouse_visible),
             confine_mouse: Cell::new(config.confine_mouse),
             clip: Cell::default(),
+            joypad: JoypadState::new(config.joypad),
         }
     }
 
@@ -114,6 +144,7 @@ impl InputState {
         self.clicks.take();
         self.button_history.take();
         self.touch.take();
+        self.joypad.clear();
     }
 }
 
@@ -132,7 +163,8 @@ impl Inner {
             return Ok(());
         }
         self.register_touch_window()?;
-        self.set_up_direct_input(self.input.direct_input_config.get())
+        self.set_up_direct_input(self.input.direct_input_config.get())?;
+        self.set_up_joypads()
     }
 
     /// 入力の装置と、カーソルの移動の制限を手放す。
@@ -141,9 +173,10 @@ impl Inner {
         self.update_clip();
         let devices = self.input.direct_input.take();
         drop(devices);
+        self.input.joypad.release();
     }
 
-    /// キーとマウスのボタンの状態を取得する。
+    /// キー、マウスのボタン、ジョイパッドの状態を取得する。
     pub(crate) fn update_input(&self) -> Result<(), Error> {
         let Ok(input) = self.input() else {
             return Ok(());
@@ -186,7 +219,8 @@ impl Inner {
 
         input.keys.set(keys);
         input.buttons.set(buttons);
-        self.complete_button_history(message_buttons)
+        self.complete_button_history(message_buttons)?;
+        self.update_joypads()
     }
 
     fn check_hit_key_all(&self, check: CheckInput) -> Result<Option<HitInput>, Error> {
@@ -197,13 +231,22 @@ impl Inner {
                 return Ok(Some(HitInput::Key(key)));
             }
         }
+        let mut result = Ok(None);
+        if check.contains(CheckInput::PAD) {
+            match input.joypad.find_hit() {
+                Ok(Some((pad, hit))) => return Ok(Some(HitInput::Pad(pad, hit))),
+                Ok(None) => {}
+                // ジョイパッドの失敗で、マウスの入力を見逃さない。
+                Err(error) => result = Err(error.into()),
+            }
+        }
         if check.contains(CheckInput::MOUSE) {
             let buttons = input.buttons.get();
             if !buttons.is_empty() && self.window.is_active() && self.is_mouse_in_client()? {
                 return Ok(Some(HitInput::Mouse(buttons)));
             }
         }
-        Ok(None)
+        result
     }
 }
 
@@ -220,7 +263,7 @@ impl<T: Default> UpdateWith<T> for Cell<T> {
     }
 }
 
-/// マウスとタッチのメッセージを扱う。
+/// マウスとタッチのメッセージと、装置の構成が変わったことを知らせるメッセージを扱う。
 pub(crate) fn handle_message(inner: &Inner, message: &Message) -> Option<LRESULT> {
     if let Some(result) = inner.handle_cursor(message) {
         return Some(result);
@@ -228,6 +271,9 @@ pub(crate) fn handle_message(inner: &Inner, message: &Message) -> Option<LRESULT
     let input = inner.input().ok()?;
     match message.id {
         WM_TOUCH => return inner.handle_touch(message),
+        WM_DEVICECHANGE if message.wparam.0 == DBT_DEVNODES_CHANGED as usize => {
+            input.joypad.is_changed.set(true);
+        }
         WM_ACTIVATE | WM_ACTIVATEAPP => input.is_activation_changed.set(true),
         _ => inner.handle_mouse(input, message),
     }
@@ -243,10 +289,12 @@ pub struct CheckInput(u8);
 impl CheckInput {
     /// キーボードを調べます。
     pub const KEY: Self = Self(1);
+    /// ジョイパッドを調べます。
+    pub const PAD: Self = Self(2);
     /// マウスのボタンを調べます。
     pub const MOUSE: Self = Self(4);
     /// すべての入力を調べます。対応する入力の種類が増えると、それも含みます。
-    pub const ALL: Self = Self(Self::KEY.0 | Self::MOUSE.0);
+    pub const ALL: Self = Self(Self::KEY.0 | Self::PAD.0 | Self::MOUSE.0);
 
     fn contains(self, other: Self) -> bool {
         self.0 & other.0 != 0
@@ -267,6 +315,8 @@ impl BitOr for CheckInput {
 pub enum HitInput {
     /// キーが押されています。複数あるときは、[`KeyInput::code`]が最も小さいキーです。
     Key(KeyInput),
+    /// ジョイパッドの方向かボタンが押されています。複数あるときは、番号が最も小さいジョイパッドです。
+    Pad(Joypad, JoypadInput),
     /// マウスのボタンが押されています。
     Mouse(MouseButtons),
 }
@@ -275,7 +325,7 @@ pub enum HitInput {
 impl DxBuilder {
     /// 入力の状態を取得する機能を使わないかを設定します。`SetNotInputFlag`に当たります。
     ///
-    /// `true`にすると、キー、マウス、タッチの状態と履歴を取得する関数は[`InputError::Disabled`]を返します。
+    /// `true`にすると、キー、マウス、タッチ、ジョイパッドの状態と履歴を取得する関数は[`InputError::Disabled`]を返します。
     /// マウスカーソルの表示と移動の関数は使えます。
     pub fn not_input(mut self, not_input: bool) -> Self {
         self.input.not_input = not_input;
@@ -330,12 +380,14 @@ impl DxBuilder {
 impl Dx {
     /// 何か入力されているかを調べ、最初に見つけた入力を返します。`CheckHitKeyAll`に当たります。
     ///
-    /// キーボード、マウスの順に調べます。半角/全角、CapsLock、カナの各キーは調べません。マウスは、
-    /// ウィンドウがアクティブで、カーソルがクライアント領域の中にあるときだけ調べます。
+    /// キーボード、ジョイパッド、マウスの順に調べます。半角/全角、CapsLock、カナの各キーは調べません。
+    /// ジョイパッドは、番号の順に[`Dx::joypad_input_state`]と同じ入力を調べます。マウスは、ウィンドウがアクティブで、
+    /// カーソルがクライアント領域の中にあるときだけ調べます。
     ///
     /// # Errors
     ///
     /// - 入力を使わない設定のときと、カーソルの位置を取得できないときは[`Error::Input`]。
+    /// - 状態を取得できないジョイパッドがあり、ほかに何も入力されていないときも[`Error::Input`]。
     /// - ウィンドウを使わない設定のときと、マウスを調べるときにウィンドウがなければ[`Error::Window`]。
     pub fn check_hit_key_all(&self, check: CheckInput) -> Result<Option<HitInput>, Error> {
         self.enter().check_hit_key_all(check)
@@ -348,7 +400,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// [`Dx::check_hit_key_all`]か[`Dx::process_message`]が失敗したときは、そのエラーを返します。
+    /// [`Dx::check_hit_key_all`]か[`Dx::process_message`]が失敗したときは、待つのをやめて、そのエラーを返します。
+    /// 状態を取得できないジョイパッドがあるときも、ほかに何も入力されていなければ失敗します。
     pub fn wait_key(&self) -> Result<Option<HitInput>, Error> {
         // ウィンドウを使わない設定では、入力がないまま待ち続けるため、先に確かめる。
         self.enter().input()?;
@@ -366,17 +419,21 @@ impl Dx {
 
     /// 入力の装置を準備し直し、それまでの状態と履歴を消します。`ReSetupInputSystem`に当たります。
     ///
+    /// ジョイパッドは[`Dx::re_setup_joypad`]と同じように検出し直します。
+    ///
     /// 押されたままのキーとボタンは、次に[`Dx::process_message`]を呼ぶと、また押された状態になります。
     ///
     /// # Errors
     ///
     /// - 入力を使わない設定のときと、装置を準備できないときは[`Error::Input`]。準備できないときは、
-    ///   状態と履歴も消しません。
+    ///   キーボード、マウス、タッチの状態と履歴も消しません。
     /// - ウィンドウがないときは[`Error::Window`]。
+    /// - 準備できないジョイパッドがあることを、ログに書けないときは[`Error::Log`]。
     pub fn re_setup_input_system(&self) -> Result<(), Error> {
         let inner = self.enter();
         let input = inner.input()?;
         inner.set_up_direct_input(input.direct_input_config.get())?;
+        inner.set_up_joypads()?;
         input.clear();
         Ok(())
     }

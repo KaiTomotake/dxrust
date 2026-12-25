@@ -38,6 +38,7 @@
 | `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
 | `crates/dxrust/src/window/full_screen.rs` | フルスクリーンのための、画面モードの変更と復元 |
 | `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
+| `crates/dxrust/src/input/joypad/` | ジョイパッド。値の変換は`state.rs`、装置の検出と操作は`device.rs`、振動の強さと時間は`vibration.rs`、OSの関数の呼び出しは`api.rs`に書く |
 | `crates/dxrust/src/text_input/` | 文字列入力とIME。編集は`editor.rs`、描く位置の計算は`wrap.rs`と`ime_layout.rs`、IMEの関数の呼び出しは`ime/`に書く |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
 | `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
@@ -159,6 +160,18 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 操作の履歴とホイールの回転量は、メッセージが届いたときに記録します。
 
 入力を取得する関数は、`Inner::input`から始めます。`not_input`と`not_win`の設定のときに`Error`になります。
+
+ジョイパッドは、XInput、DirectInput、Windowsの標準の機能(`joyGetPosEx`)のどれかで使います。違いは
+`joypad/device.rs`の`Driver`に閉じ込め、値はどれも`JoypadDirectInputState`にそろえます。
+`Inner::set_up_joypads`が装置を検出し、番号を付けます。`WM_DEVICECHANGE`が届いたときは、次の`update_input`で
+検出し直します。
+
+- 検出では、1台の準備の失敗を`Error`にせず、その装置を除いて、原因をログに書きます。ほかの装置まで使えなくしないためです。
+- 状態の取得の失敗は、`process_message`では返さず、その装置の状態を返す関数が返します。
+- 検出し直すときは、同じ装置の状態と振動を`Snapshot`で引き継ぎます。状態が変わるのを、`process_message`のときだけにするためです。
+- 振動は、利用者が求めた強さと時間を`Vibration`に保存し、`Inner::update_joypad_vibration`が装置に設定します。
+  メインループのたびに呼び、非アクティブで待っている間は止めます。DirectInputの装置は、振動させるために占有が必要なので、
+  アクティブな間だけ占有します。
 
 ### 文字列入力とIME
 
@@ -548,6 +561,9 @@ MIDIの試験では、`dxrust::testing::ManualMidiOutput`を音源の代わり�
   H.264とAACのMP4を作ります。色が変わるので、離れた色を使い、許容誤差を付けて比べます。Wineでは動きません。
 - Ogg Theoraの動画の試験では、`dxrust-codec`の試験の共通処理(`crates/dxrust-codec/tests/common/`)で、映像と音声の
   パケットからファイルを組み立てます。音声は、同じものを`VorbisReader`で読んだ標本と比べます。
+
+ジョイパッドの試験では、`common::joypad::Joypads::install`で、OSの機能を偽の装置に替えてから初期化します。
+DirectInputの装置はCOMの偽の実装で、アクセス権と占有の順序の決まりも調べます。
 
 `testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。
 

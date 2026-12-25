@@ -434,6 +434,11 @@ impl HitKeys {
         self.bits[index] |= bit;
     }
 
+    /// `other`と共通するキーがあるか。
+    pub(super) fn intersects(&self, other: Self) -> bool {
+        self.bits[0] & other.bits[0] != 0 || self.bits[1] & other.bits[1] != 0
+    }
+
     fn collect(is_hit: impl Fn(KeyInput) -> bool) -> Self {
         let mut keys = Self::default();
         for &key in KeyInput::ALL {

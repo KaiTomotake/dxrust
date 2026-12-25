@@ -7,6 +7,7 @@
 pub mod font;
 pub mod font_data;
 pub mod graph;
+pub mod joypad;
 pub mod model;
 pub mod movie;
 pub mod scene;
