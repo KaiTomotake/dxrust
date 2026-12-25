@@ -18,12 +18,14 @@ use common::{
 use dxrust::{
     BaseImage,
     ColorData,
+    ColorU8,
     CoreError,
     Dx,
     Error,
     MenuParent,
     MouseButton,
     MouseInputLog,
+    Palette,
     Rect,
     ResourceId,
     ShapeStyle,
@@ -547,6 +549,13 @@ fn ファイルとリソースの画像を使える() {
     dx.setup_tool_bar(ToolBarImage::Resource(ResourceId::Id(9)), 1)
         .unwrap();
     assert_button_color(&dx, YELLOW);
+
+    // パレットを使う画像。
+    let mut image = BaseImage::from_raw(16, 16, ColorData::PAL8, 16, vec![1; 256]).unwrap();
+    *image.palette_mut().unwrap() = Palette::new([ColorU8::new(255, 0, 0, 255); 256]);
+    dx.setup_tool_bar(ToolBarImage::BaseImage(&image), 1)
+        .unwrap();
+    assert_button_color(&dx, RED);
 
     let old = tool_bar(&dx);
     let missing = dir.0.join("ない.bmp");

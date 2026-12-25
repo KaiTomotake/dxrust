@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
 };
 
-use dxrust_core::{BaseImage, Error as CoreError};
+use dxrust_core::{BaseImage, ColorData, Error as CoreError};
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -711,15 +711,24 @@ impl Dx {
             let reason = "1以上、画像の幅以下にしてください";
             return Err(CoreError::invalid_argument("div_num", reason).into());
         }
-        let options = DibGraphOptions::default();
+        let loaded;
         let image = match image {
             ToolBarImage::File(path) => {
-                let image = self.create_base_image_to_file(path, &LoadImageOptions::default())?;
-                DibGraph::new(&image, &options)?
+                loaded = self.create_base_image_to_file(path, &LoadImageOptions::default())?;
+                &loaded
             }
-            ToolBarImage::BaseImage(image) => DibGraph::new(image, &options)?,
-            ToolBarImage::Resource(name) => inner.load_tool_bar_resource(name)?,
+            ToolBarImage::BaseImage(image) => image,
+            ToolBarImage::Resource(name) => {
+                loaded = inner.load_tool_bar_resource(name)?.base_image()?;
+                &loaded
+            }
         };
+        // Windowsのツールバーは、24ビットのDIBセクションの画像を真っ黒にするため、いつも32ビットで渡す。
+        let options = DibGraphOptions {
+            color_data: Some(ColorData::XRGB8),
+            ..Default::default()
+        };
+        let image = DibGraph::new(image, &options)?;
         let result = inner.setup_tool_bar(image, div_num);
         self.enter();
         result
