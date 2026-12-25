@@ -888,7 +888,8 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
         used.len()
     };
     // X軸で45度回した鏡の面では、Y座標とZ座標が等しい。最後の頂点は、面の上にない。
-    let turned = "rotation 0 45 0";
+    // 軸ごとに違う拡大率は、距離と誤差を同じ割合で変えるので、結果を変えない。
+    let turned = "rotation 0 45 0 scale 4 8 0.5";
     assert_eq!(position_num(4, turned, "0 1.1 1.1  3 0.7 0.7  0 5 0"), 4);
     assert_eq!(position_num(4, turned, "0 1.1 -1.1  3 0.7 -0.7  0 5 0"), 6);
     // 誤差は、頂点の座標と、平行移動の大きさに比例する。ここでは、足した値の合計は2000なので、0.002まで。
@@ -920,6 +921,26 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
     ] {
         let vertices = format!("0 1000 {z}  3 5 0  0 7 0");
         assert_eq!(position_num(4, turned, &vertices), expected, "{z}");
+    }
+    // 平行移動が鏡の面に沿っていて、頂点がモデルの原点にあっても、平行移動の誤差を見込む。
+    for (axis, transform, vertices) in [
+        (
+            4,
+            "rotation 0 45 0 translation 0 100 100",
+            "0 0 0  3 1 1  0 5 0",
+        ),
+        (
+            4,
+            "rotation 0 30 0 translation 0 86.60254 50",
+            "0 0 0  3 0 0  0 5 0",
+        ),
+        (
+            1,
+            "rotation 30 0 0 translation 50 0 86.60254",
+            "0 0 0  0 3 0  5 0 0",
+        ),
+    ] {
+        assert_eq!(position_num(axis, transform, vertices), 4, "{transform}");
     }
     // 映す軸の座標に誤差がなければ、ほかの軸の座標がどれほど大きくても、離れた頂点は共有しない。
     assert_eq!(position_num(1, "", "0 0 0  0 2000000 0  1 0 0"), 4);

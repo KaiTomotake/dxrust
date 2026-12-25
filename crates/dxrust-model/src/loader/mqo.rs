@@ -34,7 +34,7 @@ use crate::{
 
 pub const MAGIC: &[u8] = b"Metasequoia Document";
 
-/// 鏡の面の上にあるとみなす座標の、座標の計算で足した値の大きさの合計に対する割合。
+/// 鏡の面の上にあるとみなす座標の、頂点の座標と平行移動の大きさから求めた合計に対する割合。
 ///
 /// 32ビットの小数で書かれた頂点を、オブジェクトの座標に直すときの誤差を見込む。
 const MIRROR_TOLERANCE: f64 = 1e-6;
@@ -564,11 +564,14 @@ impl<'a> Builder<'a> {
                     return Err(BAD_POSITION);
                 }
                 let is_apart = |axis: usize, value: f64| {
-                    // `value`は、これらを足した値。
-                    let terms = [source.x, source.y, source.z, 1.0]
+                    // `value`は、平行移動を引いて、残りの逆の変換を掛けた値。
+                    let terms = [source.x, source.y, source.z]
                         .into_iter()
+                        .zip(matrix.m[3])
                         .zip(&inverse.m)
-                        .map(|(value, row)| (value * row[axis]).abs());
+                        .map(|((value, translate), row)| {
+                            (value.abs() + translate.abs()) * row[axis].abs()
+                        });
                     let tolerance = terms.sum::<f64>() * MIRROR_TOLERANCE;
                     u32::from(value.abs() > tolerance) << axis
                 };
