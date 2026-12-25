@@ -295,6 +295,11 @@ fn 文字コードごとに読む() {
 fn ジャンルの番号を名前にする() {
     for (genre, expected) in [
         ("0", "Blues"),
+        ("17", "Rock"),
+        ("30", "Fusion"),
+        ("31", "Trance"),
+        ("79", "Hard Rock"),
+        ("80", "Folk"),
         ("(125)", "Dance Hall"),
         ("(126)", "(126)"),
         ("(4)Eurodisco", "(4)Eurodisco"),

@@ -185,12 +185,23 @@ fn parse_v2(version: u8, flags: u8, mut body: Vec<u8>) -> Mp3TagInfo {
         .and_then(|skipped| body.get(skipped as usize..))
         .unwrap_or_default();
     while let Some((frame, next)) = Frame::split(version, rest) {
-        if let Some(data) = frame.data(version, is_unsynchronised) {
+        // 使わないフレームは、展開しない。
+        if is_used(frame.id)
+            && let Some(data) = frame.data(version, is_unsynchronised)
+        {
             tag.add(frame.id, &data);
         }
         rest = next;
     }
     tag.info
+}
+
+fn is_used(id: &[u8]) -> bool {
+    const IDS: [&[u8]; 17] = [
+        b"TIT2", b"TPE1", b"TALB", b"TYER", b"TDRC", b"TRCK", b"TCON", b"COMM", b"APIC", b"TT2",
+        b"TP1", b"TAL", b"TYE", b"TRK", b"TCO", b"COM", b"PIC",
+    ];
+    IDS.contains(&id)
 }
 
 /// フレーム1つ。
@@ -328,7 +339,7 @@ impl V2Tag {
         }
     }
 
-    /// 日本語のもの、説明が付いていないもの、ほかのものの順に選ぶ。同じ順位なら、先のものを選ぶ。
+    /// 説明の付いていない日本語のもの、説明の付いていないほかの言語のもの、説明の付いたものの順に選ぶ。同じ順位なら、先のものを選ぶ。
     ///
     /// 説明が付いたコメントには、再生ソフトの設定などが書かれていることが多い。
     fn add_comment(&mut self, data: &[u8]) {

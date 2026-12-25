@@ -9,6 +9,7 @@ mod common;
 use std::{
     io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -19,6 +20,7 @@ use common::{
     TempDir,
     sound::{area, data_error, manual, wav, wav_file},
     sound_codec::{
+        Coded,
         G711_A,
         G711_MU,
         GSM610,
@@ -38,6 +40,7 @@ use dxrust::{
     Dx,
     Error,
     FileError,
+    FindIterator,
     GraphOptions,
     PlayType,
     ReadSoundFunction,
@@ -47,6 +50,8 @@ use dxrust::{
     SoundDataError,
     SoundDataType,
     SoundFormat,
+    Stream,
+    StreamFunction,
     StreamLoop,
     StreamSound,
     get_color,
@@ -280,15 +285,41 @@ fn コーデックがなければエラーを返す() {
             matches!(result, SoundDataError::CodecUnavailable { code: 512, .. }),
             "{result:?}"
         );
-        // 0で割るコーデックに渡さない。
-        for at in [2, 4, 12] {
-            let mut coded = ima_adpcm(1, 1);
-            coded.format[at..at + 2].fill(0);
+        // 0で割って異常終了するコーデックがあるので、渡さない。
+        let edit = |mut coded: Coded, range: std::ops::Range<usize>, value: u16| {
+            coded.format[range.clone()].fill(0);
+            coded.format[range.start..range.start + 2].copy_from_slice(&value.to_le_bytes());
+            coded.wav(None, None)
+        };
+        for range in [2..4, 4..8] {
             assert!(matches!(
-                error(&coded.wav(None, None)),
+                error(&edit(ima_adpcm(1, 1), range, 0)),
                 SoundDataError::UnsupportedFormat { .. }
             ));
         }
+        let mut mp3 = g711(G711_MU, 1, 1000);
+        mp3.format[..2].copy_from_slice(&MP3.to_le_bytes());
+        for image in [
+            // nAvgBytesPerSec、nBlockAlign、wSamplesPerBlock
+            edit(ima_adpcm(1, 1), 8..12, 0),
+            edit(ima_adpcm(1, 1), 12..14, 0),
+            edit(ima_adpcm(1, 1), 18..20, 0),
+            edit(ms_adpcm(2, 1), 18..20, 0),
+            edit(mp3, 8..12, 999),
+        ] {
+            let result = error(&image);
+            assert!(
+                matches!(result, SoundDataError::InvalidWav { .. }),
+                "{result:?}"
+            );
+        }
+        // `cbSize`が0で、wSamplesPerBlockがない。
+        let mut short = ms_adpcm(1, 1);
+        short.format.truncate(18);
+        assert!(matches!(
+            error(&short.wav(None, None)),
+            SoundDataError::InvalidWav { .. }
+        ));
         let mut no_data = ima_adpcm(1, 1).wav(None, None);
         let at = no_data.windows(4).position(|id| id == b"data").unwrap();
         no_data[at..at + 4].copy_from_slice(b"none");
@@ -317,7 +348,8 @@ fn 形式の情報が短くても安全に扱う() {
                     data_error(result),
                     SoundDataError::InvalidWav { .. }
                 ));
-            } else if result.is_err() {
+            } else if len < 20 || result.is_err() {
+                // 1ブロックのサンプル数がないものは、必ず拒否する。
                 assert!(matches!(
                     data_error(result),
                     SoundDataError::UnsupportedSampleFormat { .. }
@@ -358,6 +390,18 @@ fn 使わない処理を飛ばして次の処理で読む() {
         assert_eq!(load(&[Pcm, Ogg, MediaFoundation], &compressed), Ok(4082));
         let error = data_error(load(&[Ogg, Acm, MediaFoundation], &compressed));
         assert_eq!(error, unsupported);
+        // どの処理で読んでも、`smpl`チャンクのループ範囲を使う。
+        let looped = wav(44100, 2, &pcm_samples, Some((1000, 1999)));
+        for disabled in [&[][..], &[Pcm], &[Pcm, MediaFoundation], &[Pcm, Acm]] {
+            dx.set_disable_read_sound_function_mask(disabled);
+            dx.set_create_sound_data_type(data_type);
+            let sound = dx.load_sound_mem_by_mem_image(&looped).unwrap();
+            assert_eq!(
+                dx.loop_area_sample_pos_sound_mem(&sound),
+                Ok(area(1000, 2000)),
+                "{disabled:?}"
+            );
+        }
         // どの処理でも読めない内容。
         for image in [&b"not a sound file"[..], b"", &[0xFF; 5000]] {
             assert_eq!(data_error(load(&[], image)), unknown);
@@ -382,9 +426,13 @@ struct Limit {
     ratio: f64,
 }
 
-/// 誤差は1/100(20デシベル)までとする。左右の入れ替わり、標本の形式や周波数の間違い、途中の欠けなどがあれば、
-/// 誤差は元の波形と同じくらいの大きさになる。最も高いビットレートでの圧縮の誤差は、これよりずっと小さい。
-const RATIO: f64 = 20.0;
+/// 誤差は1/1000(30デシベル)までとする。左右の入れ替わり、標本の形式や周波数の間違い、途中の欠けなどがあれば、
+/// 誤差は元の波形と同じくらいの大きさになる。3%の音量の違いでも、これを超える。最も高いビットレートでの圧縮の誤差は、
+/// これよりずっと小さい。
+const RATIO: f64 = 30.0;
+
+/// 1標本が4ビットのADPCMと8ビットのG.711は、誤差がより大きいので、1/100(20デシベル)までとする。
+const LOW_BIT_RATIO: f64 = 20.0;
 
 /// 1152標本のフレーム3つ分。符号化器が次のフレームを先に読む分と、フィルターの遅延の和を上回る。
 const MP3_LIMIT: Limit = Limit {
@@ -420,14 +468,17 @@ fn assert_similar(wave: &Wave, sound: &SoftSound, limit: Limit) -> usize {
         actual_len.abs_diff(len) <= 2 * limit.delay,
         "長さ: {actual_len}、元の長さ: {len}"
     );
+    // 遅れた分だけずらして、2つの波形の全体を比べる。片方しかない部分では、もう片方を無音とみなす。
     let error = |delay: usize, step: usize| -> f64 {
-        (0..len)
+        (0..actual_len.max(len + delay))
             .step_by(step)
             .flat_map(|position| (0..channels).map(move |channel| (position, channel)))
             .map(|(position, channel)| {
-                let expected = wave.samples[position * channels + channel];
-                let actual = actual.get((position + delay) * channels + channel);
-                (f64::from(expected) - f64::from(*actual.unwrap_or(&0))).powi(2)
+                let expected = position
+                    .checked_sub(delay)
+                    .and_then(|position| wave.samples.get(position * channels + channel));
+                let actual = actual.get(position * channels + channel);
+                (f64::from(*expected.unwrap_or(&0)) - f64::from(*actual.unwrap_or(&0))).powi(2)
             })
             .sum()
     };
@@ -491,14 +542,14 @@ fn osの符号化器で作ったファイルを復号する() {
 #[test]
 fn acmの符号化器で作ったファイルを復号する() {
     let _lock = common::lock();
-    let (dx, _output) = manual();
+    let (dx, output) = manual();
     let limit = |delay, ratio| Limit { delay, ratio };
     for (tag, rate, limit) in [
         // 復号に遅れはなく、`fact`に書いた長さに切る。
-        (G711_A, 44100, limit(0, RATIO)),
-        (G711_MU, 44100, limit(0, RATIO)),
-        (MS_ADPCM, 44100, limit(0, RATIO)),
-        (IMA_ADPCM, 44100, limit(0, RATIO)),
+        (G711_A, 44100, limit(0, LOW_BIT_RATIO)),
+        (G711_MU, 44100, limit(0, LOW_BIT_RATIO)),
+        (MS_ADPCM, 44100, limit(0, LOW_BIT_RATIO)),
+        (IMA_ADPCM, 44100, limit(0, LOW_BIT_RATIO)),
         // 電話の声のための、圧縮率の高い方式なので、誤差が大きい。
         (GSM610, 8000, limit(0, 6.0)),
     ] {
@@ -515,6 +566,26 @@ fn acmの符号化器で作ったファイルを復号する() {
             let sound = dx.load_soft_sound_from_mem_image(&image).unwrap();
             assert_eq!(sound.sample_num(), 60_001, "{tag}");
             assert_similar(&wave, &sound, limit);
+
+            // 途中のブロックに戻っても、最初から復号したときと同じ標本になる。
+            let expected = samples(&sound);
+            let mut stream = StreamSound::new();
+            dx.add_stream_sound_mem_to_mem(&mut stream, &image, ONCE, SoundDataType::File)
+                .unwrap();
+            let sound = dx.setup_stream_sound_mem(stream).unwrap();
+            // 出力と同じ周波数にして、標本がそのまま出るようにする。
+            dx.set_frequency_sound_mem(44100, &sound).unwrap();
+            dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+            for position in [50_001, 30_001, 0] {
+                dx.set_current_position_sound_mem(position as u64, &sound)
+                    .unwrap();
+                let actual = render(&dx, &output, &sound, 2000);
+                for (index, [left, right]) in actual.into_iter().enumerate() {
+                    let at = (position + index) * usize::from(channels);
+                    let expected = [expected[at], expected[at + usize::from(channels) - 1]];
+                    assert_eq!([left, right], expected.map(f32::from), "{tag}: {at}");
+                }
+            }
         }
     }
 }
@@ -742,6 +813,35 @@ fn mp3のタグとジャケットの画像を読む() {
         dx.mp3_tag_info("存在しない.mp3"),
         Err(Error::Core(CoreError::File(FileError::Open { .. })))
     ));
+
+    // 開いた後の、読み取りの失敗。
+    dx.change_stream_function(Some(Arc::new(Unreadable)));
+    let result = dx.mp3_tag_info("a.mp3");
+    let Err(Error::Core(CoreError::File(FileError::Io { source, .. }))) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(source.kind(), ErrorKind::PermissionDenied);
+}
+
+/// 開けるが、読めないファイル。
+struct Unreadable;
+
+impl StreamFunction for Unreadable {
+    fn open(&self, _: &Path) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(Source {
+            data: Cursor::new(vec![0; 1000]),
+            mode: Arc::new(AtomicU32::new(FAIL)),
+            end: u64::MAX,
+        }))
+    }
+
+    fn current_dir(&self) -> io::Result<PathBuf> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    fn find(&self, _: &Path) -> io::Result<FindIterator> {
+        Err(ErrorKind::Unsupported.into())
+    }
 }
 
 #[test]

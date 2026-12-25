@@ -133,7 +133,7 @@ impl<D: PacketDecoder> PacketSound<D> {
     fn fill(&mut self, mut position: u64, mut samples: &mut [f32]) -> Result<(), SoundDataError> {
         let block_align = self.format.block_align();
         let channels = usize::from(self.format.channels);
-        let mut start = match self.start.take_if(|start| *start <= position) {
+        let mut start = match self.start.take().filter(|start| *start <= position) {
             Some(start) => start,
             None => {
                 self.packet.clear();
@@ -195,6 +195,8 @@ mod tests {
         closed: usize,
         /// この位置の標本を読むと失敗する。
         fail_at: Option<u64>,
+        /// 標本を読むときではなく、`fail_at`に移るときに失敗する。
+        fails_at_seek: bool,
     }
 
     const FAILURE: SoundDataError = SoundDataError::Codec {
@@ -211,6 +213,7 @@ mod tests {
             reads: 0,
             closed: 0,
             fail_at: None,
+            fails_at_seek: false,
         }
     }
 
@@ -221,6 +224,10 @@ mod tests {
 
         fn seek(&mut self, position: u64) -> Result<u64, SoundDataError> {
             let position = position / self.step * self.step;
+            self.position = None;
+            if self.fails_at_seek && self.fail_at == Some(position) {
+                return Err(FAILURE);
+            }
             self.seeks.push(position);
             self.position = Some(position);
             Ok(position)
@@ -349,6 +356,20 @@ mod tests {
             assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
         }
         assert_eq!(decode(&mut sound, 3, 2), Ok(expected(3..5)));
+    }
+
+    #[test]
+    fn 戻るときに失敗した後も位置を合わせ直す() {
+        for fails_at_seek in [false, true] {
+            let mut sound = PacketSound::new(counter(100, 1), None).unwrap();
+            assert_eq!(decode(&mut sound, 50, 1), Ok(expected(50..51)));
+            sound.decoder.fail_at = Some(10);
+            sound.decoder.fails_at_seek = fails_at_seek;
+            assert_eq!(decode(&mut sound, 10, 1), Err(FAILURE));
+            // 失敗する前の位置より後ろでも、位置を合わせ直す。
+            assert_eq!(decode(&mut sound, 60, 1), Ok(expected(60..61)));
+            assert_eq!(sound.decoder.seeks.last(), Some(&60));
+        }
     }
 
     #[test]

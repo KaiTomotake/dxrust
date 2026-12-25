@@ -236,3 +236,57 @@ impl PacketDecoder for MediaFoundationSound {
         self.session = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
+
+    use super::*;
+
+    #[test]
+    fn osのエラーを原因ごとに分ける() {
+        let error = |code| OsError::new("試験", code);
+        let operation = "試験";
+        assert_eq!(
+            codec_error(error(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)),
+            SoundDataError::UnknownFileFormat
+        );
+        assert_eq!(
+            codec_error(error(MF_E_TOPO_CODEC_NOT_FOUND)),
+            SoundDataError::CodecUnavailable {
+                operation,
+                code: MF_E_TOPO_CODEC_NOT_FOUND.0
+            }
+        );
+        assert_eq!(
+            codec_error(error(E_FAIL)),
+            SoundDataError::Codec {
+                operation,
+                code: E_FAIL.0
+            }
+        );
+        assert_eq!(
+            SoundDataError::from(OpenError::Unavailable(error(E_OUTOFMEMORY))),
+            SoundDataError::CodecUnavailable {
+                operation,
+                code: E_OUTOFMEMORY.0
+            }
+        );
+        // ファイルの読み込みの失敗を、優先して返す。
+        let source = dxrust_core::FileIoError::from(std::io::Error::from_raw_os_error(5));
+        assert_eq!(
+            SoundDataError::from(OpenError::Open {
+                error: error(E_FAIL),
+                read_error: Some(source.clone())
+            }),
+            SoundDataError::Read { source }
+        );
+        assert_eq!(
+            SoundDataError::from(OpenError::Open {
+                error: error(MF_E_UNSUPPORTED_BYTESTREAM_TYPE),
+                read_error: None
+            }),
+            SoundDataError::UnknownFileFormat
+        );
+    }
+}

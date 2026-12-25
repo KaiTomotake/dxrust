@@ -8,17 +8,20 @@ use std::{
 
 use dxrust_core::{FileRead, PacketDecoder, SampleFormat, SoundDataError, SoundFormat, WavInfo};
 use windows::{
-    Win32::Media::Audio::{
-        ACM_FORMATSUGGESTF_WFORMATTAG,
-        ACM_STREAMCONVERTF_BLOCKALIGN,
-        ACM_STREAMOPENF_NONREALTIME,
-        ACM_STREAMSIZEF_SOURCE,
-        ACMSTREAMHEADER,
-        HACMDRIVER,
-        HACMSTREAM,
-        WAVE_FORMAT_PCM,
-        WAVEFILTER,
-        WAVEFORMATEX,
+    Win32::Media::{
+        Audio::{
+            ACM_FORMATSUGGESTF_WFORMATTAG,
+            ACM_STREAMCONVERTF_BLOCKALIGN,
+            ACM_STREAMOPENF_NONREALTIME,
+            ACM_STREAMSIZEF_SOURCE,
+            ACMSTREAMHEADER,
+            HACMDRIVER,
+            HACMSTREAM,
+            WAVE_FORMAT_PCM,
+            WAVEFILTER,
+            WAVEFORMATEX,
+        },
+        MMSYSERR_ERROR,
     },
     core::{PCSTR, s, w},
 };
@@ -31,7 +34,7 @@ const CHUNK_BYTES: usize = 4096;
 
 /// 形式の情報の後ろに置く、0のバイト数。
 ///
-/// 形式の情報が短い壊れたファイルを、コーデックが大きさを確かめずに読んでも、確保した範囲を越えないようにする。
+/// 形式の情報が短い壊れたファイルで、大きさを確かめずに読むコーデックがあっても、ここから渡した範囲を越えにくくする。
 const FORMAT_PADDING: usize = 256;
 
 type FormatSuggestFn =
@@ -238,53 +241,87 @@ impl Drop for AcmStream {
     }
 }
 
-/// 形式の情報のうち、位置の計算に使う部分。
+/// 形式タグ(`mmreg.h`の`WAVE_FORMAT_…`)。
+pub(super) const MS_ADPCM: u16 = 0x0002;
+const A_LAW: u16 = 0x0006;
+const MU_LAW: u16 = 0x0007;
+pub(super) const IMA_ADPCM: u16 = 0x0011;
+pub(super) const GSM610: u16 = 0x0031;
+pub(super) const MP3: u16 = 0x0055;
+
+/// 形式の情報(`WAVEFORMATEX`)の内容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Layout {
-    block_align: u16,
-    /// 1ブロックのサンプル数。ブロックごとに一定だと分かっている形式だけで`Some`になる。
-    samples_per_block: Option<u16>,
-    /// 前のブロックを復号しなくても、途中のブロックから正しく復号できるか。
-    is_independent: bool,
+pub(super) struct Layout {
+    pub(super) tag: u16,
+    pub(super) channels: u16,
+    pub(super) samples_per_sec: u32,
+    pub(super) byte_rate: u32,
+    pub(super) block_align: u16,
+    /// `WAVEFORMATEX`の直後の値。ADPCMとGSM 6.10では、1ブロックのサンプル数を表す。なければ0とする。
+    pub(super) written_samples: u16,
 }
 
 impl Layout {
     /// `format`は18バイト以上の`WAVEFORMATEX`。
-    fn new(format: &[u8]) -> Self {
-        const MS_ADPCM: u16 = 0x0002;
-        const A_LAW: u16 = 0x0006;
-        const MU_LAW: u16 = 0x0007;
-        const IMA_ADPCM: u16 = 0x0011;
-        const GSM610: u16 = 0x0031;
-
+    pub(super) fn new(format: &[u8]) -> Self {
         let word = |at| {
             (format.get(at..).and_then(|bytes| bytes.first_chunk()))
                 .map_or(0, |bytes| u16::from_le_bytes(*bytes))
         };
-        let (tag, channels, block_align) = (word(0), word(2), word(12));
-        // `WAVEFORMATEX`の直後に、1ブロックのサンプル数を書く形式。
-        let written = || Some(word(18)).filter(|samples| *samples != 0);
-        // ブロックの先頭にある、チャンネルごとの情報の後に、4ビットの標本が続く。
-        let adpcm = |header: u16, header_samples: u16| {
-            let bytes = (block_align.checked_div(channels)?).checked_sub(header)?;
-            let samples = bytes.checked_mul(2)?.checked_add(header_samples)?;
-            // 計算と異なる値が書かれていれば、1ブロックの標本の数は、コーデック次第になる。
-            written().filter(|written| *written == samples)
-        };
-        let (samples_per_block, is_independent) = match tag {
-            MS_ADPCM => (adpcm(7, 2), true),
-            IMA_ADPCM => (adpcm(4, 1), true),
-            A_LAW | MU_LAW if block_align == channels => (Some(1), true),
-            GSM610 => (written(), false),
-            _ => (None, false),
-        };
+        let double_word = |at| u32::from(word(at)) | u32::from(word(at + 2)) << 16;
         Self {
-            block_align,
-            samples_per_block,
-            is_independent: is_independent && samples_per_block.is_some(),
+            tag: word(0),
+            channels: word(2),
+            samples_per_sec: double_word(4),
+            byte_rate: double_word(8),
+            block_align: word(12),
+            written_samples: word(18),
         }
     }
+
+    /// 1ブロックのサンプル数。ブロックごとに一定だと分かっている形式だけで`Some`になる。
+    fn samples_per_block(&self) -> Option<u16> {
+        // ブロックの先頭にある、チャンネルごとの情報の後に、4ビットの標本が続く。
+        let adpcm = |header: u16, header_samples: u16| {
+            let bytes = (self.block_align.checked_div(self.channels)?).checked_sub(header)?;
+            let samples = bytes.checked_mul(2)?.checked_add(header_samples)?;
+            // 計算と異なる値が書かれていれば、1ブロックの標本の数は、コーデック次第になる。
+            (samples == self.written_samples).then_some(samples)
+        };
+        match self.tag {
+            MS_ADPCM => adpcm(7, 2),
+            IMA_ADPCM => adpcm(4, 1),
+            A_LAW | MU_LAW if self.block_align == self.channels => Some(1),
+            GSM610 => Some(self.written_samples).filter(|samples| *samples != 0),
+            _ => None,
+        }
+    }
+
+    /// 前のブロックを復号しなくても、途中のブロックから正しく復号できるか。
+    fn is_independent(&self) -> bool {
+        self.tag != GSM610 && self.samples_per_block().is_some()
+    }
 }
+
+/// 渡した`len`バイトのうち、コーデックが`used`バイトを使ったときに、先へ進むバイト数。
+///
+/// `rest`は、渡した分を含む、残りのデータのバイト数。後ろにデータがあるのに、何も使わなければ失敗とする。
+fn consumed(used: usize, len: usize, rest: u64) -> Result<u64, SoundDataError> {
+    if used != 0 {
+        Ok(used as u64)
+    } else if (len as u64) < rest {
+        Err(CONVERT_ERROR)
+    } else {
+        // 最後の、復号の単位に満たない部分。
+        Ok(rest)
+    }
+}
+
+/// コーデックが、成功を返しながら先へ進めないときのエラー。
+const CONVERT_ERROR: SoundDataError = SoundDataError::Codec {
+    operation: "acmStreamConvert",
+    code: MMSYSERR_ERROR as i32,
+};
 
 /// ACMで復号できると確かめた形式。
 pub(super) struct AcmCodec {
@@ -298,19 +335,12 @@ pub(super) struct AcmCodec {
 
 impl AcmCodec {
     /// 復号するコーデックを探す。なければ[`SoundDataError::CodecUnavailable`]を返す。
+    ///
+    /// `info`は、`check_wave_format`で確かめておく。
     pub(super) fn open(info: &WavInfo) -> Result<Self, SoundDataError> {
         let functions = Functions::get()?;
         let mut source = info.wave_format().to_vec();
         source.resize(source.len() + FORMAT_PADDING, 0);
-        // SAFETY: `source`は`WAVEFORMATEX`より長く、どのビット列も有効な値である。
-        let input = unsafe { source.as_ptr().cast::<WAVEFORMATEX>().read_unaligned() };
-        if input.nChannels == 0 || input.nSamplesPerSec == 0 || input.nBlockAlign == 0 {
-            // 0で割るコーデックに渡さない。
-            return Err(SoundDataError::UnsupportedFormat {
-                channels: input.nChannels,
-                samples_per_sec: input.nSamplesPerSec,
-            });
-        }
         let mut output = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             ..Default::default()
@@ -394,7 +424,7 @@ impl AcmSound<FileRead> {
 /// 符号化器は、最後のブロックの余った部分を無音で埋め、本当の長さを`fact`に書く。間違った値が書かれたファイルもあるので、
 /// 切る長さが1ブロックに満たないときだけ使う。
 fn end_position(layout: &Layout, data: &Range<u64>, fact: Option<u32>) -> Option<u64> {
-    let samples_per_block = u64::from(layout.samples_per_block?);
+    let samples_per_block = u64::from(layout.samples_per_block()?);
     let blocks = (data.end - data.start) / u64::from(layout.block_align);
     let total = blocks * samples_per_block;
     let fact = u64::from(fact?);
@@ -409,11 +439,10 @@ impl<R: Read + Seek + Send> PacketDecoder for AcmSound<R> {
     fn seek(&mut self, position: u64) -> Result<u64, SoundDataError> {
         // どの位置からも同じ値になるように、前の変換の状態を残さない。
         self.stream = None;
-        let block = match self.layout.samples_per_block {
-            Some(samples) if self.layout.is_independent => position / u64::from(samples),
-            _ => 0,
+        let (block, samples) = match self.layout.samples_per_block().map(u64::from) {
+            Some(samples) if self.layout.is_independent() => (position / samples, samples),
+            _ => (0, 0),
         };
-        let samples = u64::from(self.layout.samples_per_block.unwrap_or(0));
         self.offset = self.data.start + block * u64::from(self.layout.block_align);
         self.position = block * samples;
         let stream = AcmStream::open(self.functions, &mut self.source, self.output)?;
@@ -432,10 +461,7 @@ impl<R: Read + Seek + Send> PacketDecoder for AcmSound<R> {
             return Ok(false);
         }
         let Some(stream) = self.stream.as_mut().and_then(ThreadBound::get_mut) else {
-            return Err(SoundDataError::Codec {
-                operation: "acmStreamConvert",
-                code: 0,
-            });
+            return Err(CONVERT_ERROR);
         };
         let mut source = vec![0; len];
         self.file
@@ -453,16 +479,61 @@ impl<R: Read + Seek + Send> PacketDecoder for AcmSound<R> {
         }
         bytes.truncate(start + samples as usize * sample_bytes);
         self.position += samples;
-        if used == 0 {
-            // 残りのデータを復号できない。同じところを繰り返さないように、終わりとする。
-            self.offset = self.data.end;
-        } else {
-            self.offset += used as u64;
-        }
+        self.offset += consumed(used, len, rest)?;
         Ok(used != 0 || samples != 0)
     }
 
     fn close(&mut self) {
         self.stream = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 先へ進めなければ失敗する() {
+        assert_eq!(consumed(100, 4096, 10_000), Ok(100));
+        assert_eq!(consumed(4096, 4096, 4096), Ok(4096));
+        assert_eq!(consumed(0, 4096, 4097), Err(CONVERT_ERROR));
+        // 最後の部分だけは、余っていてもよい。
+        assert_eq!(consumed(0, 4096, 4096), Ok(4096));
+        assert_eq!(consumed(100, 4096, 4096), Ok(100));
+    }
+
+    #[test]
+    fn ブロックの標本の数を求める() {
+        let layout = |tag, channels, block_align, written_samples| Layout {
+            tag,
+            channels,
+            samples_per_sec: 8000,
+            byte_rate: 8000,
+            block_align,
+            written_samples,
+        };
+        for (layout, samples, is_independent) in [
+            // (256 - 7) * 2 + 2、(1024 / 2 - 7) * 2 + 2
+            (layout(MS_ADPCM, 1, 256, 500), Some(500), true),
+            (layout(MS_ADPCM, 2, 1024, 1012), Some(1012), true),
+            // (256 - 4) * 2 + 1、(1024 / 2 - 4) * 2 + 1
+            (layout(IMA_ADPCM, 1, 256, 505), Some(505), true),
+            (layout(IMA_ADPCM, 2, 1024, 1017), Some(1017), true),
+            // 計算に合わない値
+            (layout(MS_ADPCM, 1, 256, 499), None, false),
+            (layout(IMA_ADPCM, 2, 1024, 1016), None, false),
+            (layout(IMA_ADPCM, 1, 3, 0), None, false),
+            (layout(IMA_ADPCM, 1, u16::MAX, 5), None, false),
+            (layout(A_LAW, 2, 2, 0), Some(1), true),
+            (layout(MU_LAW, 1, 1, 0), Some(1), true),
+            (layout(MU_LAW, 1, 2, 0), None, false),
+            // 前のブロックの状態を引き継ぐ。
+            (layout(GSM610, 1, 65, 320), Some(320), false),
+            (layout(GSM610, 1, 65, 0), None, false),
+            (layout(MP3, 2, 1, 1), None, false),
+        ] {
+            assert_eq!(layout.samples_per_block(), samples, "{layout:?}");
+            assert_eq!(layout.is_independent(), is_independent, "{layout:?}");
+        }
     }
 }

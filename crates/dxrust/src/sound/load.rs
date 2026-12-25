@@ -354,7 +354,8 @@ impl Dx {
     }
 
     pub(super) fn read_sound(&self, bytes: Vec<u8>) -> Result<PcmSound, Error> {
-        let disabled = self.enter().sound.create.disabled_functions.borrow();
+        // OSのコーデックを使う間に設定が変わってもよいように、借用を手放す。
+        let disabled = self.disable_read_sound_function_mask();
         let mut unsupported = None;
         if !disabled.contains(&ReadSoundFunction::Pcm) && PcmSound::is_wav(&bytes) {
             // 読めなければ、元の内容をOSのコーデックに渡す。

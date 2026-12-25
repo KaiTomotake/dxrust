@@ -18,7 +18,7 @@ use dxrust_core::{
 
 use super::{
     ReadSoundFunction,
-    acm::{AcmCodec, AcmSound},
+    acm::{self, AcmCodec, AcmSound, Layout},
     media_foundation::MediaFoundationSound,
 };
 
@@ -39,27 +39,35 @@ impl CodecFile {
         disabled: &[ReadSoundFunction],
         unsupported: Option<SoundDataError>,
     ) -> Result<Self, SoundDataError> {
+        let uses_acm = !disabled.contains(&ReadSoundFunction::Acm);
+        let uses_media_foundation = !disabled.contains(&ReadSoundFunction::MediaFoundation);
         let mut last_error = SoundDataError::UnknownFileFormat;
-        let mut loop_area = None;
-        if !disabled.contains(&ReadSoundFunction::Acm) {
-            match WavInfo::read(&mut file) {
-                Ok(info) => match AcmCodec::open(&info) {
+        if !uses_acm && !uses_media_foundation {
+            return Err(unsupported.unwrap_or(last_error));
+        }
+        let info = match WavInfo::read(&mut file) {
+            Ok(info) => Some(info),
+            Err(SoundDataError::UnknownFileFormat) => None,
+            Err(error) => return Err(error),
+        };
+        let loop_area = info.as_ref().and_then(WavInfo::loop_area);
+        if let Some(info) = info {
+            if let Err(error) = check_wave_format(info.wave_format()) {
+                return Err(unsupported.unwrap_or(error));
+            }
+            if uses_acm {
+                match AcmCodec::open(&info) {
                     Ok(codec) => {
                         return Ok(Self {
-                            loop_area: info.loop_area(),
                             decoder: Box::new(AcmSound::new(file, info, codec)),
+                            loop_area,
                         });
                     }
-                    Err(error) => {
-                        last_error = error;
-                        loop_area = info.loop_area();
-                    }
-                },
-                Err(SoundDataError::UnknownFileFormat) => {}
-                Err(error) => return Err(error),
+                    Err(error) => last_error = error,
+                }
             }
         }
-        if !disabled.contains(&ReadSoundFunction::MediaFoundation) {
+        if uses_media_foundation {
             match MediaFoundationSound::open(file) {
                 Ok(decoder) => {
                     return Ok(Self {
@@ -85,6 +93,40 @@ impl CodecFile {
     pub(super) fn into_stream(self) -> Result<CodecStream, SoundDataError> {
         PacketSound::new(self.decoder, self.loop_area)
     }
+}
+
+/// OSのコーデックに渡しても安全な、形式の情報かを確かめる。`format`は18バイト以上の`WAVEFORMATEX`。
+///
+/// 0で割って、プロセスごと異常終了するコーデックがある。そうなる値の書かれたファイルは、復号もできない。
+fn check_wave_format(format: &[u8]) -> Result<(), SoundDataError> {
+    /// 最も低いビットレート(毎秒8キロビット)での、1秒のバイト数。
+    const MP3_MIN_BYTE_RATE: u32 = 1000;
+
+    let layout = Layout::new(format);
+    let invalid = |reason| Err(SoundDataError::InvalidWav { reason });
+    if layout.channels == 0 || layout.samples_per_sec == 0 {
+        return Err(SoundDataError::UnsupportedFormat {
+            channels: layout.channels,
+            samples_per_sec: layout.samples_per_sec,
+        });
+    }
+    if layout.block_align == 0 {
+        return invalid("nBlockAlignが0です");
+    }
+    let min_byte_rate = if layout.tag == acm::MP3 {
+        MP3_MIN_BYTE_RATE
+    } else {
+        1
+    };
+    if layout.byte_rate < min_byte_rate {
+        return invalid("nAvgBytesPerSecが小さすぎます");
+    }
+    if matches!(layout.tag, acm::MS_ADPCM | acm::IMA_ADPCM | acm::GSM610)
+        && layout.written_samples == 0
+    {
+        return invalid("wSamplesPerBlockがないか、0です");
+    }
+    Ok(())
 }
 
 /// OSのコーデックで、少しずつ復号する音。
