@@ -496,22 +496,33 @@ fn フレームの全てのメッシュを一つにまとめる() {
     );
     assert!(!text.contains("Skin"));
 
-    // テクスチャ座標は、1組目だけを使う。
+    // テクスチャ座標と、ディフューズマップは、1つ目だけを使う。
     let mut mesh = with_uv(triangle(0.0, 0), 0.5);
     mesh.uv_sets.push(vec![[0.125, 0.0]; 3]);
     for corner in &mut mesh.faces[0].corners {
         corner.uvs.push(corner.uvs[0]);
     }
-    let text = save(&build(SourceModel {
+    let mut two_layers = material("a");
+    two_layers.diffuse_layers = [0, 1]
+        .map(|texture| MaterialLayer {
+            texture: Some(texture),
+            blend_type: LayerBlendType::Translucent,
+        })
+        .to_vec();
+    let model = build(SourceModel {
         frames: vec![SourceFrame {
             meshes: vec![mesh],
             ..frame("a", None)
         }],
-        materials: vec![material("a")],
+        materials: vec![two_layers],
+        textures: vec![texture(Some("1.png")), texture(Some("2.png"))],
         ..Default::default()
-    }));
+    });
+    assert_eq!(model.meshes()[0].uv_set_num, 2);
+    let text = save(&model);
     assert!(text.contains("3;\n0.5;0.0;,\n0.5;1.0;,\n0.5;0.25;;\n"));
     assert!(!text.contains("0.125"));
+    assert!(text.contains("1.png") && !text.contains("2.png"));
 }
 
 #[test]
@@ -642,6 +653,11 @@ fn 整数でない時刻のキーを前後の時刻で保存する() {
     assert_eq!(times(&[0.5, 2.0, 3.25]), [0.0, 1.0, 2.0, 3.0, 4.0]);
     assert_eq!(times(&[-5.5, 1.0]), [0.0, 1.0]);
     assert_eq!(times(&[f32::NAN]), [0.0]);
+    // 32ビットの符号付きの整数で書ける、最大の`f32`。
+    let max = 2_147_483_520.0;
+    for time in [max, 2_147_483_648.0, f32::INFINITY] {
+        assert_eq!(times(&[time]), [max]);
+    }
 }
 
 #[test]
@@ -814,4 +830,45 @@ fn 深い階層を保存する() {
     let parents =
         |model: &ModelData| -> Vec<_> { model.frames().iter().map(|frame| frame.parent).collect() };
     assert_eq!(parents(&loaded), parents(&model));
+}
+
+#[test]
+fn シェイプのアニメーションは保存しない() {
+    let mut mesh = triangle(0.0, 0);
+    mesh.shapes = vec![SourceShape {
+        name: "s".to_owned(),
+        vertices: vec![SourceShapeVertex {
+            position_index: 0,
+            position: f(1.0, 0.0, 0.0),
+            normal: Vector::default(),
+        }],
+    }];
+    let shape = key_set(AnimTarget::Shape(0), &[7.0], AnimKeys::Linear(vec![1.0]));
+    let keys = AnimKeys::Vector(vec![f(1.0, 0.0, 0.0)]);
+    let translate = key_set(AnimTarget::Translate, &[3.0], keys);
+    let model = build(SourceModel {
+        frames: vec![
+            SourceFrame {
+                meshes: vec![mesh.clone()],
+                ..frame("a", None)
+            },
+            SourceFrame {
+                meshes: vec![mesh],
+                ..frame("b", None)
+            },
+        ],
+        materials: vec![material("m")],
+        anim_sets: vec![anim_set(
+            "s",
+            vec![
+                anim(0, vec![shape.clone()]),
+                anim(1, vec![shape, translate]),
+            ],
+        )],
+        ..Default::default()
+    });
+    let loaded = reload(&model);
+    let anims = &loaded.anim_sets()[0].anims;
+    assert_eq!((anims.len(), anims[0].frame), (1, 1));
+    assert_eq!(anims[0].key_sets[0].times, AnimTimes::Keys(vec![3.0]));
 }

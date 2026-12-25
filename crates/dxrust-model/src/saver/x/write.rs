@@ -8,24 +8,54 @@ use crate::ModelError;
 /// 字下げの深さの上限。深い階層で、空白だけのためにファイルが大きくならないようにする。
 const INDENT_MAX: usize = 16;
 
+/// ファイルの大きさの上限。
+///
+/// 32ビットの環境でも、`Vec`が2倍ずつ広がる途中で失敗しない大きさにする。
+pub const FILE_MAX_SIZE: usize = 1 << 30;
+
 pub struct Writer {
     file: Vec<u8>,
+    max_size: usize,
+    /// `max_size`を超えて、続きを捨てたか。
+    is_too_large: bool,
     depth: usize,
     /// 書いた値が、全て有限か。
     is_finite: bool,
 }
 
 impl Writer {
-    pub fn new() -> Self {
+    pub fn new(max_size: usize) -> Self {
         Self {
             file: b"xof 0303txt 0032\n".to_vec(),
+            max_size,
+            is_too_large: false,
             depth: 0,
             is_finite: true,
         }
     }
 
+    fn push(&mut self, bytes: &[u8]) {
+        if self.is_too_large || bytes.len() > self.max_size.saturating_sub(self.file.len()) {
+            self.is_too_large = true;
+        } else {
+            self.file.extend_from_slice(bytes);
+        }
+    }
+
+    /// これまでに書いた内容が、上限を超えていないことを確かめる。
+    pub fn check_size(&self) -> Result<()> {
+        if self.is_too_large {
+            Err(ModelError::TooLarge {
+                reason: "保存するXファイルの大きさ",
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     /// ファイルの内容を返す。
     pub fn finish(self) -> Result<Vec<u8>> {
+        self.check_size()?;
         if self.is_finite {
             Ok(self.file)
         } else {
@@ -36,21 +66,20 @@ impl Writer {
     }
 
     fn indent(&mut self) {
-        let length = self.file.len() + self.depth.min(INDENT_MAX);
-        self.file.resize(length, b'\t');
+        self.push(&[b'\t'; INDENT_MAX][..self.depth.min(INDENT_MAX)]);
     }
 
     /// 1行に、`parts`をつなげて書く。
     pub fn line(&mut self, parts: &[&[u8]]) {
         self.indent();
         for part in parts {
-            self.file.extend_from_slice(part);
+            self.push(part);
         }
-        self.file.push(b'\n');
+        self.push(b"\n");
     }
 
     pub fn text(&mut self, text: &str) {
-        self.file.extend_from_slice(text.as_bytes());
+        self.push(text.as_bytes());
     }
 
     /// オブジェクトの始まりを書く。名前がなければ、`name`を空にする。

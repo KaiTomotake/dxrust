@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use dxrust_core::{CharCodeFormat, ColorF};
 
-use self::write::Writer;
+use self::write::{FILE_MAX_SIZE, Writer};
 use crate::{
     AnimKeySet,
     AnimPlayback,
@@ -22,17 +22,26 @@ use crate::{
 
 type Result<T> = std::result::Result<T, ModelError>;
 
-/// 保存するアニメーションの量の上限。
+/// 書ける最大の時刻。32ビットの符号付きの整数にできる、最大の`f32`。
+const TIME_MAX: u32 = 0x7fff_ff80;
+
+/// 保存する量の上限。
 struct Limits {
-    /// 行列の個数。1つの行列は、約150バイトになる。
+    /// ファイルのバイト数。
+    file_size: usize,
+    /// アニメーションの行列の個数。
     matrix_num: usize,
     /// アニメーションとフレームの対応を調べる回数。フレームの数と、アニメーションの数の積になる。
     match_num: usize,
+    /// 行列を計算するために、`AnimKeySet`を調べる回数。
+    key_set_num: usize,
 }
 
 const LIMITS: Limits = Limits {
+    file_size: FILE_MAX_SIZE,
     matrix_num: 1 << 23,
     match_num: 1 << 25,
+    key_set_num: 1 << 27,
 };
 
 /// Xファイルへの保存の設定です。[`Default`]は、DxLibの既定値と同じです。
@@ -65,6 +74,7 @@ impl Default for SaveXOptions {
 ///
 /// アニメーションは、キーのある時刻の行列にして保存します。Xファイルの時刻は整数なので、
 /// 整数でない時刻のキーは、その前後の整数の時刻の行列にします。
+/// 負の時刻と非数は0に、2の31乗以上の時刻は、それより小さい最大の時刻にします。
 /// 時刻の間は行列を線形に補間するので、キーの間で大きく回る動きは、元の動きとずれます。
 ///
 /// 名前は、Shift_JISで保存します。Xファイルの名前に使えない文字は`_`に変えます。
@@ -73,8 +83,8 @@ impl Default for SaveXOptions {
 /// # Errors
 ///
 /// - `anim_model`のアニメーションが動かすフレームに当たるものが、`model`にないとき: [`ModelError::AnimTargetNotFound`]
-/// - 有限でない値か、Shift_JISで表せないテクスチャのパスがあるとき: [`ModelError::Unsupported`]
-/// - アニメーションの行列が多すぎるとき: [`ModelError::TooLarge`]
+/// - 時刻のほかに有限でない値があるか、Shift_JISで表せないテクスチャのパスがあるとき: [`ModelError::Unsupported`]
+/// - アニメーションの量が多すぎるときと、ファイルが1GiBを超えるとき: [`ModelError::TooLarge`]
 pub fn save_x(
     model: &ModelData,
     anim_model: Option<&ModelData>,
@@ -89,7 +99,7 @@ fn save_x_with(
     options: &SaveXOptions,
     limits: &Limits,
 ) -> Result<Vec<u8>> {
-    let mut writer = Writer::new();
+    let mut writer = Writer::new(limits.file_size);
     let frame_names = unique_names("Frame", model.frames.iter().map(|frame| &*frame.name));
     let mut saver = Saver {
         model,
@@ -385,6 +395,7 @@ impl Saver<'_> {
             .filter(|&num| num <= limits.match_num)
             .ok_or(too_large("保存するアニメーションとフレームの個数"))?;
         let mut remaining = limits.matrix_num;
+        let mut key_set_remaining = limits.key_set_num;
         for (index, set) in source.anim_sets.iter().enumerate() {
             let mut playback = AnimPlayback::new(self.model, source, index, name_check);
             // フレームを動かすキーがあるかと、保存するモデルに対応するフレームがあるか。
@@ -410,12 +421,19 @@ impl Saver<'_> {
                 .flat_map(|anim| &anim.key_sets)
                 .filter(|key_set| is_frame_key_set(key_set))
                 .flat_map(|key_set| (0..key_set.keys.len()).filter_map(|key| key_set.time(key)))
-                // 負の時刻と非数は、0にする。
-                .flat_map(|time| [time.floor() as u32, time.ceil() as u32])
+                // 負の時刻と非数は、0になる。
+                .flat_map(|time| [time.floor(), time.ceil()].map(|time| TIME_MAX.min(time as u32)))
                 .collect();
             remaining = (times.len().checked_mul(frames.len()))
                 .and_then(|num| remaining.checked_sub(num))
                 .ok_or(too_large("保存するアニメーションの行列の個数"))?;
+            let key_set_num: usize = (frames.iter())
+                .filter_map(|&frame| playback.anim(frame))
+                .map(|anim| set.anims[anim].key_sets.len())
+                .sum();
+            key_set_remaining = (times.len().checked_mul(key_set_num))
+                .and_then(|num| key_set_remaining.checked_sub(num))
+                .ok_or(too_large("保存するアニメーションの、時刻とキーの組の個数"))?;
 
             self.writer.open("AnimationSet", &to_x_name(&set.name));
             for index in frames {
@@ -437,6 +455,7 @@ impl Saver<'_> {
                 });
                 self.writer.close();
                 self.writer.close();
+                self.writer.check_size()?;
             }
             self.writer.close();
         }
@@ -453,7 +472,7 @@ fn is_frame_key_set(key_set: &AnimKeySet) -> bool {
 mod tests {
     use dxrust_core::math::{RotationOrder, Vector};
 
-    use super::{Limits, SaveXOptions, save_x_with};
+    use super::{LIMITS, Limits, SaveXOptions, save_x_with};
     use crate::{
         Anim,
         AnimKeySet,
@@ -501,26 +520,48 @@ mod tests {
     }
 
     #[test]
-    fn アニメーションの量の上限() {
-        let save = |matrix_num, match_num| {
-            let limits = Limits {
-                matrix_num,
-                match_num,
-            };
+    fn 量の上限() {
+        // アニメーションは4つ。それぞれ、キーの組を1つずつ持つ2つのフレームを、5つの時刻で動かす。
+        let save = |limits: Limits| {
             let options = SaveXOptions::default();
-            save_x_with(&model(4, 5), Some(&model(4, 5)), &options, &limits).map(|_| ())
+            save_x_with(&model(4, 5), Some(&model(4, 5)), &options, &limits)
         };
+        let limits = |file_size| Limits {
+            file_size,
+            matrix_num: 4 * 2 * 5,
+            // 両方のモデルのフレームは、合わせて6つ。
+            match_num: 4 * 6,
+            key_set_num: 4 * 2 * 5,
+        };
+        let file = save(limits(1 << 20)).unwrap();
+        assert_eq!(save(limits(file.len())).as_ref(), Ok(&file));
         let too_large = |reason| Err(ModelError::TooLarge { reason });
-        // 行列は、アニメーションの数 × 動かすフレームの数 × 時刻の数。
-        // 対応を調べる回数は、アニメーションの数 × 両方のモデルのフレームの数。
-        assert_eq!(save(4 * 2 * 5, 4 * 6), Ok(()));
+        for size in [0, 17, file.len() / 2, file.len() - 1] {
+            assert_eq!(
+                save(limits(size)),
+                too_large("保存するXファイルの大きさ"),
+                "{size}"
+            );
+        }
+        let mut few = limits(1 << 20);
+        few.matrix_num -= 1;
+        assert_eq!(save(few), too_large("保存するアニメーションの行列の個数"));
+        let mut few = limits(1 << 20);
+        few.match_num -= 1;
         assert_eq!(
-            save(4 * 2 * 5 - 1, 4 * 6),
-            too_large("保存するアニメーションの行列の個数")
-        );
-        assert_eq!(
-            save(4 * 2 * 5, 4 * 6 - 1),
+            save(few),
             too_large("保存するアニメーションとフレームの個数")
         );
+        let mut few = limits(1 << 20);
+        few.key_set_num -= 1;
+        assert_eq!(
+            save(few),
+            too_large("保存するアニメーションの、時刻とキーの組の個数")
+        );
+        // `docs/differences.md`に書いた値。
+        assert_eq!(LIMITS.file_size, 1 << 30);
+        assert_eq!(LIMITS.matrix_num, 1 << 23);
+        assert_eq!(LIMITS.match_num, 1 << 25);
+        assert_eq!(LIMITS.key_set_num, 1 << 27);
     }
 }

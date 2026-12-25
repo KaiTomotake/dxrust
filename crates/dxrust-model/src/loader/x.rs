@@ -202,7 +202,7 @@ impl<'a> Builder<'a> {
                 let mut frame = number;
                 // 名前のあるメッシュは、その名前のフレームに付ける。
                 if !objects[mesh].name.is_empty() {
-                    self.charge(1)?;
+                    self.charge(1 + objects[mesh].name.len())?;
                     frame = self.model.frames.len();
                     self.model.frames.push(SourceFrame {
                         name: decode_name(objects[mesh].name)?,
@@ -353,7 +353,7 @@ impl<'a> Builder<'a> {
     }
 
     /// テクスチャ座標と頂点カラーを加える。
-    fn set_vertex_values(&self, mesh: &mut SourceMesh, object: usize) -> Result<()> {
+    fn set_vertex_values(&mut self, mesh: &mut SourceMesh, object: usize) -> Result<()> {
         let document = self.document;
         let vertex_num = mesh.positions.len();
         let uvs = document
@@ -377,6 +377,7 @@ impl<'a> Builder<'a> {
                 _ => None,
             });
         if let Some(colors) = colors {
+            self.charge(colors.len())?;
             // 仕様では0から1までの値だが、0から255までの値を書くソフトもある。
             let is_byte = colors
                 .iter()

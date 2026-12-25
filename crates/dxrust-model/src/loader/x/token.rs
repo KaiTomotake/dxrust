@@ -234,7 +234,7 @@ impl<'a> Tokens<'a> for Text<'a> {
     }
 
     fn skip_object(&mut self) -> Result<()> {
-        let mut depth = 1;
+        let mut depth = 1_usize;
         while depth > 0 {
             self.take_until(|rest| {
                 matches!(rest[0], b'{' | b'}' | b'"') || rest.starts_with(b"//")
@@ -324,7 +324,14 @@ impl<'a> Binary<'a> {
             self.rest = rest;
             let token = match u16::from_le_bytes(*kind) {
                 kind::NAME => Token::Name(self.list(1)?),
-                kind::STRING => Token::String(self.list(1)?),
+                kind::STRING => {
+                    let text = self.list(1)?;
+                    // 続く区切りは、仕様書では4バイトだが、2バイトで書くソフトもある。
+                    if let [20 | 19, 0, 0, 0, rest @ ..] = self.rest {
+                        self.rest = rest;
+                    }
+                    Token::String(text)
+                }
                 kind::INTEGER => Token::Integers(self.take(4)?.as_chunks().0),
                 kind::INTEGER_LIST => Token::Integers(self.list(4)?.as_chunks().0),
                 kind::FLOAT_LIST => Token::Floats(self.list(if self.is_f64 { 8 } else { 4 })?),
@@ -433,7 +440,7 @@ impl<'a> Tokens<'a> for Binary<'a> {
     }
 
     fn skip_object(&mut self) -> Result<()> {
-        let mut depth = 1;
+        let mut depth = 1_usize;
         while depth > 0 {
             match self.token()?.ok_or(TRUNCATED)? {
                 Token::OpenBrace => depth += 1,

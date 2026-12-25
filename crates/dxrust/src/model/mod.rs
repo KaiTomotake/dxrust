@@ -686,8 +686,8 @@ impl Dx {
     ///
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったモデルのとき: [`Error::HandleOwnerMismatch`]
     /// - `anim_model`のアニメーションが動かすフレームが、`model`にないとき: [`ModelError::AnimTargetNotFound`]
-    /// - 有限でない値か、Shift_JISで表せないテクスチャのパスがあるとき: [`ModelError::Unsupported`]
-    /// - アニメーションが長すぎるとき: [`ModelError::TooLarge`]
+    /// - 時刻のほかに有限でない値があるか、Shift_JISで表せないテクスチャのパスがあるとき: [`ModelError::Unsupported`]
+    /// - アニメーションの量が多すぎるときと、ファイルが1GiBを超えるとき: [`ModelError::TooLarge`]
     /// - ファイルを書き込めないとき: [`ModelError::Save`]
     #[doc(alias = "MV1SaveModelToXFile")]
     #[doc(alias = "MV1SaveModelToXFileWithStrLen")]

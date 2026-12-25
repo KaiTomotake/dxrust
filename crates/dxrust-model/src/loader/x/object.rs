@@ -105,8 +105,8 @@ pub struct Material {
     pub emissive: [f32; 3],
 }
 
-pub struct SkinWeights<'a> {
-    pub bone_name: &'a [u8],
+pub struct SkinWeights {
+    pub bone_name: NameId,
     /// 頂点の番号と重み。
     pub weights: Vec<(u32, f32)>,
     pub offset: Matrix,
@@ -131,14 +131,31 @@ pub enum Data<'a> {
     MaterialList(MaterialList),
     Material(Material),
     TextureFilename(&'a [u8]),
-    SkinWeights(SkinWeights<'a>),
+    SkinWeights(SkinWeights),
     AnimationKey(AnimationKey),
 }
 
+/// 名前の番号。同じ名前なら、同じ番号になる。
+///
+/// 長い名前を何度も参照しても、名前の全体を比べるのは、ファイルに現れた回数だけにする。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NameId(usize);
+
+/// 名前から番号を引く表。
+#[derive(Default)]
+struct Names<'a>(HashMap<&'a [u8], NameId>);
+
+impl<'a> Names<'a> {
+    fn id(&mut self, name: &'a [u8]) -> NameId {
+        let next = NameId(self.0.len());
+        *self.0.entry(name).or_insert(next)
+    }
+}
+
 /// オブジェクトの中にある、別のオブジェクト。
-enum Link<'a> {
+enum Link {
     Child(usize),
-    Reference(&'a [u8]),
+    Reference(NameId),
 }
 
 pub struct Object<'a> {
@@ -147,15 +164,15 @@ pub struct Object<'a> {
     pub data: Data<'a>,
     /// 親の番号。
     pub parent: usize,
-    links: Vec<Link<'a>>,
+    links: Vec<Link>,
 }
 
 /// ファイルの全てのオブジェクト。
 pub struct Document<'a> {
     /// ファイルに現れる順に並ぶ。0番は、最上位のオブジェクトを子に持つ、ファイルにないフレーム。
     pub objects: Vec<Object<'a>>,
-    /// 種類と名前から、最初のオブジェクトの番号を引く表。
-    names: HashMap<(Template, &'a [u8]), usize>,
+    /// 種類と名前から、最初のオブジェクトの番号を引く表。名前のないものは含まない。
+    named: HashMap<(Template, NameId), usize>,
 }
 
 /// 最上位のオブジェクトを子に持つ、ファイルにないフレームの番号。
@@ -170,7 +187,8 @@ impl<'a> Document<'a> {
             parent: ROOT,
             links: Vec::new(),
         }];
-        let mut names = HashMap::new();
+        let mut names = Names::default();
+        let mut named = HashMap::new();
         let mut current = ROOT;
         loop {
             match tokens.item()? {
@@ -184,19 +202,23 @@ impl<'a> Document<'a> {
                     objects.push(Object {
                         template,
                         name,
-                        data: read_data(template, tokens)?,
+                        data: read_data(template, tokens, &mut names)?,
                         parent: current,
                         links: Vec::new(),
                     });
-                    names.entry((template, name)).or_insert(index);
+                    if !name.is_empty() {
+                        named.entry((template, names.id(name))).or_insert(index);
+                    }
                     current = index;
                 }
-                Item::Reference(name) => objects[current].links.push(Link::Reference(name)),
+                Item::Reference(name) => {
+                    objects[current].links.push(Link::Reference(names.id(name)));
+                }
                 Item::Close if current == ROOT => {
                     return Err(ModelError::corrupted("括弧の対応が正しくありません"));
                 }
                 Item::Close => current = objects[current].parent,
-                Item::End if current == ROOT => return Ok(Self { objects, names }),
+                Item::End if current == ROOT => return Ok(Self { objects, named }),
                 Item::End => {
                     return Err(ModelError::corrupted("オブジェクトの途中で終わっています"));
                 }
@@ -204,12 +226,9 @@ impl<'a> Document<'a> {
         }
     }
 
-    /// 名前が`name`の、最初のオブジェクトの番号を返す。名前が空なら`None`を返す。
-    pub fn find(&self, template: Template, name: &'a [u8]) -> Option<usize> {
-        if name.is_empty() {
-            return None;
-        }
-        self.names.get(&(template, name)).copied()
+    /// 名前が`name`の、最初のオブジェクトの番号を返す。
+    pub fn find(&self, template: Template, name: NameId) -> Option<usize> {
+        self.named.get(&(template, name)).copied()
     }
 
     /// `object`番目のオブジェクトの子と、名前で参照するもののうち、種類が`template`のものの番号を、順に返す。
@@ -281,7 +300,11 @@ fn to_matrix(values: [f32; 16]) -> Matrix {
 }
 
 /// `{`の次から、テンプレートの値を読む。
-fn read_data<'a>(template: Template, tokens: &mut impl Tokens<'a>) -> Result<Data<'a>> {
+fn read_data<'a>(
+    template: Template,
+    tokens: &mut impl Tokens<'a>,
+    names: &mut Names<'a>,
+) -> Result<Data<'a>> {
     Ok(match template {
         Template::Frame | Template::AnimationSet | Template::Animation => Data::None,
         Template::FrameTransformMatrix => Data::Transform(to_matrix(floats(tokens)?)),
@@ -317,7 +340,7 @@ fn read_data<'a>(template: Template, tokens: &mut impl Tokens<'a>) -> Result<Dat
         }),
         Template::TextureFilename => Data::TextureFilename(tokens.string()?),
         Template::SkinWeights => {
-            let bone_name = tokens.string()?;
+            let bone_name = names.id(tokens.string()?);
             let num = tokens.integer()?;
             let vertices = read_array(num, || tokens.integer())?;
             let weights = read_array(num, || tokens.float())?;

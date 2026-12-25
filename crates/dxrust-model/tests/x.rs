@@ -326,6 +326,7 @@ fn 頂点カラーの範囲を見分ける() {
     // 0から255までの値を書くソフトのファイル。
     assert_eq!(colors([255.0, 0.0, 51.0, 128.0]), color(255, 0, 51, 128));
     assert_eq!(colors([254.0, 0.0, 0.0, 2.0]), color(254, 0, 0, 2));
+    assert_eq!(colors([2.0, 0.0, 0.0, 0.0]), color(2, 0, 0, 0));
     // 1を少し超える値は、0から1までの値とみなす。
     assert_eq!(colors([1.0, 0.2, 0.0, 1.0]), color(255, 51, 0, 255));
     assert_eq!(colors([1.9, 0.2, 0.0, 1.0]), color(255, 51, 0, 255));
@@ -1019,13 +1020,13 @@ fn 参照で増える量の上限() {
         reason: "メッシュの頂点や、アニメーションのキーなどの個数",
     });
     let load = |body: &str| load_bytes(&text_file(body)).map(|model| model.frames().len());
-    // 1つのメッシュは100個分と、頂点3個、角3個、面1個。子フレームが1個分。
+    // 1つのメッシュは100個分と、頂点3個、角3個、面1個。子フレームが1個と名前1バイト分。
     let body = |num: usize| {
         let mesh = "Mesh X{3;0;0;0;0;1;0;1;0;0;1;3;0,1,2;}";
         format!("{mesh}Frame{{{}}}", "{X}".repeat(num))
     };
     // 参照を1つ増やすと、ファイルも3バイト増える。
-    let num = ((1 << 22) + text_file(&body(0)).len()) / (108 - 3) + 1;
+    let num = ((1 << 22) + text_file(&body(0)).len()) / (109 - 3) + 1;
     assert_eq!(load(&body(num - 1)), Ok(num));
     assert_eq!(load(&body(num)), too_large);
 
@@ -1069,6 +1070,10 @@ fn 参照で増える量を種類ごとに数える() {
             "0,".repeat(num),
             "1,".repeat(num)
         )),
+        mesh(&format!(
+            "MeshVertexColors{{{num};{}}}",
+            "0;1;1;1;1;".repeat(num)
+        )),
         with_list(list(&format!("{links}{{M}}"), 1)),
         with_list(list(&"{M}".repeat(num / 16), num / 16)),
         anims(
@@ -1084,7 +1089,7 @@ fn 参照で増える量を種類ごとに数える() {
     .enumerate()
     {
         let load = |count: usize| {
-            let end = if index == 5 { "}" } else { end };
+            let end = if index == 6 { "}" } else { end };
             let file = format!("{body}{start}{}{end}", reference.repeat(count));
             load_bytes(&text_file(&file)).err()
         };
@@ -1097,4 +1102,89 @@ fn 参照で増える量を種類ごとに数える() {
             "{index}"
         );
     }
+}
+
+#[test]
+fn 同じ頂点の重みは後のものを使う() {
+    let model = load(&[
+        frame("a", vec![]),
+        frame("b", vec![]),
+        triangle(
+            "",
+            vec![
+                skin_weights("a", &[(0, 3.0), (0, 1.0), (1, 1.0), (2, 1.0)], IDENTITY),
+                skin_weights("b", &[(0, 1.0)], IDENTITY),
+            ],
+        ),
+    ]);
+    assert_eq!(weights(&model, 2)[0], [(0, 0.5), (1, 0.5)]);
+}
+
+#[test]
+fn 並びの末尾の余分な値を次に使わない() {
+    let mut matrix = translation(1.0, 0.0, 0.0).to_vec();
+    matrix.push(7.0);
+    let model = load(&[frame(
+        "a",
+        vec![
+            object("FrameTransformMatrix", "", vec![floats(&matrix)]).into(),
+            frame("b", vec![transform(translation(2.0, 0.0, 0.0)).into()]).into(),
+        ],
+    )]);
+    assert_eq!(model.frames()[1].translate, f(2.0, 0.0, 0.0));
+
+    let items = vec![ints(&[1, 1, 0, 9]), material("m", WHITE, None).into()];
+    let list = object("MeshMaterialList", "", items);
+    let model = load(&[triangle("", vec![list]), triangle("", vec![])]);
+    assert_eq!(model.meshes().len(), 2);
+}
+
+#[test]
+fn 読み飛ばす部分の書き方の違いを読む() {
+    for body in [
+        "Extra { // }\n }Frame a{}Extra{ 瞋 }Frame b{ .5; {} Extra{} }",
+        "Frame a{<3D82AB46 }Frame b{}",
+    ] {
+        assert_eq!(
+            names(&load_text(body)),
+            [("a", None), ("b", None)],
+            "{body}"
+        );
+    }
+    // 1バイト目が0xE0で、2バイト目が`{`と同じ文字。
+    let model = load_text("Frame 炮 {}Frame b{}");
+    assert_eq!(names(&model), [("炮", None), ("b", None)]);
+    // 何も指さない参照は、名前のないものと結び付けない。
+    let model = load(&[triangle("", vec![]), frame("a", vec![Item::Reference("")])]);
+    assert_eq!(names(&model), [("a", None), ("Mesh", None)]);
+}
+
+#[test]
+fn 文字列の後の区切りの大きさの違いを読む() {
+    let expected = load(&[material("m", WHITE, Some("a.png"))]);
+    let file = binary(&[material("m", WHITE, Some("a.png"))], 32);
+    // 仕様書では、文字列の後の区切りが4バイトになる。
+    let separator = file.windows(2).rposition(|bytes| bytes == [20, 0]).unwrap();
+    for bytes in [&[20, 0, 0, 0][..], &[19, 0, 0, 0], &[19, 0], &[]] {
+        let mut file = file.clone();
+        file.splice(separator..separator + 2, bytes.iter().copied());
+        assert_eq!(load_bytes(&file).as_ref(), Ok(&expected), "{bytes:?}");
+    }
+}
+
+#[test]
+fn アニメーションの時間は最大の時刻になる() {
+    let keys = vec![
+        animation_key(2, &[(30, &[0.0; 3])]),
+        animation_key(1, &[(5, &[1.0; 3])]),
+        animation_key(0, &[]),
+    ];
+    let model = load(&[
+        frame("a", vec![]),
+        object("AnimationSet", "", vec![animation("a", keys).into()]),
+    ]);
+    let set = &model.anim_sets()[0];
+    assert_eq!((set.max_time, set.anims[0].max_time), (30.0, 30.0));
+    // キーのない`AnimationKey`は使わない。
+    assert_eq!(set.anims[0].key_sets.len(), 2);
 }
