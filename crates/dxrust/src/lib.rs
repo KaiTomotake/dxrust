@@ -174,9 +174,16 @@ pub use dxrust_model::{
     GradTexture,
     LoadModelOptions,
     MaterialBlendType,
+    ModelCollHit,
+    ModelCollPoly,
     ModelError,
+    ModelPart,
     PhysicsCalcPrecision,
     PmdPmxAnimationFpsMode,
+    RefPolygon,
+    RefVertex,
+    RefVertexAttribute,
+    ReferenceMesh,
     SaveMv1Options,
     SaveMv1Type,
     SemiTransDrawMode,
@@ -344,8 +351,11 @@ pub use model::{
     MeshCategory,
     Model,
     ModelMaterialType,
+    ModelReferenceMeshOptions,
     ModelTextureOptions,
+    ModelTriangleListVertex,
     ModelVertex,
+    ModelVertexType,
 };
 pub use movie::{Movie, MovieDecodeError, MovieError, MoviePlayType, OpenMovieOptions};
 pub use music::{MidiMode, Music};

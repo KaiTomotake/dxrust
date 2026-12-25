@@ -26,10 +26,12 @@ use dxrust::{
     MatrixD,
     Model,
     ModelError,
+    ModelPart,
     PhysicsCalcPrecision,
     UsePhysicsMode,
     Vector,
     VectorD,
+    geometry::Sphere,
 };
 use dxrust_model::{
     AnimKeys,
@@ -399,6 +401,31 @@ fn 動いた位置に描く() {
     let after = draw(&model);
     assert_ne!(before, after);
     assert_eq!(after, draw(&expected));
+    dx.end().unwrap();
+}
+
+#[test]
+fn 当たり判定の情報を更新すると動いた位置で判定する() {
+    let _lock = common::lock();
+    let (dx, model) = init();
+    let part = ModelPart::Frame(FALLING);
+    // メッシュの最初の頂点は、フレームの位置にある。
+    let hit_corner = |position: VectorD| {
+        let center = common::model::f(position);
+        let hits = dx
+            .coll_check_model_sphere(&model, part, Sphere::new(center, 0.01))
+            .unwrap();
+        hits.first().map(|hit| hit.poly.positions[0])
+    };
+    let start = position(&dx, &model);
+    assert_eq!(hit_corner(start), Some(common::model::f(start)));
+    dx.model_physics_calculation(&model, 1000.0).unwrap();
+    let moved = position(&dx, &model);
+    assert_ne!(moved, start);
+    assert!(hit_corner(start).is_some());
+    dx.refresh_model_coll_info(&model, part).unwrap();
+    assert_eq!(hit_corner(moved), Some(common::model::f(moved)));
+    assert_eq!(hit_corner(start), None);
     dx.end().unwrap();
 }
 

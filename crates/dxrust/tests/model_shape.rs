@@ -473,7 +473,7 @@ fn 変形した頂点を線と利用者のシェーダーで描く() {
         let expected = load_mesh(&dx, bones(deformed(rates)), red());
         let lines = |model: &Model| {
             render(&dx, || {
-                dx.draw_model_debug(model, color(BLUE), Some(6.0), true)
+                dx.draw_model_debug(model, color(BLUE), Some(6.0), true, false)
             })
         };
         let shaders = |model: &Model| {
