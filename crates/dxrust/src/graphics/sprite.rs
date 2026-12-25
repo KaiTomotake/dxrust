@@ -14,7 +14,7 @@ use super::{
     blend_graph::BlendGraph,
     graph::{GraphResource, image_error},
     polygon::check_finite,
-    state::DrawState,
+    state::{DrawSetting, DrawState},
     transform::IDENTITY_2D,
 };
 use crate::{Dx, Error, Rect, RectF};
@@ -375,6 +375,60 @@ fn modified(corners: [(f64, f64); 4], (width, height): (f64, f64)) -> Result<Qua
 
 fn corners_from_i32(corners: [(i32, i32); 4]) -> [(f64, f64); 4] {
     corners.map(|(x, y)| (x.into(), y.into()))
+}
+
+impl Graphics {
+    /// 文字の代わりの画像を描く。設定されたブレンド画像は使わない。
+    ///
+    /// `quads`は、画像を分けた四角形。角ごとに、描画先の座標と、画像の座標を、左上、右上、左下、右下の順に並べる。
+    /// 分けた四角形の中では、画像を一次式で貼る。`integer`の意味は、`DrawSetting::graph_state`と同じ。
+    pub(crate) fn draw_font_image(
+        self: &Rc<Self>,
+        graph: &Graph,
+        setting: &DrawSetting,
+        integer: bool,
+        color: ColorU8,
+        quads: impl IntoIterator<Item = [([f64; 2], [f64; 2]); 4]>,
+    ) -> Result<(), Error> {
+        let graph = graph.resource();
+        graph.texture.check_drawable(self)?;
+        let sprite = Sprite {
+            graphics: Rc::clone(self),
+            state: setting.graph_state(graph.texture.transparency, integer),
+            diffuse: setting.vertex_color(color),
+            graph,
+            blend_graph: None,
+            divides: false,
+        };
+        let (width, height) = sprite.size();
+        for corners in quads {
+            let points = corners.map(|(position, image)| Point { position, image });
+            // `f32`で表せないほど遠い位置では、字形と同じく、何も映らない。
+            let mut positions = points.iter().flat_map(|point| point.position);
+            if !positions.all(|value| (value as f32).is_finite()) {
+                continue;
+            }
+            let bounds = sprite.sampling_bounds(
+                &Quad::from_points(&points),
+                [0.0, 0.0, width, height],
+                false,
+            );
+            let [left_top, right_top, left_bottom, right_bottom] = points;
+            let mut vertices = [Vertex::new([0.0; 2], [0.0; 2], sprite.diffuse); 6];
+            for (vertex, point) in vertices.iter_mut().zip([
+                left_top,
+                right_top,
+                left_bottom,
+                right_bottom,
+                left_bottom,
+                right_top,
+            ]) {
+                *vertex = sprite.vertex("x, y", point, bounds)?;
+            }
+            sprite.draw_vertices(None, &vertices)?;
+        }
+        Ok(())
+    }
 }
 
 impl Dx {

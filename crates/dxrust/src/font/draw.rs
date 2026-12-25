@@ -1,14 +1,20 @@
 //! 文字列の描画。
 
-use std::fmt::{self, Write as _};
+use std::{
+    fmt::{self, Write as _},
+    rc::Rc,
+};
 
 use dxrust_core::ColorU8;
 
 use super::{
+    ArrangeOptions,
+    CharShape,
     Font,
     FontDrawType,
     FontResource,
     FontType,
+    PlacedChar,
     cache::Glyph,
     placement::{Placement, Point},
 };
@@ -158,36 +164,67 @@ impl Arrangement {
 
 /// 字形を描くために集めたもの。
 struct Painter<'a> {
-    graphics: &'a Graphics,
-    font: &'a FontResource,
+    graphics: &'a Rc<Graphics>,
     setting: &'a DrawSetting,
     color: StringColor,
     draw_type: FontDrawType,
     /// 画素の境目に合わせて、等倍で描くか。
     integer: bool,
+    /// 文字の代わりの画像を、整数の座標に等倍で描くか。画像の描画の関数と同じく、変換行列は考えない。
+    image_integer: bool,
 }
 
 impl Painter<'_> {
-    /// 字形の本体と縁のうち、`draw_type`にあるものを描く。`(x, y)`は、行の座標での、画像の左上の位置。
+    /// 文字の本体と縁のうち、`draw_type`にあるものを描く。
     fn draw(
         &self,
         placement: &Placement,
         draw_type: FontDrawType,
-        (x, y): (i64, i64),
+        placed: &PlacedChar<'_>,
+    ) -> Result<(), Error> {
+        match placed.shape {
+            CharShape::Glyph(glyph) => self.draw_glyph(placement, draw_type, placed, glyph),
+            CharShape::Image(_) if draw_type == FontDrawType::EdgeOnly => Ok(()),
+            CharShape::Image(image) => {
+                let (left, top) = (placed.x as f64, placed.y as f64);
+                let (width, height) = placed.shape.size();
+                let rect = [left, top, left + f64::from(width), top + f64::from(height)];
+                let quads = placement.quads(rect).into_iter().map(|quad| {
+                    quad.map(|corner| {
+                        let [x, y] = corner.local;
+                        (corner.screen, [x - left, y - top])
+                    })
+                });
+                self.graphics.draw_font_image(
+                    &image.graph,
+                    self.setting,
+                    self.image_integer,
+                    self.color.body,
+                    quads,
+                )
+            }
+        }
+    }
+
+    fn draw_glyph(
+        &self,
+        placement: &Placement,
+        draw_type: FontDrawType,
+        placed: &PlacedChar<'_>,
         glyph: &Glyph,
     ) -> Result<(), Error> {
         let Some(body) = &glyph.body else {
             return Ok(());
         };
-        let premul_alpha = self.font.options.premul_alpha;
+        let font = placed.font;
+        let premul_alpha = font.options.premul_alpha;
         let (texture, slot) =
-            self.font
-                .atlas
+            font.atlas
                 .borrow_mut()
                 .slot(self.graphics, glyph, body, premul_alpha)?;
         // 拡大や回転をするときは、周りの透明な画素も描いて、補間した縁を滑らかにする。
         let margin = if self.integer { 0.0 } else { 1.0 };
-        let (left, top) = (x as f64, y as f64);
+        let (left, top) = (placed.x as f64, placed.y as f64);
         let (right, bottom) = (
             left + f64::from(body.width()),
             top + f64::from(body.height()),
@@ -201,7 +238,7 @@ impl Painter<'_> {
             (draw_type != FontDrawType::EdgeOnly).then_some((slot.body, self.color.body)),
         ];
         for ((slot_x, slot_y), color) in parts.into_iter().flatten() {
-            let transparency = match self.font.options.font_type {
+            let transparency = match font.options.font_type {
                 // 不透明な色では、原典と同じく、混ぜずに書き込む。
                 FontType::Normal if color.a == 255 => Transparency::AlphaTest,
                 _ => Transparency::AlphaChannel,
@@ -235,7 +272,7 @@ impl FontResource {
     /// 縦書きの最初の行の右端のX座標。
     fn line_right(&self) -> f64 {
         // 大きさの補正で増えた高さは、左右に半分ずつ、行の外に出す。
-        f64::from(self.height - self.gdi.add_height / 2 * 2)
+        f64::from(self.height - self.line_shift() * 2)
     }
 
     /// 自由変形で、四角形に合わせる範囲。左、上、右、下の順。
@@ -243,21 +280,20 @@ impl FontResource {
         &self,
         text: &str,
         line_right: Option<f64>,
-        ignore_lf: bool,
+        options: ArrangeOptions,
     ) -> Result<[f64; 4], Error> {
         // 行の座標での、文字の並ぶ向きと、行の並ぶ向きの範囲。
         let mut length = 0;
         let (mut top, mut bottom) = (i64::MAX, 0);
         // 見える文字がある行のうち、最も下の行の位置。
         let mut last_line = 0;
-        self.layout(text, false, ignore_lf, |x, y, glyph| {
-            let (width, height) = glyph.size();
-            length = length.max(x + i64::from(width));
-            if glyph.body.is_some() {
-                top = top.min(y);
-                bottom = bottom.max(y + i64::from(height));
-                let line = y - i64::from(glyph.y) + i64::from(self.gdi.add_height / 2);
-                last_line = last_line.max(line);
+        self.layout(text, false, options, |placed| {
+            let (width, height) = placed.shape.size();
+            length = length.max(placed.x + i64::from(width));
+            if width > 0 {
+                top = top.min(placed.y);
+                bottom = bottom.max(placed.y + i64::from(height));
+                last_line = last_line.max(placed.line);
             }
             Ok(())
         })?;
@@ -285,6 +321,10 @@ impl DrawString<'_> {
     fn draw(&self, inner: &Inner, font: &Font) -> Result<(), Error> {
         self.arrangement.validate()?;
         let font = font.get(inner)?;
+        let options = ArrangeOptions {
+            ignore_lf: self.ignore_lf,
+            uses_images: true,
+        };
         let graphics = inner.graphics.get()?;
         let right = |vertical: bool| vertical.then(|| font.line_right());
         let placement = match &self.arrangement {
@@ -302,36 +342,36 @@ impl DrawString<'_> {
             ),
             Arrangement::Modi { points, vertical } => {
                 let right = right(*vertical);
-                let area = font.modi_area(self.text, right, self.ignore_lf)?;
+                let area = font.modi_area(self.text, right, options)?;
                 Placement::quad(right, *points, area)
             }
         };
+        let image_integer = self.integer
+            && matches!(
+                self.arrangement,
+                Arrangement::Extend {
+                    ex_rate: (1.0, 1.0),
+                    ..
+                }
+            );
         let painter = Painter {
             graphics: &graphics,
-            font,
             setting: &self.setting,
             color: self.color,
             draw_type: self.draw_type,
-            integer: self.integer
-                && !self.setting.is_transformed_2d()
-                && matches!(
-                    self.arrangement,
-                    Arrangement::Extend {
-                        ex_rate: (1.0, 1.0),
-                        ..
-                    }
-                ),
+            integer: image_integer && !self.setting.is_transformed_2d(),
+            image_integer,
         };
         let draw = |draw_type| {
-            font.layout(self.text, false, self.ignore_lf, |x, y, glyph| {
-                painter.draw(&placement, draw_type, (x, y), glyph)
+            font.layout(self.text, false, options, |placed| {
+                painter.draw(&placement, draw_type, &placed)
             })?;
             Ok(())
         };
         match (&self.arrangement, painter.draw_type) {
             // 自由変形では、すべての縁の上に、すべての本体を重ねる。
             (Arrangement::Modi { .. }, FontDrawType::Both) => {
-                if font.edge.is_some() {
+                if font.may_have_edge() {
                     draw(FontDrawType::EdgeOnly)?;
                 }
                 draw(FontDrawType::BodyOnly)
@@ -481,10 +521,11 @@ impl Dx {
     ///
     /// - 座標、拡大率、回転の中心、角度に、無限大か非数があるとき: [`CoreError::InvalidArgument`]
     /// - `text`の[`Display`](fmt::Display)が失敗を返したとき: [`CoreError::InvalidArgument`]
-    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)
+    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)。フォントデータファイルに字形がないときは[`FontError::GlyphNotFound`](crate::FontError::GlyphNotFound)
     /// - 字形が、デバイスの扱えるテクスチャより大きいとき: [`ImageError::InvalidSize`](crate::ImageError::InvalidSize)
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`](crate::ImageError::OutOfMemory)
     /// - 終了した[`Dx`]か別の[`Dx`]で作ったフォントのとき: [`Error::HandleOwnerMismatch`]
+    /// - 文字の代わりに登録した画像が、現在の描画先のとき: [`GraphicsError::DrawScreenInUse`](crate::GraphicsError::DrawScreenInUse)
     /// - 描画を使わない設定のときと、描画の資源を作れないとき: [`Error::Graphics`]
     ///
     /// 描画はまとめて行うため、先に呼んだ描画の失敗を返すことがあります。

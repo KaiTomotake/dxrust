@@ -202,6 +202,11 @@ impl<T: Resource> Handle<T> {
         Rc::ptr_eq(&self.shared, &other.shared)
     }
 
+    /// 資源を共有する、ほかのハンドルがないか。
+    pub(crate) fn is_unique(&self) -> bool {
+        Rc::strong_count(&self.shared) == 1
+    }
+
     /// 資源の解放を妨げずに、後からハンドルを得られる値を作る。
     pub(crate) fn downgrade(&self) -> WeakHandle<T> {
         WeakHandle {

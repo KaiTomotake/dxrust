@@ -108,6 +108,21 @@ impl CharSet {
     }
 }
 
+/// フォントデータファイルに保存する、字形の画像の1画素のビット数です。DxLibの`DX_FONTIMAGE_BIT_…`に当たります。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FontImageBitDepth {
+    /// 1ビット。塗るか塗らないかの2段階です。[`FontType::Normal`]の字形になります。
+    #[doc(alias = "DX_FONTIMAGE_BIT_1")]
+    Bit1,
+    /// 4ビット。濃さは16段階です。
+    #[doc(alias = "DX_FONTIMAGE_BIT_4")]
+    Bit4,
+    /// 8ビット。濃さは256段階です。既定値です。
+    #[default]
+    #[doc(alias = "DX_FONTIMAGE_BIT_8")]
+    Bit8,
+}
+
 /// 縁のある文字の、どの部分を描くかです。[`Dx::set_font_only_draw_type`](crate::Dx::set_font_only_draw_type)に渡します。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontDrawType {
@@ -243,10 +258,107 @@ impl FontOptions {
             ));
         }
         if self.cache_char_num == Some(0) {
-            return Err(CoreError::invalid_argument(
-                "cache_char_num",
-                "字形を保存しておく文字の数は、1以上にしてください",
-            ));
+            return Err(invalid_cache_char_num());
+        }
+        Ok(())
+    }
+}
+
+/// フォントデータファイルを読み込むときの設定です。[`Dx::load_font_data_to_handle`](crate::Dx::load_font_data_to_handle)などに渡します。
+///
+/// 文字の大きさなどは、ファイルを作るときに決まるため、変えられません。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct FontDataOptions {
+    /// 縁の太さ(画素)。[`FontOptions::edge_size`]と同じです。既定値は0です。
+    #[doc(alias = "EdgeSize")]
+    pub edge_size: u8,
+    /// 字形を保存しておく文字の数。[`FontOptions::cache_char_num`]と同じです。既定値は`None`です。
+    pub cache_char_num: Option<u32>,
+    /// 滑らかにした字形の、1画素のビット数。[`FontOptions::cache_color_bit_depth`]と同じです。
+    pub cache_color_bit_depth: GraphColorBitDepth,
+    /// 字形の色に、あらかじめアルファを掛けるか。[`FontOptions::premul_alpha`]と同じです。既定値は`false`です。
+    pub premul_alpha: bool,
+}
+
+/// 作るフォントデータファイルの設定です。[`Dx::create_font_data_file`](crate::Dx::create_font_data_file)に渡します。
+///
+/// 範囲と意味は、[`FontOptions`]の同じ名前の項目と同じです。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FontDataFileOptions {
+    /// フォントの名前。既定値は`None`です。
+    pub name: Option<String>,
+    /// 文字の大きさ(画素)。1から4096までです。[`FontImageBitDepth::Bit1`]でなければ、2048までです。既定値は16です。
+    pub size: u32,
+    /// 字形の画像の、1画素のビット数。既定値は[`FontImageBitDepth::Bit8`]です。
+    ///
+    /// 画像でできたフォントでは、必ず[`FontImageBitDepth::Bit1`]になります。
+    #[doc(alias = "BitDepth")]
+    pub bit_depth: FontImageBitDepth,
+    /// 文字の太さ。0から10までです。既定値は6です。
+    #[doc(alias = "Thick")]
+    pub thickness: u32,
+    /// `true`なら、斜体にします。既定値は`false`です。
+    pub italic: bool,
+    /// 文字セット。既定値は`None`です。
+    pub char_set: Option<CharSet>,
+    /// 行間の余白を除いた文字の高さを、`size`に合わせるか。既定値は`true`です。
+    pub adjust_size: bool,
+}
+
+impl Default for FontDataFileOptions {
+    fn default() -> Self {
+        let FontOptions {
+            name,
+            size,
+            thickness,
+            italic,
+            char_set,
+            adjust_size,
+            ..
+        } = FontOptions::default();
+        Self {
+            name,
+            size,
+            bit_depth: FontImageBitDepth::default(),
+            thickness,
+            italic,
+            char_set,
+            adjust_size,
+        }
+    }
+}
+
+impl FontDataFileOptions {
+    /// 書き出す字形を作るための、フォントの設定。
+    pub(super) fn to_font_options(&self) -> FontOptions {
+        FontOptions {
+            name: self.name.clone(),
+            size: self.size,
+            thickness: self.thickness,
+            font_type: match self.bit_depth {
+                FontImageBitDepth::Bit1 => FontType::Normal,
+                FontImageBitDepth::Bit4 | FontImageBitDepth::Bit8 => FontType::AntiAliasing8x8,
+            },
+            italic: self.italic,
+            char_set: self.char_set,
+            adjust_size: self.adjust_size,
+            cache_color_bit_depth: GraphColorBitDepth::Bit32,
+            ..Default::default()
+        }
+    }
+}
+
+const fn invalid_cache_char_num() -> CoreError {
+    CoreError::invalid_argument(
+        "cache_char_num",
+        "字形を保存しておく文字の数は、1以上にしてください",
+    )
+}
+
+impl FontDataOptions {
+    pub(super) fn validate(&self) -> Result<(), CoreError> {
+        if self.cache_char_num == Some(0) {
+            return Err(invalid_cache_char_num());
         }
         Ok(())
     }

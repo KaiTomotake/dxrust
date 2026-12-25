@@ -296,7 +296,7 @@ impl Dx {
     ///
     /// - `text`の[`Display`](fmt::Display)が失敗を返したとき: [`CoreError::InvalidArgument`]
     /// - フォントを作れないとき: [`Dx::create_font_to_handle`]と同じエラー
-    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)
+    /// - 字形を得られないとき: [`FontError::Glyph`](crate::FontError::Glyph)。フォントデータファイルに字形がないときは[`FontError::GlyphNotFound`](crate::FontError::GlyphNotFound)
     #[doc(alias = "printfDx")]
     pub fn printf_dx(&self, text: impl fmt::Display) -> Result<(), Error> {
         self.enter();

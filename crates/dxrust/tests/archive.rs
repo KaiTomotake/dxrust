@@ -18,6 +18,8 @@ use std::{
 use builder::Builder;
 use common::{
     TempDir,
+    font::wide_font_file,
+    font_data::DataFont,
     sound::{manual, mono},
 };
 use dxrust::{
@@ -30,6 +32,7 @@ use dxrust::{
     Error,
     FileError,
     FindIterator,
+    FontDataOptions,
     PlayType,
     Stream,
     StreamFunction,
@@ -119,7 +122,9 @@ fn ほかの機能も書庫から読む() {
     let data = Builder::default()
         .file("a.bmp", bmp)
         .press(false, true)
-        .file("a.ini", "[section]\r\nkey=12\r\n");
+        .file("a.ini", "[section]\r\nkey=12\r\n")
+        .file("a.dft", DataFont::default().build())
+        .file("a.ttf", wide_font_file("DxrustArchive", (600, 700)));
     dir.write("data.dxa", data.build());
     let dx = dx();
     assert_eq!(dx.image_size_file(dir.0.join("data/a.bmp")), Ok((1, 1)));
@@ -127,6 +132,14 @@ fn ほかの機能も書庫から読む() {
         .open_private_profile(dir.0.join("data/a.ini"), CharCodeFormat::ShiftJis)
         .unwrap();
     assert_eq!(profile.int("section", "key"), Some(12));
+    let font = dx
+        .load_font_data_to_handle(dir.0.join("data/a.dft"), &FontDataOptions::default())
+        .unwrap();
+    assert_eq!(
+        dx.font_name_to_handle(&font).unwrap(),
+        DataFont::default().name
+    );
+    let _file = dx.add_font_file(dir.0.join("data/a.ttf")).unwrap();
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! GDIによるフォントの作成と、字形の取得。
 
-use std::{collections::HashMap, ffi::c_void};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void};
 
 use windows::{
     Win32::{
@@ -28,12 +28,14 @@ use windows::{
             FIXED_PITCH,
             GDI_ERROR,
             GET_GLYPH_OUTLINE_FORMAT,
+            GGI_MARK_NONEXISTING_GLYPHS,
             GGO_BITMAP,
             GGO_GLYPH_INDEX,
             GGO_GRAY4_BITMAP,
             GGO_GRAY8_BITMAP,
             GLYPHMETRICS,
             GdiFlush,
+            GetGlyphIndicesW,
             GetGlyphOutlineW,
             GetKerningPairsW,
             GetTextExtentPoint32W,
@@ -65,7 +67,8 @@ use super::{
     FontOptions,
     FontType,
     enumerate::{check_font_name, from_face_name, to_face_name},
-    raster::{self, Scale},
+    raster::{self, Bitmap, Coverage, Scale},
+    source::{FontMetrics, GlyphShape},
 };
 use crate::{Error, FontError, OsError};
 
@@ -75,7 +78,7 @@ use crate::{Error, FontError, OsError};
 const DEFAULT_FONT_NAMES: [&str; 4] = ["MS Gothic", "BIZ UDGothic", "Yu Gothic", "Meiryo"];
 
 /// 直前のGDIの関数の失敗を、`Error`にする。GDIは、原因を設定しないことがある。
-fn last_error(operation: &'static str) -> OsError {
+pub(super) fn last_error(operation: &'static str) -> OsError {
     let error = OsError::last(operation);
     if error.code() == 0 {
         OsError::new(operation, E_FAIL)
@@ -218,22 +221,22 @@ fn glyph_outline(
 }
 
 /// 縮める前の字形。
-pub(super) struct Outline {
+struct Outline {
     /// 画像の幅。見えない文字では0。
-    pub(super) width: usize,
-    pub(super) pitch: usize,
-    pub(super) data: Vec<u8>,
+    width: usize,
+    pitch: usize,
+    data: Vec<u8>,
     /// 画像の左端の位置。
-    pub(super) x: i32,
+    x: i32,
     /// 文字の上端から見た、画像の上端の位置。
-    pub(super) y: i32,
+    y: i32,
     /// 次の文字までの幅。
-    pub(super) advance: i32,
+    advance: i32,
 }
 
 /// 字形の画像の形式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OutlineFormat {
+enum OutlineFormat {
     /// 1画素が1ビット。
     Mono,
     /// 1画素が1バイトで、最も濃い値が16。
@@ -245,25 +248,12 @@ pub(super) enum OutlineFormat {
 /// GDIのフォント。
 pub(super) struct GdiFont {
     font: SelectedFont,
-    /// 使っている文字セット。
-    pub(super) char_set: CharSet,
-    /// 実際に使われているフォントの名前。
-    pub(super) name: String,
-    /// 使っている種類。画像でできたフォントでは、`FontType::Normal`。
-    pub(super) font_type: FontType,
-    pub(super) scale: Scale,
+    pub(super) metrics: FontMetrics,
+    scale: Scale,
     /// 字形の輪郭を持つか。`false`なら、文字列として描いて字形を得る。
     outline: bool,
-    /// 大きさの補正で増えた高さ。
-    pub(super) add_height: i32,
-    /// 縁を除く文字の幅の上限。
-    pub(super) max_width: i32,
-    /// 縁を除く文字の高さ。
-    pub(super) height: i32,
-    /// ベースラインから上端までの高さ。
-    pub(super) ascent: i32,
-    /// 2つの文字の組ごとの、間隔の調整。0のものは持たない。
-    pub(super) kerning: HashMap<(char, char), i32>,
+    /// 調べた文字が、フォントにあるか。
+    has_glyph: RefCell<HashMap<char, bool>>,
 }
 
 /// 名前を指定しないときに使うフォントを選ぶ。どれもなければ、GDIに任せるため`None`を返す。
@@ -367,22 +357,102 @@ impl GdiFont {
             })
             .collect();
         Ok(Self {
-            char_set,
-            name: selected.face_name(),
-            font_type,
+            metrics: FontMetrics {
+                char_set,
+                name: selected.face_name(),
+                font_type,
+                add_height,
+                max_width,
+                height: metrics.tmHeight / size + 1,
+                ascent: (metrics.tmAscent + size / 2) / size,
+                kerning,
+            },
             scale,
             outline,
-            add_height,
-            max_width,
-            height: metrics.tmHeight / size + 1,
-            ascent: (metrics.tmAscent + size / 2) / size,
-            kerning,
+            has_glyph: RefCell::default(),
             font: selected,
         })
     }
 
-    /// 文字の字形を得る。`variation`は異体字の番号を表す文字。
-    pub(super) fn outline(
+    /// フォントに文字があるか。なければ、字形は、代わりの記号になる。
+    pub(super) fn has_glyph(&self, ch: char) -> Result<bool, Error> {
+        if let Some(has_glyph) = self.has_glyph.borrow().get(&ch) {
+            return Ok(*has_glyph);
+        }
+        let has_glyph = self.find_glyph(ch).map_err(FontError::from)?;
+        self.has_glyph.borrow_mut().insert(ch, has_glyph);
+        Ok(has_glyph)
+    }
+
+    fn find_glyph(&self, ch: char) -> Result<bool, OsError> {
+        let dc = &self.font.dc;
+        let Ok(unit) = u16::try_from(u32::from(ch)) else {
+            // 0番の字形は、フォントにない文字の代わりに使われる。
+            return Ok(glyph_index(dc, ch, None)? != 0);
+        };
+        let mut index = 0;
+        // SAFETY: デバイスコンテキストは有効で、文字列と`index`は、どちらも1要素である。
+        let count = unsafe {
+            GetGlyphIndicesW(
+                dc.handle(),
+                PCWSTR(&unit),
+                1,
+                &mut index,
+                GGI_MARK_NONEXISTING_GLYPHS,
+            )
+        };
+        if count == GDI_ERROR as u32 {
+            return Err(last_error("GetGlyphIndicesW"));
+        }
+        Ok(index != 0xffff)
+    }
+
+    /// 縮めて濃さにした字形を得る。`variation`は異体字の番号を表す文字。`bit16`は、16ビットの形式にするか。
+    pub(super) fn shape(
+        &self,
+        ch: char,
+        variation: Option<char>,
+        bit16: bool,
+    ) -> Result<GlyphShape, Error> {
+        let format = match (self.metrics.font_type, bit16) {
+            (FontType::AntiAliasing, true) => OutlineFormat::Gray16,
+            (FontType::AntiAliasing, false) => OutlineFormat::Gray64,
+            _ => OutlineFormat::Mono,
+        };
+        let outline = self.outline(ch, variation, format)?;
+        let scale = self.scale;
+        let size = scale.size() as i32;
+        // 4分の1画素を加えてから切り捨てる。
+        let shrink = |value: i32| (value + size / 4).div_euclid(size);
+        let mut shape = GlyphShape {
+            x: shrink(outline.x),
+            y: outline.y.div_euclid(size),
+            advance: shrink(outline.advance),
+            coverage: None,
+        };
+        if outline.width == 0 || outline.data.len() < outline.pitch {
+            return Ok(shape);
+        }
+        let bitmap = Bitmap {
+            width: outline.width,
+            pitch: outline.pitch,
+            data: &outline.data,
+        };
+        shape.coverage = Some(match (scale, format) {
+            _ if !self.outline => Coverage::from_gray(&bitmap, 1)?,
+            (Scale::X1, OutlineFormat::Mono) => Coverage::from_mono(&bitmap)?,
+            (Scale::X1, OutlineFormat::Gray16) => Coverage::from_gray(&bitmap, 16)?,
+            (Scale::X1, OutlineFormat::Gray64) => Coverage::from_gray(&bitmap, 64)?,
+            _ => {
+                let skip_y = outline.y.rem_euclid(size) as usize;
+                Coverage::from_scaled_mono(&bitmap, scale, skip_y, bit16)?
+            }
+        });
+        Ok(shape)
+    }
+
+    /// 縮める前の字形を得る。
+    fn outline(
         &self,
         ch: char,
         variation: Option<char>,
@@ -522,11 +592,6 @@ impl GdiFont {
             *dest = u8::from(pixel & 0xff_ffff != 0);
         }
         Ok(outline)
-    }
-
-    /// 字形を、`OutlineFormat`によらず、文字列として描いて得るか。
-    pub(super) fn uses_text_out(&self) -> bool {
-        !self.outline
     }
 }
 
@@ -677,9 +742,9 @@ mod tests {
     fn 既定のフォントがどれもなければosに任せる() {
         let options = FontOptions::default();
         let font = GdiFont::with_name(&options, None).unwrap();
-        assert!(!font.name.is_empty());
+        assert!(!font.metrics.name.is_empty());
         // 日本語の文字セットを指定して選ばせる。
-        assert_eq!(font.char_set, CharSet::ShiftJis);
+        assert_eq!(font.metrics.char_set, CharSet::ShiftJis);
         let expected = SelectedFont::new(&LOGFONTW {
             lfHeight: font.font.metrics.tmHeight,
             lfWeight: 600,
@@ -689,6 +754,6 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(font.name, expected.face_name());
+        assert_eq!(font.metrics.name, expected.face_name());
     }
 }
