@@ -26,6 +26,7 @@ use common::{
 };
 use dxrust::{
     BillboardStyle,
+    BlendMode,
     CmpType,
     ColorF,
     ColorU8,
@@ -336,6 +337,35 @@ fn 頂点の色の選び方を渡す() {
         let rows = vertex_constants(&dx, &target, 1, 16, &all[0].1);
         let [a, b, c] = flags.map(|flag| f64::from(u8::from(flag)));
         assert_rows(&rows[15..], &[[a, b, c, 0.0]], &format!("{flags:?}"));
+    }
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+}
+
+/// ブレンドの割合と輝度は、`FactorColor`に入れない。頂点の色にだけ使う。
+#[test]
+fn 色に掛ける値はブレンドの設定で変わらない() {
+    let _lock = common::lock();
+    let dx = init();
+    let draws = Draws::new(&dx);
+    let target = float_target(&dx);
+    dx.set_draw_screen(&target).unwrap();
+    dx.set_draw_bright(51, 102, 153);
+    dx.set_draw_blend_mode(BlendMode::Alpha, 51);
+    let two_d = || draw_2d(&dx);
+    let all = draws.all(&dx);
+    let calls = all.iter().map(|(label, draw)| (*label, &**draw));
+    for (label, draw) in calls.chain([("2D", &two_d as &dyn Fn())]) {
+        // 合成で値が変わらないように、不透明な色として、アルファと色を別に書く。
+        for value in ["FactorColor.rgb", "FactorColor.aaa"] {
+            let pixel = format!(
+                "cbuffer Base : register(b1) {{ float4 FactorColor; }}
+                float4 main() : SV_Target {{ return float4({value}, 1.0); }}"
+            );
+            common::constants::use_shaders(&dx, common::constants::VS_RAW, &pixel);
+            dx.clear_draw_screen().unwrap();
+            draw();
+            assert_rows(&read_rows(&dx, &target, 1), &[[1.0; 4]], label);
+        }
     }
     dx.set_draw_screen(DrawScreen::Back).unwrap();
 }

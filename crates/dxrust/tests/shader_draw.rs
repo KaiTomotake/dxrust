@@ -48,7 +48,7 @@ use dxrust::{
     Vertex3d,
     Vertex3dShader,
     ZBufferBitDepth,
-    testing::{Image, fill_z_buffer, read_back_graph_surface, read_back_z_buffer},
+    testing::{Image, fill_z_buffer, read_back_graph, read_back_graph_surface, read_back_z_buffer},
 };
 
 const BACK: Rgba = [9, 8, 7, 255];
@@ -750,6 +750,27 @@ fn 多くの頂点を描く() {
             });
             assert_polygon(&image, &corners, RED);
         }
+        if num == 65540 {
+            // 頂点が65536個以上でも、`u16`の番号の最大の値で図形が切れる。
+            let mut vertices = vertices.clone();
+            let shown = [(3.2, 5.3), (3.2, 40.6), (25.4, 5.3), (25.4, 40.6)];
+            let next = [(35.2, 5.3), (35.2, 40.6), (60.4, 5.3), (60.4, 40.6)];
+            for (vertex, point) in vertices.iter_mut().zip([shown, next].concat()) {
+                *vertex = vertex_3d(point, RED);
+            }
+            let numbers = [0, 1, 2, 3, u16::MAX, 4, 5, 6, 7];
+            let image = render(&dx, || {
+                dx.draw_primitive_indexed_3d_to_shader(&vertices, &numbers, STRIP)
+            });
+            assert_pixels(&image, |x, y| {
+                let is_in = (3..25).contains(&x) || (35..60).contains(&x);
+                if is_in && (5..41).contains(&y) {
+                    RED
+                } else {
+                    BACK
+                }
+            });
+        }
         // 番号を使わない図形も、最後の頂点まで描く。
         let image = render(&dx, || dx.draw_primitive_3d_to_shader(&vertices, STRIP));
         // 隠した頂点から最初の角への三角形が、左上に描かれる。右下の角の近くは、最後の三角形だけが描く。
@@ -769,6 +790,40 @@ fn 多くの頂点を描く() {
         dx.draw_polygon_2d_to_shader(&small.map(|point| vertex_2d(point, GREEN)))
     });
     assert_polygon(&image, &small, GREEN);
+}
+
+/// 画面と大きさの違う画像でも、描く位置は、描画先の大きさから決まる。
+#[test]
+fn 画面と大きさの違う画像に描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let target = dx.make_screen(16, 8, true).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    // 縦の8が、画像の高さの全体に映る。
+    set_ortho_camera(&dx);
+    dx.setup_camera_ortho(8.0).unwrap();
+    let points: [Point; 4] = [(3.0, 2.0), (11.0, 2.0), (3.0, 7.0), (11.0, 7.0)];
+    let vertices_2d = points.map(|point| vertex_2d(point, RED));
+    let vertices_3d = points.map(|(x, y)| Vertex3d {
+        position: Vector::new(x - 8.0, 4.0 - y, 50.0),
+        ..vertex_3d((x, y), RED)
+    });
+    let draws: [Draw; 2] = [
+        &|| dx.draw_primitive_2d_to_shader(&vertices_2d, STRIP),
+        &|| dx.draw_primitive_3d_to_shader(&vertices_3d, STRIP),
+    ];
+    for draw in draws {
+        clear(&dx, BACK);
+        draw().unwrap();
+        assert_pixels(&read_back_graph(&dx, &target, 0).unwrap(), |x, y| {
+            if (3..11).contains(&x) && (2..7).contains(&y) {
+                RED
+            } else {
+                BACK
+            }
+        });
+    }
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
 }
 
 #[test]

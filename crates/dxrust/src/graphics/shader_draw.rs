@@ -207,6 +207,8 @@ struct StreamBuffer(RefCell<Option<(ID3D11Buffer, usize)>>);
 
 impl StreamBuffer {
     const MIN_BYTE: usize = 1 << 16;
+    /// 2の累乗の大きさに切り上げる上限。
+    const MAX_ROUND_BYTE: usize = 1 << 26;
 
     /// 前の内容を捨てて`bytes`を書き込み、書き込んだバッファを返す。`bytes`は、4GiBより小さくなければならない。
     fn write(
@@ -219,11 +221,12 @@ impl StreamBuffer {
         let buffer = match &*current {
             Some((buffer, capacity)) if *capacity >= bytes.len() => buffer.clone(),
             _ => {
-                // 4GiBのバッファは作れない。切り上げると届く大きさでは、ちょうどの大きさにする。
-                let capacity = (bytes.len().checked_next_power_of_two())
-                    .filter(|&capacity| u32::try_from(capacity).is_ok())
-                    .unwrap_or(bytes.len())
-                    .max(Self::MIN_BYTE);
+                // 大きなバッファは、余分なメモリを使わないように、ちょうどの大きさにする。
+                let capacity = if bytes.len() <= Self::MAX_ROUND_BYTE {
+                    bytes.len().next_power_of_two().max(Self::MIN_BYTE)
+                } else {
+                    bytes.len()
+                };
                 let buffer = create_buffer(device, capacity, bind, true)?;
                 *current = Some((buffer.clone(), capacity));
                 buffer
@@ -417,7 +420,8 @@ impl Dx {
 ///
 /// 名前に`polygon`が付く関数は、3つの頂点ごとに三角形を描きます。`primitive`が付く関数は、[`PrimitiveType`]で
 /// 図形の種類を選びます。`indexed`が付く関数は、使う頂点を、`u16`か`u32`の番号で指定します。
-/// 頂点か番号が空なら、何も描きません。[`PrimitiveType::LineStrip`]と[`PrimitiveType::TriangleStrip`]では、
+/// 番号を使う関数では番号が、ほかの関数では頂点が空なら、ほかのことを調べずに、何も描かずに成功します。
+/// [`PrimitiveType::LineStrip`]と[`PrimitiveType::TriangleStrip`]では、
 /// 番号の型の最大の値(`u16::MAX`か`u32::MAX`)で図形が切れ、次の番号から新しい図形を始めます。
 /// 図形を切るには、機能レベル10.0以上が必要です。
 ///
@@ -508,7 +512,7 @@ impl Dx {
 ///
 /// - 頂点か番号の数が、図形を作れる数でないとき: [`CoreError::InvalidArgument`]。条件は[`Dx::draw_primitive_3d`]と同じです。
 /// - 番号が、頂点の数以上のとき: [`CoreError::InvalidArgument`]。図形を切る番号は除きます。
-/// - 頂点の数が[`Dx::max_vertex_index`]を、図形の数が[`Dx::max_primitive_count`]を超えるときなど、GPUが扱えない数のとき:
+/// - 最後の頂点の番号が[`Dx::max_vertex_index`]を、図形の数が[`Dx::max_primitive_count`]を超えるときなど、GPUが扱えない数のとき:
 ///   [`CoreError::InvalidArgument`]
 /// - デバイスの機能レベルが10.0未満で、番号で図形を切るときと、番号で[`PrimitiveType::PointList`]を描くとき:
 ///   [`GraphicsError::UnsupportedFeatureLevel`]
