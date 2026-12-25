@@ -1,0 +1,781 @@
+//! 画像、マスク、イメージ、シェーダー、シャドウマップ、フォントの、非同期読み込みの試験。
+//!
+//! 別のスレッドで行わない関数と、同じ結果になることを確かめる。その関数の正しさは、分野ごとの試験で確かめている。
+
+#![cfg(windows)]
+
+mod common;
+
+use std::{fmt::Debug, path::PathBuf, thread};
+
+use common::{
+    TempDir,
+    async_load::{Gate, failed, finish, result},
+    font_data::{DataChar, DataFont},
+    graph::{Rgba, base_image, clear, color, screen},
+    shader::{FULL_SCREEN, compile},
+};
+use dxrust::{
+    AlphaMasked,
+    BaseImage,
+    BmpImage,
+    BmpInfo,
+    ColorData,
+    DibGraphOptions,
+    Dx,
+    Error,
+    Font,
+    FontDataOptions,
+    FontOptions,
+    Graph,
+    GraphDivision,
+    GraphOptions,
+    GraphicsError,
+    HandleType,
+    LoadImageOptions,
+    Mask,
+    PixelShader,
+    ShaderType,
+    TransColor,
+    VertexShader,
+    get_color,
+    testing::{fail_device_rebuilds, lose_device, read_back_graph, read_back_shadow_map},
+    windows::Win32::Graphics::{
+        Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+        Gdi::{BITMAPINFOHEADER, RGBQUAD},
+    },
+};
+
+const RED: Rgba = [200, 0, 40, 255];
+const GREEN: Rgba = [10, 220, 30, 255];
+const BLUE: Rgba = [20, 40, 210, 255];
+
+fn init() -> Dx {
+    common::builder().init().unwrap()
+}
+
+/// 場所ごとに違う色のイメージ。
+fn image(width: u32, height: u32, seed: u8) -> BaseImage {
+    let pixels: Vec<_> = (0..width * height)
+        .map(|i| [seed + i as u8 * 3, 250 - i as u8 * 2, seed, 255 - i as u8])
+        .collect();
+    base_image(ColorData::ARGB8, width, &pixels)
+}
+
+fn png(dx: &Dx, image: &BaseImage) -> Vec<u8> {
+    let dir = TempDir::new();
+    let path = dir.0.join("image.png");
+    dx.save_base_image_to_png(&path, image, 6).unwrap();
+    std::fs::read(path).unwrap()
+}
+
+fn pixels(dx: &Dx, graph: &Graph) -> Vec<Rgba> {
+    read_back_graph(dx, graph, 0).unwrap().pixels
+}
+
+/// 画像の大きさ、テクスチャの画素、パス、透過色。
+fn state(dx: &Dx, graph: &Graph) -> impl Debug + PartialEq + use<> {
+    (
+        dx.graph_size(graph).unwrap(),
+        read_back_graph(dx, graph, 0).unwrap(),
+        dx.graph_file_path(graph).unwrap(),
+        dx.graph_texture_format(graph).unwrap(),
+    )
+}
+
+#[track_caller]
+fn assert_same(dx: &Dx, actual: &Graph, expected: &Graph) {
+    assert_eq!(state(dx, actual), state(dx, expected));
+}
+
+/// 透過色と左右の反転を変えた設定。
+fn options() -> GraphOptions {
+    GraphOptions {
+        trans_color: TransColor::LeftUp,
+        reverse: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn 作成元の種類によらず同じ画像を作る() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let image = image(5, 3, 40);
+    let file = png(&dx, &image);
+    let path = dir.0.join("image.png");
+    std::fs::write(&path, &file).unwrap();
+
+    assert_same(
+        &dx,
+        &finish(&dx, load.load_graph(&path)).unwrap(),
+        &dx.load_graph(&path).unwrap(),
+    );
+    for options in [GraphOptions::default(), options()] {
+        let from_path = dx.load_graph_with_options(&path, &options).unwrap();
+        let from_memory = dx.create_graph(&file, &options).unwrap();
+        for task in [
+            load.load_graph_with_options(&path, &options),
+            load.create_graph(path.clone(), &options),
+            load.create_graph(path.to_str().unwrap(), &options),
+        ] {
+            assert_same(&dx, &result(&dx, task).unwrap(), &from_path);
+        }
+        let graph_image = dx
+            .create_graph_image_to_mem(&file, &LoadImageOptions::default())
+            .unwrap();
+        for task in [
+            load.create_graph(file.clone(), &options),
+            load.create_graph(&file[..], &options),
+            load.create_graph(&image, &options),
+            load.create_graph(&graph_image, &options),
+        ] {
+            assert_same(&dx, &result(&dx, task).unwrap(), &from_memory);
+        }
+    }
+    // 作成元の種類が同じなら、`GraphSource`を受け取る関数と同じ画像になる。
+    let options = GraphOptions::default();
+    let dib = dx
+        .create_dib_graph_to_mem(
+            &file,
+            &LoadImageOptions::default(),
+            &DibGraphOptions::default(),
+        )
+        .unwrap();
+    let expected = dx.create_graph(&dib, &options).unwrap();
+    assert_same(
+        &dx,
+        &finish(&dx, load.create_graph(&dib, &options)).unwrap(),
+        &expected,
+    );
+    assert_same(
+        &dx,
+        &finish(&dx, load.create_graph(dib, &options)).unwrap(),
+        &expected,
+    );
+}
+
+#[test]
+fn アルファマスクを付けて作る() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let color = base_image(ColorData::XRGB8, 2, &[RED, GREEN, BLUE, RED]);
+    let alpha = base_image(ColorData::XRGB8, 2, &[[0; 4], [90; 4], [180; 4], [255; 4]]);
+    let path = dir.0.join("alpha.png");
+    dx.save_base_image_to_png(&path, &alpha, 6).unwrap();
+    let options = GraphOptions::default();
+    let expected = dx
+        .create_graph(
+            &AlphaMasked {
+                image: &color,
+                alpha_mask: &alpha,
+            },
+            &options,
+        )
+        .unwrap();
+    // 色とアルファで、作成元の種類が違ってもよい。
+    let source = AlphaMasked {
+        image: &color,
+        alpha_mask: path.as_path(),
+    };
+    let actual = finish(&dx, dx.async_load().create_graph(source, &options)).unwrap();
+    assert_eq!(pixels(&dx, &actual), pixels(&dx, &expected));
+    let small = AlphaMasked {
+        image: &color,
+        alpha_mask: &image(1, 1, 0),
+    };
+    let expected = dx.create_graph(&small, &options).unwrap_err();
+    assert_eq!(
+        finish(&dx, dx.async_load().create_graph(small, &options)).map(drop),
+        Err(expected)
+    );
+}
+
+#[test]
+fn 画像を別のスレッドで読む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let path = dir.0.join("image.png");
+    std::fs::write(&path, png(&dx, &image(4, 4, 1))).unwrap();
+    let division = GraphDivision::new(2, 2, 1, 2, 4);
+    let options = LoadImageOptions::default();
+    let gate = Gate::install(&dx, &[]);
+    dx.load_graph(&path).unwrap();
+    dx.load_div_graph(&path, &division).unwrap();
+    dx.load_mask(&path).unwrap();
+    dx.load_div_mask(&path, &division).unwrap();
+    dx.create_base_image_to_file(&path, &options).unwrap();
+    dx.create_graph_image_to_file(&path, &options).unwrap();
+    // アルファだけの画像を探すこともあるので、読み込みの数より多い。
+    let expected = gate.opened();
+    assert!(expected.len() >= 6);
+
+    let gate = Gate::install(&dx, &[]);
+    let load = dx.async_load();
+    finish(&dx, load.load_graph(&path)).unwrap();
+    finish(&dx, load.load_div_graph(&path, &division)).unwrap();
+    finish(&dx, load.load_mask(&path)).unwrap();
+    finish(&dx, load.load_div_mask(&path, &division)).unwrap();
+    finish(&dx, load.create_base_image_to_file(&path, &options)).unwrap();
+    finish(&dx, load.create_graph_image_to_file(&path, &options)).unwrap();
+    assert_eq!(gate.opened(), expected);
+    assert!(!gate.threads().contains(&thread::current().id()));
+}
+
+#[test]
+fn 渡したデータを後で変えても影響しない() {
+    let _lock = common::lock();
+    let dx = common::builder().async_load_thread_num(1).init().unwrap();
+    let gate = Gate::install(&dx, &["a"]);
+    let blocked = dx.async_load().file_read_fully_load("a");
+    gate.wait_opened(1);
+    let expected = image(3, 2, 9);
+    let mut image = expected.clone();
+    let graph = dx
+        .async_load()
+        .create_graph(&image, &GraphOptions::default());
+    image.set_pixel(0, 0, color(GREEN)).unwrap();
+    // 24ビットの、下から上へ並ぶビットマップ。
+    let mut bits = [1, 2, 3, 0, 4, 5, 6, 0];
+    let info = BmpInfo {
+        header: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 1,
+            biHeight: 2,
+            biPlanes: 1,
+            biBitCount: 24,
+            ..Default::default()
+        },
+        colors: [RGBQUAD::default(); 256],
+    };
+    let bitmap = dx.async_load().create_graph(
+        BmpImage {
+            bmp_info: &info,
+            graph_data: &bits,
+        },
+        &GraphOptions::default(),
+    );
+    bits.fill(200);
+    gate.release("a");
+    finish(&dx, graph)
+        .map(|graph| {
+            let expected = dx.create_graph(&expected, &GraphOptions::default());
+            assert_same(&dx, &graph, &expected.unwrap());
+        })
+        .unwrap();
+    let bitmap = dx.wait_handle_async_load(bitmap).unwrap();
+    assert_eq!(pixels(&dx, &bitmap), [[6, 5, 4, 255], [3, 2, 1, 255]]);
+    drop(blocked);
+}
+
+#[test]
+fn 分割して読み込む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let image = image(6, 4, 3);
+    let path = dir.0.join("image.png");
+    std::fs::write(&path, png(&dx, &image)).unwrap();
+    let division = GraphDivision::new(5, 3, 2, 2, 2);
+    let rects = |graphs: &[Graph]| -> Vec<_> {
+        let rect = |graph| (dx.graph_size(graph), dx.graph_use_base_graph_area(graph));
+        graphs.iter().map(rect).collect()
+    };
+    let check = |actual: Vec<Graph>, expected: Vec<Graph>| {
+        assert_eq!(actual.len(), 5);
+        assert_eq!(
+            format!("{:?}", rects(&actual)),
+            format!("{:?}", rects(&expected))
+        );
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_same(&dx, actual, expected);
+        }
+    };
+    check(
+        finish(&dx, load.load_div_graph(&path, &division)).unwrap(),
+        dx.load_div_graph(&path, &division).unwrap(),
+    );
+    check(
+        finish(&dx, load.create_div_graph(&image, &division, &options())).unwrap(),
+        dx.create_div_graph(&image, &division, &options()).unwrap(),
+    );
+    // はみ出す分割は、読んでから分かる。
+    let outside = GraphDivision::new(1, 1, 1, 7, 1);
+    let expected = dx.load_div_graph(&path, &outside).unwrap_err();
+    assert_eq!(
+        finish(&dx, load.load_div_graph(&path, &outside)).map(drop),
+        Err(expected)
+    );
+    // キューブマップは分割できない。
+    let cube = GraphOptions {
+        cube_map: true,
+        ..Default::default()
+    };
+    let expected = dx.create_div_graph(&image, &division, &cube).unwrap_err();
+    assert_eq!(
+        failed(&dx, load.create_div_graph(&image, &division, &cube)),
+        expected
+    );
+}
+
+#[test]
+fn 画像を作る() {
+    let _lock = common::lock();
+    let dx = init();
+    let load = dx.async_load();
+    let graph = finish(&dx, load.make_graph(3, 5)).unwrap();
+    assert_same(&dx, &graph, &dx.make_graph(3, 5).unwrap());
+    let screen = finish(&dx, load.make_screen(7, 2, true)).unwrap();
+    assert_same(&dx, &screen, &dx.make_screen(7, 2, true).unwrap());
+    // 描画先にできる。
+    dx.set_draw_screen(&screen).unwrap();
+    clear(&dx, RED);
+    assert_eq!(pixels(&dx, &screen), [RED; 14]);
+    // 普通の画像は、描画先にできない。
+    assert!(dx.set_draw_screen(&graph).is_err());
+    let options = GraphOptions {
+        alpha_channel: false,
+        ..Default::default()
+    };
+    assert_same(
+        &dx,
+        &finish(&dx, load.make_graph_with_options(2, 2, &options)).unwrap(),
+        &dx.make_graph_with_options(2, 2, &options).unwrap(),
+    );
+    for size in [(0, 1), (1, 0), (16385, 1), (1, u32::MAX)] {
+        let expected = dx.make_graph(size.0, size.1).map(drop);
+        assert!(expected.is_err());
+        assert_eq!(
+            finish(&dx, load.make_graph(size.0, size.1)).map(drop),
+            expected
+        );
+    }
+}
+
+#[test]
+fn 画像の内容を置き換える() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let (before, after) = (image(4, 2, 5), image(4, 2, 90));
+    let path = dir.0.join("after.png");
+    std::fs::write(&path, png(&dx, &after)).unwrap();
+    let options = GraphOptions::default();
+    let graph = dx.create_graph(&before, &options).unwrap();
+    let old = pixels(&dx, &graph);
+    let expected = dx.create_graph(&after, &options).unwrap();
+    let task = load.re_create_graph(&graph, path.as_path(), &options);
+    // 終わるまでは、前の内容のまま。
+    thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(pixels(&dx, &graph), old);
+    assert_eq!(dx.graph_file_path(&graph), Ok(None));
+    finish(&dx, task).unwrap();
+    assert_eq!(pixels(&dx, &graph), pixels(&dx, &expected));
+    let full_path = dx.convert_full_path(&path, None).unwrap();
+    assert_eq!(dx.graph_file_path(&graph), Ok(Some(full_path)));
+
+    // 大きさが違うと、読んでから失敗し、内容は変わらない。
+    let small = image(3, 2, 0);
+    let expected_error = dx.re_create_graph(&graph, &small, &options).unwrap_err();
+    let task = load.re_create_graph(&graph, &small, &options);
+    assert_eq!(finish(&dx, task), Err(expected_error));
+    assert_eq!(pixels(&dx, &graph), pixels(&dx, &expected));
+
+    // 分割した画像。
+    let division = GraphDivision::new(2, 2, 1, 2, 2);
+    let graphs = dx.create_div_graph(&before, &division, &options).unwrap();
+    let task = load.re_create_div_graph(&graphs, &after, &division, &options);
+    finish(&dx, task).unwrap();
+    assert_eq!(pixels(&dx, &graphs[1]), pixels(&dx, &expected));
+    let expected_error = dx
+        .re_create_div_graph(&graphs[..1], &after, &division, &options)
+        .unwrap_err();
+    let task = load.re_create_div_graph(&graphs[..1], &after, &division, &options);
+    assert_eq!(failed(&dx, task), expected_error);
+
+    // 画像を先に捨てていても、置き換えて終わる。
+    let task = load.re_create_graph(&graph, &before, &options);
+    drop(graph);
+    finish(&dx, task).unwrap();
+}
+
+/// 後の読み込みが先に終わっても、始めた順に置き換える。
+#[test]
+fn 同じ画像は始めた順に置き換える() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = common::builder().async_load_thread_num(4).init().unwrap();
+    let options = GraphOptions::default();
+    let path = dir.0.join("first.png");
+    std::fs::write(&path, png(&dx, &image(4, 2, 5))).unwrap();
+    let name = path.to_str().unwrap();
+    let last = image(4, 2, 90);
+    let division = GraphDivision::new(2, 2, 1, 2, 2);
+    let graphs = dx
+        .create_div_graph(&image(4, 2, 0), &division, &options)
+        .unwrap();
+    let other = dx.make_graph(4, 2).unwrap();
+    let expected = pixels(&dx, &dx.create_graph(&last, &options).unwrap());
+    let old = pixels(&dx, &graphs[0]);
+    let load = dx.async_load();
+
+    let gate = Gate::install(&dx, &[name]);
+    let first = load.re_create_div_graph(&graphs, path.as_path(), &division, &options);
+    let second = load.re_create_div_graph(&graphs, &last, &division, &options);
+    let independent = load.re_create_graph(&other, &last, &options);
+    gate.wait_opened(1);
+    // 別の画像は、待たない。
+    finish(&dx, independent).unwrap();
+    assert_eq!(pixels(&dx, &other), expected);
+    for _ in 0..3 {
+        dx.process_message().unwrap();
+        assert_eq!(dx.check_handle_async_load(&second), Ok(true));
+        assert_eq!(pixels(&dx, &graphs[0]), old);
+    }
+    gate.release(name);
+    finish(&dx, second).unwrap();
+    assert_eq!(dx.check_handle_async_load(&first), Ok(false));
+    assert_eq!(pixels(&dx, &graphs[0]), expected);
+
+    // 後の読み込みを待つと、先の読み込みも終わる。
+    let first = load.re_create_div_graph(&graphs, path.as_path(), &division, &options);
+    let second = load.re_create_div_graph(&graphs, &last, &division, &options);
+    dx.wait_handle_async_load(second).unwrap();
+    assert_eq!(dx.check_handle_async_load(&first), Ok(false));
+    assert_eq!(pixels(&dx, &graphs[0]), expected);
+
+    // 先の読み込みを取り消すと、待たずに終わる。
+    let gate = Gate::install(&dx, &[name]);
+    let first = load.re_create_div_graph(&graphs, path.as_path(), &division, &options);
+    let second = load.re_create_div_graph(&graphs, &image(4, 2, 0), &division, &options);
+    gate.wait_opened(1);
+    drop(first);
+    finish(&dx, second).unwrap();
+    assert_eq!(pixels(&dx, &graphs[0]), old);
+    gate.release(name);
+}
+
+#[test]
+fn マスクを読み込む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let gray = base_image(
+        ColorData::XRGB8,
+        4,
+        &[0, 40, 255, 7, 9, 100, 200, 1].map(|v| [v, v, v, 255]),
+    );
+    let path = dir.0.join("mask.png");
+    dx.save_base_image_to_png(&path, &gray, 6).unwrap();
+    let state = |mask: &Mask| (mask.size(), mask.data().to_vec());
+    let expected = state(&dx.load_mask(&path).unwrap());
+    let actual = finish(&dx, load.load_mask(&path)).unwrap();
+    assert_eq!(state(&actual), expected);
+    let actual = finish(&dx, load.create_mask(&gray)).unwrap();
+    assert_eq!(state(&actual), expected);
+
+    let division = GraphDivision::new(3, 2, 2, 2, 1);
+    let states = |masks: Vec<Mask>| masks.iter().map(state).collect::<Vec<_>>();
+    let expected = states(dx.load_div_mask(&path, &division).unwrap());
+    assert_eq!(expected.len(), 3);
+    let actual = finish(&dx, load.load_div_mask(&path, &division)).unwrap();
+    assert_eq!(states(actual), expected);
+    let actual = finish(&dx, load.create_div_mask(&gray, &division)).unwrap();
+    assert_eq!(states(actual), expected);
+    let outside = GraphDivision::new(1, 1, 1, 5, 1);
+    let expected = dx.create_div_mask(&gray, &outside).unwrap_err();
+    assert_eq!(
+        finish(&dx, load.create_div_mask(&gray, &outside)).map(drop),
+        Err(expected)
+    );
+}
+
+#[test]
+fn イメージを読み込む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let file = png(&dx, &image(5, 3, 40));
+    let path = dir.0.join("image.png");
+    std::fs::write(&path, &file).unwrap();
+    // 大きさ、形式、画素のすべてを比べる。
+    let debug = |image: &dyn Debug| format!("{image:?}");
+    for reverse in [false, true] {
+        let options = LoadImageOptions {
+            reverse,
+            ..Default::default()
+        };
+        let expected = dx
+            .create_base_image_to_file(&path, &options)
+            .map(|image| debug(&image));
+        let actual = load.create_base_image_to_file(&path, &options);
+        assert_eq!(finish(&dx, actual).map(|image| debug(&image)), expected);
+        let actual = load.create_base_image_to_mem(&file[..], &options);
+        assert_eq!(finish(&dx, actual).map(|image| debug(&image)), expected);
+        let expected = dx
+            .create_graph_image_to_file(&path, &options)
+            .map(|image| debug(&image));
+        let actual = load.create_graph_image_to_file(&path, &options);
+        assert_eq!(finish(&dx, actual).map(|image| debug(&image)), expected);
+        let actual = load.create_graph_image_to_mem(&file[..], &options);
+        assert_eq!(finish(&dx, actual).map(|image| debug(&image)), expected);
+    }
+}
+
+#[test]
+fn 読めない画像はエラーになる() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    dir.write("text", "画像ではない");
+    let options = GraphOptions::default();
+    let image_options = LoadImageOptions::default();
+    let division = GraphDivision::new(1, 1, 1, 1, 1);
+    for name in ["none", "text"] {
+        let path: PathBuf = dx.convert_full_path(dir.0.join(name), None).unwrap();
+        let expected = dx.load_graph(&path).unwrap_err();
+        let check = |result: Result<(), Error>| assert_eq!(result, Err(expected.clone()));
+        check(finish(&dx, load.load_graph(&path)).map(drop));
+        check(finish(&dx, load.load_graph_with_options(&path, &options)).map(drop));
+        check(finish(&dx, load.create_graph(path.as_path(), &options)).map(drop));
+        check(finish(&dx, load.load_div_graph(&path, &division)).map(drop));
+        check(finish(&dx, load.load_mask(&path)).map(drop));
+        check(finish(&dx, load.load_div_mask(&path, &division)).map(drop));
+        check(finish(&dx, load.create_base_image_to_file(&path, &image_options)).map(drop));
+        check(finish(&dx, load.create_graph_image_to_file(&path, &image_options)).map(drop));
+        let graph = dx.make_graph(1, 1).unwrap();
+        check(finish(
+            &dx,
+            load.re_create_graph(&graph, path.as_path(), &options),
+        ));
+        let graphs = [graph];
+        check(finish(
+            &dx,
+            load.re_create_div_graph(&graphs, path.as_path(), &division, &options),
+        ));
+    }
+    assert_eq!(dx.handle_num(HandleType::Graph), 0);
+}
+
+#[test]
+fn 描画を使わない設定と別のdxの画像を拒否する() {
+    let _lock = common::lock();
+    let dx = init();
+    let foreign = dx.make_graph(1, 1).unwrap();
+    dx.end().unwrap();
+    let dx = init();
+    let options = GraphOptions::default();
+    let load = dx.async_load();
+    let image = image(1, 1, 0);
+    let task = load.re_create_graph(&foreign, &image, &options);
+    assert_eq!(failed(&dx, task), Error::HandleOwnerMismatch);
+    let division = GraphDivision::new(1, 1, 1, 1, 1);
+    let task = load.re_create_div_graph(&[foreign], &image, &division, &options);
+    assert_eq!(failed(&dx, task), Error::HandleOwnerMismatch);
+    dx.end().unwrap();
+
+    let dx = common::builder().not_draw(true).init().unwrap();
+    let load = dx.async_load();
+    let disabled = dx.make_graph(1, 1).unwrap_err();
+    assert!(matches!(disabled, Error::Graphics(_)));
+    let gate = Gate::install(&dx, &[]);
+    assert_eq!(failed(&dx, load.load_graph("a")), disabled);
+    assert_eq!(failed(&dx, load.make_graph(1, 1)), disabled);
+    assert_eq!(failed(&dx, load.make_shadow_map(1, 1)), disabled);
+    assert!(gate.opened().is_empty());
+    // イメージの読み込みは、描画を使わない。
+    let file = png(&dx, &image);
+    let task = load.create_base_image_to_mem(file, &LoadImageOptions::default());
+    assert_eq!(finish(&dx, task).unwrap().width(), 1);
+}
+
+#[test]
+fn デバイスを失っても読み込んだ画像を戻す() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let options = GraphOptions::default();
+    let image = image(4, 2, 5);
+    let path = dir.0.join("image.png");
+    std::fs::write(&path, png(&dx, &image)).unwrap();
+    let expected = pixels(&dx, &dx.create_graph(&image, &options).unwrap());
+    let whole = finish(&dx, load.create_graph(&image, &options)).unwrap();
+    let file = finish(&dx, load.load_graph(&path)).unwrap();
+    let division = GraphDivision::new(2, 2, 1, 2, 2);
+    let divided = finish(&dx, load.create_div_graph(&image, &division, &options)).unwrap();
+    let replaced = dx.make_graph(4, 2).unwrap();
+    finish(&dx, load.re_create_graph(&replaced, &image, &options)).unwrap();
+    // 失う前に始めた読み込みも、作り直した後のデバイスで終わる。
+    let loading = load.create_graph(&image, &options);
+    lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
+    dx.screen_flip().unwrap();
+    let loading = dx.wait_handle_async_load(loading).unwrap();
+    for graph in [&whole, &file, &divided[1], &replaced, &loading] {
+        assert_eq!(pixels(&dx, graph), expected);
+    }
+
+    // 作り直せない間に組み立てると、失敗を結果として返す。
+    let task = load.create_graph(&image, &options);
+    fail_device_rebuilds(&dx, 1, None);
+    lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
+    dx.screen_flip().unwrap_err();
+    assert!(matches!(
+        dx.wait_handle_async_load(task),
+        Err(Error::Graphics(GraphicsError::DeviceLost { .. }))
+    ));
+}
+
+#[test]
+fn シェーダーを読み込む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let vertex = compile(FULL_SCREEN, "vs_4_0");
+    let pixel = compile(
+        "cbuffer C : register(b0) { float4 value; }
+        float4 main() : SV_Target { return value; }",
+        "ps_4_0",
+    );
+    let geometry = compile(
+        "struct P { float4 position : SV_Position; };
+        [maxvertexcount(3)]
+        void main(triangle P input[3], inout TriangleStream<P> stream) {
+            for (int i = 0; i < 3; i++) stream.Append(input[i]);
+        }",
+        "gs_4_0",
+    );
+    for (name, code) in [("vs", &vertex), ("ps", &pixel), ("gs", &geometry)] {
+        std::fs::write(dir.0.join(name), code).unwrap();
+    }
+    let buffer = finish(&dx, load.create_shader_constant_buffer(16)).unwrap();
+    let draw = |vertex: &VertexShader, pixel: &PixelShader| {
+        clear(&dx, BLUE);
+        dx.set_use_vertex_shader(Some(vertex)).unwrap();
+        dx.set_use_pixel_shader(Some(pixel)).unwrap();
+        dx.write_shader_constant_buffer(&buffer, 0, &[1.0_f32, 0.0, 1.0, 1.0])
+            .unwrap();
+        dx.update_shader_constant_buffer(&buffer).unwrap();
+        dx.set_shader_constant_buffer(Some(&buffer), ShaderType::Pixel, 0)
+            .unwrap();
+        common::shader::draw(&dx);
+        assert_eq!(screen(&dx).pixel(3, 3), [255, 0, 255, 255]);
+    };
+    draw(
+        &finish(&dx, load.load_vertex_shader(dir.0.join("vs"))).unwrap(),
+        &finish(&dx, load.load_pixel_shader(dir.0.join("ps"))).unwrap(),
+    );
+    draw(
+        &finish(&dx, load.load_vertex_shader_from_mem(&vertex[..])).unwrap(),
+        &finish(&dx, load.load_pixel_shader_from_mem(&pixel[..])).unwrap(),
+    );
+    finish(&dx, load.load_geometry_shader(dir.0.join("gs"))).unwrap();
+    finish(&dx, load.load_geometry_shader_from_mem(geometry)).unwrap();
+
+    // 種類の違うコードと、壊れたコード。
+    for code in [pixel, b"broken".to_vec()] {
+        let expected = dx.load_vertex_shader_from_mem(&code).unwrap_err();
+        let task = load.load_vertex_shader_from_mem(&code[..]);
+        assert_eq!(finish(&dx, task).map(drop), Err(expected));
+        let expected = dx.load_geometry_shader_from_mem(&code).unwrap_err();
+        let task = load.load_geometry_shader_from_mem(&code[..]);
+        assert_eq!(finish(&dx, task).map(drop), Err(expected));
+    }
+    let expected = dx.load_pixel_shader_from_mem(&vertex).unwrap_err();
+    let task = load.load_pixel_shader_from_mem(vertex);
+    assert_eq!(finish(&dx, task).map(drop), Err(expected));
+    let missing = dx.convert_full_path(dir.0.join("none"), None).unwrap();
+    let expected = dx.load_pixel_shader(&missing).unwrap_err();
+    let task = load.load_pixel_shader(&missing);
+    assert_eq!(finish(&dx, task).map(drop), Err(expected));
+    for size in [0, 65537] {
+        let expected = dx.create_shader_constant_buffer(size).unwrap_err();
+        let task = load.create_shader_constant_buffer(size);
+        assert_eq!(finish(&dx, task).map(drop), Err(expected));
+    }
+}
+
+#[test]
+fn シャドウマップを作る() {
+    let _lock = common::lock();
+    let dx = init();
+    let load = dx.async_load();
+    let map = finish(&dx, load.make_shadow_map(64, 32)).unwrap();
+    assert_eq!(read_back_shadow_map(&dx, &map).unwrap().len(), 64 * 32);
+    dx.shadow_map_draw(&map, || Ok(())).unwrap();
+    for (width, height) in [(0, 1), (1, 0), (16385, 1)] {
+        let expected = dx.make_shadow_map(width, height).map(drop);
+        assert!(expected.is_err());
+        let task = load.make_shadow_map(width, height);
+        assert_eq!(finish(&dx, task).map(drop), expected);
+    }
+}
+
+#[test]
+fn フォントを読み込む() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let data = DataFont {
+        chars: vec![DataChar::new(
+            'A',
+            [0, 0, 4],
+            &["#.#", ".#.", "###"],
+            |byte| if byte == b'#' { 255 } else { 0 },
+        )],
+        ..Default::default()
+    };
+    let file = data.build();
+    let path = dir.0.join("font.dft");
+    std::fs::write(&path, &file).unwrap();
+    let options = FontDataOptions {
+        edge_size: 1,
+        ..Default::default()
+    };
+    let draw = |font: &Font| {
+        clear(&dx, BLUE);
+        dx.draw_string_to_handle(1, 1, "AA", get_color(255, 0, 0), font)
+            .unwrap();
+        (dx.font_size_to_handle(font).unwrap(), screen(&dx).pixels)
+    };
+    let expected = draw(&dx.load_font_data_to_handle(&path, &options).unwrap());
+    let actual = finish(&dx, load.load_font_data_to_handle(&path, &options)).unwrap();
+    assert_eq!(draw(&actual), expected);
+    let task = load.load_font_data_from_mem_to_handle(&file[..], &options);
+    assert_eq!(draw(&finish(&dx, task).unwrap()), expected);
+    let font_options = FontOptions {
+        size: 20,
+        ..Default::default()
+    };
+    let expected = draw(&dx.create_font_to_handle(&font_options).unwrap());
+    let actual = finish(&dx, load.create_font_to_handle(&font_options)).unwrap();
+    assert_eq!(draw(&actual), expected);
+
+    let expected = dx
+        .load_font_data_from_mem_to_handle(b"broken", &options)
+        .unwrap_err();
+    let task = load.load_font_data_from_mem_to_handle(b"broken", &options);
+    assert_eq!(finish(&dx, task).map(drop), Err(expected));
+    let missing = dx.convert_full_path(dir.0.join("none"), None).unwrap();
+    let expected = dx.load_font_data_to_handle(&missing, &options).unwrap_err();
+    let task = load.load_font_data_to_handle(&missing, &options);
+    assert_eq!(finish(&dx, task).map(drop), Err(expected));
+    let zero = FontOptions {
+        size: 0,
+        ..Default::default()
+    };
+    let expected = dx.create_font_to_handle(&zero).unwrap_err();
+    let task = load.create_font_to_handle(&zero);
+    assert_eq!(finish(&dx, task).map(drop), Err(expected));
+}
