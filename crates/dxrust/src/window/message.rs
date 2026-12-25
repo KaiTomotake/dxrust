@@ -58,6 +58,11 @@ type Handler = fn(&Inner, &Message) -> Option<LRESULT>;
 const HANDLERS: &[Handler] = &[
     #[cfg(feature = "testing")]
     crate::testing::handle_message,
+    super::hook::handle_hook,
+    super::hook::handle_async_change,
+    super::hook::handle_shutdown,
+    super::hook::handle_paint,
+    super::drag_drop::handle_drop,
     handle_lifecycle,
     handle_activation,
     handle_power,
@@ -68,6 +73,33 @@ const HANDLERS: &[Handler] = &[
     crate::text_input::handle_message,
 ];
 
+/// 利用者が用意したウィンドウで、先頭から順に呼ぶ処理の一覧。閉じる操作と、大きさや枠は、利用者に任せる。
+const USER_WINDOW_HANDLERS: &[Handler] = &[
+    #[cfg(feature = "testing")]
+    crate::testing::handle_message,
+    super::hook::handle_hook,
+    super::hook::handle_shutdown,
+    super::hook::handle_paint,
+    super::drag_drop::handle_drop,
+    handle_activation,
+    handle_power,
+    crate::input::handle_message,
+    crate::text_input::handle_message,
+];
+
+fn run_handlers(handlers: &[Handler], inner: &Inner, message: &Message) -> Option<LRESULT> {
+    // FFI境界を越えて巻き戻さないように、panicをここで止める。利用者のコールバックがpanicしても、
+    // 残りの処理は行う。
+    handlers
+        .iter()
+        .find_map(|handler| inner.panics.catch(|| handler(inner, message)).flatten())
+}
+
+/// 利用者が用意したウィンドウのメッセージを処理する。
+pub(super) fn handle_user_message(inner: &Inner, message: &Message) -> Option<LRESULT> {
+    run_handlers(USER_WINDOW_HANDLERS, inner, message)
+}
+
 impl Inner {
     pub(super) fn process_message(&self) -> Result<bool, WindowError> {
         if self.window.not_win {
@@ -75,6 +107,7 @@ impl Inner {
             return Ok(true);
         }
         let result = self.wait_until_active();
+        self.graphics.waiting.set(false);
         self.sound.set_paused(false);
         self.movie.set_paused(false);
         result
@@ -84,7 +117,10 @@ impl Inner {
     /// 終了が決まれば`false`を返す。
     fn wait_until_active(&self) -> Result<bool, WindowError> {
         loop {
-            self.pump_messages();
+            if self.window.takes_messages() {
+                self.pump_messages();
+            }
+            self.window.keep_hidden();
             self.process_net_message();
             self.update_display_mode()?;
             self.update_clip();
@@ -93,12 +129,18 @@ impl Inner {
                 return Ok(false);
             }
             let paused = !self.window.active.get() || self.window.is_minimized();
-            if !paused || self.window.always_run.get() || self.panics.is_pending() {
+            // 利用者が用意したウィンドウでは、利用者のほかの処理を妨げないように、待たない。
+            if self.window.is_user_window()
+                || !paused
+                || self.window.always_run.get()
+                || self.panics.is_pending()
+            {
                 return Ok(true);
             }
             self.sound.set_paused(true);
             self.movie.set_paused(true);
             self.window.paused.set(true);
+            self.show_pause_graph();
             // SAFETY: ハンドルを渡さず、このスレッドのメッセージだけを待つ。
             let waited = unsafe {
                 MsgWaitForMultipleObjectsEx(None, PAUSE_INTERVAL, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
@@ -117,6 +159,9 @@ impl Inner {
             if message.message == WM_QUIT {
                 self.window.quit.set(true);
                 return;
+            }
+            if self.is_dialog_message(&message) {
+                continue;
             }
             // SAFETY: `message`は`PeekMessageW`が設定した値である。
             // `TranslateMessage`の戻り値は、文字に変換したかどうかで、失敗ではない。
@@ -171,11 +216,7 @@ pub(super) unsafe extern "system" fn window_proc(
             wparam,
             lparam,
         };
-        // FFI境界を越えて巻き戻さないように、panicをここで止める。利用者のコールバックがpanicしても、
-        // 残りの処理は行う。
-        result = HANDLERS
-            .iter()
-            .find_map(|handler| inner.panics.catch(|| handler(&inner, &message)).flatten());
+        result = run_handlers(HANDLERS, &inner, &message);
         if id == WM_NCDESTROY {
             inner.window.hwnd.set(None);
             // SAFETY: 破棄されるウィンドウとの対応を消すだけである。

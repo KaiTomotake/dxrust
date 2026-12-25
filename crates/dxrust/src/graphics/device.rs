@@ -162,6 +162,15 @@ pub(super) struct DeviceConfig {
     pub(super) reversed_z: bool,
 }
 
+/// 参照されなくなった資源を、すぐに解放させる。Direct3D 11は、ふつうは解放を遅らせる。
+pub(super) fn release_unused(context: &ID3D11DeviceContext1) {
+    // SAFETY: 引数はなく、コンテキストは有効である。外した状態は、描くたびに設定し直す。
+    unsafe {
+        context.ClearState();
+        context.Flush();
+    }
+}
+
 impl DeviceConfig {
     pub(super) fn validate(&self) -> Result<(), Error> {
         if self.warp && self.adapter.is_some() {

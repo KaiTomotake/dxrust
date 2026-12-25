@@ -8,10 +8,12 @@ use windows::Win32::{
         CloseTouchInputHandle,
         GetTouchInputInfo,
         HTOUCHINPUT,
+        IsTouchWindow,
         REGISTER_TOUCH_WINDOW_FLAGS,
         RegisterTouchWindow,
         TOUCHEVENTF_UP,
         TOUCHINPUT,
+        UnregisterTouchWindow,
     },
 };
 
@@ -110,13 +112,31 @@ impl Inner {
     /// Wineのようにタッチに対応していない環境では、原典と同じく、タッチだけを使えないものとして続ける。
     pub(super) fn register_touch_window(&self) -> Result<(), Error> {
         let hwnd = self.window.hwnd()?;
+        // SAFETY: 調べるだけである。
+        if unsafe { IsTouchWindow(hwnd, None) }.as_bool() {
+            // 利用者のウィンドウを、利用者が登録している。
+            return Ok(());
+        }
         // SAFETY: このスレッドが作ったウィンドウである。
         let result = unsafe { RegisterTouchWindow(hwnd, REGISTER_TOUCH_WINDOW_FLAGS(0)) };
         match result.os("RegisterTouchWindow") {
             Err(error) if error.code() != ERROR_CALL_NOT_IMPLEMENTED.to_hresult().0 => {
                 Err(InputError::from(error).into())
             }
-            _ => Ok(()),
+            result => {
+                self.input.registered_touch.set(result.is_ok());
+                Ok(())
+            }
+        }
+    }
+
+    /// `register_touch_window`で登録していれば、解除する。利用者のウィンドウを返すときに使う。
+    pub(crate) fn unregister_touch_window(&self) {
+        if self.input.registered_touch.take()
+            && let Ok(hwnd) = self.window.hwnd()
+        {
+            // SAFETY: このスレッドのウィンドウである。終了処理を続けるため、失敗しても無視する。
+            let _ = unsafe { UnregisterTouchWindow(hwnd) };
         }
     }
 

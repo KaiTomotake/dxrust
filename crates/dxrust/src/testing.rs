@@ -42,6 +42,7 @@ use windows::{
                     DXGI_FORMAT_R32_TYPELESS,
                 },
                 IDXGIDevice1,
+                IDXGISwapChain1,
             },
         },
         UI::Input::Touch::TOUCHINPUT,
@@ -379,11 +380,22 @@ pub struct Presentation {
 /// 同じ内容を2回表示しておきます。
 pub fn presentation(dx: &Dx) -> Result<Presentation, Error> {
     let graphics = dx.enter().graphics.get()?;
-    Ok(inspect(&graphics)?)
+    Ok(inspect(&graphics, graphics.swap_chain())?)
 }
 
-fn inspect(graphics: &Graphics) -> Result<Presentation, GraphicsError> {
-    let swap_chain = graphics.swap_chain();
+/// [`Dx::set_screen_flip_target_window`]で設定したウィンドウに、次に表示するバッファの内容を返します。設定していなければ`None`です。
+pub fn flip_target_presentation(dx: &Dx) -> Result<Option<Presentation>, Error> {
+    let graphics = dx.enter().graphics.get()?;
+    let Some(swap_chain) = graphics.flip_target_swap_chain() else {
+        return Ok(None);
+    };
+    Ok(Some(inspect(&graphics, &swap_chain)?))
+}
+
+fn inspect(
+    graphics: &Graphics,
+    swap_chain: &IDXGISwapChain1,
+) -> Result<Presentation, GraphicsError> {
     let device = &graphics.device.device;
     // SAFETY: どれも状態の取得だけで、取得したオブジェクトの参照数は`windows`クレートが管理する。
     unsafe {
