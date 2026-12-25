@@ -63,6 +63,11 @@ impl<'a> Reader<'a> {
             .map(|_| self.take_until(|byte| !byte.is_ascii_alphanumeric() && byte != b'_'))
     }
 
+    /// 次が英字なら、大文字と小文字を区別しない項目の名前を、小文字にして読む。
+    pub fn chunk_name(&mut self) -> Option<Vec<u8>> {
+        self.keyword().map(<[u8]>::to_ascii_lowercase)
+    }
+
     /// 空白か括弧の前までの文字を読む。
     fn word(&mut self) -> &'a [u8] {
         self.peek();
@@ -116,7 +121,7 @@ impl<'a> Reader<'a> {
                     self.bracket(bracket)?;
                 }
                 // 中身のバイト列には、括弧と同じ値も含まれるので、終わりを探せない。
-                _ if self.word() == b"BVertex" => {
+                _ if self.word().eq_ignore_ascii_case(b"BVertex") => {
                     return Err(ModelError::Unsupported {
                         reason: "バイナリ形式の頂点を含むMQOファイル",
                     });

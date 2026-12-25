@@ -28,10 +28,14 @@ use crate::{
     SourceFrame,
     SourceMesh,
     SourceModel,
+    SourcePosition,
     mv1::reader::decode_lossy,
 };
 
 pub const MAGIC: &[u8] = b"Metasequoia Document";
+
+/// 鏡の面の上にあるとみなす座標の、オブジェクトの座標の最大値に対する割合。
+const MIRROR_TOLERANCE: f32 = 1e-6;
 
 /// `visible`の、表示することを表す値。
 const VISIBLE: i64 = 15;
@@ -116,9 +120,9 @@ impl<'a> Document<'a> {
         };
         let mut has_materials = false;
         while reader.peek().is_some() {
-            match reader.keyword() {
-                Some(b"CodePage") => {
-                    let is_utf8 = reader.keyword() == Some(b"utf8");
+            match reader.chunk_name().as_deref() {
+                Some(b"codepage") => {
+                    let is_utf8 = reader.chunk_name().as_deref() == Some(b"utf8");
                     document.char_code_format = if is_utf8 {
                         CharCodeFormat::Utf8
                     } else {
@@ -126,16 +130,17 @@ impl<'a> Document<'a> {
                     };
                 }
                 // 材質は1つのファイルに1組だけなので、2組目からは使わない。
-                Some(b"Material") if !has_materials => {
+                Some(b"material") if !has_materials => {
                     document.materials = parse_materials(&mut reader, budget)?;
                     has_materials = true;
                 }
-                Some(b"Object") => {
+                Some(b"object") => {
+                    budget.charge(MESH_COST)?;
                     document.objects.push(reader);
                     reader.string()?;
                     reader.skip_value()?;
                 }
-                Some(b"Eof") => break,
+                Some(b"eof") => break,
                 Some(_) => {}
                 // 使わない項目の値。
                 None => reader.skip_value()?,
@@ -289,7 +294,6 @@ struct Object<'a> {
 impl<'a> Object<'a> {
     /// 名前から後を読む。
     fn parse(mut reader: Reader<'a>, budget: &mut Budget) -> Result<Self> {
-        budget.charge(MESH_COST)?;
         let reader = &mut reader;
         let mut object = Self {
             name: reader.string()?,
@@ -307,7 +311,7 @@ impl<'a> Object<'a> {
         };
         reader.bracket(b'{')?;
         while !reader.skip(b'}') {
-            match reader.keyword() {
+            match reader.chunk_name().as_deref() {
                 Some(b"depth") => object.depth = reader.integer()?,
                 Some(b"visible") => object.is_visible = reader.integer()? == VISIBLE,
                 Some(b"shading") => object.is_flat = reader.integer()? == 0,
@@ -388,6 +392,11 @@ struct Corner {
     color: [u8; 4],
 }
 
+/// 面を三角形に分けたときの、角の個数。
+const fn triangle_corner_num(corner_num: usize) -> usize {
+    3 * corner_num.saturating_sub(2)
+}
+
 impl Faces {
     fn parse(reader: &mut Reader<'_>, budget: &mut Budget) -> Result<Self> {
         let num = reader.integer()?;
@@ -448,6 +457,7 @@ impl Faces {
                 "面の角の個数が、記録された個数と違います",
             ));
         }
+        budget.charge(triangle_corner_num(face.corner_num))?;
         if let Some(mut uvs) = uvs {
             uvs.bracket(b'(')?;
             for corner in &mut *corners {
@@ -483,11 +493,11 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(document: &'a Document<'a>, budget: Budget) -> Result<Self> {
+    fn new(document: &'a Document<'a>, mut budget: Budget) -> Result<Self> {
         let mut materials = Vec::with_capacity(document.materials.len());
         for material in &document.materials {
             materials.push(Material {
-                name: decode_lossy(material.name, document.char_code_format)?,
+                name: decode(material.name, document.char_code_format, &mut budget)?,
                 ..material.to_material()
             });
         }
@@ -514,7 +524,11 @@ impl<'a> Builder<'a> {
             .ok_or(ModelError::corrupted("オブジェクトの親がありません"))?;
         self.parents.truncate(depth);
         let mut frame = object.to_frame();
-        frame.name = decode_lossy(object.name, self.document.char_code_format)?;
+        frame.name = decode(
+            object.name,
+            self.document.char_code_format,
+            &mut self.budget,
+        )?;
         let mut matrix = local_matrix(&frame);
         if let Some((parent, parent_matrix)) = self.parents.last() {
             frame.parent = Some(*parent);
@@ -524,13 +538,17 @@ impl<'a> Builder<'a> {
 
         if let Some(mut mesh) = self.mesh(&object)? {
             // ファイルの頂点は、親や、このオブジェクトの変換を済ませた、モデルの座標で書かれている。
-            let inverse = matrix.inverse().ok_or(ModelError::corrupted(
-                "オブジェクトの拡大率が、小さすぎるか大きすぎます",
-            ))?;
-            for position in &mut mesh.positions {
-                position.position = VectorD::from(position.position)
-                    .transform(&inverse)
-                    .to_f32();
+            const BAD_POSITION: ModelError =
+                ModelError::corrupted("オブジェクトの変換か頂点の座標が、小さすぎるか大きすぎます");
+            let inverse = matrix.inverse().ok_or(BAD_POSITION)?;
+            for SourcePosition { position, .. } in &mut mesh.positions {
+                *position = VectorD::from(*position).transform(&inverse).to_f32();
+                if ![position.x, position.y, position.z]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    return Err(BAD_POSITION);
+                }
             }
             // 2は、左右をつないだ鏡面。つなぐ面は作らない。
             if matches!(object.mirror, 1 | 2) {
@@ -619,17 +637,24 @@ impl<'a> Builder<'a> {
         let flips: Vec<_> = (1..8)
             .filter(|flip| i64::from(*flip) & axis == i64::from(*flip))
             .collect();
-        let corner_num: usize = mesh.faces.iter().map(|face| face.corners.len()).sum();
-        let num = mesh.positions.len() + mesh.faces.len() + corner_num;
+        let face_cost =
+            |face: &SourceFace| 1 + face.corners.len() + triangle_corner_num(face.corners.len());
+        let num = mesh.positions.len() + mesh.faces.iter().map(face_cost).sum::<usize>();
         self.budget.charge(num.saturating_mul(flips.len()))?;
 
         let vertex_num = mesh.positions.len();
         let face_num = mesh.faces.len();
-        // 頂点ごとの、座標が0でない軸。0の軸の向きに映しても、同じ位置になる。
+        // 鏡の面の上の頂点も、回転したオブジェクトでは、座標がちょうど0にならない。
+        let max = (mesh.positions.iter())
+            .flat_map(|SourcePosition { position: v, .. }| [v.x, v.y, v.z])
+            .fold(0.0, |max: f32, value| max.max(value.abs()));
+        let min = max * MIRROR_TOLERANCE;
+        // 頂点ごとの、鏡の面から離れている軸。ほかの軸の向きに映しても、同じ位置とみなす。
         let movable: Vec<_> = (mesh.positions.iter())
             .map(|position| {
                 let Vector { x, y, z } = position.position;
-                u32::from(x != 0.0) | u32::from(y != 0.0) << 1 | u32::from(z != 0.0) << 2
+                let is_apart = |value: f32| u32::from(value.abs() > min);
+                is_apart(x) | is_apart(y) << 1 | is_apart(z) << 2
             })
             .collect();
         // 映した頂点の、最初の番号。0は、元の頂点。
@@ -667,7 +692,10 @@ impl<'a> Builder<'a> {
     fn finish(mut self, name: &str) -> Result<SourceModel> {
         let mut textures = Textures::default();
         let format = self.document.char_code_format;
-        let decode = |path: Option<&[u8]>| path.map(|path| decode_lossy(path, format)).transpose();
+        let mut decode = |path: Option<&[u8]>| {
+            path.map(|path| decode(path, format, &mut self.budget))
+                .transpose()
+        };
         let layer = |texture| MaterialLayer {
             texture: Some(texture),
             blend_type: LayerBlendType::Translucent,
@@ -703,6 +731,13 @@ impl<'a> Builder<'a> {
             ..self.model
         })
     }
+}
+
+/// 名前かパスを`String`にする。
+fn decode(text: &[u8], format: CharCodeFormat, budget: &mut Budget) -> Result<String> {
+    // 圧縮した長い文字列で、大量のメモリを使わないようにする。
+    budget.charge(text.len())?;
+    decode_lossy(text, format)
 }
 
 /// フレームの座標から、親の座標への変換。

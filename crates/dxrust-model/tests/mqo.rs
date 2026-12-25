@@ -171,6 +171,7 @@ fn 形式を判定する() {
         "Metasequoia Document",
         "Metasequoia Document\r\nFormat Compress Ver 1.0\r\n",
         "Metasequoia Document\r\nText Ver 1.0\r\n",
+        "Metasequoia Document\r\nX Text Ver 1.0\r\n",
     ] {
         assert_eq!(load_bytes(header.as_bytes()), Err(NOT_TEXT), "{header}");
     }
@@ -285,6 +286,13 @@ fn 潰れた拡大率を使わない() {
     assert_eq!(model.frames()[0].scale, f(1.0, 2.0, 1.0));
     let expected = [f(1.0, 1.0, -3.0), f(1.0, 2.5, -3.0), f(6.0, 1.0, -3.0)];
     assert_eq!(positions(&model, 0), [expected]);
+    // 負の値と、0でない小さな値は、そのまま使う。
+    let model = load_object(&format!("scale -2 1 1 {TRIANGLE}"));
+    assert_eq!(model.frames()[0].scale, f(-2.0, 1.0, 1.0));
+    let expected = [f(-0.5, 2.0, -3.0), f(-0.5, 5.0, -3.0), f(-3.0, 2.0, -3.0)];
+    assert_eq!(positions(&model, 0), [expected]);
+    let model = load_object(&format!("scale 0.001 0.001 0.001 {TRIANGLE}"));
+    assert_near(positions(&model, 0)[0][0] * 0.001, [1.0, 2.0, -3.0]);
     // 逆の変換を計算できないほど小さければ、エラーになる。面がなければ、計算しない。
     let depths: String = (0..10)
         .map(|depth| object("a", &format!("depth {depth} scale 1e-38 1e-38 1e-38")))
@@ -293,7 +301,7 @@ fn 潰れた拡大率を使わない() {
     assert_eq!(
         try_load(&(depths + &object("b", &format!("depth 10 {TRIANGLE}")))),
         Err(corrupted(
-            "オブジェクトの拡大率が、小さすぎるか大きすぎます"
+            "オブジェクトの変換か頂点の座標が、小さすぎるか大きすぎます"
         ))
     );
 }
@@ -305,6 +313,7 @@ fn 表示と滑らかにする角度を読む() {
         ("visible 15", true),
         ("visible 0", false),
         ("visible 1", false),
+        ("visible +15.0", true),
     ] {
         assert_eq!(load_object(body).frames()[0].visible, expected, "{body}");
     }
@@ -382,6 +391,20 @@ fn 材質の値を読む() {
     assert_eq!(
         cullings,
         [MeshCulling::None, MeshCulling::Left, MeshCulling::Left]
+    );
+    let cullings = |materials: &[&str]| -> Vec<_> {
+        (load_materials(materials).meshes().iter())
+            .map(|mesh| mesh.back_culling)
+            .collect()
+    };
+    assert_eq!(
+        cullings(&["\"a\"", "\"b\" dbls(1)", "\"c\"", "\"d\" dbls(2)"]),
+        [
+            MeshCulling::Left,
+            MeshCulling::None,
+            MeshCulling::Left,
+            MeshCulling::None
+        ]
     );
     assert_eq!(
         colors(&model, 0),
@@ -675,6 +698,7 @@ fn 透明な材質だけのメッシュを除く() {
     let model = load(&["3 V(0 1 2) M(0)", "3 V(0 1 2) M(0)"]);
     assert_eq!((model.frames().len(), model.meshes().len()), (1, 0));
     assert_eq!(load(&["3 V(0 1 2) M(1)"]).meshes().len(), 1);
+    assert_eq!(load(&["3 V(0 1 2) M(0) COL(-1 -1 -1)"]).meshes().len(), 0);
     // ほかの材質の面があれば、透明な面も残す。
     let model = load(&["3 V(0 1 2) M(0)", "3 V(0 1 2) M(1)"]);
     assert_eq!(mesh_materials(&model), [("透明", 2), ("薄い", 2)]);
@@ -708,12 +732,24 @@ fn 鏡に映した面を加える() {
         if is_reversed { [a, c, b] } else { [a, b, c] }
     };
     let original = face([1.0; 3], false);
+    let negative = mirrored(3, &["-1 -2 3", "-4 -8 5", "-7 -9 6"], "3 V(0 1 2)");
     let mirrored = |axis| mirrored(axis, triangle, "3 V(0 1 2)");
     assert_eq!(mirrored(0), [original]);
     assert_eq!(mirrored(1), [original, face([-1.0, 1.0, 1.0], true)]);
     assert_eq!(mirrored(2), [original, face([1.0, -1.0, 1.0], true)]);
     assert_eq!(mirrored(4), [original, face([1.0, 1.0, -1.0], true)]);
     assert_eq!(mirrored(8), [original]);
+    assert_eq!(mirrored(9), mirrored(1));
+    // 座標が負の側の面も映す。
+    assert_eq!(
+        negative,
+        [
+            face([-1.0, -1.0, 1.0], false),
+            face([1.0, -1.0, 1.0], true),
+            face([-1.0, 1.0, 1.0], true),
+            face([1.0, 1.0, 1.0], false),
+        ]
+    );
     assert_eq!(
         mirrored(5),
         [
@@ -835,6 +871,38 @@ fn 鏡の面の上の頂点を共有する() {
     used.sort_unstable();
     used.dedup();
     assert_eq!((used.len(), model.mesh_triangle_num(0)), (6, 8));
+}
+
+#[test]
+fn 回転したオブジェクトでも鏡の面の上の頂点を共有する() {
+    let position_num = |rotation: &str, vertices: &str| {
+        let model = load_object(&format!(
+            "rotation {rotation} mirror 1 mirror_axis 4 vertex 3 {{ {vertices} }} face 1 {{ 3 V(0 1 2) }}"
+        ));
+        let mut used: Vec<_> = (model.meshes()[0].vertices.iter())
+            .map(|vertex| vertex.position)
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        used.len()
+    };
+    // X軸で45度回した鏡の面では、Y座標とZ座標の大きさが等しい。面の上の2つの頂点だけを共有する。
+    let turned = [
+        "0 1.1 1.1  3 0.7 0.7  0 5 0",
+        "0 1.1 -1.1  3 0.7 -0.7  0 5 0",
+    ];
+    let mut nums = turned.map(|vertices| position_num("0 45 0", vertices));
+    nums.sort_unstable();
+    assert_eq!(nums, [4, 6]);
+    // 鏡の面から離れた頂点は、近くても共有しない。座標の最大値は1000。
+    assert_eq!(
+        position_num("0 0 0", "1000 0 0.0009  0 1 0  1 1 -0.0009"),
+        3
+    );
+    assert_eq!(
+        position_num("0 0 0", "1000 0 0.0011  0 1 0  1 1 -0.0011"),
+        5
+    );
 }
 
 #[test]
@@ -993,6 +1061,8 @@ fn オブジェクトの誤りを返す() {
         ("}", BRACE),
         (")", BRACE),
         ("Scene { ", TRUNCATED),
+        ("Material 1", TRUNCATED),
+        ("IncludeXml \"abc", TRUNCATED),
         ("Object \"a", TRUNCATED),
         ("CodePage", UNEXPECTED),
     ] {
@@ -1076,6 +1146,14 @@ fn mqozファイルを読む() {
         assert_eq!(ModelFormat::detect(&zip), Some(ModelFormat::Mqo));
         assert_eq!(load_bytes(&zip).unwrap(), expected);
     }
+    // 圧縮せずに入れた別のZIPの、終わりの部分を使わない。
+    let inner = zip(&[ZipFile::new("b.mqo", b"")], b"");
+    let nested = ZipFile {
+        method: 0,
+        ..ZipFile::new("t.zip", &inner)
+    };
+    let nested = zip(&[nested, mqo("a.mqo", 8, 0)], b"");
+    assert_eq!(load_bytes(&nested).unwrap(), expected);
     let text = file(&format!(
         "CodePage 932 {}",
         object("a", TRIANGLE).replace('a', "?")
@@ -1136,7 +1214,7 @@ fn mqozファイルの誤りを返す() {
     }
     assert_eq!(
         change(directory + 16, &[bytes[directory + 16] ^ 1]),
-        Err(mismatch)
+        Err(mismatch.clone())
     );
     assert_eq!(
         change(directory + 24, &((1_u32 << 28) + 1).to_le_bytes()),
@@ -1170,6 +1248,25 @@ fn mqozファイルの誤りを返す() {
         .unwrap();
     second[header + 1] = b'X';
     assert_eq!(load_bytes(&second), Err(BROKEN_ZIP));
+    // 記録された大きさを超えたら、残りは展開しない。後半がなくても、展開の失敗にはならない。
+    let mut state = 1_u32;
+    let noise: Vec<_> = (0..300_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let mut cut = zip(&[ZipFile::new("a.mqo", &noise)], b"");
+    let directory = (cut.windows(4))
+        .rposition(|bytes| bytes == b"PK\x01\x02")
+        .unwrap();
+    cut[directory + 20..directory + 24].copy_from_slice(&200_000_u32.to_le_bytes());
+    assert_eq!(
+        load_bytes(&cut),
+        Err(corrupted("圧縮したデータを展開できません"))
+    );
+    cut[directory + 24..directory + 28].copy_from_slice(&10_u32.to_le_bytes());
+    assert_eq!(load_bytes(&cut), Err(mismatch.clone()));
     // 途中で終わっても、どの1バイトが壊れても、異常終了しない。
     for length in 4..bytes.len() {
         assert!(load_bytes(&bytes[..length]).is_err(), "{length}");
@@ -1191,26 +1288,35 @@ fn 個数の上限を超えるとエラーになる() {
     let materials = chunk("Material", &vec!["\"\""; material_num]);
     let pentagon =
         "vertex 6 { 0 0 0 0 4 0 2 6 0 4 4 0 4 0 0 9 9 9 } face 2 { 5 V(0 1 2 3 4) 2 V(0 1) }";
+    // 面、面の角、三角形に分けたときの角。
+    let faces = 2 + 7 + 9;
+    let pentagon_cost = 101 + 6 + faces + 100;
+    let mirror_cost = 6 + 1 + 5 + 9;
+    let long = "x".repeat(1000);
     for (body, cost) in [
         (String::new(), 0),
-        (object("a", "") + &object("b", ""), 200),
-        (object("a", "vertex 2 { 0 0 0 0 0 0 }"), 102),
-        // 頂点、面、角と、使う材質ごとのメッシュ。
-        (object("a", pentagon), 100 + 6 + 2 + 7 + 100),
+        // 名前は、バイト数を数える。
+        (object("ab", "") + &object("c", ""), 203),
+        (object("a", "vertex 2 { 0 0 0 0 0 0 }"), 103),
+        // 使う材質ごとに、メッシュを1つ作る。
+        (object("a", pentagon), pentagon_cost),
         (
             object("a", &pentagon.replace("4) 2", "4) M(1) 2")),
-            100 + 6 + 2 + 7 + 200,
+            pentagon_cost + 100,
         ),
         // 同じ材質でも、オブジェクトごとにメッシュを作る。
-        (object("a", pentagon) + &object("b", pentagon), 215 * 2),
+        (
+            object("a", pentagon) + &object("b", pentagon),
+            pentagon_cost * 2,
+        ),
         // 線は、鏡に映さない。
         (
             object("a", &format!("mirror 1 mirror_axis 1 {pentagon}")),
-            215 + (6 + 1 + 5),
+            pentagon_cost + mirror_cost,
         ),
         (
             object("a", &format!("mirror 1 mirror_axis 7 {pentagon}")),
-            215 + (6 + 1 + 5) * 7,
+            pentagon_cost + mirror_cost * 7,
         ),
     ] {
         // 上限は、ファイルの大きさより4194304だけ多い個数。空白で、ファイルの大きさを合わせる。
@@ -1223,5 +1329,67 @@ fn 個数の上限を超えるとエラーになる() {
         // 圧縮したファイルでは、展開した後の大きさを使わない。
         let zip = zip(&[ZipFile::new("a.mqo", &text)], b"");
         assert_eq!(load_bytes(&zip), too_large, "{body}");
+    }
+    // 材質の名前と、画像のパス。
+    let material = format!("\"{long}\" tex(\"{long}\") aplane(\"{long}\") bump(\"{long}\")");
+    let mut materials = vec!["\"\""; material_num];
+    materials[0] = &material;
+    let body = object("a", &TRIANGLE.replace(") }", ") M(0) }"));
+    let size = material_num * 100 + 4000 + (101 + 3 + 1 + 3 + 3 + 100) - 4_194_304;
+    let mut text = file(&(chunk("Material", &materials) + &body));
+    assert!(text.len() < size);
+    text.resize(size, b' ');
+    assert!(load_bytes(&text).is_ok());
+    assert_eq!(load_bytes(&text[..size - 1]), too_large);
+}
+
+#[test]
+fn 項目の名前の大文字と小文字を区別しない() {
+    let body = |face: &str| {
+        chunk("Material", &["\"é\" col(1 0 0 1)"])
+            + &object(
+                "é",
+                &format!(
+                    "depth 0 visible 0 mirror 1 mirror_axis 1 vertex 3 {{ 1 2 3 1 5 3 6 2 3 }} {face}"
+                ),
+            )
+    };
+    let face = "face 1 { 3 V(0 1 2) M(0) }";
+    let expected = load_bytes(&file(&format!("CodePage utf8 {}", body(face)))).unwrap();
+    let mixed = body(face)
+        .replace("Material", "MATERIAL")
+        .replace("Object", "object")
+        .replace("depth", "Depth")
+        .replace("visible", "VISIBLE")
+        .replace("mirror", "Mirror")
+        .replace("vertex", "Vertex")
+        .replace("face", "Face");
+    let mixed = file(&format!("codepage UTF8 {mixed} EOF }}"));
+    assert_eq!(load_bytes(&mixed), Ok(expected));
+    assert_eq!(
+        object_error("bvertex 1 { } } \" ( } ) }"),
+        unsupported("バイナリ形式の頂点を含むMQOファイル")
+    );
+}
+
+#[test]
+fn 大きすぎる座標はエラーになる() {
+    for body in [
+        "vertex 1 { 1e999 0 0 }".to_owned(),
+        "translation 1e39 0 0".to_owned(),
+        "rotation 0 1e999 0".to_owned(),
+        // 逆の変換で、32ビットの小数に収まらなくなる。
+        "scale 1e-38 1 1 vertex 3 { 10 0 0 0 1 0 1 0 0 }".to_owned(),
+    ] {
+        let vertices = if body.contains("vertex") {
+            ""
+        } else {
+            "vertex 1 { 0 0 0 }"
+        };
+        assert_eq!(
+            object_error(&format!("{body} {vertices} face 1 {{ 3 V(0 0 0) }}")),
+            corrupted("オブジェクトの変換か頂点の座標が、小さすぎるか大きすぎます"),
+            "{body}"
+        );
     }
 }
