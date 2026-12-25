@@ -71,6 +71,9 @@ pub enum Error {
     /// 動画のエラーです。
     #[error(transparent)]
     Movie(#[from] crate::MovieError),
+    /// MIDIの演奏のエラーです。
+    #[error(transparent)]
+    Music(#[from] MusicError),
     /// 通信のエラーです。
     #[error(transparent)]
     Network(#[from] NetworkError),
@@ -99,6 +102,12 @@ impl From<dxrust_core::FileError> for Error {
 
 impl From<dxrust_core::SoundDataError> for Error {
     fn from(error: dxrust_core::SoundDataError) -> Self {
+        Self::Core(error.into())
+    }
+}
+
+impl From<dxrust_core::MidiError> for Error {
+    fn from(error: dxrust_core::MidiError) -> Self {
         Self::Core(error.into())
     }
 }
@@ -315,6 +324,25 @@ pub enum SoundError {
         /// 原因。
         source: OsError,
     },
+}
+
+/// MIDIの演奏で起きるエラーです。
+///
+/// MIDIファイルのデータのエラーは[`MidiError`](crate::MidiError)で、[`Error::Core`]が包みます。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MusicError {
+    /// MIDIの音源を使えません。音源がないときや、演奏中に取り外されたときに起きます。
+    #[error("MIDIの音源を使えません({operation}の戻り値: {code})")]
+    OutputUnavailable {
+        /// 失敗したOSの関数の名前。
+        operation: &'static str,
+        /// 関数が返した、`MMSYSERR_…`か`MIDIERR_…`の値。
+        code: u32,
+    },
+    /// 演奏するスレッドを作れません。
+    #[error("MIDIを演奏するスレッドを作れません")]
+    CreateThread(#[source] OsError),
 }
 
 /// 通信で起きるエラーです。

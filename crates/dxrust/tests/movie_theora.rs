@@ -800,6 +800,26 @@ fn is_denied(error: &MovieDecodeError) -> bool {
 }
 
 #[test]
+fn 曲が終わるのを待つ間に動画の読み取りに失敗すると曲を止める() {
+    let _lock = common::lock();
+    let (dx, _output) = manual();
+    let music = dx
+        .load_music_mem_by_mem_image(&common::sound::mono(&[1; RATE]))
+        .unwrap();
+    let (fails, _) = switchable(&dx, Page::join(&large_video()));
+    let movie = dx.open_movie_to_graph("a.ogv").unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    fails.store(FAIL, Ordering::SeqCst);
+    set_movie_clock(&dx, Some(3_000_000));
+    // 音を受け取らないので、失敗しなければ戻らない。
+    assert!(matches!(
+        dx.play_music_mem(&music, PlayType::Normal),
+        Err(Error::Movie(MovieError::Decode { .. }))
+    ));
+    assert_eq!(dx.check_music_mem(&music), Ok(false));
+}
+
+#[test]
 fn 映像の読み取りに失敗すると止まり読めるようになれば続けられる() {
     let _lock = common::lock();
     let (dx, _output) = manual();
