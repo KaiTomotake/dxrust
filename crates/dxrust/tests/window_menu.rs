@@ -1407,15 +1407,14 @@ fn メニューを変える途中で最小化や最大化が解けても元の�
 #[test]
 fn メニューを隠す途中で最小化が解けても元の大きさに戻る() {
     let _lock = common::lock();
-    for target in [WM_NCCALCSIZE, WM_WINDOWPOSCHANGED] {
-        let (dx, countdown) = with_countdown(target, |dx| sys_command(dx, SC_RESTORE));
-        sys_command(&dx, SC_MINIMIZE);
-        countdown.set(1);
-        dx.set_display_menu_flag(false).unwrap();
-        assert_eq!(countdown.get(), 0, "{target}");
-        assert!(!is_minimized(&dx), "{target}");
-        assert_eq!(common::client_size(&dx), (320, 240), "{target}");
-    }
+    // 最小化している間は、メニューを外しても`WM_NCCALCSIZE`は届かないが、様式の変更は必ず伝わる。
+    let (dx, countdown) = with_countdown(WM_STYLECHANGED, |dx| sys_command(dx, SC_RESTORE));
+    sys_command(&dx, SC_MINIMIZE);
+    countdown.set(1);
+    dx.set_display_menu_flag(false).unwrap();
+    assert_eq!(countdown.get(), 0);
+    assert!(!is_minimized(&dx));
+    assert_eq!(common::client_size(&dx), (320, 240));
 }
 
 #[test]
@@ -1535,7 +1534,7 @@ fn check_interruptions(commands: &[u32]) {
     };
 
     let operation = Rc::new(Cell::new(interruptions[0].1));
-    for target in [WM_NCCALCSIZE, WM_WINDOWPOSCHANGING] {
+    for target in [WM_NCCALCSIZE, WM_WINDOWPOSCHANGING, WM_STYLECHANGED] {
         let current = operation.clone();
         let (dx, countdown) = with_countdown(target, move |dx| current.get()(dx).unwrap());
         let hwnd = handle(&dx);
@@ -1575,7 +1574,11 @@ fn check_interruptions(commands: &[u32]) {
                 }
             }
         }
-        assert!(called >= 10, "{called}");
+        println!("{commands:?} {target}: {called}");
+        // 最小化している間は、配置が変わらないため、様式の変更のほかは届くとは限らない。
+        if target == WM_STYLECHANGED || !commands.contains(&SC_MINIMIZE) {
+            assert!(called >= 10, "{commands:?} {target}: {called}");
+        }
     }
 }
 

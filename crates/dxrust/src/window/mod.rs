@@ -521,7 +521,7 @@ impl WindowState {
     /// 次の配置で、ウィンドウの今の位置を保つようにする。
     ///
     /// フルスクリーンの間と、画面モードを変えている間は、これから使う位置を変えない。ウィンドウがまだ画面全体に
-    /// あることがあり、画面モードを変えた後には必ず配置し直す。
+    /// あることや、別の画面モードの大きさで配置されていることがあるためである。
     fn keep_position(&self) {
         if self.window_mode() && !self.full_screen.is_settling() {
             self.position.set(Position::Keep);

@@ -686,6 +686,11 @@ fn native(mode: DisplayMode) -> DxBuilder {
         .full_screen_resolution_mode(FullScreenResolutionMode::Native)
 }
 
+/// 描画画面を`mode`の大きさにし、フルスクリーンでも画面モードを変えずに始める。
+fn borderless(mode: DisplayMode) -> DxBuilder {
+    native(mode).full_screen_resolution_mode(FullScreenResolutionMode::BorderlessWindow)
+}
+
 #[test]
 fn 画面モードを変えている途中で変わった設定に合わせる() {
     let _lock = common::lock();
@@ -746,12 +751,12 @@ fn 画面モードを変えている途中で変わった設定に合わせら�
 }
 
 #[test]
-fn 画面モードを戻す途中でメニューとツールバーを変えても位置を保つ() {
+fn 画面モードを変える途中でウィンドウに戻してメニューとツールバーを変えても位置を保つ() {
     type Operation = Box<dyn Fn(&Dx)>;
 
     let _lock = common::lock();
     let device = primary();
-    let [mode, _] = smaller_modes(&device);
+    let mode = other_mode(&device);
     let add = |dx: &Dx, count: usize| {
         for _ in 0..count {
             let name = "長い名前".repeat(20);
@@ -771,16 +776,23 @@ fn 画面モードを戻す途中でメニューとツールバーを変えて�
     for operation in operations {
         let operation = Rc::new(operation);
         for position in [None, Some((200, 210))] {
-            let dx = Rc::new(native(mode).window_size(320, 240).init().unwrap());
+            let dx = Rc::new(borderless(mode).window_size(320, 240).init().unwrap());
             dx.add_menu_item(MenuParent::Top, "a", None).unwrap();
             dx.change_window_mode(false).unwrap();
             if let Some((x, y)) = position {
                 dx.set_window_position(x, y).unwrap();
             }
             let operation = Rc::clone(&operation);
-            let called = during_display_change(&dx, move |dx| operation(dx));
-            dx.change_window_mode(true).unwrap();
+            // 元の画面モードに戻すときは、Windowsは`WM_DISPLAYCHANGE`を送らないので、変える途中で
+            // ウィンドウに戻す。
+            let called = during_display_change(&dx, move |dx| {
+                dx.change_window_mode(true).unwrap();
+                operation(dx);
+            });
+            dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Native)
+                .unwrap();
             assert!(called.get());
+            assert!(dx.window_mode_flag());
             assert_eq!(primary().current, device.current);
             assert_eq!(dx.window_size(), Ok((320, 240)));
 
@@ -803,12 +815,12 @@ fn assert_placed(dx: &Dx, device: &Device, position: Option<(i32, i32)>) {
 }
 
 #[test]
-fn 画面モードを戻す途中の操作が入れ子になっても位置を保つ() {
+fn 画面モードを変える途中の操作が入れ子になっても位置を保つ() {
     let _lock = common::lock();
     let device = primary();
-    let [mode, _] = smaller_modes(&device);
+    let mode = other_mode(&device);
     let start = || {
-        let dx = native(mode).window_size(320, 240).init().unwrap();
+        let dx = borderless(mode).window_size(320, 240).init().unwrap();
         dx.add_menu_item(MenuParent::Top, "a", None).unwrap();
         Rc::new(dx)
     };
@@ -817,7 +829,7 @@ fn 画面モードを戻す途中の操作が入れ子になっても位置を�
         dx.add_menu_item(MenuParent::Top, &name, None).unwrap();
     };
     for position in [None, Some((200, 210))] {
-        // 画面モードを戻す途中で項目を加え、その途中でもう1つ加える。
+        // 画面モードを変える途中でウィンドウに戻し、項目を加え、その途中でもう1つ加える。
         let dx = start();
         dx.change_window_mode(false).unwrap();
         if let Some((x, y)) = position {
@@ -826,36 +838,44 @@ fn 画面モードを戻す途中の操作が入れ子になっても位置を�
         let (weak, step) = (Rc::downgrade(&dx), Rc::new(Cell::new(0)));
         let count = Rc::clone(&step);
         dx.set_hook_win_proc(move |_, message, _, _| {
-            if (message, count.get()) == (WM_DISPLAYCHANGE, 0)
-                || (message, count.get()) == (WM_NCCALCSIZE, 1)
-            {
-                count.set(count.get() + 1);
-                add(&*weak.upgrade()?);
+            let dx = weak.upgrade()?;
+            if (message, count.get()) == (WM_DISPLAYCHANGE, 0) {
+                count.set(1);
+                dx.change_window_mode(true).unwrap();
+                count.set(2);
+                add(&dx);
+            } else if (message, count.get()) == (WM_NCCALCSIZE, 2) {
+                count.set(3);
+                add(&dx);
             }
             None
         });
-        dx.change_window_mode(true).unwrap();
-        assert_eq!(step.get(), 2);
+        dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Native)
+            .unwrap();
+        assert_eq!(step.get(), 3);
+        assert!(dx.window_mode_flag());
         assert_placed(&dx, &device, position);
         assert_eq!(dx.window_size(), Ok((320, 240)));
         drop(dx);
 
-        // フルスクリーンにする配置の途中でウィンドウモードに戻し、その途中で項目を加える。
+        // フルスクリーンにする配置の途中で画面モードを変え、その途中でウィンドウに戻して項目を加える。
         let dx = start();
         dx.set_window_position(50, 60).unwrap();
         let (weak, step) = (Rc::downgrade(&dx), Rc::new(Cell::new(0)));
         let count = Rc::clone(&step);
         dx.set_hook_win_proc(move |_, message, _, _| {
             let dx = weak.upgrade()?;
-            // フルスクリーンにするときの`WM_DISPLAYCHANGE`では、まだ何もしない。
+            // フルスクリーンにするときの配置で、画面モードを変える。
             if message == WM_NCCALCSIZE && count.get() == 0 && !dx.window_mode_flag() {
                 count.set(1);
                 if let Some((x, y)) = position {
                     dx.set_window_position(x, y).unwrap();
                 }
-                dx.change_window_mode(true).unwrap();
+                dx.set_full_screen_resolution_mode(FullScreenResolutionMode::Native)
+                    .unwrap();
             } else if message == WM_DISPLAYCHANGE && count.get() == 1 {
                 count.set(2);
+                dx.change_window_mode(true).unwrap();
                 add(&dx);
             }
             None
