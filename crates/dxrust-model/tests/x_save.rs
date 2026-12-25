@@ -896,3 +896,84 @@ fn 同じフレームの動きは最後のものを保存する() {
     // 最後のものにキーがなければ、動かない。
     assert_eq!(save_anims(vec![]), []);
 }
+
+#[test]
+fn 材質ごとに違うテクスチャを保存する() {
+    let materials = [0, 1, 0].map(|texture| {
+        let mut material = material("m");
+        material.diffuse_layers.push(MaterialLayer {
+            texture: Some(texture),
+            blend_type: LayerBlendType::Translucent,
+        });
+        material
+    });
+    let model = build(SourceModel {
+        materials: materials.to_vec(),
+        textures: vec![texture(Some("p.png")), texture(Some("q.png"))],
+        ..Default::default()
+    });
+    let loaded = reload(&model);
+    let paths: Vec<_> = (loaded.materials().iter())
+        .map(|material| {
+            let texture = material.diffuse_layers[0].texture.unwrap();
+            loaded.textures()[texture].color_file_path.as_deref()
+        })
+        .collect();
+    assert_eq!(paths, [Some("p.png"), Some("q.png"), Some("p.png")]);
+}
+
+#[test]
+fn アニメーションの時間の後のキーは最後の時刻の姿勢になる() {
+    let keys = AnimKeys::Vector(vec![f(0.0, 0.0, 0.0), f(8.0, 0.0, 0.0)]);
+    let translate = key_set(AnimTarget::Translate, &[0.0, 8.0], keys);
+    let model = build(SourceModel {
+        frames: vec![frame("a", None)],
+        anim_sets: vec![AnimSet {
+            max_time: 4.0,
+            ..anim_set("s", vec![anim(0, vec![translate])])
+        }],
+        ..Default::default()
+    });
+    let loaded = reload(&model);
+    let AnimKeys::Matrix4x4(keys) = &loaded.anim_sets()[0].anims[0].key_sets[0].keys else {
+        panic!("{:?}", loaded.anim_sets()[0]);
+    };
+    // 時刻0と8の、X座標。
+    assert_eq!(
+        keys.iter().map(|key| key.m[3][0]).collect::<Vec<_>>(),
+        [0.0, 4.0]
+    );
+}
+
+#[test]
+fn 動かさない値は保存するモデルの初期状態になる() {
+    let target = build(SourceModel {
+        frames: vec![SourceFrame {
+            translate: f(1.0, 2.0, 3.0),
+            ..frame("a", None)
+        }],
+        ..Default::default()
+    });
+    let keys = AnimKeys::Vector(vec![f(2.0, 1.0, 1.0)]);
+    let scale = key_set(AnimTarget::Scale, &[0.0], keys);
+    let source = build(SourceModel {
+        frames: vec![frame("a", None), frame("z", None)],
+        // 対応するフレームがなくても、キーがなければエラーにしない。
+        anim_sets: vec![anim_set("s", vec![anim(0, vec![scale]), anim(1, vec![])])],
+        ..Default::default()
+    });
+    let file = save_x(&target, Some(&source), &SaveXOptions::default()).unwrap();
+    let loaded = load_x(&file, "", &options()).unwrap();
+    let AnimKeys::Matrix4x4(keys) = &loaded.anim_sets()[0].anims[0].key_sets[0].keys else {
+        panic!("{:?}", loaded.anim_sets()[0]);
+    };
+    assert_eq!(
+        keys[0].m,
+        [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ]
+    );
+}

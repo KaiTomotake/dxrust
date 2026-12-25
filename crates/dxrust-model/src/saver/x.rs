@@ -29,6 +29,8 @@ const TIME_MAX: u32 = 0x7fff_ff80;
 struct Limits {
     /// ファイルのバイト数。
     file_size: usize,
+    /// 頂点ごとのボーンの重みの個数。重みは位置が持つので、頂点が同じ位置を使うと、元の個数より増える。
+    weight_num: usize,
     /// アニメーションの行列の個数。
     matrix_num: usize,
     /// アニメーションとフレームの対応を調べる回数。フレームの数と、アニメーションの数の積になる。
@@ -39,6 +41,7 @@ struct Limits {
 
 const LIMITS: Limits = Limits {
     file_size: FILE_MAX_SIZE,
+    weight_num: 1 << 24,
     matrix_num: 1 << 23,
     match_num: 1 << 25,
     key_set_num: 1 << 27,
@@ -84,7 +87,7 @@ impl Default for SaveXOptions {
 ///
 /// - `anim_model`のアニメーションが動かすフレームに当たるものが、`model`にないとき: [`ModelError::AnimTargetNotFound`]
 /// - 時刻のほかに有限でない値があるか、Shift_JISで表せないテクスチャのパスがあるとき: [`ModelError::Unsupported`]
-/// - アニメーションの量が多すぎるときと、ファイルが1GiBを超えるとき: [`ModelError::TooLarge`]
+/// - アニメーションか、頂点ごとのボーンの重みが多すぎるときと、ファイルが1GiBを超えるとき: [`ModelError::TooLarge`]
 pub fn save_x(
     model: &ModelData,
     anim_model: Option<&ModelData>,
@@ -106,16 +109,21 @@ fn save_x_with(
         writer: &mut writer,
         frame_names,
         material_names: Vec::new(),
+        remaining_weight_num: limits.weight_num,
     };
     let has_mesh = options.save_type.has_mesh();
     if has_mesh {
         saver.write_materials()?;
     }
-    saver.write_frames(has_mesh);
+    saver.write_frames(has_mesh)?;
     if options.save_type.has_anim() {
         saver.write_anim_sets(anim_model, options.anim_name_check, limits)?;
     }
     writer.finish()
+}
+
+const fn too_large(reason: &'static str) -> ModelError {
+    ModelError::TooLarge { reason }
 }
 
 /// 名前に使えない文字を`_`に変えて、Shift_JISにする。
@@ -186,6 +194,8 @@ struct Saver<'a> {
     frame_names: Vec<Vec<u8>>,
     /// 材質の番号から引く、ファイルでの名前。
     material_names: Vec<Vec<u8>>,
+    /// これから書ける、頂点ごとのボーンの重みの個数。
+    remaining_weight_num: usize,
 }
 
 impl Saver<'_> {
@@ -231,7 +241,7 @@ impl Saver<'_> {
         Ok(())
     }
 
-    fn write_frames(&mut self, has_mesh: bool) {
+    fn write_frames(&mut self, has_mesh: bool) -> Result<()> {
         // 開いているフレーム。親の直後に子孫が並ぶ。
         let mut opened = Vec::new();
         for (index, frame) in self.model.frames.iter().enumerate() {
@@ -245,16 +255,18 @@ impl Saver<'_> {
             self.writer.matrix(&frame.local_matrix().to_f32());
             self.writer.close();
             if has_mesh && !frame.meshes.is_empty() {
-                self.write_mesh(frame);
+                self.write_mesh(frame)?;
             }
+            self.writer.check_size()?;
         }
         for _ in opened {
             self.writer.close();
         }
+        Ok(())
     }
 
     /// フレームの全てのメッシュを、1つのメッシュとして書く。
-    fn write_mesh(&mut self, frame: &Frame) {
+    fn write_mesh(&mut self, frame: &Frame) -> Result<()> {
         let meshes = &self.model.meshes[frame.meshes.clone()];
         let vertices = || meshes.iter().flat_map(|mesh| &mesh.vertices);
         // メッシュの最初の頂点の番号。
@@ -318,8 +330,9 @@ impl Saver<'_> {
         self.write_skin(
             frame,
             positions.iter().map(|position| frame.weights(position)),
-        );
+        )?;
         self.writer.close();
+        Ok(())
     }
 
     fn write_material_list(&mut self, meshes: &[Mesh]) {
@@ -352,11 +365,14 @@ impl Saver<'_> {
         &mut self,
         frame: &Frame,
         weights: impl Iterator<Item = &'w [crate::BoneWeight]>,
-    ) {
+    ) -> Result<()> {
         // このフレームが使うボーンごとの、頂点の番号と重み。
         let mut bones = vec![Vec::new(); frame.use_skin_bones.len()];
         let mut max_bone_num = 0;
         for (vertex, weights) in weights.enumerate() {
+            self.remaining_weight_num = (self.remaining_weight_num)
+                .checked_sub(weights.len())
+                .ok_or(too_large("保存する頂点の、ボーンの重みの個数"))?;
             let weights = weights.iter().filter(|weight| weight.weight > 0.0);
             max_bone_num = max_bone_num.max(weights.clone().count());
             for weight in weights {
@@ -367,7 +383,7 @@ impl Saver<'_> {
             .filter(|(_, weights)| !weights.is_empty())
             .collect();
         if bones.is_empty() {
-            return;
+            return Ok(());
         }
         self.writer.open("XSkinMeshHeader", b"");
         // 1つの頂点と、1つの面が使うボーンの数の上限、ボーンの数。
@@ -388,7 +404,9 @@ impl Saver<'_> {
                 .list(&weights, |writer, &(_, weight)| writer.float(weight));
             self.writer.matrix(&bone.model_local_matrix);
             self.writer.close();
+            self.writer.check_size()?;
         }
+        Ok(())
     }
 
     fn write_anim_sets(
@@ -400,7 +418,6 @@ impl Saver<'_> {
         let source = anim_model.unwrap_or(self.model);
         // 同じモデルでは、並び順で、全てのフレームが自身に対応する。
         let name_check = name_check && anim_model.is_some();
-        let too_large = |reason| ModelError::TooLarge { reason };
         (source.anim_sets.len())
             .checked_mul(self.model.frames.len() + source.frames.len())
             .filter(|&num| num <= limits.match_num)
@@ -477,7 +494,7 @@ fn is_frame_key_set(key_set: &AnimKeySet) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use dxrust_core::math::{RotationOrder, Vector};
+    use dxrust_core::math::{Matrix, RotationOrder, Vector};
 
     use super::{LIMITS, Limits, SaveXOptions, save_x_with};
     use crate::{
@@ -487,10 +504,16 @@ mod tests {
         AnimSet,
         AnimTarget,
         AnimTimes,
+        BoneWeight,
         ModelData,
         ModelError,
+        SkinBone,
+        SourceCorner,
+        SourceFace,
         SourceFrame,
+        SourceMesh,
         SourceModel,
+        SourcePosition,
     };
 
     /// 2つのフレームを、`key_num`個のキーの組3つで動かすアニメーションが`set_num`個あるモデル。フレームは3つ。
@@ -538,6 +561,7 @@ mod tests {
         };
         let limits = |file_size| Limits {
             file_size,
+            weight_num: 0,
             matrix_num: 4 * 2 * 5,
             // 両方のモデルのフレームは、合わせて6つ。
             match_num: 4 * 6,
@@ -570,8 +594,62 @@ mod tests {
         );
         // `docs/differences.md`に書いた値。
         assert_eq!(LIMITS.file_size, 1 << 30);
+        assert_eq!(LIMITS.weight_num, 1 << 24);
         assert_eq!(LIMITS.matrix_num, 1 << 23);
         assert_eq!(LIMITS.match_num, 1 << 25);
         assert_eq!(LIMITS.key_set_num, 1 << 27);
+    }
+
+    #[test]
+    fn 頂点ごとの重みの上限() {
+        let bone = SkinBone {
+            frame: 0,
+            model_local_matrix: Matrix::IDENTITY,
+        };
+        let positions = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]].map(|[x, y]| SourcePosition {
+            weights: [0, 1].map(|bone| BoneWeight { bone, weight: 0.5 }).to_vec(),
+            ..Vector::new(x, y, 0.0).into()
+        });
+        // 2つの面が、同じ位置を違う法線で使うので、頂点は6つになる。
+        let face = |normal| SourceFace {
+            material: 0,
+            corners: (0..3)
+                .map(|position| SourceCorner {
+                    position,
+                    normal,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let mesh = SourceMesh {
+            positions: positions.to_vec(),
+            normals: vec![Vector::new(0.0, 0.0, 1.0), Vector::new(0.0, 0.0, -1.0)],
+            materials: vec![0],
+            faces: vec![face(0), face(1)],
+            bones: vec![bone; 2],
+            ..Default::default()
+        };
+        let frame = SourceFrame {
+            meshes: vec![mesh],
+            ..Default::default()
+        };
+        let model = SourceModel {
+            frames: vec![frame; 2],
+            materials: vec![Default::default()],
+            ..Default::default()
+        }
+        .build(&Default::default())
+        .unwrap();
+        let save = |weight_num| {
+            let limits = Limits {
+                weight_num,
+                ..LIMITS
+            };
+            save_x_with(&model, None, &SaveXOptions::default(), &limits).map(|_| ())
+        };
+        // 2つのフレームの、6つの頂点が、2つずつ重みを持つ。
+        assert_eq!(save(2 * 6 * 2), Ok(()));
+        let reason = "保存する頂点の、ボーンの重みの個数";
+        assert_eq!(save(2 * 6 * 2 - 1), Err(ModelError::TooLarge { reason }));
     }
 }
