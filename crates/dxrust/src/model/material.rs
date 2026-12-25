@@ -1192,6 +1192,7 @@ impl Dx {
     /// `param`は、不透明度の倍率です。255で元のまま、0で透明になります。[`Dx::set_draw_blend_mode`]と違い、
     /// [`BlendMode::NoBlend`]でもアルファに掛けますが、`NoBlend`では、アルファは色に影響しません。
     /// `blend_mode`が[`BlendMode::Alpha`]でないか、`param`が255でない材質のメッシュは、不透明なメッシュの後に描きます。
+    /// [`Dx::set_model_mesh_draw_blend_mode`]と[`Dx::set_model_mesh_draw_blend_param`]の設定があるメッシュでは、そちらを使います。
     ///
     /// # Errors
     ///

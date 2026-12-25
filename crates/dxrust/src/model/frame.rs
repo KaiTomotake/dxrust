@@ -494,8 +494,8 @@ impl Dx {
 /// 3Dモデルのフレームごとの、表示と色の関数です。
 ///
 /// 設定は、フレームのメッシュと、子孫のフレームのメッシュに影響します。色の倍率と不透明度は、モデル、親のフレーム、
-/// 子のフレームの値をすべて掛けます。色の倍率は、掛けるたびに、-1,000,000から1,000,000の範囲に収めます。
-/// モデルか、親や、その親などのフレームのどれかを表示しない設定にすると、描きません。
+/// 子のフレーム、メッシュの値をすべて掛けます。色の倍率は、掛けるたびに、-1,000,000から1,000,000の範囲に収めます。
+/// モデルか、親や、その親などのフレームか、メッシュのどれかを表示しない設定にすると、描きません。
 ///
 /// [`Dx::set_model_frame_base_visible`]のほかの設定は、[`Dx::duplicate_model`]で作ったモデルでも別々です。
 ///
@@ -694,7 +694,7 @@ impl Dx {
 
     /// フレームか、その子孫のフレームに、半透明の部分があるかを返します。`MV1GetFrameSemiTransState`に当たります。
     ///
-    /// 調べる内容は、[`Dx::model_semi_trans_state`]と同じです。モデルと親のフレームの色の倍率なども反映します。
+    /// 調べる内容は、[`Dx::model_semi_trans_state`]と同じです。モデル、親のフレーム、メッシュの色の倍率なども反映します。
     #[doc(alias = "MV1GetFrameSemiTransState")]
     pub fn model_frame_semi_trans_state(
         &self,
@@ -703,7 +703,9 @@ impl Dx {
     ) -> Result<bool, Error> {
         let (resource, data) = self.model_frame(model, frame_index)?;
         let end = frame_index + 1 + data.frames()[frame_index].total_child_num;
-        Ok(resource.has_semi_trans(frame_index..end))
+        let frames = &data.frames()[frame_index..end];
+        let meshes = frames.iter().flat_map(|frame| frame.meshes.clone());
+        Ok(resource.has_semi_trans(&data, meshes))
     }
 }
 

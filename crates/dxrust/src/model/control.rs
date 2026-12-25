@@ -465,17 +465,17 @@ impl Dx {
     ///
     /// 次のどれかに当てはまるメッシュがあれば、`true`です。表示しないメッシュも調べます。
     ///
-    /// - 材質の合成の方法が、不透明なアルファブレンドでない
-    /// - 材質か頂点の、使う方のディフューズカラーのアルファか、ディフューズカラーの倍率のアルファが1.0でない
+    /// - 合成の方法(メッシュに設定したもの、なければ材質のもの)が、不透明なアルファブレンドでない
+    /// - 材質のディフューズカラーのアルファか、その倍率のアルファが1.0でない。頂点の色を使うメッシュでは、代わりに、頂点の色のアルファが1.0でない
     /// - 不透明度に掛ける値が1.0でない
     /// - ディフューズマップの画像に、半透明の画素がある
     ///
-    /// 倍率と不透明度には、フレームに設定した値も掛けます。
+    /// 倍率と不透明度には、フレームとメッシュに設定した値も掛けます。
     #[doc(alias = "MV1GetSemiTransState")]
     pub fn model_semi_trans_state(&self, model: &Model) -> Result<bool, Error> {
         let resource = model.0.get(self.enter())?;
-        let frame_num = resource.base.data.borrow().frames().len();
-        Ok(resource.has_semi_trans(0..frame_num))
+        let data = resource.base.data.borrow();
+        Ok(resource.has_semi_trans(&data, 0..data.meshes().len()))
     }
 
     /// 材質の番号の順に描くモデルかを返します。`MV1GetMaterialNumberOrderFlag`に当たります。
@@ -573,7 +573,7 @@ impl Dx {
     ///
     /// `true`にすると、描画先のアルファも、アルファが掛かった色の画像として正しい値になります。
     /// 透明な画像を描画先にして、後で[`BlendMode::PmaAlpha`](crate::BlendMode::PmaAlpha)で描くときに使います。
-    /// 材質の合成の方法が、アルファブレンドと加算のときだけに影響します。
+    /// 合成の方法(メッシュに設定したもの、なければ材質のもの)が、アルファブレンドと加算のときだけに影響します。
     #[doc(alias = "MV1SetUseDrawMulAlphaColor")]
     pub fn set_model_use_draw_mul_alpha_color(
         &self,
