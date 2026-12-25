@@ -25,7 +25,8 @@
 | `crates/dxrust-model/src/collision.rs` | 参照用メッシュの三角形と、線分、球、カプセル、三角形の当たり判定 |
 | `crates/dxrust-model/src/physics/` | 物理演算。剛体とフレームの対応と、実行中に計算する`ModelPhysics`は`mod.rs`、時間を進める処理は`world.rs`、木の形につながる関節の計算は`forest.rs`、1つの関節は`joint.rs`、形は`shape.rs`、接触の検出は`contact.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
-| `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、PMXは`pmx.rs`、両方に共通する処理は`mmd.rs`、VMDは`vmd.rs`、MMDの形式のIKと付与は`mmd_ik.rs`、剛体の読み込みと、読み込むときの物理演算は`mmd_physics.rs` |
+| `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、PMXは`pmx.rs`、両方に共通する処理は`mmd.rs`、VMDは`vmd.rs`、Xファイルは`x.rs`、MMDの形式のIKと付与は`mmd_ik.rs`、剛体の読み込みと、読み込むときの物理演算は`mmd_physics.rs` |
+| `crates/dxrust-model/src/saver/` | MV1以外の形式の保存。Xファイルは`x.rs` |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
 | `crates/dxrust/src/com.rs` | COMの寿命 |
@@ -284,6 +285,9 @@ MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel:
 VMDは、MMDの形式のモデルと一緒に読みます。ファイルを探すのは`model/motion.rs`、動きをアニメーションに変えるのは
 `loader/vmd.rs`の`MotionTarget`です。IKと、別のボーンの動きを加えるPMXの「付与」は、読み込むときに`IkRig`がコマごとに`PoseStep`の順に計算して、キーにします。
 再生では、ほかのアニメーションと同じように扱います。キーの個数は`KeyBudget`がモデルごとに、IKと付与の計算の量は`IkRig`が動きのファイルごとに数えて、上限を超えればエラーにします。
+
+Xファイルは、`x/token.rs`の`Tokens`が、テキスト形式とバイナリ形式の違いを吸収します。`x/object.rs`の`Document`が、使うテンプレートの
+オブジェクトだけを、番号で親子をたどれる並びにし、`x.rs`の`Builder`がそれを`SourceModel`にします。
 
 モデルの描画は、次の順に進みます。
 
