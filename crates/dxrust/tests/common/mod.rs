@@ -18,7 +18,7 @@ pub mod sprite;
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Mutex,
         MutexGuard,
@@ -31,16 +31,26 @@ use std::{
 use dxrust::{
     DxBuilder,
     testing::Image,
-    windows::Win32::{
-        Foundation::{LPARAM, RECT, WPARAM},
-        UI::WindowsAndMessaging::{
-            GetClientRect,
-            MSG,
-            PM_REMOVE,
-            PeekMessageW,
-            PostMessageW,
-            WM_QUIT,
+    windows::{
+        Win32::{
+            Foundation::{HMODULE, LPARAM, RECT, WPARAM},
+            System::LibraryLoader::{
+                BeginUpdateResourceW,
+                EndUpdateResourceW,
+                LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE,
+                LoadLibraryExW,
+                UpdateResourceW,
+            },
+            UI::WindowsAndMessaging::{
+                GetClientRect,
+                MSG,
+                PM_REMOVE,
+                PeekMessageW,
+                PostMessageW,
+                WM_QUIT,
+            },
         },
+        core::{HSTRING, PCWSTR},
     },
 };
 
@@ -163,5 +173,21 @@ impl Drop for TempDir {
         if !std::thread::panicking() {
             result.unwrap();
         }
+    }
+}
+
+/// 1つのリソースを加えた実行ファイルを`dir`に作り、データとして読み込む。使い終わったら`FreeLibrary`で解放する。
+pub fn resource_module(dir: &Path, kind: PCWSTR, name: PCWSTR, data: &[u8]) -> HMODULE {
+    let file = dir.join("module.exe");
+    fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+    let path = HSTRING::from(file.as_path());
+    // SAFETY: 名前と種類は終端付きの文字列で、データは呼び出しの間有効である。
+    // 読み込んだファイルは、データとして読むだけで、コードは実行しない。
+    unsafe {
+        let update = BeginUpdateResourceW(&path, true).unwrap();
+        let address = data.as_ptr().cast();
+        UpdateResourceW(update, kind, name, 0, Some(address), data.len() as u32).unwrap();
+        EndUpdateResourceW(update, false).unwrap();
+        LoadLibraryExW(&path, None, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE).unwrap()
     }
 }

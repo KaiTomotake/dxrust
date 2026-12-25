@@ -10,6 +10,7 @@ mod file;
 pub mod geometry;
 mod image;
 pub mod math;
+mod midi;
 mod private_profile;
 mod random;
 mod rect;
@@ -64,6 +65,7 @@ pub use image::{
     TextureFormat,
     TextureImage,
 };
+pub use midi::{MidiError, MidiSequencer, MidiSong};
 pub use private_profile::PrivateProfile;
 pub use random::RandHandle;
 pub use rect::{Rect, RectF};

@@ -1,4 +1,4 @@
-use crate::{ArchiveError, CharCodeError, FileError, SoundDataError};
+use crate::{ArchiveError, CharCodeError, FileError, MidiError, SoundDataError};
 
 /// OSに依存しない処理で起きるエラーです。
 ///
@@ -32,6 +32,9 @@ pub enum Error {
     /// 音のデータのエラーです。
     #[error(transparent)]
     Sound(#[from] SoundDataError),
+    /// MIDIファイルのデータのエラーです。
+    #[error(transparent)]
+    Midi(#[from] MidiError),
     /// DXアーカイブの内容のエラーです。
     #[error(transparent)]
     Archive(#[from] ArchiveError),

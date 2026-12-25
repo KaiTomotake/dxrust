@@ -34,6 +34,11 @@ pub enum HandleType {
     /// 音([`Sound`](crate::Sound))。
     #[doc(alias = "DX_HANDLETYPE_SOUND")]
     Sound,
+    /// 曲([`Music`](crate::Music))。
+    ///
+    /// MIDI以外のファイルから作った曲は、[`Sound`](Self::Sound)としても数えます。
+    #[doc(alias = "DX_HANDLETYPE_MUSIC")]
+    Music,
     /// 標本を追加しながら再生するプレイヤー([`SoftSoundPlayer`](crate::SoftSoundPlayer))。
     ///
     /// 原典では、標本を操作できる音も同じ種類として数えます。[`SoftSound`](crate::SoftSound)は
