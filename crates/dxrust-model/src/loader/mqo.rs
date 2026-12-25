@@ -34,8 +34,10 @@ use crate::{
 
 pub const MAGIC: &[u8] = b"Metasequoia Document";
 
-/// 鏡の面の上にあるとみなす座標の、オブジェクトの座標の最大値に対する割合。
-const MIRROR_TOLERANCE: f32 = 1e-6;
+/// 鏡の面の上にあるとみなす座標の、座標の計算で足した値の大きさの合計に対する割合。
+///
+/// 32ビットの小数で書かれた頂点を、オブジェクトの座標に直すときの誤差を見込む。
+const MIRROR_TOLERANCE: f64 = 1e-6;
 
 /// `visible`の、表示することを表す値。
 const VISIBLE: i64 = 15;
@@ -71,7 +73,7 @@ const VISIBLE: i64 = 15;
 /// - MQOファイルでも、MQOファイルの入ったZIPファイルでもないとき: [`ModelError::UnknownFormat`]
 /// - テキスト形式でないときと、頂点がバイナリ形式のとき: [`ModelError::Unsupported`]
 /// - データが壊れているとき: [`ModelError::Corrupted`]
-/// - 展開した内容が大きすぎるときと、圧縮や鏡面で面が増えすぎるとき: [`ModelError::TooLarge`]
+/// - 展開した内容が大きすぎるときと、圧縮や鏡面で面などが増えすぎるとき: [`ModelError::TooLarge`]
 pub fn load_mqo(file_image: &[u8], name: &str, options: &LoadModelOptions) -> Result<ModelData> {
     let extracted;
     let (text, char_code_format) = if file_image.starts_with(ZIP_MAGIC) {
@@ -479,6 +481,8 @@ impl Faces {
     }
 }
 
+const BAD_POSITION: ModelError =
+    ModelError::corrupted("オブジェクトの変換か頂点の座標が、小さすぎるか大きすぎます");
 const NO_VERTEX: ModelError = ModelError::corrupted("面の頂点がありません");
 
 /// オブジェクトから、モデルを組み立てる。
@@ -534,25 +538,45 @@ impl<'a> Builder<'a> {
             frame.parent = Some(*parent);
             matrix = matrix * *parent_matrix;
         }
+        if !matrix
+            .m
+            .as_flattened()
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Err(BAD_POSITION);
+        }
         self.parents.push((self.model.frames.len(), matrix));
 
         if let Some(mut mesh) = self.mesh(&object)? {
             // ファイルの頂点は、親や、このオブジェクトの変換を済ませた、モデルの座標で書かれている。
-            const BAD_POSITION: ModelError =
-                ModelError::corrupted("オブジェクトの変換か頂点の座標が、小さすぎるか大きすぎます");
             let inverse = matrix.inverse().ok_or(BAD_POSITION)?;
+            // 頂点ごとの、鏡の面から離れている軸。ほかの軸の向きに映しても、同じ位置とみなす。
+            let mut movable = Vec::with_capacity(mesh.positions.len());
             for SourcePosition { position, .. } in &mut mesh.positions {
-                *position = VectorD::from(*position).transform(&inverse).to_f32();
+                let source = VectorD::from(*position);
+                let local = source.transform(&inverse);
+                *position = local.to_f32();
                 if ![position.x, position.y, position.z]
                     .iter()
                     .all(|v| v.is_finite())
                 {
                     return Err(BAD_POSITION);
                 }
+                let is_apart = |axis: usize, value: f64| {
+                    // `value`は、これらを足した値。
+                    let terms = [source.x, source.y, source.z, 1.0]
+                        .into_iter()
+                        .zip(&inverse.m)
+                        .map(|(value, row)| (value * row[axis]).abs());
+                    let tolerance = terms.sum::<f64>() * MIRROR_TOLERANCE;
+                    u32::from(value.abs() > tolerance) << axis
+                };
+                movable.push(is_apart(0, local.x) | is_apart(1, local.y) | is_apart(2, local.z));
             }
             // 2は、左右をつないだ鏡面。つなぐ面は作らない。
             if matches!(object.mirror, 1 | 2) {
-                self.mirror(&mut mesh, object.mirror_axis)?;
+                self.mirror(&mut mesh, &movable, object.mirror_axis)?;
             }
             frame.meshes.push(mesh);
         }
@@ -633,7 +657,8 @@ impl<'a> Builder<'a> {
     /// `axis`の軸の向きに、鏡に映した面を加える。
     ///
     /// `axis`は、1がX軸、2がY軸、4がZ軸で、2つ以上の軸は、それらの和で表す。
-    fn mirror(&mut self, mesh: &mut SourceMesh, axis: i64) -> Result<()> {
+    /// `movable`は、頂点ごとの、鏡の面から離れている軸。
+    fn mirror(&mut self, mesh: &mut SourceMesh, movable: &[u32], axis: i64) -> Result<()> {
         let flips: Vec<_> = (1..8)
             .filter(|flip| i64::from(*flip) & axis == i64::from(*flip))
             .collect();
@@ -644,19 +669,6 @@ impl<'a> Builder<'a> {
 
         let vertex_num = mesh.positions.len();
         let face_num = mesh.faces.len();
-        // 鏡の面の上の頂点も、回転したオブジェクトでは、座標がちょうど0にならない。
-        let max = (mesh.positions.iter())
-            .flat_map(|SourcePosition { position: v, .. }| [v.x, v.y, v.z])
-            .fold(0.0, |max: f32, value| max.max(value.abs()));
-        let min = max * MIRROR_TOLERANCE;
-        // 頂点ごとの、鏡の面から離れている軸。ほかの軸の向きに映しても、同じ位置とみなす。
-        let movable: Vec<_> = (mesh.positions.iter())
-            .map(|position| {
-                let Vector { x, y, z } = position.position;
-                let is_apart = |value: f32| u32::from(value.abs() > min);
-                is_apart(x) | is_apart(y) << 1 | is_apart(z) << 2
-            })
-            .collect();
         // 映した頂点の、最初の番号。0は、元の頂点。
         let mut starts = [0; 8];
         for flip in flips {

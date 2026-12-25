@@ -875,9 +875,10 @@ fn 鏡の面の上の頂点を共有する() {
 
 #[test]
 fn 回転したオブジェクトでも鏡の面の上の頂点を共有する() {
-    let position_num = |rotation: &str, vertices: &str| {
+    // 映した面も含めて、使う頂点の個数。
+    let position_num = |axis: i32, transform: &str, vertices: &str| {
         let model = load_object(&format!(
-            "rotation {rotation} mirror 1 mirror_axis 4 vertex 3 {{ {vertices} }} face 1 {{ 3 V(0 1 2) }}"
+            "{transform} mirror 1 mirror_axis {axis} vertex 3 {{ {vertices} }} face 1 {{ 3 V(0 1 2) }}"
         ));
         let mut used: Vec<_> = (model.meshes()[0].vertices.iter())
             .map(|vertex| vertex.position)
@@ -886,23 +887,44 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
         used.dedup();
         used.len()
     };
-    // X軸で45度回した鏡の面では、Y座標とZ座標の大きさが等しい。面の上の2つの頂点だけを共有する。
-    let turned = [
-        "0 1.1 1.1  3 0.7 0.7  0 5 0",
-        "0 1.1 -1.1  3 0.7 -0.7  0 5 0",
-    ];
-    let mut nums = turned.map(|vertices| position_num("0 45 0", vertices));
-    nums.sort_unstable();
-    assert_eq!(nums, [4, 6]);
-    // 鏡の面から離れた頂点は、近くても共有しない。座標の最大値は1000。
-    assert_eq!(
-        position_num("0 0 0", "1000 0 0.0009  0 1 0  1 1 -0.0009"),
-        3
-    );
-    assert_eq!(
-        position_num("0 0 0", "1000 0 0.0011  0 1 0  1 1 -0.0011"),
-        5
-    );
+    // X軸で45度回した鏡の面では、Y座標とZ座標が等しい。最後の頂点は、面の上にない。
+    let turned = "rotation 0 45 0";
+    assert_eq!(position_num(4, turned, "0 1.1 1.1  3 0.7 0.7  0 5 0"), 4);
+    assert_eq!(position_num(4, turned, "0 1.1 -1.1  3 0.7 -0.7  0 5 0"), 6);
+    // 誤差は、頂点の座標と、平行移動の大きさに比例する。ここでは、足した値の合計は2000なので、0.002まで。
+    for (axis, sign) in [(1, 1), (2, 1), (4, 1), (1, -1), (2, -1), (4, -1)] {
+        let vector = |value: f64, [a, b]: [f64; 2]| {
+            let value = value * f64::from(sign);
+            match axis {
+                1 => format!("{value} {a} {b} "),
+                2 => format!("{a} {value} {b} "),
+                _ => format!("{a} {b} {value} "),
+            }
+        };
+        let transform = format!("translation {}", vector(1000.0, [0.0, 0.0]));
+        for (distance, expected) in [(0.0018, 4), (-0.0018, 4), (0.0022, 6), (-0.0022, 6)] {
+            let vertices = vector(1000.0 + distance, [0.0, 0.0])
+                + &vector(1000.0 + distance, [3.0, 1.0])
+                + &vector(1005.0, [1.0, 2.0]);
+            let num = position_num(axis, &transform, &vertices);
+            assert_eq!(num, expected, "{axis} {sign} {distance}");
+        }
+    }
+    // 回転したオブジェクトでは、鏡の面に沿った座標の大きさにも比例する。
+    // 距離はY座標とZ座標の差の0.7071倍、合計は2000の0.7071倍になる。
+    for (z, expected) in [
+        ("1000.0018", 5),
+        ("1000.0022", 6),
+        ("999.9982", 5),
+        ("999.9978", 6),
+    ] {
+        let vertices = format!("0 1000 {z}  3 5 0  0 7 0");
+        assert_eq!(position_num(4, turned, &vertices), expected, "{z}");
+    }
+    // 映す軸の座標に誤差がなければ、ほかの軸の座標がどれほど大きくても、離れた頂点は共有しない。
+    assert_eq!(position_num(1, "", "0 0 0  0 2000000 0  1 0 0"), 4);
+    assert_eq!(position_num(2, "scale 1e-7 1 1", "0 0 0  0 1 0  1 0 0"), 4);
+    assert_eq!(position_num(1, "", "0 0 0  0 1 0  1e-9 0 0"), 4);
 }
 
 #[test]
@@ -1248,6 +1270,17 @@ fn mqozファイルの誤りを返す() {
         .unwrap();
     second[header + 1] = b'X';
     assert_eq!(load_bytes(&second), Err(BROKEN_ZIP));
+    // 記録された大きさより長ければ、検査の値がその大きさまでの内容と合っていても、エラーになる。
+    let mut long = zip(&[ZipFile::new("a.mqo", &[&*text, b"    "].concat())], b"");
+    let long_directory = (long.windows(4))
+        .rposition(|bytes| bytes == b"PK\x01\x02")
+        .unwrap();
+    for range in [16..20, 24..28] {
+        let from = directory + range.start..directory + range.end;
+        long[long_directory + range.start..long_directory + range.end]
+            .copy_from_slice(&bytes[from]);
+    }
+    assert_eq!(load_bytes(&long), Err(mismatch.clone()));
     // 記録された大きさを超えたら、残りは展開しない。後半がなくても、展開の失敗にはならない。
     let mut state = 1_u32;
     let noise: Vec<_> = (0..300_000)
@@ -1375,7 +1408,23 @@ fn 項目の名前の大文字と小文字を区別しない() {
 #[test]
 fn 大きすぎる座標はエラーになる() {
     for body in [
+        "translation 0 1e39 0",
+        "rotation 1e999 0 0",
+        "scale 1 1 1e999",
+    ] {
+        assert_eq!(
+            object_error(body),
+            corrupted("オブジェクトの変換か頂点の座標が、小さすぎるか大きすぎます"),
+            "{body}"
+        );
+    }
+    for body in [
         "vertex 1 { 1e999 0 0 }".to_owned(),
+        "vertex 1 { 0 1e999 0 }".to_owned(),
+        // 無限大どうしを足すと、数でない値になる。
+        "vertex 1 { 1e999 1e999 0 }".to_owned(),
+        "scale 1 1e-38 1 vertex 3 { 0 10 0 0 1 0 1 0 0 }".to_owned(),
+        "scale 1 1 1e-38 vertex 3 { 0 0 10 0 1 0 1 0 0 }".to_owned(),
         "translation 1e39 0 0".to_owned(),
         "rotation 0 1e999 0".to_owned(),
         // 逆の変換で、32ビットの小数に収まらなくなる。
