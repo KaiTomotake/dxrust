@@ -171,7 +171,8 @@ impl<'a> File<'a> {
 /// 読めない部分がある名前を、文字に直す長さの上限。
 const BROKEN_NAME_MAX_SIZE: usize = 4096;
 
-fn decode_lossy(mut bytes: &[u8], format: CharCodeFormat) -> Result<String, ModelError> {
+/// 読めない部分をU+FFFDにして、文字列に直す。
+pub fn decode_lossy(mut bytes: &[u8], format: CharCodeFormat) -> Result<String, ModelError> {
     let mut text = String::new();
     loop {
         let offset = match format.decode(bytes) {
@@ -286,6 +287,11 @@ impl<'a> Cursor<'a, '_> {
         u32: u32,
         i32: i32,
         f32: f32,
+    }
+
+    /// 続くデータがないか。
+    pub fn is_empty(&self) -> bool {
+        self.rest.is_empty()
     }
 
     /// `size`バイトを読み、読んだ量に数える。

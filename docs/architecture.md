@@ -21,6 +21,7 @@
 | `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、フレームの検索や範囲は`frame.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
 | `crates/dxrust-model/src/animation/` | アニメーションとシェイプの計算。取り付けたアニメーションの状態は`attach.rs`、キーの補間は`key.rs`、フレームの姿勢と合成は`pose.rs`、シェイプの強さと頂点の変化は`shape.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
+| `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、VMDは`vmd.rs`、MMDの形式のIKは`mmd_ik.rs` |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
 | `crates/dxrust/src/com.rs` | COMの寿命 |
@@ -92,7 +93,7 @@
 | `crates/dxrust/src/font/mask.rs` | マスク画面への文字列の描画 |
 | `crates/dxrust/src/font/measure.rs` | 文字列の大きさと、文字ごとの位置を調べる関数 |
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
-| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、アニメーションは`animation.rs`、シェイプは`shape.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、描画する関数は`draw.rs` |
+| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、アニメーションは`animation.rs`、シェイプは`shape.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、形式ごとの読み込みとVMDファイルの検索は`motion.rs`、描画する関数は`draw.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。ストリーム再生のスレッドと、音をつなぐ関数は`stream.rs`、機器への出力は`backend/` |
 | `crates/dxrust/src/music/` | 曲のハンドル`Music`と、MIDIの演奏。演奏するスレッドは`player.rs`、OSの音源への出力は`midi_out.rs` |
@@ -241,8 +242,12 @@ OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け�
 1枚の画像がなくてもモデルを使えるようにするための例外です。
 
 MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel::build`で`ModelData`にします。面の三角形への分割、
-法線の計算、ボーンの数による分割は`build`が行います。形式の判定は、`Dx::load_model_with_options`と`load_model_from_mem`の
-`load_mv1`の呼び出しに加えます。テクスチャの画像は、どの形式でも`model/texture/loader.rs`で読みます。
+法線の計算、ボーンの数による分割は`build`が行います。形式の判定は`ModelFormat::detect`、形式ごとの処理の呼び出しは、`dxrust`の
+`model/motion.rs`の`load_model_data`に加えます。テクスチャの画像は、どの形式でも`model/texture/loader.rs`で読みます。
+
+VMDは、MMDの形式のモデルと一緒に読みます。ファイルを探すのは`model/motion.rs`、動きをアニメーションに変えるのは
+`loader/vmd.rs`の`MotionTarget`です。IKは、読み込むときに`IkRig`がコマごとに計算して、回転のキーにします。
+再生では、ほかのアニメーションと同じように扱います。キーの個数は`KeyBudget`がモデルごとに、IKの計算の量は`IkRig`が動きのファイルごとに数えて、上限を超えればエラーにします。
 
 モデルの描画は、次の順に進みます。
 

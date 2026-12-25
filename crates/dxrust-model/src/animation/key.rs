@@ -267,7 +267,7 @@ impl ModelData {
     }
 }
 
-pub(super) fn lerp(now: f64, next: f64, rate: f64) -> f64 {
+pub(crate) fn lerp(now: f64, next: f64, rate: f64) -> f64 {
     if rate == 0.0 {
         // 次の値が有限でなくても、今の値を変えない。
         return now;
@@ -287,7 +287,7 @@ pub(super) fn lerp_matrix(now: &MatrixD, next: &MatrixD, rate: f64) -> MatrixD {
 }
 
 /// 球面線形補間。2つの回転を、近い側の向きで結ぶ。
-pub(super) fn slerp(now: Quaternion, next: Quaternion, rate: f64) -> QuaternionD {
+pub(crate) fn slerp(now: Quaternion, next: Quaternion, rate: f64) -> QuaternionD {
     let (now, next) = (QuaternionD::from(now), QuaternionD::from(next));
     let dot = now.x * next.x + now.y * next.y + now.z * next.z + now.w * next.w;
     // 符号を変えたクォータニオンは、同じ回転を表す。
