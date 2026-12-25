@@ -26,7 +26,7 @@ use common::{
     poster,
     scene::{self, ortho, set_ortho_camera},
     shader,
-    window::{ColorWindow, client_rect, handle, send, wait_screen},
+    window::{ColorWindow, bring_to_top, client_rect, handle, send, wait_screen},
 };
 use dxrust::{
     AlphaMasked,
@@ -201,6 +201,7 @@ fn 描画と表示の失敗を区別してデバイスを作り直す() {
 fn 表示だけが失敗しても作り直す() {
     let _lock = common::lock();
     let dx = init();
+    bring_to_top(handle(&dx));
     let user = image(320, 240, |_, _| RED);
     lose_device(&dx, DXGI_ERROR_DEVICE_RESET).unwrap();
     dx.screen_flip_user_screen_image(&user).unwrap();
@@ -1211,6 +1212,7 @@ fn 作り直しに失敗したら次の表示でもう一度作り直す() {
 fn 画像を戻す関数の中で画面を表示する() {
     let _lock = common::lock();
     let dx = init();
+    bring_to_top(handle(&dx));
     let graph = pattern_graph(&dx, 1);
     let calls = Rc::new(Cell::new(0));
     let count = Rc::clone(&calls);
@@ -1658,6 +1660,7 @@ fn 表示先のウィンドウを残す() {
     let _lock = common::lock();
     let dx = init();
     let window = ColorWindow::new(Rect::new(400, 300, 600, 400), BLUE);
+    bring_to_top(window.0);
     dx.set_screen_flip_target_window(window.0, 1.0, 1.0)
         .unwrap();
     recover(&dx);
@@ -1756,6 +1759,7 @@ fn モデルの頂点とテクスチャを作り直す() {
 fn 停止中に表示する画像を残す() {
     let _lock = common::lock();
     let dx = init();
+    bring_to_top(handle(&dx));
     dx.load_pause_graph(&image(320, 240, |_, _| BLUE)).unwrap();
     recover(&dx);
     clear(&dx, RED);

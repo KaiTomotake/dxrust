@@ -54,9 +54,14 @@ use dxrust::{
                     GetClientRect,
                     GetWindowLongPtrW,
                     GetWindowRect,
+                    HWND_TOPMOST,
                     RegisterClassW,
+                    SWP_NOACTIVATE,
+                    SWP_NOMOVE,
+                    SWP_NOSIZE,
                     SendMessageW,
                     SetWindowLongPtrW,
+                    SetWindowPos,
                     WINDOW_EX_STYLE,
                     WINDOW_STYLE,
                     WM_DROPFILES,
@@ -197,6 +202,13 @@ pub fn redraw(hwnd: HWND) {
 
 pub fn handle(dx: &Dx) -> HWND {
     dx.main_window_handle().unwrap()
+}
+
+/// ほかのウィンドウに隠れないように、最も手前に置く。画面の画素を読む前に使う。
+pub fn bring_to_top(hwnd: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: 有効なウィンドウの、重なりの順だけを変える。
+    unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) }.unwrap();
 }
 
 pub fn to_rect(rect: RECT) -> Rect {
