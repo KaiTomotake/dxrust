@@ -43,7 +43,7 @@ use super::{
 };
 use crate::{
     error::{OsError, OsResultExt as _},
-    media_foundation::{OpenError, Reader, Sample, SharedFile, number, subtype},
+    media_foundation::{FreeThreaded, OpenError, Reader, Sample, SharedFile, number, subtype},
 };
 
 /// 2つの値をまとめた属性を読む。
@@ -301,7 +301,7 @@ fn select<T>(
 
 /// 復号した映像の標本。
 struct Picture {
-    sample: IMFSample,
+    sample: FreeThreaded<IMFSample>,
     layout: Layout,
 }
 
@@ -408,7 +408,7 @@ impl VideoDecoder {
         }
         let frame = self.info.rate.frame_of_timestamp(sample.timestamp);
         let picture = Picture {
-            sample: sample.sample,
+            sample: FreeThreaded(sample.sample),
             layout: self.layout,
         };
         Ok(Some((frame, picture)))

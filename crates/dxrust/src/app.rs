@@ -2,6 +2,7 @@ use std::{io::Write as _, rc::Rc};
 
 use crate::{
     Error,
+    async_load::{AsyncLoadConfig, AsyncLoadState},
     callback::PanicStore,
     com::Com,
     file::{FileConfig, FileState},
@@ -37,6 +38,7 @@ pub struct DxBuilder {
     pub(crate) sound: SoundConfig,
     pub(crate) music: MusicConfig,
     pub(crate) text_input: TextInputConfig,
+    pub(crate) async_load: AsyncLoadConfig,
 }
 
 impl DxBuilder {
@@ -59,6 +61,7 @@ impl DxBuilder {
         self.font.validate()?;
         self.input.validate()?;
         self.sound.validate()?;
+        self.async_load.validate()?;
         let file = FileState::new(&self.file)?;
         let graphics = GraphicsState::new(&self.graphics, self.window.draw_screen_size())?;
 
@@ -91,6 +94,7 @@ impl DxBuilder {
                 network: NetworkState::default(),
                 system: SystemState::new(),
                 text_input: TextInputState::new(&self.text_input),
+                async_load: AsyncLoadState::new(&self.async_load),
                 handles: Rc::default(),
                 #[cfg(feature = "testing")]
                 message_hook: Default::default(),
@@ -137,6 +141,8 @@ impl Dx {
     }
 
     /// 終了処理をします。`DxLib_End`に当たります。
+    ///
+    /// [`Dx::async_load`]で始めた、進んでいる読み込みがあれば、その処理が終わるまで待ちます。[`Dx`]を破棄したときも同じです。
     ///
     /// # Errors
     ///
@@ -198,6 +204,7 @@ pub(crate) struct Inner {
     pub(crate) network: NetworkState,
     pub(crate) system: SystemState,
     pub(crate) text_input: TextInputState,
+    pub(crate) async_load: Rc<AsyncLoadState>,
     pub(crate) handles: Rc<HandleList>,
     #[cfg(feature = "testing")]
     pub(crate) message_hook: std::cell::RefCell<Option<crate::testing::MessageHook>>,
@@ -217,6 +224,8 @@ impl Inner {
 
     /// 終了処理。2回目以降は何もしない。
     fn shut_down(&self) -> Result<(), Error> {
+        // 作業スレッドは、ほかの分野の状態を使うことがあるため、先に終わらせる。
+        self.async_load.shut_down(&self.panics);
         self.release_window_hooks();
         self.release_input();
         self.release_text_input();

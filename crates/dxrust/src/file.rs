@@ -116,12 +116,7 @@ impl Dx {
     /// - ファイルを開けないときは[`FileError::Open`]。
     /// - 開いた後に大きさを調べられないときは[`FileError::Io`]。
     pub fn file_read_open(&self, path: impl AsRef<Path>) -> Result<FileRead, Error> {
-        let path = path.as_ref();
-        let stream = self
-            .stream_function()
-            .open(path)
-            .map_err(|error| FileError::open(path, error))?;
-        Ok(FileRead::new(stream)?)
+        self.loader().file_read_open(path.as_ref())
     }
 
     /// ファイルの大きさをバイト数で返します。`FileRead_size`に当たります。
@@ -211,6 +206,13 @@ impl Dx {
         let file = &self.enter().file;
         let stream_function = file.stream_function.borrow().clone();
         stream_function.unwrap_or_else(|| file.archive.stream_function())
+    }
+
+    /// `stream_function`と同じ。ただし、後でDXアーカイブの設定を変えても、影響しない。
+    pub(crate) fn stream_function_copy(&self) -> Arc<dyn StreamFunction> {
+        let file = &self.enter().file;
+        let stream_function = file.stream_function.borrow().clone();
+        stream_function.unwrap_or_else(|| file.archive.stream_function_copy())
     }
 
     /// パスをフルパスに変換します。`ConvertFullPath`に当たります。

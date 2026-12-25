@@ -467,6 +467,38 @@ impl Graphics {
     }
 }
 
+/// マスクにする画像を読み込む設定。
+pub(super) fn mask_options() -> GraphOptions {
+    GraphOptions {
+        alpha_image_load: false,
+        ..Default::default()
+    }
+}
+
+/// `image`の全体から、マスクを作る。
+pub(super) fn whole_mask(image: &BaseImage) -> Result<Mask, Error> {
+    Mask::from_base_image(image, image.rect()).map_err(image_error)
+}
+
+/// `image`を分割したマスクを作る。`division`は、先に確かめておく。
+pub(super) fn divided_masks(
+    image: &BaseImage,
+    division: &GraphDivision,
+) -> Result<Vec<Mask>, Error> {
+    let areas = division
+        .areas(image.width(), image.height(), false)
+        .map_err(image_error)?;
+    let mut masks = Vec::new();
+    masks.try_reserve_exact(areas.len()).map_err(|_| {
+        let bytes = areas.len().saturating_mul(size_of::<Mask>());
+        image_error(ImageError::OutOfMemory { bytes })
+    })?;
+    for area in areas {
+        masks.push(Mask::from_base_image(image, area.pixels).map_err(image_error)?);
+    }
+    Ok(masks)
+}
+
 /// マスクの読み込みと作成の関数です。
 ///
 /// 画像の青の成分を、マスクの値にします。アルファと、名前に`_a`を付けたアルファマスクのファイルは使いません。
@@ -518,8 +550,7 @@ impl Dx {
     /// - メモリが足りないとき: [`ImageError::OutOfMemory`]
     #[doc(alias = "CreateMaskFromMem")]
     pub fn create_mask(&self, source: &(impl GraphSource + ?Sized)) -> Result<Mask, Error> {
-        let image = self.mask_source(source)?;
-        Mask::from_base_image(&image, image.rect()).map_err(image_error)
+        whole_mask(&self.mask_source(source)?)
     }
 
     /// `source`の画像を分割してマスクを作ります。`CreateDivMaskFromMem`に当たります。
@@ -540,28 +571,12 @@ impl Dx {
     ) -> Result<Vec<Mask>, Error> {
         self.enter();
         division.check()?;
-        let image = self.mask_source(source)?;
-        let areas = division
-            .areas(image.width(), image.height(), false)
-            .map_err(image_error)?;
-        let mut masks = Vec::new();
-        masks.try_reserve_exact(areas.len()).map_err(|_| {
-            let bytes = areas.len().saturating_mul(size_of::<Mask>());
-            image_error(ImageError::OutOfMemory { bytes })
-        })?;
-        for area in areas {
-            masks.push(Mask::from_base_image(&image, area.pixels).map_err(image_error)?);
-        }
-        Ok(masks)
+        divided_masks(&self.mask_source(source)?, division)
     }
 
     fn mask_source(&self, source: &(impl GraphSource + ?Sized)) -> Result<BaseImage, Error> {
         self.enter();
-        let options = GraphOptions {
-            alpha_image_load: false,
-            ..Default::default()
-        };
-        let data = source.graph_data(self, &options)?;
+        let data = source.graph_data(self, &mask_options())?;
         self.enter();
         data.image.into_base_image().map_err(image_error)
     }

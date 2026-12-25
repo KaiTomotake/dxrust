@@ -109,6 +109,8 @@
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。ストリーム再生のスレッドと、音をつなぐ関数は`stream.rs`、OSのコーデックは`codec.rs`、`acm.rs`、`media_foundation.rs`、機器への出力は`backend/` |
 | `crates/dxrust/src/music/` | 曲のハンドル`Music`と、MIDIの演奏。演奏するスレッドは`player.rs`、OSの音源への出力は`midi_out.rs` |
 | `crates/dxrust/src/movie/` | 動画ハンドル`Movie`と、動画を開く処理、再生。再生位置の計算は`timeline.rs`、映像の復号は`media_foundation.rs`と`theora.rs`、音声は`sound.rs` |
+| `crates/dxrust/src/async_load/` | 非同期読み込みの進行と、`Dx`の公開関数。作業スレッドは`pool.rs`。分野ごとの読み込みは、`graphics/graph_load.rs`、`model/load.rs`、`sound/prepare.rs`など、それぞれの分野にある |
+| `crates/dxrust/src/loader.rs` | ファイルと画像を読む`Loader`。`Dx`のスレッドと作業スレッドの両方で使う |
 | `crates/dxrust/src/media_foundation/` | Media Foundationでファイルを読む処理のうち、動画と音で共通の部分。`FileRead`を包んだ`IStream`は`stream.rs` |
 | `crates/dxrust/src/dll.rs` | 使うときに読み込む、OSのDLLの関数を探す処理 |
 | `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
@@ -257,7 +259,7 @@ Direct3D 11のオブジェクトを持つ資源では、`Resource::release_devic
 
 ファイルを読む機能は、`std::fs`ではなく、`Dx::file_read_open`か`Dx::file_read_fully_load`を使います。
 DXアーカイブと、利用者が`change_stream_function`で変えた読み込み方法を、すべての機能に適用するためです。
-別のスレッドで開くときは、`Dx::stream_function`が返す`Arc<dyn StreamFunction>`を渡します。
+別のスレッドで開くときは、`Loader`(「非同期読み込み」を参照)か、`Dx::stream_function`が返す`Arc<dyn StreamFunction>`を渡します。
 OSに依存しないクレートでは、`impl Read + Seek`か`&[u8]`を受け取ります。
 
 ### 画像の形式
@@ -580,7 +582,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 利用者のコールバックの呼び出し、長い標本の複製と解放をしません。出力が途切れるためです。
 
 - 新しい音声形式: 標本をすべて展開する処理と、任意の位置から少しずつ読む`SampleDecoder`の実装を作り、
-  `Dx::read_sound`と`Dx::open_sound`に加えます。`ReadSoundFunction`にも列挙子を加えます。
+  `SoundLoadSettings`の`read_sound`と`open_sound`に加えます。`ReadSoundFunction`にも列挙子を加えます。
   `SampleDecoder`は、ストリーム再生の音ごとのスレッドから呼ばれるので、時間がかかってもかまいません。
 - OSのコーデック: 内容を、dxrustの処理、ACM(`acm.rs`)、Media Foundation(`media_foundation.rs`)の順に試します。
   どちらも、先頭から順に復号する`PacketDecoder`を実装します。メモリに置く音は`read_packets`で、少しずつ読む音は
@@ -597,7 +599,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 - 残響: 音ごとに1つの`Reverb`(`reverb.rs`)が、重ねて鳴らすすべての再生から送られた音を受け取ります。計算に使う`ReverbBuffer`は
   大きいので、ロックを持たずに作り、`MixerSound::set_reverb`に渡します。鳴り終わった後も、残響が消えるまで計算を続けます。
   `ReverbBuffer`は、聞こえる残響を設定するまで作りません。
-- 音程と長さの変更: 読み込むときに、`Dx::create_sound`が`change_pitch`を呼び、計算した標本に置き換えます。
+- 音程と長さの変更: 読み込むときに、`SoundLoadSettings::prepare`が`change_pitch`を呼び、計算した標本に置き換えます。
 - 標本を追加しながら鳴らす音: `Mixer::add_player`で作る`SamplePlayer`を使います。位置の移動やループがある音には、
   `SampleSource`を使います。
 - 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundConfig::backend`に設定します。
@@ -665,6 +667,35 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 `Connection`は`Inner`を参照せず、使う関数はどれも利用者のコードを呼びません。
 
 `Dx`が終了するときは、`NetworkState::shut_down`がすべてのソケットを閉じます。残っているハンドルは、ソケットを持ちません。
+
+### 非同期読み込み
+
+`Dx`とハンドルは、別のスレッドに送れません。そこで、1つの読み込みを次の3つの段階に分けます。
+
+1. `Dx::async_load()`の関数が、引数を確かめ、読み込みに使う設定を写し、パスをフルパスにします。
+2. 作業スレッドが、ファイルを読み、復号し、変換して、別のスレッドに送れる値(`PreparedGraph`、`PreparedModel`、
+   `PreparedSound`など)を作ります。
+3. `process_message`か、終わるのを待つ関数が、`Dx`のスレッドで、その値からハンドルを作ります。
+
+`AsyncLoad::start`に、1の結果と、2と3の処理を渡します。新しい種類の読み込みを加えるときは、待つ関数(`Dx::load_…`)と
+同じ処理を使うように、2の処理を`Dx`ではなく`Loader`、`GraphSupport`、`SoundLoadSettings`などから呼べる形で書き、
+`Dx::load_…`では、2と3を続けて行います。時間のかかる処理が2になければ、`AsyncLoad::defer`を使います。
+
+- 設定: 2で使う設定は、DXアーカイブの設定も含めて、1で写します。`Loader`は、読み込み方法と利用者の画像の読み込み方法の写しと、そのスレッドのCOMを持ちます。
+  2で記録するログは`Loader`に貯め、3で出力します。
+- 順序: 作業スレッドは、始めた順に処理を取り出します。3の順は決まっていません。画像の作り直しのように、既存のものを変える
+  処理では、`start_in_order`に変えるものを渡します。同じものを変える処理は、始めた順に行います。
+- 取り消し: `AsyncLoadTask`を破棄すると、始まっていない処理は行わず、進んでいる処理の結果は捨てます。3は行わないので、
+  2では、`Dx`の状態を変えないでください。
+- 待つ関数: 始まっていない処理は、待つスレッドで行います。すべての作業スレッドがふさがっていても、待つものは1つだけです。
+- 利用者のコード: 2では、利用者の`StreamFunction`などが動きます。panicは`Outcome`に変えて、結果のエラーにします。
+  3の後で呼ぶコールバックと、取り消しで破棄する値は、`RefCell`の借用とロックを手放してから扱います。
+- 終了: `Inner::shut_down`は、始まっていない処理を捨て、進んでいる処理を待ってから、ほかの資源を解放します。
+  `AsyncLoadTask`が残っていても、2の結果と3の処理は、このときに破棄します。2の結果は、COMオブジェクトを持っていても
+  COMを保持しないためです。
+
+モデルの物理演算では、呼んだ順に時間を進める必要があります。`Simulation::steps`に進める時間を貯め、最初に動いたスレッドが、
+貯まっている分を順に計算します。
 
 ## 試験
 

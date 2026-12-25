@@ -339,6 +339,35 @@ fn 鍵文字列はこれから開く書庫に使う() {
     }
 }
 
+#[test]
+fn 写した設定は後の変更に影響されない() {
+    let (files, function) = setup();
+    files.write("game/secret.dxa", SECRET_KEY);
+    files.write("game/data.dxa", archive("a", "archive"));
+    files.write("game/data/a", "folder");
+    files.write("game/b.bin", archive("a", "bin"));
+    function.set_key_string(Some("secret key")).unwrap();
+    let secret = function.copy_settings();
+    function.set_key_string(None).unwrap();
+    let original = function.copy_settings();
+    function.set_priority(DxArchivePriority::Folder);
+    function.set_extension(Some("bin")).unwrap();
+    assert_eq!(read_bytes(&original, "data/a"), b"archive");
+    assert!(original.open(Path::new("b/a")).is_err());
+    assert_eq!(read_bytes(&function, "data/a"), b"folder");
+    assert_eq!(read_bytes(&function, "b/a"), b"bin");
+    // 写しの設定を変えても、元には影響しない。
+    original.set_priority(DxArchivePriority::Folder);
+    assert_eq!(read_bytes(&secret, "data/a"), b"archive");
+
+    // 開いた書庫は共有するので、鍵が違っても読める。
+    assert!(function.check_file("secret.dxa", "a.txt").is_err());
+    assert_eq!(secret.check_file("secret.dxa", "a.txt"), Ok(true));
+    assert_eq!(function.check_file("secret.dxa", "a.txt"), Ok(true));
+    assert_eq!(function.release("secret.dxa"), Ok(true));
+    assert_eq!(secret.release("secret.dxa"), Ok(false));
+}
+
 fn read_bytes(function: &ArchiveStreamFunction, path: &str) -> Vec<u8> {
     let mut data = vec![];
     let mut stream = function.open(Path::new(path)).unwrap();

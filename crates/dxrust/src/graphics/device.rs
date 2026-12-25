@@ -46,6 +46,7 @@ use windows::{
     core::Interface as _,
 };
 
+use super::graph::GraphSupport;
 use crate::{
     Error,
     GraphicsError,
@@ -231,6 +232,7 @@ pub(crate) struct Device {
     /// デバイスのアダプターを列挙したファクトリー。スワップチェインの作成に使う。
     pub(super) factory: IDXGIFactory2,
     pub(crate) feature_level: FeatureLevel,
+    pub(crate) graph_support: GraphSupport,
     pub(super) luid: AdapterLuid,
     pub(crate) warp: bool,
     pub(super) bgra: bool,
@@ -364,11 +366,13 @@ impl Device {
             let warp = use_warp || is_warp_adapter(desc.VendorId, desc.DeviceId);
             (factory, desc.AdapterLuid.into(), warp)
         };
+        let graph_support = GraphSupport::new(&device, feature_level);
         Ok(Self {
             device,
             context,
             factory,
             feature_level,
+            graph_support,
             luid,
             warp,
             bgra: config.bgra,

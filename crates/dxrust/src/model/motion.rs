@@ -19,7 +19,7 @@ use dxrust_model::{
     load_x,
 };
 
-use crate::{Dx, Error, Vector};
+use crate::{Error, Vector, loader::Loader};
 
 /// 1つの名前で探すVMDファイルの個数の上限。ファイルの名前に付ける番号は3桁。
 const MOTION_MAX_NUM: usize = 1000;
@@ -104,7 +104,7 @@ impl MotionFlags {
 /// 内容から形式を判定して、モデルのデータを作る。
 ///
 /// `motions`は、一緒に使うVMDファイルを読む関数。形式がPMDかPMXのときだけ呼ぶ。
-pub fn load_model_data(
+fn load_model_data(
     file_image: &[u8],
     name: &str,
     options: &LoadModelOptions,
@@ -121,7 +121,7 @@ pub fn load_model_data(
 }
 
 /// `000L.vmd`か`000.vmd`から番号の順に、`read_file`が内容を返す間、VMDファイルを読む。
-pub fn read_motions(read_file: &mut dyn FnMut(&Path) -> Option<Vec<u8>>) -> Vec<VmdMotion> {
+fn read_motions(read_file: &mut dyn FnMut(&Path) -> Option<Vec<u8>>) -> Vec<VmdMotion> {
     (0..MOTION_MAX_NUM)
         .map_while(|number| {
             ["L", ""].into_iter().find_map(|flags| {
@@ -132,14 +132,40 @@ pub fn read_motions(read_file: &mut dyn FnMut(&Path) -> Option<Vec<u8>>) -> Vec<
         .collect()
 }
 
-impl Dx {
+/// ファイルから、モデルのデータを作る。モデルの名前は、ファイルの名前から拡張子を除いたものにする。
+pub fn load_model_file(
+    loader: &Loader,
+    path: &Path,
+    options: &LoadModelOptions,
+) -> Result<ModelData, Error> {
+    let file_image = loader.file_read_fully_load(path)?;
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    load_model_data(&file_image, &name, options, || {
+        let mut motions = loader.load_option_motions(options)?;
+        motions.extend(loader.load_motions(path)?);
+        Ok(motions)
+    })
+}
+
+/// 利用者の関数で読むファイルから、名前のないモデルのデータを作る。
+pub fn load_model_mem(
+    loader: &Loader,
+    file_image: &[u8],
+    read_file: &mut dyn FnMut(&Path) -> Option<Vec<u8>>,
+    options: &LoadModelOptions,
+) -> Result<ModelData, Error> {
+    load_model_data(file_image, "", options, || {
+        let mut motions = loader.load_option_motions(options)?;
+        motions.extend(read_motions(read_file));
+        Ok(motions)
+    })
+}
+
+impl Loader {
     /// [`LoadModelOptions::anim_file_path`]のVMDファイルを読む。
     ///
     /// 番号の付いたファイルがなければ、指定されたパスのファイルを読む。
-    pub(super) fn load_option_motions(
-        &self,
-        options: &LoadModelOptions,
-    ) -> Result<Vec<VmdMotion>, Error> {
+    fn load_option_motions(&self, options: &LoadModelOptions) -> Result<Vec<VmdMotion>, Error> {
         let Some(path) = &options.anim_file_path else {
             return Ok(Vec::new());
         };
@@ -152,13 +178,13 @@ impl Dx {
     }
 
     /// `path`から拡張子を除いた名前に、番号を付けたVMDファイルを、000番から順に読む。
-    pub(super) fn load_motions(&self, path: &Path) -> Result<Vec<VmdMotion>, Error> {
+    fn load_motions(&self, path: &Path) -> Result<Vec<VmdMotion>, Error> {
         let mut motions = Vec::new();
         for number in 0..MOTION_MAX_NUM {
             let Some((path, flags)) = self.find_motion(path, number) else {
                 break;
             };
-            motions.push(flags.motion(self.file_read_fully_load(path)?));
+            motions.push(flags.motion(self.file_read_fully_load(&path)?));
         }
         Ok(motions)
     }
@@ -170,15 +196,11 @@ impl Dx {
         let mut pattern = prefix.clone();
         pattern.push("*.vmd");
         let pattern = path.with_file_name(pattern);
-        let files = self
-            .file_read_find(&pattern)
-            .and_then(|files| files.collect::<Result<Vec<_>, _>>());
-        let files = match files {
+        let files = match self.file_read_create_info(&pattern) {
             Ok(files) => files,
             // アニメーションがなくてもモデルは使えるので、検索できない読み込み方法でも読めるようにする。
             Err(error) => {
-                // ログに書けなくても、読み込みは続ける。
-                let _ = self.log_file_fmt_add(format_args!(
+                self.log(format_args!(
                     "VMDファイルを検索できません: {}: {error}",
                     pattern.display()
                 ));

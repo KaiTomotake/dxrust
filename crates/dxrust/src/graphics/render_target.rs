@@ -599,6 +599,17 @@ fn no_z_buffer(name: &'static str) -> Error {
     CoreError::invalid_argument(name, "Zバッファを持つ画像ではありません").into()
 }
 
+/// 描画先にできる画像を作る設定。
+pub(super) fn screen_options(use_alpha: bool) -> GraphOptions {
+    GraphOptions {
+        draw_valid: Some(ScreenOptions {
+            alpha_channel: use_alpha,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 /// 描画先の関数です。
 impl Dx {
     /// 描画先にできる画像を作ります。`MakeScreen`に当たります。
@@ -628,14 +639,7 @@ impl Dx {
     ///
     /// [`Dx::make_graph_with_options`]と同じです。
     pub fn make_screen(&self, width: u32, height: u32, use_alpha: bool) -> Result<Graph, Error> {
-        let options = GraphOptions {
-            draw_valid: Some(ScreenOptions {
-                alpha_channel: use_alpha,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        self.make_graph_with_options(width, height, &options)
+        self.make_graph_with_options(width, height, &screen_options(use_alpha))
     }
 
     /// 描画先を設定します。`SetDrawScreen`に当たります。既定値は[`DrawScreen::Back`]です。

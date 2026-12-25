@@ -1492,6 +1492,7 @@ impl Dx {
     /// `ProcessMessage`に当たります。
     /// 入力された文字をアクティブな入力欄([`Dx::set_active_key_input`])に渡し、
     /// 再生中の動画([`Movie`](crate::Movie))を今の時刻のフレームまで進めます。
+    /// 別のスレッドで読み込んだもの([`AsyncLoad`](crate::AsyncLoad))を使えるようにします。
     ///
     /// 続けてよいときは`true`、ウィンドウが閉じられるなどして終了するときは`false`を返します。
     /// 一度`false`を返した後は、常に`false`を返します。
@@ -1511,12 +1512,13 @@ impl Dx {
     ///   2つ以上の動画が失敗したときは、最初のエラーだけを返します。
     pub fn process_message(&self) -> Result<bool, Error> {
         self.process_async_change()?;
-        let running = self.enter().process_message();
+        let running = self.enter().process_message(self);
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。
         let inner = self.enter();
         if !running? {
             return Ok(false);
         }
+        self.process_async_load();
         inner.update_input()?;
         let input = inner.process_key_input();
         let updated = self.enter().update_movies();
