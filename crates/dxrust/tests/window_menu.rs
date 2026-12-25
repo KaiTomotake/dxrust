@@ -13,7 +13,7 @@ use std::{
 use common::{
     TempDir,
     graph::base_image,
-    window::{ColorWindow, client_rect, handle, send, window_rect},
+    window::{ColorWindow, client_rect, ex_style, handle, send, window_rect},
 };
 use dxrust::{
     ColorData,
@@ -1421,27 +1421,38 @@ fn メニューを隠す途中で最小化が解けても元の大きさに戻�
 #[test]
 fn 様式を変える直前に変わった表示の状態を残す() {
     let _lock = common::lock();
-    // 拡張様式を先に変えるので、1回目は、様式を変える前に届く。
-    let (dx, countdown) = with_countdown(WM_STYLECHANGED, |dx| sys_command(dx, SC_RESTORE));
-    sys_command(&dx, SC_MINIMIZE);
-    countdown.set(1);
-    dx.set_window_style_mode(WindowStyleMode::ToolWindow)
-        .unwrap();
-    assert_eq!(countdown.get(), 0);
-    assert!(!is_minimized(&dx));
-    assert_eq!(common::client_size(&dx), (320, 240));
-    drop(dx);
+    // 配置に失敗しても、途中で変わった状態は残る。
+    for failures in [0, 1] {
+        // 拡張様式を先に変えるので、1回目は、様式を変える前に届く。
+        let (dx, countdown) = with_countdown(WM_STYLECHANGED, move |dx| {
+            sys_command(dx, SC_RESTORE);
+            fail_placements(failures);
+        });
+        sys_command(&dx, SC_MINIMIZE);
+        countdown.set(1);
+        // 失敗しても、状態が変わったので、もう一度試して成功する。
+        dx.set_window_style_mode(WindowStyleMode::ToolWindow)
+            .unwrap();
+        assert_eq!(countdown.get(), 0);
+        assert!(!is_minimized(&dx), "{failures}");
+        assert_eq!(common::client_size(&dx), (320, 240), "{failures}");
+        drop(dx);
 
-    let (dx, countdown) = with_countdown(WM_STYLECHANGED, |dx| {
-        dx.set_window_visible_flag(true).unwrap();
-    });
-    dx.set_window_visible_flag(false).unwrap();
-    countdown.set(1);
-    dx.set_window_style_mode(WindowStyleMode::ToolWindow)
-        .unwrap();
-    assert_eq!(countdown.get(), 0);
-    // SAFETY: 状態を調べるだけである。
-    assert!(unsafe { IsWindowVisible(handle(&dx)) }.as_bool());
+        let (dx, countdown) = with_countdown(WM_STYLECHANGED, move |dx| {
+            dx.set_window_visible_flag(true).unwrap();
+            fail_placements(failures);
+        });
+        dx.set_window_visible_flag(false).unwrap();
+        let before = ex_style(handle(&dx));
+        countdown.set(1);
+        let result = dx.set_window_style_mode(WindowStyleMode::ToolWindow);
+        assert_eq!(result.is_err(), failures != 0);
+        assert_eq!(ex_style(handle(&dx)) == before, failures != 0);
+        assert_eq!(countdown.get(), 0);
+        // SAFETY: 状態を調べるだけである。
+        let visible = unsafe { IsWindowVisible(handle(&dx)) }.as_bool();
+        assert!(visible, "{failures}");
+    }
 }
 
 #[test]

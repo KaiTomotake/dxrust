@@ -723,12 +723,15 @@ impl Dx {
                 &loaded
             }
         };
-        // Windowsのツールバーは、24ビットのDIBセクションの画像を真っ黒にするため、いつも32ビットで渡す。
+        // Windowsのツールバーは、24ビットのDIBセクションの画像を真っ黒にするため、いつも32ビットで渡す。残りの8ビットは
+        // アルファとして使われることがあるので、アルファのない形式に変えてから、値を揃える。
+        let mut opaque = BaseImage::new(image.width(), image.height(), ColorData::RGB8)?;
+        image.color_match_blt(image.rect(), &mut opaque, 0, 0, &Default::default())?;
         let options = DibGraphOptions {
             color_data: Some(ColorData::XRGB8),
             ..Default::default()
         };
-        let image = DibGraph::new(image, &options)?;
+        let image = DibGraph::new(&opaque, &options)?;
         let result = inner.setup_tool_bar(image, div_num);
         self.enter();
         result

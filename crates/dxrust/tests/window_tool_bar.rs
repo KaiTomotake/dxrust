@@ -550,6 +550,30 @@ fn ファイルとリソースの画像を使える() {
         .unwrap();
     assert_button_color(&dx, YELLOW);
 
+    // 使わないビットや、アルファの値は、色に影響しない。
+    let mut modules = Vec::new();
+    for alpha in [0, 64, 255] {
+        let data = [0, 0, 255, alpha].repeat(256);
+        let image = BaseImage::from_raw(16, 16, ColorData::XRGB8, 64, data.clone()).unwrap();
+        dx.setup_tool_bar(ToolBarImage::BaseImage(&image), 1)
+            .unwrap();
+        assert_button_color(&dx, RED);
+
+        // 画素のほかは、24ビットのファイルの見出しを使う。
+        let mut resource = bitmap_file(16, &[])[14..].to_vec();
+        resource[8] = 16;
+        resource[14] = 32;
+        resource.extend(data);
+        let dir = TempDir::new();
+        let module = common::resource_module(&dir.0, id(2), id(9), &resource);
+        // SAFETY: 読み込んだモジュールは、`dx`を破棄した後で解放する。
+        unsafe { dx.set_resource_module(Some(module)) };
+        dx.setup_tool_bar(ToolBarImage::Resource(ResourceId::Id(9)), 1)
+            .unwrap();
+        assert_button_color(&dx, RED);
+        modules.push((module, dir));
+    }
+
     // パレットを使う画像。
     let mut image = BaseImage::from_raw(16, 16, ColorData::PAL8, 16, vec![1; 256]).unwrap();
     *image.palette_mut().unwrap() = Palette::new([ColorU8::new(255, 0, 0, 255); 256]);
@@ -573,6 +597,10 @@ fn ファイルとリソースの画像を使える() {
     drop(dx);
     // SAFETY: 使っている`Dx`は破棄した。
     unsafe { FreeLibrary(module) }.unwrap();
+    for (module, _dir) in modules {
+        // SAFETY: 読み込んだモジュールで、もう使わない。
+        unsafe { FreeLibrary(module) }.unwrap();
+    }
 }
 
 #[test]
