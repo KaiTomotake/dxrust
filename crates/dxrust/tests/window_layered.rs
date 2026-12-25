@@ -35,6 +35,7 @@ use dxrust::{
             PtInRegion,
             RGN_ERROR,
         },
+        System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources},
         UI::WindowsAndMessaging::{
             HWND_TOPMOST,
             SWP_NOACTIVATE,
@@ -148,10 +149,16 @@ fn 領域を破棄すると解放し手放せば残す() {
     // SAFETY: 所有権を受け取った領域である。
     assert!(unsafe { DeleteObject(handle.into()) }.as_bool());
 
-    let region = WindowRgn::from_fn(3, 2, |_, _| true).unwrap();
-    let handle = region.handle();
-    drop(region);
-    assert!(!contains(handle, 0, 0));
+    // 解放した後のハンドルを使った結果は決まっていないため、プロセスが持つGDIのオブジェクトの数で確かめる。
+    // SAFETY: このプロセスの数を調べるだけである。
+    let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+    let before = count();
+    for _ in 0..1000 {
+        WindowRgn::from_fn(3, 2, |x, y| x != y).unwrap();
+    }
+    // 並行して動く試験も、オブジェクトを使う。
+    let increase = count().saturating_sub(before);
+    assert!(increase < 500, "{increase}個増えた");
 }
 
 #[test]
@@ -504,7 +511,7 @@ fn クライアント領域を画像の大きさにする() {
 
 /// 後ろに青いウィンドウを置いて、手前に`dx`のウィンドウを出す。
 fn place_over_blue(dx: &Dx) -> ColorWindow {
-    let back = ColorWindow::new(Rect::new(80, 80, 200, 180), BLUE);
+    let back = ColorWindow::new(Rect::new(80, 80, 240, 240), BLUE);
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     for hwnd in [back.0, handle(dx)] {
         // SAFETY: このスレッドのウィンドウを、手前に出すだけである。
