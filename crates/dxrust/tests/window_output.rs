@@ -604,10 +604,14 @@ fn 表示先を続けて替える() {
                 dx.set_screen_flip_target_window(windows[index].0, scale, scale)
                     .unwrap();
             }
+            dx.screen_flip().unwrap();
+        }
+        // 表示した後に、表示せずに続けて替える。
+        for index in [0, 1, 0] {
+            dx.set_screen_flip_target_window(windows[index].0, 1.0, 1.0)
+                .unwrap();
         }
         dx.screen_flip().unwrap();
-        dx.set_screen_flip_target_window(windows[0].0, 1.0, 1.0)
-            .unwrap();
         dx.clear_screen_flip_target_window().unwrap();
         dx.set_screen_flip_target_window(windows[0].0, 1.0, 1.0)
             .unwrap();

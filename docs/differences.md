@@ -187,6 +187,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | Direct3D 11版の`BltRectBackScreenToWindow`は、何もせずに成功を返す。`BltBackScreenToWindow`も、これを使うため、転送しない | どちらも、GDIで転送する | ヘッダーに書かれた機能を提供するため |
 | `BltBackScreenToWindow`などは、フルスクリーンでは、境界なしウィンドウの方式でなければ-1を返す | フルスクリーンでも転送する | 別のディスプレイのウィンドウに転送できるようにするため |
 | `SetScreenFlipTargetWindow`に`NULL`を渡すと、メインウィンドウに戻す | `clear_screen_flip_target_window`で戻す | 誤って無効なハンドルを渡したときと、区別するため |
+| 透明な部分を持つウィンドウでは、`SetScreenFlipTargetWindow`を設定しても、メインウィンドウに表示する | `set_screen_flip_target_window`のウィンドウに表示する | 設定が無視されないようにするため |
 | `SetScreenFlipTargetWindow`の倍率は、どの値も受け取る | 0より大きい有限の値でなければ`Error`にする | 表示できない設定に、早く気付けるようにするため |
 | `GetDesktopScreenGraph`などのDirect3D 11版は、DXGIの画面の複製を使い、使えなければGDIを使う | いつもGDIを使う | 画面の複製は1つのディスプレイしか写せず、範囲と座標の扱いがGDIの場合と違うため。結果を、環境によらず同じにする |
 | `GetDesktopScreenGraphMemImage`は、ライブラリが持つメモリのアドレスを返し、色は24ビットか32ビットから選ぶ | 利用者のイメージに写す。形式は、イメージに合わせる | 次に呼んだときに、内容が変わるのを防ぐため |

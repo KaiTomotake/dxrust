@@ -22,7 +22,7 @@ use dxrust::{
     WindowError,
     WindowRgn,
     WindowStyleMode,
-    testing::Image,
+    testing::{Image, presentation},
     windows::Win32::{
         Foundation::{HWND, POINT},
         Graphics::Gdi::{
@@ -672,6 +672,49 @@ fn 枠のある様式でもクライアント領域に画像を表示する() {
         let inside = (left..right).contains(&(x as i32)) && (top..top + 8).contains(&(y as i32));
         if inside { RED } else { BLUE }
     });
+    drop(dx);
+
+    // 裏画面を表示しても、ウィンドウの大きさは変わらない。
+    let dx = borderless()
+        .window_style_mode(WindowStyleMode::Default)
+        .use_update_layered_window_flag(true)
+        .init()
+        .unwrap();
+    let _back = place_over_blue(&dx);
+    let rects = || (window_rect(handle(&dx)), client_rect(handle(&dx)));
+    let before = rects();
+    clear(&dx, RED);
+    dx.screen_flip().unwrap();
+    assert_eq!(rects(), before);
+    assert_screen((left + 64 + 2, top + 48 + 2), 0, |x, y| {
+        let inside =
+            (left..left + 64).contains(&(x as i32)) && (top..top + 48).contains(&(y as i32));
+        if inside { RED } else { BLUE }
+    });
+}
+
+#[test]
+fn 画像の表示をやめると描き直しで画面を表示する() {
+    let _lock = common::lock();
+    let dx = borderless()
+        .use_update_layered_window_flag(true)
+        .init()
+        .unwrap();
+    dx.process_message().unwrap();
+    clear(&dx, GREEN);
+    dx.screen_flip().unwrap();
+    let image = base_image(ColorData::XRGB8, 64, &[RED; 64 * 48]);
+    dx.update_layered_window_for_base_image(&image).unwrap();
+    let count = || presentation(&dx).unwrap().present_count;
+    dx.set_use_update_layered_window_flag(false).unwrap();
+    let shown = count();
+    redraw(handle(&dx));
+    assert_eq!(count(), shown + 1);
+    // その後でもう一度有効にしても、画面を表示し直す。
+    let _back = place_over_blue(&dx);
+    dx.set_use_update_layered_window_flag(true).unwrap();
+    redraw(handle(&dx));
+    assert_screen((64, 48), 0, |_, _| GREEN);
 }
 
 #[test]
@@ -700,7 +743,7 @@ fn 画像で決めた内容を描き直しと停止で変えない() {
             }
             None
         });
-        let sender = common::post_later(&dx, Duration::from_millis(300), WM_APP, 0);
+        let sender = common::post_later(&dx, Duration::from_millis(500), WM_APP, 0);
         dx.process_message().unwrap();
         sender.join().unwrap();
         check();

@@ -123,6 +123,11 @@ impl WindowState {
     pub(crate) fn shows_layered_image(&self) -> bool {
         self.special.shows_image.get() && self.layout.get().is_layered()
     }
+
+    /// 利用者の画像の代わりに、画面を表示したことを記録する。
+    pub(crate) fn forget_layered_image(&self) {
+        self.special.shows_image.set(false);
+    }
 }
 
 impl Inner {
@@ -151,7 +156,7 @@ impl Inner {
         apply_trans_color(image, trans_color)?;
         let image = layered_image(image, AlphaMode::Premultiplied, self.window_frame()?)?;
         update(hwnd, &image)?;
-        self.window.special.shows_image.set(false);
+        self.window.forget_layered_image();
         Ok(())
     }
 

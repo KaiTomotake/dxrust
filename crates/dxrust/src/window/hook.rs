@@ -232,7 +232,8 @@ impl Dx {
     /// `SetUseHookWinProcReturnValue(TRUE)`に当たります。`None`を返すと、ライブラリが処理します。
     /// `WM_DESTROY`と`WM_NCDESTROY`では、何を返してもライブラリが処理します。
     ///
-    /// `WM_TOUCH`や`WM_DROPFILES`のハンドルは、`Some`を返すなら、関数の中で解放してください。
+    /// `WM_PAINT`では、`Some`を返すと、ウィンドウの全体を描き終えたものとします。その前に、関数の中で`InvalidateRect`を呼んでも
+    /// 効きません。`WM_TOUCH`や`WM_DROPFILES`のハンドルは、`Some`を返すなら、関数の中で解放してください。
     ///
     /// 前に設定した関数は破棄します。初期化と終了処理の間は呼びません。メッセージは、[`Dx::process_message`]のほか、
     /// ウィンドウを操作する関数などの中でも届きます。

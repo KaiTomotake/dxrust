@@ -173,6 +173,7 @@ impl Inner {
         )?;
         drop(target);
         graphics.swap_chain.present(wait_vsync)?;
+        self.window.forget_layered_image();
         // 最小化中は、表示が垂直同期を待たない。
         self.wait_vsync_if(&graphics, wait_vsync && self.window.is_minimized());
         Ok(())
@@ -498,10 +499,16 @@ impl Inner {
             return Err(CoreError::invalid_argument("hwnd", reason).into());
         }
         // 同じウィンドウなら、スワップチェインを使い回す。1つのウィンドウに2つは作れないことがあるためである。
-        let old = graphics.flip_target.borrow().clone();
-        let swap_chain = match old {
-            Some(old) if old.swap_chain.hwnd() == hwnd => old.swap_chain.clone(),
-            _ => {
+        // ほかのウィンドウに替えるときに前のものをすぐに解放できるように、使い回さないなら参照を残さない。
+        let reused = graphics
+            .flip_target
+            .borrow()
+            .as_ref()
+            .filter(|old| old.swap_chain.hwnd() == hwnd)
+            .map(|old| old.swap_chain.clone());
+        let swap_chain = match reused {
+            Some(swap_chain) => swap_chain,
+            None => {
                 let client = client_size_of(hwnd).map_err(WindowError::from)?;
                 let effect = self.graphics.swap_effect;
                 let swap_chain = SwapChain::new(&graphics.device, hwnd, client, effect)?;
