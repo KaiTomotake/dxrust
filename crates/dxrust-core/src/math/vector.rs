@@ -134,16 +134,21 @@ impl_vector!(Vector4 { x, y, z, w });
 
 impl<T: Real> Vector3<T> {
     /// 同じ成分どうしを掛けたベクトルを返します。
+    #[doc(alias = "VectorMultiply")]
     pub fn multiply(self, other: Self) -> Self {
         Self::new(self.x * other.x, self.y * other.y, self.z * other.z)
     }
 
     /// 内積を返します。
+    #[doc(alias = "VectorInnerProduct")]
+    #[doc(alias = "VDot")]
     pub fn dot(self, other: Self) -> T {
         self.x * other.x + self.y * other.y + self.z * other.z
     }
 
     /// 外積`self × other`を返します。
+    #[doc(alias = "VectorOuterProduct")]
+    #[doc(alias = "VCross")]
     pub fn cross(self, other: Self) -> Self {
         Self::new(
             self.y * other.z - self.z * other.y,
@@ -153,6 +158,7 @@ impl<T: Real> Vector3<T> {
     }
 
     /// 長さの2乗を返します。
+    #[doc(alias = "VSquareSize")]
     pub fn square_size(self) -> T {
         self.dot(self)
     }
@@ -160,6 +166,7 @@ impl<T: Real> Vector3<T> {
     /// 長さを返します。
     ///
     /// 2乗すると表せる範囲を外れる成分があっても、正しい長さを返します。
+    #[doc(alias = "VSize")]
     pub fn size(self) -> T {
         let square = self.square_size();
         if is_accurate_square(square) || !self.is_finite() {
@@ -183,6 +190,8 @@ impl<T: Real> Vector3<T> {
     /// assert_eq!(direction, Some(Vector::new(0.0, 0.6, 0.8)));
     /// assert_eq!(Vector::new(0.0, 0.0, 0.0).normalize(), None);
     /// ```
+    #[doc(alias = "VectorNormalize")]
+    #[doc(alias = "VNorm")]
     pub fn normalize(self) -> Option<Self> {
         let square = self.square_size();
         if is_accurate_square(square) {
@@ -200,6 +209,7 @@ impl<T: Real> Vector3<T> {
     /// 2つのベクトルが成す角の余弦を、-1から1の範囲で返します。
     ///
     /// どちらかを正規化できないときは`None`です。
+    #[doc(alias = "VCos")]
     pub fn angle_cos(self, other: Self) -> Option<T> {
         let cos = self.normalize()?.dot(other.normalize()?);
         Some(cos.clamp(-T::ONE, T::ONE))
@@ -208,6 +218,7 @@ impl<T: Real> Vector3<T> {
     /// 2つのベクトルが成す角を、0からπの範囲で返します。
     ///
     /// どちらかを正規化できないときは`None`です。
+    #[doc(alias = "VRad")]
     pub fn angle(self, other: Self) -> Option<T> {
         let a = self.normalize()?;
         let b = other.normalize()?;
@@ -218,6 +229,7 @@ impl<T: Real> Vector3<T> {
     /// X軸を中心に回転します。正の角度は、Z軸からY軸への向きです。
     ///
     /// DxLibの`VectorRotationX`と同じく、[`Matrix4::rotation_x`]とは回転の向きが逆です。
+    #[doc(alias = "VectorRotationX")]
     pub fn rotate_x(self, angle: T) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self::new(
@@ -230,6 +242,7 @@ impl<T: Real> Vector3<T> {
     /// Y軸を中心に回転します。正の角度は、X軸からZ軸への向きです。
     ///
     /// DxLibの`VectorRotationY`と同じく、[`Matrix4::rotation_y`]とは回転の向きが逆です。
+    #[doc(alias = "VectorRotationY")]
     pub fn rotate_y(self, angle: T) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self::new(
@@ -242,6 +255,7 @@ impl<T: Real> Vector3<T> {
     /// Z軸を中心に回転します。正の角度は、X軸からY軸への向きです。
     ///
     /// [`Matrix4::rotation_z`]と同じ向きです。
+    #[doc(alias = "VectorRotationZ")]
     pub fn rotate_z(self, angle: T) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self::new(
@@ -254,6 +268,7 @@ impl<T: Real> Vector3<T> {
     /// 原点を通る軸を中心に回転します。向きは[`Matrix4::rotation_axis`]と同じです。
     ///
     /// 軸の長さは結果に影響しません。軸を正規化できないときは`None`です。
+    #[doc(alias = "VRotQ")]
     pub fn rotate_axis(self, axis: Self, angle: T) -> Option<Self> {
         Some(self.transform_sr(&Matrix4::rotation_axis(axis, angle)?))
     }
@@ -261,12 +276,16 @@ impl<T: Real> Vector3<T> {
     /// 行列で座標変換します。平行移動を含み、変換後のW成分は無視します。
     ///
     /// 射影行列のようにW成分が1にならない変換には、[`Vector4::transform`]を使います。
+    #[doc(alias = "VectorTransform")]
+    #[doc(alias = "VTransform")]
     pub fn transform(self, matrix: &Matrix4<T>) -> Self {
         let m = &matrix.m;
         self.transform_sr(matrix) + Self::new(m[3][0], m[3][1], m[3][2])
     }
 
     /// 行列の拡大と回転の成分だけで変換します。平行移動は含みません。
+    #[doc(alias = "VectorTransformSR")]
+    #[doc(alias = "VTransformSR")]
     pub fn transform_sr(self, matrix: &Matrix4<T>) -> Self {
         let m = &matrix.m;
         let column = |i: usize| self.x * m[0][i] + self.y * m[1][i] + self.z * m[2][i];
@@ -293,6 +312,7 @@ impl<T: Real> Vector3<T> {
 
 impl<T: Real> Vector4<T> {
     /// 行列で座標変換します。W成分も計算します。
+    #[doc(alias = "VectorTransform4")]
     pub fn transform(self, matrix: &Matrix4<T>) -> Self {
         let m = &matrix.m;
         let column =

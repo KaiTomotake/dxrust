@@ -63,6 +63,12 @@ impl<T: Real> Matrix4<T> {
     /// assert!(!angles.gimbal_lock);
     /// assert!((angles.y - 0.2).abs() < 1e-15);
     /// ```
+    #[doc(alias = "CreateRotationXYZMatrix")]
+    #[doc(alias = "CreateRotationXZYMatrix")]
+    #[doc(alias = "CreateRotationYXZMatrix")]
+    #[doc(alias = "CreateRotationYZXMatrix")]
+    #[doc(alias = "CreateRotationZXYMatrix")]
+    #[doc(alias = "CreateRotationZYXMatrix")]
     pub fn rotation_euler(order: RotationOrder, x: T, y: T, z: T) -> Self {
         let rotations = [
             Self::rotation_x(x),
@@ -77,6 +83,12 @@ impl<T: Real> Matrix4<T> {
     ///
     /// 2番目の軸の角度は-π/2からπ/2まで、ほかの角度は-πからπまでの範囲です。
     /// 平行移動の成分は無視します。全体を同じ正の倍率で拡大した行列でも、角度は変わりません。
+    #[doc(alias = "GetMatrixXYZRotation")]
+    #[doc(alias = "GetMatrixXZYRotation")]
+    #[doc(alias = "GetMatrixYXZRotation")]
+    #[doc(alias = "GetMatrixYZXRotation")]
+    #[doc(alias = "GetMatrixZXYRotation")]
+    #[doc(alias = "GetMatrixZYXRotation")]
     pub fn euler_angles(&self, order: RotationOrder) -> EulerAngles<T> {
         let m = &self.m;
         let [i, j, k] = order.axes();

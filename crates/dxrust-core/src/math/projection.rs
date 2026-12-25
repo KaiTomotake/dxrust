@@ -10,6 +10,7 @@ impl<T: Real> Matrix4<T> {
     /// 視点と注視点が同じとき、上方向の長さが0のとき、上方向が視線と平行なとき、
     /// または値が有限でないときに[`Error::InvalidArgument`]を返します。
     /// 行列の要素が表せる範囲を超えるときは[`Error::NotRepresentable`]を返します。
+    #[doc(alias = "CreateLookAtMatrix")]
     pub fn look_at(eye: Vector3<T>, target: Vector3<T>, up: Vector3<T>) -> Result<Self, Error> {
         Self::view(eye, target - eye, up)
     }
@@ -19,6 +20,7 @@ impl<T: Real> Matrix4<T> {
     /// # Errors
     ///
     /// [`look_at`](Self::look_at)と同じです。
+    #[doc(alias = "CreateLookAtMatrixRH")]
     pub fn look_at_rh(eye: Vector3<T>, target: Vector3<T>, up: Vector3<T>) -> Result<Self, Error> {
         Self::view(eye, eye - target, up)
     }
@@ -59,6 +61,7 @@ impl<T: Real> Matrix4<T> {
     ///
     /// 視線は、角度が両方0のときX軸の正の向きです。`horizontal`が正ならZ軸の正の側へ、
     /// `vertical`が正ならY軸の正の側へ向きます。
+    #[doc(alias = "CreateLookAtMatrix2")]
     pub fn look_at_angles(eye: Vector3<T>, horizontal: T, vertical: T) -> Self {
         let (sin_h, cos_h) = horizontal.sin_cos();
         let (sin_v, cos_v) = vertical.sin_cos();
@@ -86,6 +89,7 @@ impl<T: Real> Matrix4<T> {
     /// - `aspect`が0以下
     ///
     /// 行列の要素が表せる範囲を超えるときは[`Error::NotRepresentable`]を返します。
+    #[doc(alias = "CreatePerspectiveFovMatrix")]
     pub fn perspective_fov(fov: T, near: T, far: T, aspect: T) -> Result<Self, Error> {
         Self::perspective(fov, near, far, aspect, T::ONE)
     }
@@ -97,6 +101,7 @@ impl<T: Real> Matrix4<T> {
     /// # Errors
     ///
     /// [`perspective_fov`](Self::perspective_fov)と同じです。
+    #[doc(alias = "CreatePerspectiveFovMatrixRH")]
     pub fn perspective_fov_rh(fov: T, near: T, far: T, aspect: T) -> Result<Self, Error> {
         Self::perspective(fov, near, far, aspect, -T::ONE)
     }
@@ -140,6 +145,7 @@ impl<T: Real> Matrix4<T> {
     /// - `aspect`が0以下
     ///
     /// 行列の要素が表せる範囲を超えるときは[`Error::NotRepresentable`]を返します。
+    #[doc(alias = "CreateOrthoMatrix")]
     pub fn ortho(size: T, near: T, far: T, aspect: T) -> Result<Self, Error> {
         Self::orthographic(size, near, far, aspect, T::ONE)
     }
@@ -151,6 +157,7 @@ impl<T: Real> Matrix4<T> {
     /// # Errors
     ///
     /// [`ortho`](Self::ortho)と同じです。
+    #[doc(alias = "CreateOrthoMatrixRH")]
     pub fn ortho_rh(size: T, near: T, far: T, aspect: T) -> Result<Self, Error> {
         Self::orthographic(size, near, far, aspect, -T::ONE)
     }
@@ -181,6 +188,7 @@ impl<T: Real> Matrix4<T> {
     /// 射影後の座標を画面の座標に変換する、ビューポート行列を作ります。
     ///
     /// 射影後の原点が画面の`(center_x, center_y)`に移ります。画面のY座標は下向きです。
+    #[doc(alias = "CreateViewportMatrix")]
     pub fn viewport(center_x: T, center_y: T, width: T, height: T) -> Self {
         let two = T::from_f64(2.0);
         let mut result = Self::scaling(Vector3::new(width / two, -height / two, T::ONE));

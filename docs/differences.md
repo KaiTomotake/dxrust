@@ -1385,7 +1385,7 @@ dxrustでは、縁の幅はどこも1画素で、線の太さは指定したと�
 
 | DxLib | dxrust | 理由 |
 |---|---|---|
-| `SetFontCacheToTextureFlag`で、字形をテクスチャに置くか、メモリに置くかを選ぶ | 選べない。`Font`は字形をメモリに持ち、描画に使うときにテクスチャにも置く | メモリに置く方式は、ハードウェアで描画しない場合のもので、ここでは常にハードウェアで描画するため |
+| `SetFontCacheToTextureFlag`で、字形をテクスチャに置くか、メモリに置くかを選ぶ。`GetFontCacheToTextureFlag`と`CheckFontCacheToTextureFlag`で調べる。旧名の`SetFontChacheToTextureFlag`、`GetFontChacheToTextureFlag`、`CheckFontChacheToTextureFlag`もある | 選べない。`Font`は字形をメモリに持ち、描画に使うときにテクスチャにも置く | メモリに置く方式は、ハードウェアで描画しない場合のもので、ここでは常にハードウェアで描画するため |
 | `FontBaseImageBlt`は、テクスチャを使わないフォントでは失敗する | どのフォントでも使える。描画しない設定(`not_draw`)でもよい | 同上 |
 | 保存する文字の数を指定すると、テクスチャに並ぶ数まで増やす | 指定した数にする。上限は、DxLibと同じく2024文字と、テクスチャに並ぶ数 | 指定どおりに動くようにするため |
 | 1文字の枠より大きい字形は、隣の文字の枠にはみ出すことがある | そのままの大きさで持つ | 字形が欠けたり、混ざったりするのを防ぐため |

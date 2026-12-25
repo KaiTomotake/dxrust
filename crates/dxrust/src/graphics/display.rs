@@ -711,7 +711,7 @@ impl Dx {
         self.enter().graphics.scaling.get()
     }
 
-    /// ウィンドウを、指定したディスプレイに移します。`SetUseDisplayIndex`に当たります。
+    /// ウィンドウを、指定したディスプレイに移します。`SetUseDisplayIndex`と、その旧名の`SetUseDirectDrawDeviceIndex`に当たります。
     ///
     /// フルスクリーンではそのディスプレイの全体に、ウィンドウモードでは中央に表示します。
     /// この後に大きさやモードを変えると、ウィンドウがそのときにあるディスプレイに表示します。
