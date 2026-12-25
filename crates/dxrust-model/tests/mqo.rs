@@ -1062,19 +1062,39 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
         assert_eq!(num, expected, "{x}");
     }
     // 親の回転と拡大率は、子の平行移動の誤差を、打ち消し合わない向きで足す。
-    // 子の平行移動の誤差は、モデルの座標でY = 100 × 3cos30° + 100 × sin30°、Z = 100 × 3sin30° + 100 × cos30°。
-    // 頂点の座標の50と86.6を足すと、合計は683.0。行列の大きさは√(1 + 1/9 + 1)なので、0.000992まで。
+    // 子の平行移動の誤差は、モデルの座標でY = 200 × 3cos30° + 100 × sin30°、Z = 200 × 3sin30° + 100 × cos30°。
+    // 頂点の座標の50と86.6を足すと、合計は1092.8。行列の大きさは√(1 + 1/9 + 1)なので、0.00159まで。
     for angle in [30, -30] {
         let parents = object("a", &format!("rotation 0 {angle} 0 scale 1 3 1"));
-        for (distance, expected) in [(0.00096, 4), (0.00102, 6)] {
+        for (distance, expected) in [(0.00154, 4), (0.00164, 6)] {
             let (sin, cos) = f64::from(angle).to_radians().sin_cos();
             let point = |x: f64, away: f64| format!("{x} {} {} ", -away * sin, away * cos);
             let away = 100.0 + distance;
             let vertices = point(0.0, away) + &point(3.0, away) + &point(0.0, 105.0);
-            let num = count(&parents, 4, "depth 1 translation 0 100 100", &vertices);
+            let num = count(&parents, 4, "depth 1 translation 0 200 100", &vertices);
             assert_eq!(num, expected, "{angle} {distance}");
         }
     }
+    // 回転していなければ、軸ごとに、親の拡大率を掛けた子の平行移動と、頂点の座標の合計に比例する。
+    for (axis, index, scale) in [(1, 0, 4.0), (2, 1, 5.0), (4, 2, 10.0)] {
+        for (ratio, expected) in [(0.00018, 4), (0.00022, 6)] {
+            let point = |value: f64, others: [f64; 2]| {
+                let mut point = vec![others[0], others[1]];
+                point.insert(index, value);
+                format!("{} {} {} ", point[0], point[1], point[2])
+            };
+            let near = scale * (100.0 + ratio);
+            let vertices = point(near, [0.0, 0.0])
+                + &point(near, [3.0, 1.0])
+                + &point(scale * 105.0, [1.0, 2.0]);
+            let transform = format!("depth 1 scale 2 2 2 translation {}", point(100.0, [0.0; 2]));
+            let num = count(&object("a", "scale 4 5 10"), axis, &transform, &vertices);
+            assert_eq!(num, expected, "{axis} {ratio}");
+        }
+    }
+    // 回転した親との間に、回転していないオブジェクトがあっても、角度の誤差を見込む。
+    let parents = object("a", "rotation 0 90 0") + &object("b", "depth 1");
+    assert_eq!(count(&parents, 4, "depth 2", "0 0 100  3 0 50  0 5 0"), 4);
     // 映す軸の座標に誤差がなければ、ほかの軸の座標がどれほど大きくても、離れた頂点は共有しない。
     assert_eq!(position_num(1, "", "0 0 0  0 2000000 0  1 0 0"), 4);
     assert_eq!(position_num(1, "", "0 0 0  1 2000000 0  1 0 0"), 5);
