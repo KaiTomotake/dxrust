@@ -22,6 +22,7 @@ use super::{
     Graphics,
     graph::{Graph, GraphTexture, image_error},
     graph_options::{GraphColorBitDepth, GraphOptions},
+    interop::ExternalScreen,
     screen::{CLEAR_DEPTH, Screen, ZBuffer, quality_levels},
     shader_target::GraphSurface,
     surfaces,
@@ -54,6 +55,9 @@ pub enum DrawScreen {
     /// 最初の面の、最も大きいミップマップを指定することは、[`Graph`](Self::Graph)を指定することと同じです。
     /// [`Dx::draw_screen`]は[`Graph`](Self::Graph)を返します。
     GraphSurface(GraphSurface),
+    /// 利用者が作ったDirect3D 11のビュー。[`Dx::set_draw_screen_id3d11_render_target_view`]で設定したものです。
+    #[doc(alias = "DX_SCREEN_OTHER")]
+    External(ExternalScreen),
 }
 
 impl DrawScreen {
@@ -69,8 +73,28 @@ impl DrawScreen {
         }
     }
 
-    pub(super) fn is_graph(&self) -> bool {
-        matches!(self, Self::Graph(_) | Self::GraphSurface(_))
+    /// 描画画面か。
+    pub(super) fn is_main(&self) -> bool {
+        matches!(self, Self::Back | Self::Front)
+    }
+
+    /// 描画先としての資源を作る。描画画面なら`None`を返す。描画先にできなければ`Error`を返す。
+    pub(super) fn screen(
+        &self,
+        inner: &Inner,
+        graphics: &Graphics,
+    ) -> Result<Option<Screen>, Error> {
+        const NAME: &str = "draw_screen";
+        Ok(Some(match self {
+            Self::Back | Self::Front => return Ok(None),
+            Self::Graph(graph) => graph.screen(inner)?.ok_or_else(|| not_screen(NAME))?,
+            Self::GraphSurface(surface) => surface.screen(inner, graphics, NAME)?,
+            Self::External(external) => Screen::from_view(
+                &graphics.device,
+                &external.render_target_view,
+                external.depth_stencil_view.as_ref(),
+            )?,
+        }))
     }
 }
 
@@ -83,6 +107,12 @@ impl From<Graph> for DrawScreen {
 impl From<&Graph> for DrawScreen {
     fn from(graph: &Graph) -> Self {
         Self::Graph(graph.clone())
+    }
+}
+
+impl From<ExternalScreen> for DrawScreen {
+    fn from(external: ExternalScreen) -> Self {
+        Self::External(external)
     }
 }
 
@@ -264,12 +294,21 @@ pub(super) struct Target {
 impl Target {
     /// `main`を裏画面とする。
     pub(super) fn back(main: &Screen) -> Self {
+        Self::new(DrawScreen::Back, main.clone())
+    }
+
+    /// 資源が`screen`の`draw_screen`を描画先とする。
+    pub(super) fn new(draw_screen: DrawScreen, screen: Screen) -> Self {
         Self {
-            draw_screen: DrawScreen::Back,
-            screen: main.clone(),
+            draw_screen,
+            screen,
             is_shadow_map: false,
             uses_mask: true,
         }
+    }
+
+    pub(super) fn into_draw_screen(self) -> DrawScreen {
+        self.draw_screen
     }
 
     /// 資源が`screen`のシャドウマップを描画先とする。`draw_screen`は、描き終えた後の描画先。
@@ -304,7 +343,7 @@ impl Graphics {
     /// 裏画面を`screen`に替える。
     pub(super) fn replace_main(&self, screen: Screen) {
         let mut target = self.target.borrow_mut();
-        if !target.draw_screen.is_graph() {
+        if target.draw_screen.is_main() {
             // 以前の画面とともに、そこに描くはずだったものを捨てる。
             self.batch.discard();
             target.screen = screen.clone();
@@ -342,9 +381,16 @@ impl Graphics {
     }
 
     /// 裏画面の内容を、`copy_main`で写したものに戻す。裏画面の大きさが変わっていれば、重なる範囲だけを戻す。
+    ///
+    /// 写した後にデバイスを作り直していれば、写した内容はなくなっているため、作り直した直後の内容にする。
     pub(crate) fn restore_main(&self, copy: &Screen) -> Result<(), GraphicsError> {
         self.render_vertex()?;
         let main = self.main.borrow().clone();
+        if self.device.check_owner(&copy.texture).is_err() {
+            // SAFETY: ビューは、このコンテキストと同じデバイスで作った。
+            unsafe { (self.context()).ClearRenderTargetView(&main.target_view, &[0.0; 4]) };
+            return Ok(());
+        }
         self.copy_screen(copy, &main)
     }
 
@@ -378,7 +424,8 @@ impl Graphics {
         &self,
         texture: &GraphTexture,
     ) -> Result<(), GraphicsError> {
-        if texture.texture == self.target.borrow().screen.texture
+        let texture = &texture.gpu()?.texture;
+        if *texture == self.target.borrow().screen.texture
             || self.shader_targets.borrow().contains(texture)
         {
             return Err(GraphicsError::DrawScreenInUse);
@@ -396,7 +443,7 @@ impl Graphics {
             .z_buffer_graph
             .borrow()
             .as_ref()
-            .and_then(|graph| graph.resource().texture.screen.as_ref()?.z_buffer());
+            .and_then(|graph| graph.resource().texture.screen().ok()??.z_buffer());
         [
             selected,
             target.screen.z_buffer(),
@@ -447,11 +494,17 @@ impl Graphics {
         (x, y): (i32, i32),
     ) -> Result<(), Error> {
         // 描画先なら、GPUだけで写せる。
-        if let Some(screen) = &dest.screen {
+        if let Some(screen) = &dest.screen()? {
             self.render_vertex()?;
             let size = (source.width, source.height);
-            self.batch
-                .copy(&self.device, screen, (x, y), &source.view, size, rect)?;
+            self.batch.copy(
+                &self.device,
+                screen,
+                (x, y),
+                &source.gpu()?.view,
+                size,
+                rect,
+            )?;
             screen.resolve(&self.device);
             return Ok(());
         }
@@ -499,11 +552,15 @@ impl Inner {
     /// 表画面に描いていれば、前の表示から一定の時間が過ぎているかを返す。
     fn needs_front_copy(&self) -> bool {
         self.window.is_active()
-            && self.graphics.get().is_ok_and(|graphics| {
-                !graphics.draws_shadow_map()
-                    && matches!(graphics.target.borrow().draw_screen, DrawScreen::Front)
-                    && graphics.front_copied_at.get().elapsed() >= FRONT_COPY_INTERVAL
-            })
+            && match self.graphics.get() {
+                Ok(graphics) => {
+                    !graphics.draws_shadow_map()
+                        && matches!(graphics.target.borrow().draw_screen, DrawScreen::Front)
+                        && graphics.front_copied_at.get().elapsed() >= FRONT_COPY_INTERVAL
+                }
+                // デバイスを作り直せなかったときは、表示する処理で、もう一度作り直す。
+                Err(_) => self.graphics.recovery.draws_front(),
+            }
     }
 }
 
@@ -595,6 +652,7 @@ impl Dx {
     ///
     /// # Errors
     ///
+    /// - [`DrawScreen::External`]の条件を満たさないとき: [`Dx::set_draw_screen_id3d11_render_target_view`]のエラー
     /// - 描画先にできない画像か、画像にない面かミップマップのとき: [`CoreError::InvalidArgument`]
     /// - 終了した[`Dx`]か別の[`Dx`]の画像のとき: [`Error::HandleOwnerMismatch`]
     /// - 描画を使わない設定のとき、先に呼んだ描画に失敗したとき、描画先のビューを作れないとき: [`Error::Graphics`]
@@ -605,18 +663,14 @@ impl Dx {
         let draw_screen = draw_screen.into().normalized();
         let graphics = self.enter().graphics.get()?;
         graphics.check_not_shadow_map()?;
-        let screen = match &draw_screen {
-            DrawScreen::Graph(graph) => {
-                let screen = graph.screen(self.enter())?;
-                Some(screen.ok_or_else(|| not_screen("draw_screen"))?.clone())
-            }
-            DrawScreen::GraphSurface(surface) => {
-                Some(surface.screen(self.enter(), &graphics, "draw_screen")?)
-            }
-            DrawScreen::Back | DrawScreen::Front => None,
-        };
+        let mut screen = draw_screen.screen(self.enter(), &graphics)?;
+        let mut graphics = graphics;
         if matches!(graphics.draw_screen(), DrawScreen::Front) {
+            // 表示する間に、デバイスを作り直すことがある。
+            drop((screen, graphics));
             self.screen_flip()?;
+            graphics = self.enter().graphics.get()?;
+            screen = draw_screen.screen(self.enter(), &graphics)?;
         }
         graphics.resolve_target()?;
         // 表示する間に、画面の大きさが変わっていることがある。
@@ -634,12 +688,7 @@ impl Dx {
         if let DrawScreen::GraphSurface(surface) = &draw_screen {
             surface.keep_mip_maps(&screen);
         }
-        let old = graphics.target.replace(Target {
-            draw_screen,
-            screen,
-            is_shadow_map: false,
-            uses_mask: true,
-        });
+        let old = graphics.target.replace(Target::new(draw_screen, screen));
         drop(old);
         self.update_draw_setting(|setting| {
             if reset {
@@ -918,11 +967,9 @@ impl Dx {
     pub(crate) fn copy_front_screen(&self) -> Result<(), Error> {
         if self.enter().needs_front_copy() {
             let result = self.screen_flip();
-            self.enter()
-                .graphics
-                .get()?
-                .front_copied_at
-                .set(Instant::now());
+            if let Ok(graphics) = self.enter().graphics.get() {
+                graphics.front_copied_at.set(Instant::now());
+            }
             result?;
         }
         Ok(())

@@ -34,6 +34,7 @@ use crate::{
     Graph,
     OsError,
     app::Inner,
+    graphics::Restoring,
     handle::{Handle, HandleType, Resource, WeakHandle},
     log::Chain,
     system::now_hi_performance_count,
@@ -186,6 +187,18 @@ impl Resource for MovieResource {
             Some(path) => write!(f, "、ファイル `{}`", path.display()),
             None => Ok(()),
         }
+    }
+
+    /// 今のフレームを、作り直した画像に書き込む。
+    fn restore_contents(&self, restoring: &Restoring<'_>) -> Result<(), Error> {
+        if self.graph.is_deleted() {
+            // 画像を捨てる設定なら、更新する先がないため、再生を止める。
+            self.stop();
+            return Ok(());
+        }
+        let image = Rc::clone(&self.player.borrow().image);
+        let image = self.graph_image(&image)?;
+        self.graph.write_whole(restoring.dx.enter(), &image)
     }
 }
 

@@ -151,7 +151,8 @@ impl SwapChain {
         Ok(buffer)
     }
 
-    pub(super) fn present(&self, wait_vsync: bool) -> Result<(), GraphicsError> {
+    pub(super) fn present(&self, device: &Device, wait_vsync: bool) -> Result<(), GraphicsError> {
+        device.check("Present")?;
         // SAFETY: このスレッドが所有するスワップチェインを、即時コンテキストのスレッドから表示する。
         // ウィンドウが隠れていることなどを示す`DXGI_STATUS_…`は、成功に含まれる。
         unsafe {

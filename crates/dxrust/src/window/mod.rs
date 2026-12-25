@@ -755,6 +755,7 @@ impl Inner {
         let callback = self.window.active_callback.replace(None);
         self.panics.catch(|| drop(callback));
         self.release_special_callbacks();
+        self.release_recovery_callbacks();
     }
 
     /// ウィンドウを破棄し、クラスの登録を消す。2回目以降は何もしない。

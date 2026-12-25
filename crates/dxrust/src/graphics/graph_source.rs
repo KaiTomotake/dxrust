@@ -3,6 +3,7 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use dxrust_codec::image::bmp;
@@ -112,13 +113,45 @@ pub trait GraphSource {
     ///
     /// 画素を用意できないときに返すエラーは、型によって異なります。画像を作る関数が、そのまま返します。
     fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error>;
-}
 
-impl<T: GraphSource + ?Sized> GraphSource for &T {
-    fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error> {
-        (**self).graph_data(dx, options)
+    /// グラフィックスデバイスが失われた後に、同じ画像をもう一度作るための作成元を返します。
+    ///
+    /// [`Dx::create_graph`]などが、画素を用意した後に呼びます。返した値は画像が保持し、
+    /// [`Dx::reload_file_graph_all`]や、デバイスを作り直したときに、同じ`options`で[`graph_data`](Self::graph_data)を呼びます。
+    ///
+    /// 既定の実装は`None`を返し、ライブラリが画素の複製を保持します。ファイルから読み直せるときなどは、
+    /// 読み直すための値を返すと、メモリの使用量を減らせます。
+    ///
+    /// # Errors
+    ///
+    /// 値を用意できないとき。そのエラーは、画像を作る関数が返します。
+    fn restore_source(
+        &self,
+        _dx: &Dx,
+        _options: &GraphOptions,
+    ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+        Ok(None)
     }
 }
+
+macro_rules! impl_pointer_source {
+    ($($type:ty),*) => {$(
+        impl<T: GraphSource + ?Sized> GraphSource for $type {
+            fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error> {
+                (**self).graph_data(dx, options)
+            }
+
+            fn restore_source(
+                &self,
+                dx: &Dx,
+                options: &GraphOptions,
+            ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+                (**self).restore_source(dx, options)
+            }
+        }
+    )*};
+}
+impl_pointer_source!(&T, Rc<T>);
 
 impl GraphSource for Path {
     fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error> {
@@ -140,6 +173,16 @@ impl GraphSource for Path {
             file_path: Some(full_path),
         })
     }
+
+    /// 後から現在のフォルダーが変わっても同じファイルを読めるように、フルパスを返します。
+    fn restore_source(
+        &self,
+        dx: &Dx,
+        _: &GraphOptions,
+    ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+        let full_path = dx.convert_full_path(self, None);
+        Ok(Some(Rc::new(full_path.unwrap_or_else(|_| self.to_owned()))))
+    }
 }
 
 macro_rules! impl_path_source {
@@ -147,6 +190,14 @@ macro_rules! impl_path_source {
         impl GraphSource for $type {
             fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error> {
                 Path::new(self).graph_data(dx, options)
+            }
+
+            fn restore_source(
+                &self,
+                dx: &Dx,
+                options: &GraphOptions,
+            ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+                Path::new(self).restore_source(dx, options)
             }
         }
     )*};
@@ -158,17 +209,47 @@ impl GraphSource for [u8] {
         let image = dx.create_graph_image_to_mem(self, &LoadImageOptions::default())?;
         Ok(image.into())
     }
+
+    /// 展開した画素より小さいことが多いため、ファイルの内容の複製を返します。
+    fn restore_source(
+        &self,
+        _: &Dx,
+        _: &GraphOptions,
+    ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+        let mut copy = Vec::new();
+        let bytes = self.len();
+        copy.try_reserve_exact(bytes)
+            .map_err(|_| image_error(ImageError::OutOfMemory { bytes }))?;
+        copy.extend_from_slice(self);
+        Ok(Some(Rc::new(copy)))
+    }
 }
 
 impl<const N: usize> GraphSource for [u8; N] {
     fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error> {
         self.as_slice().graph_data(dx, options)
     }
+
+    fn restore_source(
+        &self,
+        dx: &Dx,
+        options: &GraphOptions,
+    ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+        self.as_slice().restore_source(dx, options)
+    }
 }
 
 impl GraphSource for Vec<u8> {
     fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error> {
         self.as_slice().graph_data(dx, options)
+    }
+
+    fn restore_source(
+        &self,
+        dx: &Dx,
+        options: &GraphOptions,
+    ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+        self.as_slice().restore_source(dx, options)
     }
 }
 
@@ -309,6 +390,17 @@ impl GraphSource for ResourceGraph<'_> {
             Self::File { name, kind } => dx.resource_info(name, kind)?.graph_data(dx, options),
         }
     }
+
+    fn restore_source(
+        &self,
+        dx: &Dx,
+        options: &GraphOptions,
+    ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+        match *self {
+            Self::Bitmap(_) => Ok(None),
+            Self::File { name, kind } => dx.resource_info(name, kind)?.restore_source(dx, options),
+        }
+    }
 }
 
 /// アルファマスクを付けた作成元です。[`GraphSource`]として使います。
@@ -363,5 +455,20 @@ impl<I: GraphSource, M: GraphSource> GraphSource for AlphaMasked<I, M> {
             Some(mask.image.into_base_image().map_err(image_error)?)
         };
         Ok(data)
+    }
+
+    /// どちらかの作成元が`None`を返すなら、`None`を返します。
+    fn restore_source(
+        &self,
+        dx: &Dx,
+        options: &GraphOptions,
+    ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+        let Some(image) = self.image.restore_source(dx, options)? else {
+            return Ok(None);
+        };
+        let Some(alpha_mask) = self.alpha_mask.restore_source(dx, options)? else {
+            return Ok(None);
+        };
+        Ok(Some(Rc::new(AlphaMasked { image, alpha_mask })))
     }
 }

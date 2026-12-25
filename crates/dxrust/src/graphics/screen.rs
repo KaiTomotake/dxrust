@@ -1,5 +1,7 @@
 //! 描画画面(裏画面)や描画先にする画像などの、描画先になるテクスチャとZバッファ。
 
+mod external;
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -324,6 +326,16 @@ impl Screen {
             && (self.texture != other.texture || self.part != other.part)
     }
 
+    /// 小さいミップマップを、自動で作り直さない設定か。
+    pub(super) fn keeps_mip_maps(&self) -> bool {
+        self.keeps_mip_maps.get()
+    }
+
+    /// Zバッファの、指定されたビット数。
+    pub(super) fn z_buffer_bit_depth(&self) -> Option<ZBufferBitDepth> {
+        self.z_buffers.borrow().bit_depth
+    }
+
     pub(crate) fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -440,11 +452,21 @@ impl Screen {
         }
     }
 
-    /// 描画先の部分が、テクスチャの最も大きいミップマップで、ほかの面がないか。
+    /// 描画先の部分が、テクスチャの最も大きいミップマップで、ほかの面がなく、シェーダーから読めるか。
     ///
     /// `true`なら、`shader_view`から、描画先の部分の内容を読める。
     pub(super) fn is_first_part(&self) -> bool {
-        !self.cube_map && self.part == (0, 0)
+        !self.cube_map && self.part == (0, 0) && self.shader_view.is_some()
+    }
+
+    /// テクスチャの形式。
+    pub(super) fn format(&self) -> DXGI_FORMAT {
+        self.format
+    }
+
+    /// 描かれるテクスチャ。マルチサンプルなら、サンプルをまとめる前のもの。
+    pub(super) fn target_texture(&self) -> &ID3D11Texture2D {
+        self.multi_sample.as_ref().unwrap_or(&self.texture)
     }
 
     /// シェーダーから`texture`を読むためのビュー。
@@ -717,6 +739,7 @@ fn create_texture(
     device: &Device,
     desc: &D3D11_TEXTURE2D_DESC,
 ) -> Result<ID3D11Texture2D, GraphicsError> {
+    device.check("CreateTexture2D")?;
     let mut texture = None;
     // SAFETY: `desc`は有効で、`texture`は書き込み可能である。
     unsafe {

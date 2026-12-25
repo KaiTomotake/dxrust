@@ -19,7 +19,7 @@ use super::{
     batch::{ConstantBuffers, Geometry, ShaderOutput, ShaderSet, create_pixel_shader},
     constant_buffer::ShaderConstantBuffer,
     depth_fog::STAGE_NUM,
-    device::{Device, FeatureLevel},
+    device::{Device, DeviceCell, FeatureLevel},
     graph::Graph,
     lighting::Surface,
     model::LINEAR_CLAMP,
@@ -106,8 +106,64 @@ impl ShaderModel {
 
 /// 種類ごとのシェーダーの資源。
 pub(super) struct ShaderResource<T> {
-    pub(super) shader: T,
-    shader_type: ShaderType,
+    shader: DeviceCell<T>,
+    /// コンパイルしたシェーダーのデータ。デバイスを作り直したときに、`shader`を作り直すために使う。
+    code: Box<[u8]>,
+}
+
+/// 利用者のシェーダーの種類ごとの処理。
+pub(super) trait UserShader: Clone + Sized + 'static {
+    const SHADER_TYPE: ShaderType;
+
+    /// コンパイルしたシェーダーのデータから作る。
+    fn create(device: &Device, code: &[u8]) -> Result<Self, GraphicsError>;
+}
+
+impl UserShader for Rc<VertexShaderCode> {
+    const SHADER_TYPE: ShaderType = ShaderType::Vertex;
+
+    fn create(device: &Device, code: &[u8]) -> Result<Self, GraphicsError> {
+        Ok(Self::new(VertexShaderCode::new(device, code)?))
+    }
+}
+
+impl UserShader for ID3D11GeometryShader {
+    const SHADER_TYPE: ShaderType = ShaderType::Geometry;
+
+    fn create(device: &Device, code: &[u8]) -> Result<Self, GraphicsError> {
+        let mut shader = None;
+        // SAFETY: `code`は、呼び出しの間有効である。内容は、Direct3D 11が検査する。`shader`は書き込み可能である。
+        unsafe {
+            device
+                .device
+                .CreateGeometryShader(code, None, Some(&mut shader))
+        }
+        .os("CreateGeometryShader")?;
+        Ok(required(shader, "CreateGeometryShader")?)
+    }
+}
+
+impl UserShader for ID3D11PixelShader {
+    const SHADER_TYPE: ShaderType = ShaderType::Pixel;
+
+    fn create(device: &Device, code: &[u8]) -> Result<Self, GraphicsError> {
+        create_pixel_shader(device, code)
+    }
+}
+
+impl<T: UserShader> ShaderResource<T> {
+    /// `device`で使えるシェーダーかを調べてから作る。
+    fn new(device: &Device, code: &[u8]) -> Result<Self, GraphicsError> {
+        check_code(
+            device.feature_level,
+            ShaderCode::parse(code)?,
+            T::SHADER_TYPE,
+        )?;
+        Ok(Self {
+            shader: T::create(device, code)?.into(),
+            code: code.into(),
+        })
+    }
 }
 
 /// 頂点シェーダーと、頂点のデータの並びを作るためのデータ。
@@ -197,15 +253,26 @@ impl DefaultVertexShaders {
     }
 }
 
-impl<T: 'static> Resource for ShaderResource<T> {
+impl<T: UserShader> Resource for ShaderResource<T> {
     const HANDLE_TYPE: Option<HandleType> = Some(HandleType::Shader);
 
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.shader_type {
+        f.write_str(match T::SHADER_TYPE {
             ShaderType::Vertex => "頂点シェーダー",
             ShaderType::Geometry => "ジオメトリシェーダー",
             ShaderType::Pixel => "ピクセルシェーダー",
         })
+    }
+
+    fn release_device(&self) {
+        self.shader.clear();
+    }
+
+    fn restore_device(&self, graphics: &Graphics) -> Result<(), Error> {
+        // デバイスの機能レベルが変わっていることがあるため、もう一度調べる。
+        let restored = Self::new(&graphics.device, &self.code)?;
+        self.shader.set(restored.shader.get()?);
+        Ok(())
     }
 }
 
@@ -230,7 +297,7 @@ macro_rules! shader_handle {
 
 shader_handle! {
     /// 頂点シェーダーです。[`Dx::load_vertex_shader`]か[`Dx::load_vertex_shader_from_mem`]で読み込みます。
-    VertexShader, VertexShaderCode
+    VertexShader, Rc<VertexShaderCode>
 }
 
 shader_handle! {
@@ -253,6 +320,15 @@ pub(super) struct UserShaderSetting {
     /// `ShaderType::ALL`の順。
     constant_buffers:
         [[Option<ShaderConstantBuffer>; CONSTANT_BUFFER_SLOT_NUM]; ShaderType::ALL.len()],
+}
+
+impl UserShaderSetting {
+    /// 捨てた画像を外す。
+    pub(super) fn remove_deleted_graphs(&mut self) {
+        for texture in &mut self.textures {
+            texture.take_if(|graph| graph.is_deleted());
+        }
+    }
 }
 
 /// `setting`の値を替える。前の値の破棄は、借用を終えてから行う。
@@ -309,10 +385,10 @@ impl ShaderDefaults {
 }
 
 /// 描くのに使うシェーダー。
-struct UsedShaders<'a> {
+struct UsedShaders {
     vertex: ID3D11VertexShader,
     input_layout: Option<ID3D11InputLayout>,
-    pixel: &'a PixelShader,
+    pixel: ID3D11PixelShader,
     /// `vertex`がライブラリのものか。
     is_default_vertex: bool,
 }
@@ -323,16 +399,12 @@ impl UserShaderSetting {
         &self,
         graphics: &Graphics,
         layout: Option<VertexLayout>,
-    ) -> Result<UsedShaders<'_>, Error> {
+    ) -> Result<UsedShaders, Error> {
         let device = &graphics.device;
         let default_vertex = self.default_vertex(layout);
-        let library;
         let vertex = match (default_vertex, &self.vertex) {
-            (Some(shader), _) => {
-                library = graphics.default_vertex_shaders.get(device, shader)?;
-                &*library
-            }
-            (None, Some(vertex)) => &vertex.0.resource().shader,
+            (Some(shader), _) => graphics.default_vertex_shaders.get(device, shader)?,
+            (None, Some(vertex)) => vertex.0.resource().shader.get()?,
             (None, None) => {
                 let reason = "頂点シェーダーを設定してください";
                 return Err(CoreError::invalid_argument("shader", reason).into());
@@ -347,7 +419,7 @@ impl UserShaderSetting {
             input_layout: layout
                 .map(|layout| vertex.input_layout(device, layout))
                 .transpose()?,
-            pixel,
+            pixel: pixel.0.resource().shader.get()?,
             is_default_vertex: default_vertex.is_some(),
         })
     }
@@ -405,21 +477,29 @@ impl Graphics {
             if let Some(graph) = graph {
                 let texture = &graph.resource().texture;
                 self.check_not_draw_screen(texture)?;
-                *view = Some(texture.view.clone());
+                *view = Some(texture.gpu()?.view.clone());
             } else if let Some((default, key)) = default {
                 *view = Some(default.clone());
                 *sampler = *key;
             }
         }
-        let buffers = |shader_type: ShaderType| -> ConstantBuffers {
+        let mut constant_buffers = defaults.constant_buffers.clone();
+        for shader_type in ShaderType::ALL {
             let index = shader_type.index();
             // ライブラリの頂点シェーダーは、ライブラリの定数だけを読む。
-            let is_library = used.is_default_vertex && shader_type == ShaderType::Vertex;
-            std::array::from_fn(|slot| match &user.constant_buffers[index][slot] {
-                Some(buffer) if !is_library => Some(buffer.resource().buffer.clone()),
-                _ => defaults.constant_buffers[index][slot].clone(),
-            })
-        };
+            if used.is_default_vertex && shader_type == ShaderType::Vertex {
+                continue;
+            }
+            let slots = constant_buffers[index].iter_mut();
+            for (slot, buffer) in slots.zip(&user.constant_buffers[index]) {
+                if let Some(buffer) = buffer {
+                    *slot = Some(buffer.resource().buffer.get()?);
+                }
+            }
+        }
+        let geometry = (user.geometry.as_ref())
+            .map(|shader| shader.0.resource().shader.get())
+            .transpose()?;
 
         let screen = self.screen()?;
         if masked_view.is_none() {
@@ -431,9 +511,9 @@ impl Graphics {
         let shaders = ShaderSet {
             vertex: &used.vertex,
             input_layout: used.input_layout,
-            geometry: (user.geometry.as_ref()).map(|shader| &shader.0.resource().shader),
-            pixel: &used.pixel.0.resource().shader,
-            constant_buffers: ShaderType::ALL.map(buffers),
+            geometry: geometry.as_ref(),
+            pixel: &used.pixel,
+            constant_buffers,
             textures,
             samplers,
         };
@@ -619,16 +699,7 @@ impl Dx {
     /// - 描画を使わない設定のときと、内容が壊れているなどの理由でシェーダーを作れないとき: [`Error::Graphics`]
     pub fn load_vertex_shader_from_mem(&self, code: &[u8]) -> Result<VertexShader, Error> {
         let inner = self.enter();
-        let device = &inner.graphics.get()?.device;
-        check_code(
-            device.feature_level,
-            ShaderCode::parse(code)?,
-            ShaderType::Vertex,
-        )?;
-        let resource = ShaderResource {
-            shader: VertexShaderCode::new(device, code)?,
-            shader_type: ShaderType::Vertex,
-        };
+        let resource = ShaderResource::new(&inner.graphics.get()?.device, code)?;
         Ok(VertexShader(Handle::new(inner, resource)))
     }
 
@@ -641,31 +712,8 @@ impl Dx {
     /// [`Dx::load_vertex_shader_from_mem`]と同じです。
     pub fn load_geometry_shader_from_mem(&self, code: &[u8]) -> Result<GeometryShader, Error> {
         let inner = self.enter();
-        let device = &inner.graphics.get()?.device;
-        check_code(
-            device.feature_level,
-            ShaderCode::parse(code)?,
-            ShaderType::Geometry,
-        )?;
-        let mut shader = None;
-        // SAFETY: `code`は、呼び出しの間有効である。内容は、Direct3D 11が検査する。`shader`は書き込み可能である。
-        unsafe {
-            device
-                .device
-                .CreateGeometryShader(code, None, Some(&mut shader))
-        }
-        .os("CreateGeometryShader")
-        .and_then(|()| required(shader, "CreateGeometryShader"))
-        .map(|shader| {
-            GeometryShader(Handle::new(
-                inner,
-                ShaderResource {
-                    shader,
-                    shader_type: ShaderType::Geometry,
-                },
-            ))
-        })
-        .map_err(|error| GraphicsError::from(error).into())
+        let resource = ShaderResource::new(&inner.graphics.get()?.device, code)?;
+        Ok(GeometryShader(Handle::new(inner, resource)))
     }
 
     /// コンパイルしたピクセルシェーダーのデータから、シェーダーを作ります。`LoadPixelShaderFromMem`に当たります。
@@ -675,16 +723,7 @@ impl Dx {
     /// [`Dx::load_vertex_shader_from_mem`]と同じです。
     pub fn load_pixel_shader_from_mem(&self, code: &[u8]) -> Result<PixelShader, Error> {
         let inner = self.enter();
-        let device = &inner.graphics.get()?.device;
-        check_code(
-            device.feature_level,
-            ShaderCode::parse(code)?,
-            ShaderType::Pixel,
-        )?;
-        let resource = ShaderResource {
-            shader: create_pixel_shader(device, code)?,
-            shader_type: ShaderType::Pixel,
-        };
+        let resource = ShaderResource::new(&inner.graphics.get()?.device, code)?;
         Ok(PixelShader(Handle::new(inner, resource)))
     }
 }

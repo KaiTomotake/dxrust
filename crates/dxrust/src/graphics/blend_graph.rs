@@ -1,7 +1,7 @@
 //! 画像に合成する、ブレンド画像の設定。
 
 use super::{Graph, batch::BlendTexture, graph::GraphResource, state::DrawSetting};
-use crate::{Dx, Error};
+use crate::{Dx, Error, GraphicsError};
 
 /// ブレンド画像を合成する方法です。DxLibの`DX_BLENDGRAPHTYPE_…`に当たります。
 ///
@@ -119,7 +119,7 @@ impl BlendGraph {
         source: &GraphResource,
         target: &GraphResource,
         origin: [f64; 2],
-    ) -> BlendTexture {
+    ) -> Result<BlendTexture, GraphicsError> {
         let size = |resource: &GraphResource| {
             let texture = &resource.texture;
             [f64::from(texture.width), f64::from(texture.height)]
@@ -159,10 +159,10 @@ impl BlendGraph {
             rate_offset,
             f32::from(u8::from(uses_screen)),
         ];
-        BlendTexture {
-            view: source.texture.view.clone(),
+        Ok(BlendTexture {
+            view: source.texture.gpu()?.view.clone(),
             constants,
-        }
+        })
     }
 }
 

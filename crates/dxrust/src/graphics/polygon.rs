@@ -20,7 +20,7 @@ use super::{
     state::{DrawSetting, DrawState, Transparency, without_graph_color},
     transform::{Transform, rows_fit, to_f64, view_rows},
 };
-use crate::{Dx, Error};
+use crate::{Dx, Error, GraphicsError};
 
 /// 頂点の並びから図形を作る方法です。DxLibの`DX_PRIMTYPE_…`に当たります。
 ///
@@ -316,14 +316,14 @@ impl Painter<'_> {
     fn draw(&self, state: &DrawState, vertices: &[Vertex]) -> Result<(), Error> {
         Ok(self
             .graphics
-            .draw_vertices(state, self.texture_view(), vertices)?)
+            .draw_vertices(state, &self.texture_view()?, vertices)?)
     }
 
-    fn texture_view(&self) -> &ID3D11ShaderResourceView {
-        match self.texture {
-            Some((texture, _)) => &texture.view,
-            None => self.graphics.batch.white(),
-        }
+    fn texture_view(&self) -> Result<ID3D11ShaderResourceView, GraphicsError> {
+        Ok(match self.texture {
+            Some((texture, _)) => texture.gpu()?.view.clone(),
+            None => self.graphics.batch.white().clone(),
+        })
     }
 
     /// 2D描画の頂点を、`order`の順に描く。
@@ -502,10 +502,10 @@ impl Painter<'_> {
         if let Some(lighting) = &lighting {
             self.graphics.set_lighting(lighting)?;
         }
-        let texture = self.texture_view();
+        let texture = self.texture_view()?;
         Ok(self.graphics.draw_buffer(
             &state,
-            texture,
+            &texture,
             &BufferDraw {
                 geometry,
                 constants: &constants,

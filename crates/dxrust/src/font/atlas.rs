@@ -156,6 +156,12 @@ pub(super) struct Atlas {
 }
 
 impl Atlas {
+    /// テクスチャを手放す。字形は、次に描くときに置き直す。
+    pub(super) fn release_device(&mut self) {
+        self.page = None;
+        self.generation += 1;
+    }
+
     /// `glyph`を置いたテクスチャと位置を返す。まだなければ置く。`body`は`glyph.body`。
     pub(super) fn slot(
         &mut self,
@@ -179,9 +185,9 @@ impl Atlas {
 
         let cell = (body.width(), body.height());
         let (texture, places) = self.place(graphics, cell, edge.is_some())?;
-        texture.write(graphics, places[0], &body);
+        texture.write(graphics, places[0], &body)?;
         if let Some(edge) = &edge {
-            texture.write(graphics, places[1], edge);
+            texture.write(graphics, places[1], edge)?;
         }
         let [body, edge] = places.map(|(x, y)| (x + MARGIN, y + MARGIN));
         let slot = Slot {

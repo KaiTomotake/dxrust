@@ -304,6 +304,22 @@ pub(super) struct MaskState {
     works: Option<MaskWorks>,
 }
 
+impl MaskState {
+    /// デバイスに属するものを手放す。マスク画面の値と設定は残す。
+    pub(super) fn without_device(mut self) -> Self {
+        self.works = None;
+        if let Some(screen) = &mut self.screen {
+            screen.texture = None;
+        }
+        self
+    }
+
+    /// 捨てた画像を外す。
+    pub(super) fn remove_deleted_graph(&mut self) {
+        self.graph.take_if(|graph| graph.is_deleted());
+    }
+}
+
 /// マスク画面。
 pub(crate) struct MaskScreen {
     mask: Mask,

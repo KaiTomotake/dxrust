@@ -3,7 +3,7 @@
 use std::ops::RangeInclusive;
 
 use super::{KeyInputCharType, KeyInputHandle, KeyInputOptions, KeyInputState};
-use crate::{CoreError, Dx, Error};
+use crate::{CoreError, Dx, Error, graphics::ignore_device_lost};
 
 /// 入力が終わるまで待つ関数の結果です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,19 +158,20 @@ impl Dx {
                         }
                     },
                 }
-                let current = self.enter().graphics.get()?;
-                current.restore_main(&background)?;
                 // メッセージの処理中に、利用者のコールバックが設定を変えることがあるため、毎回保存する。
                 // 描く処理では裏画面の範囲に制限されるため、ここでは設定された範囲を引き継ぐ。
                 let setting = graphics.draw_setting();
                 graphics.set_draw_setting(setting.only_area());
-                let result = current.draw_on_main(|| {
-                    let area = self.draw_area();
-                    self.draw_key_input_mode_string(area.right, area.bottom)?;
-                    self.draw_key_input_string(x, y, input, draw_candidate_list)
+                let result = graphics.get().map_err(Error::from).and_then(|current| {
+                    current.restore_main(&background)?;
+                    current.draw_on_main(|| {
+                        let area = self.draw_area();
+                        self.draw_key_input_mode_string(area.right, area.bottom)?;
+                        self.draw_key_input_string(x, y, input, draw_candidate_list)
+                    })
                 });
                 graphics.set_draw_setting(setting);
-                result?;
+                ignore_device_lost(result)?;
                 self.screen_flip()?;
             }
             Ok(KeyInputResult::Quit)

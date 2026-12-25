@@ -5,12 +5,13 @@ use std::rc::Rc;
 use dxrust_core::Error as CoreError;
 
 use super::{
+    contents::{keep_data, keep_source},
     graph::{Graph, GraphTexture, image_error},
     graph_options::GraphOptions,
     graph_source::{GraphData, GraphSource},
     surfaces::Surfaces,
 };
-use crate::{Dx, Error, GraphicsError, Rect};
+use crate::{Dx, Error, Rect};
 
 /// 画像の作成と転送の関数です。
 ///
@@ -56,10 +57,12 @@ impl Dx {
     ) -> Result<Graph, Error> {
         self.enter().graphics.get()?;
         let mut data = source.graph_data(self, options)?;
+        let kept = keep_source(self, source, &data, options)?;
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
         let file_path = data.file_path.take().map(Rc::from);
         let texture = GraphTexture::from_data(&graphics, data, options)?;
+        texture.set_source(kept, options);
         Ok(Graph::from_texture(inner, texture, file_path))
     }
 
@@ -124,7 +127,7 @@ impl Dx {
             return Err(CoreError::invalid_argument("source", reason).into());
         }
         let file_path = data.file_path.take().map(Rc::from);
-        self.transfer(graph, data, (0, 0), options)?;
+        self.transfer(graph, source, data, (0, 0), options)?;
         resource.file_path.replace(file_path);
         Ok(())
     }
@@ -165,7 +168,7 @@ impl Dx {
         options: &GraphOptions,
     ) -> Result<(), Error> {
         let data = self.transfer_source(graph, source, options)?;
-        self.transfer(graph, data, (x, y), options)
+        self.transfer(graph, source, data, (x, y), options)
     }
 
     /// 3Dモデルに貼る画像を作る。圧縮していない画像にミップマップがなければ、最も小さいものまで作る。
@@ -176,7 +179,10 @@ impl Dx {
     ) -> Result<Graph, Error> {
         let inner = self.enter();
         let graphics = inner.graphics.get()?;
+        let kept = keep_data(&data)?;
         let texture = GraphTexture::from_data_with_mip_maps(&graphics, data, options)?;
+        texture.set_source(kept, options);
+        texture.set_library();
         Ok(Graph::from_texture(inner, texture, None))
     }
 
@@ -185,10 +191,7 @@ impl Dx {
         let inner = self.enter();
         let resource = graph.get(inner)?;
         let graphics = inner.graphics.get()?;
-        let texture = resource
-            .texture
-            .duplicate(&graphics)
-            .map_err(GraphicsError::from)?;
+        let texture = resource.texture.duplicate(&graphics)?;
         Ok(Graph::from_texture(inner, texture, None))
     }
 
@@ -210,14 +213,21 @@ impl Dx {
     fn transfer(
         &self,
         graph: &Graph,
+        source: &(impl GraphSource + ?Sized),
         data: GraphData,
         position: (i32, i32),
         options: &GraphOptions,
     ) -> Result<(), Error> {
         let inner = self.enter();
         let resource = graph.get(inner)?;
-        let graphics = inner.graphics.get()?;
         let texture = &resource.texture;
+        let is_whole = position == (0, 0)
+            && resource.uses_whole_texture()
+            && (data.image.width(), data.image.height()) == (texture.width, texture.height);
+        let kept = is_whole
+            .then(|| keep_source(self, source, &data, options))
+            .transpose()?;
+        let source_options = options;
         let options = GraphOptions {
             cube_map: texture.cube_map,
             draw_valid: None,
@@ -233,10 +243,21 @@ impl Dx {
         };
         let (left, top) = (area.left + x, area.top + y);
         let rect = Rect::new(left, top, left + width, top + height);
+        // `keep_source`が利用者のコードを呼ぶ間に、デバイスを作り直していることがある。
+        let graphics = self.enter().graphics.get()?;
         // このテクスチャを使う、先に呼ばれた描画を済ませる。
         graphics.render_vertex()?;
+        if kept.is_none() {
+            // 失敗しうるため、画像を変える前に記録する。
+            texture
+                .record_part(&surfaces, (src_x, src_y), rect)
+                .map_err(image_error)?;
+        }
         if texture.transfer(&graphics, &surfaces, (src_x, src_y), rect)? {
-            texture.finish(&graphics);
+            texture.finish(&graphics)?;
+        }
+        if let Some(kept) = kept {
+            texture.set_source(kept, source_options);
         }
         Ok(())
     }

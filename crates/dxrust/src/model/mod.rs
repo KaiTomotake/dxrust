@@ -215,6 +215,11 @@ impl Resource for ModelResource {
         }
         Ok(())
     }
+
+    fn release_device(&self) {
+        // シェイプで変形した頂点のバッファも、次に描くときに作り直す。
+        self.base.buffers.clear();
+    }
 }
 
 impl Model {
