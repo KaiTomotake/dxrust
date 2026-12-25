@@ -156,7 +156,8 @@ fn milli_seconds(time: Duration) -> u64 {
 /// 標準MIDIファイル(形式0と1)と、それを包んだRIFFファイル(RMID)を、OSの既定の音源で演奏します。
 /// それ以外のファイルは、[`Dx::load_sound_mem`]と同じ形式の音声として再生します。
 ///
-/// 標準MIDIファイル1.0の仕様に合わないファイルは、読める部分があっても[`MidiError`](crate::MidiError)にします。
+/// MIDIファイルが途中で切れているか、正しくない値を含むときは、読める部分があっても
+/// [`MidiError`](crate::MidiError)にします。トラックの終わりの印は、なくても構いません。
 /// 任意のバイト列を送るイベント(0xF7で始まるもの)は、分割したシステムエクスクルーシブメッセージの続きを除き、
 /// 送りません。
 ///
@@ -284,7 +285,15 @@ impl Dx {
     }
 
     fn wait_music(&self, music: &Music) -> Result<(), Error> {
-        while self.check_music_mem(music)? && self.process_message()? {
+        let inner = self.enter();
+        let is_sound = matches!(music.0.get(inner)?.data, MusicData::Sound(_));
+        while self.check_music_mem(music)? {
+            if is_sound {
+                inner.sound.shared.check_output()?;
+            }
+            if !self.process_message()? {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
         Ok(())

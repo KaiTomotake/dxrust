@@ -339,6 +339,16 @@ fn 同時に演奏する曲は1つだけ() {
     assert_eq!(dx.music_position(), Ok(None));
     assert!(output.is_open());
 
+    // `play_music`の曲の関数は、`play_music_mem`で演奏中の曲に影響しない。
+    output.advance(ms(0));
+    dx.set_volume_music(128).unwrap();
+    assert!(output.advance(ms(0)).is_empty());
+    dx.stop_music().unwrap();
+    assert_eq!(dx.check_music_mem(&second), Ok(true));
+    dx.play_music_by_mem_image(b"abc", PlayType::Loop)
+        .unwrap_err();
+    assert_eq!(dx.check_music_mem(&second), Ok(true));
+
     dx.init_music_mem().unwrap();
     assert!(!output.is_open());
     assert_eq!(dx.check_music_mem(&second), Ok(false));
@@ -574,6 +584,27 @@ fn 音声ファイルが終わるまで待つ() {
     dx.play_music_mem(&music, PlayType::Normal).unwrap();
     returned.store(true, Ordering::SeqCst);
     assert_eq!(player.join().unwrap(), 3);
+    assert_eq!(dx.check_music_mem(&music), Ok(false));
+}
+
+#[test]
+fn 音声ファイルが終わるのを待つ間に機器が外れると失敗する() {
+    let _lock = common::lock();
+    let (dx, _, sound) = manual();
+    let music = dx
+        .load_music_mem_by_mem_image(&mono(&[1000; 44100 * 10]))
+        .unwrap();
+    let player = thread::spawn(move || {
+        while next(&sound) == 0.0 {
+            thread::sleep(ms(1));
+        }
+        sound.disconnect();
+    });
+    assert!(matches!(
+        dx.play_music_mem(&music, PlayType::Normal),
+        Err(Error::Sound(SoundError::OutputUnavailable(_)))
+    ));
+    player.join().unwrap();
     assert_eq!(dx.check_music_mem(&music), Ok(false));
 }
 

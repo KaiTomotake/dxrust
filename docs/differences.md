@@ -1792,7 +1792,7 @@ DxLibの`…Music…`の関数に当たる機能です。DxLibの列は、既定
 | `LoadMusicMem`は、どんなファイルでも成功し、`PlayMusicMem`が形式を調べる | 読み込むときに調べ、扱えなければ`Error`を返す | 誤りに早く気付けるようにするため |
 | MCIでファイルを開けないと、理由によらず、音声ファイルとして再生できるかを試す | 先頭の内容で決める。MIDIファイルが壊れているときや、音源がないときは、その`Error`を返す | 原因が分かるようにするため |
 | 音量を変えても、MIDIには効かない | 効く。`change_volume_sound_mem`と同じ計算で、チャンネルごとの音量に掛ける | MIDI以外の曲と、同じ値で同じように変わるようにするため |
-| `SetVolumeMusicMem`は、渡した曲によらず、`PlayMusic`の曲の音量を変えることがある。`StopMusicMem`、`CheckMusicMem`、`DeleteMusicMem`も、渡した曲によらず、演奏中の曲を扱う | 渡した曲だけを扱う | 誤りと考えられるため |
+| `SetVolumeMusicMem`は、渡した曲によらず、`PlayMusic`の曲の音量を変えることがある。`StopMusicMem`、`CheckMusicMem`、`DeleteMusicMem`も、渡した曲によらず、演奏中の曲を扱う。`StopMusic`、`CheckMusic`、`SetVolumeMusic`も、`PlayMusicMem`の曲を扱うことがある | 渡した曲だけを扱う。`play_music`の曲の関数は、`play_music`で再生した曲だけを扱う | 誤りと考えられるため |
 | `SetVolumeMusic`で設定した音量は、次の`PlayMusic`に引き継がない | 引き継ぐ | 再生を始める前に設定できるようにするため |
 | `GetMusicPosition`は、MIDI以外の曲では正しい位置を返さない | 返す | どの曲も同じ扱いにするため |
 | `GetMusicMemPosition`は、`PlayMusic`で再生した曲がなければ、MIDIの演奏中でも失敗する。あれば、渡した曲によらず、演奏中のMIDIの位置を返す | 渡した曲の位置を返す | 誤りと考えられるため |

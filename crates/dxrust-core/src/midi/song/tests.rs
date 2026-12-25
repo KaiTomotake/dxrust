@@ -241,12 +241,18 @@ fn 時間の単位の誤りを区別する() {
 #[test]
 fn テンポの誤りを区別する() {
     assert_invalid(track(&[0, 0xFF, 0x51, 3, 0, 0, 0]), "テンポが0です");
-    for body in [
-        &[0, 0xFF, 0x51, 2, 1, 1][..],
-        &[0, 0xFF, 0x51, 4, 0, 1, 1, 1],
-    ] {
-        assert_invalid(track(body), "テンポの長さが不正です");
+    for body in [&[0, 0xFF, 0x51, 2, 1, 1][..], &[0, 0xFF, 0x51, 0]] {
+        assert_invalid(track(body), "テンポが短すぎます");
     }
+}
+
+#[test]
+fn テンポの余りを読み飛ばす() {
+    let events = [0, 0x90, 60, 1, 10, 0x80, 60, 0];
+    let parse = |tempo: &[u8]| track(&[tempo, &events].concat()).unwrap();
+    let song = parse(&[0, 0xFF, 0x51, 3, 1, 2, 3]);
+    assert_eq!(parse(&[0, 0xFF, 0x51, 4, 1, 2, 3, 4]), song);
+    assert_ne!(parse(&[0, 0xFF, 0x51, 3, 2, 3, 4]), song);
 }
 
 #[test]

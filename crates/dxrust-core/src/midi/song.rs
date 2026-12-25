@@ -224,11 +224,12 @@ fn read_track(track: &[u8], events: &mut Vec<RawEvent>) -> Result<u64, MidiError
                 let data = reader.take(len as usize)?;
                 match (kind, data) {
                     (0x2F, _) => break,
-                    (0x51, &[a, b, c]) => match u32::from_be_bytes([0, a, b, c]) {
+                    // 将来の仕様で長くなっても、余りを読み飛ばす。
+                    (0x51, &[a, b, c, ..]) => match u32::from_be_bytes([0, a, b, c]) {
                         0 => return Err(invalid("テンポが0です")),
                         tempo => RawData::Tempo(tempo),
                     },
-                    (0x51, _) => return Err(invalid("テンポの長さが不正です")),
+                    (0x51, _) => return Err(invalid("テンポが短すぎます")),
                     _ => continue,
                 }
             }

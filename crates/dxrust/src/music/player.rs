@@ -95,10 +95,7 @@ impl MidiPlayback {
             state,
             thread: Some(thread),
         };
-        receiver.recv().unwrap_or_else(|_| {
-            let error = OsError::new("MIDIを演奏するスレッド", E_UNEXPECTED);
-            Err(MusicError::CreateThread(error))
-        })?;
+        receiver.recv().unwrap_or_else(|_| Err(thread_panicked()))?;
         Ok(playback)
     }
 
@@ -108,7 +105,11 @@ impl MidiPlayback {
         match state.error.take() {
             Some(error) => Err(error),
             // スレッドは`playing`を戻してから終わる。戻さずに終わるのは、panicしたときだけである。
-            None => Ok(state.playing && !self.thread.as_ref().is_none_or(JoinHandle::is_finished)),
+            None if state.playing && self.thread.as_ref().is_none_or(JoinHandle::is_finished) => {
+                state.playing = false;
+                Err(thread_panicked())
+            }
+            None => Ok(state.playing),
         }
     }
 
@@ -131,6 +132,10 @@ impl Drop for MidiPlayback {
             let _ = thread.join();
         }
     }
+}
+
+fn thread_panicked() -> MusicError {
+    MusicError::CreateThread(OsError::new("MIDIを演奏するスレッド", E_UNEXPECTED))
 }
 
 /// 送るのを途中でやめた理由。
@@ -247,12 +252,18 @@ mod tests {
     }
 
     #[test]
-    fn 演奏するスレッドがpanicしても終わったとみなす() {
+    fn 演奏するスレッドがpanicしたら1回だけ失敗を返す() {
         let (playback, _) = play(1, |index| assert_eq!(index, 0, "試験のためのpanic"));
         let start = Instant::now();
-        while playback.check().unwrap() {
-            assert!(start.elapsed() < Duration::from_secs(30));
+        let error = loop {
+            match playback.check() {
+                Ok(true) => assert!(start.elapsed() < Duration::from_secs(30)),
+                Ok(false) => panic!("失敗を返しません"),
+                Err(error) => break error,
+            }
             thread::sleep(Duration::from_millis(1));
-        }
+        };
+        assert!(matches!(error, MusicError::CreateThread(_)), "{error:?}");
+        assert_eq!(playback.check(), Ok(false));
     }
 }
