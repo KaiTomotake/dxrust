@@ -18,12 +18,14 @@ use super::{
         face_materials,
         read_array,
     },
-    mmd_ik::{Ik, Limit, PoseStep},
+    mmd_ik::{Ik, Limit, PoseStep, PoseSteps},
+    mmd_physics::{BodyRecord, physics, read_joint},
     trim_name,
     vmd::NameTable,
 };
 use crate::{
     GradTexture,
+    Joint,
     LayerBlendType,
     LoadModelOptions,
     Material,
@@ -36,6 +38,7 @@ use crate::{
     SourceModel,
     SourceShape,
     SourceShapeVertex,
+    UsePhysicsMode,
     mv1::reader::{Cursor, File, to_floats, to_u16s, to_usize, to_vector},
 };
 
@@ -82,10 +85,13 @@ struct Pmd<'a> {
     skins: Vec<Skin<'a>>,
     /// トゥーンの画像のファイルの名前。古いファイルにはない。
     toons: Vec<&'a [u8]>,
+    bodies: Vec<BodyRecord>,
+    joints: Vec<Joint>,
 }
 
 impl<'a> Pmd<'a> {
-    fn parse(file_image: &'a [u8]) -> Result<Self> {
+    /// `has_physics`が`false`なら、剛体とジョイントを読まない。
+    fn parse(file_image: &'a [u8], has_physics: bool) -> Result<Self> {
         if !file_image.starts_with(MAGIC) {
             return Err(ModelError::UnknownFormat);
         }
@@ -166,11 +172,19 @@ impl<'a> Pmd<'a> {
                 .collect::<Result<_>>()?;
             Ok(Skin { name, vertices })
         })?;
+        let toons = read_toons(&mut cursor, bone_num, skin_num)?;
+        let (mut bodies, mut joints) = (Vec::new(), Vec::new());
+        if has_physics {
+            bodies = read_bodies(&mut cursor, bone_num)?;
+            joints = read_joints(&mut cursor, bodies.len())?;
+        }
         Ok(Self {
             vertices,
             faces,
             materials,
-            toons: read_toons(&mut cursor, bone_num, skin_num)?,
+            toons,
+            bodies,
+            joints,
             bones,
             bone_names,
             iks,
@@ -234,7 +248,7 @@ fn read_material<'a>(cursor: &mut Cursor<'a, '_>) -> Result<MaterialRecord<'a>> 
 
 /// 表情より後の部分から、トゥーンの画像の名前を読む。
 ///
-/// 後から加わった部分なので、区切りのよい所で終わっているファイルもある。その後の物理演算の情報は読まない。
+/// 後から加わった部分なので、区切りのよい所で終わっているファイルもある。
 fn read_toons<'a>(
     cursor: &mut Cursor<'a, '_>,
     bone_num: usize,
@@ -270,6 +284,48 @@ fn read_toons<'a>(
         return Ok(Vec::new());
     }
     read_array(cursor, TOON_NUM, |cursor| Ok(trim_name(cursor.take(100)?)))
+}
+
+/// 物理演算の情報の個数を読む。ファイルが終わっているときと、情報がない印のときは、0を返す。
+fn read_physics_count(cursor: &mut Cursor<'_, '_>) -> Result<usize> {
+    if cursor.is_empty() {
+        return Ok(0);
+    }
+    Ok(match cursor.u32()? {
+        0xfdfd_fdfd => 0,
+        count => to_usize(count),
+    })
+}
+
+/// トゥーンの画像の名前より後から、剛体を読む。
+fn read_bodies(cursor: &mut Cursor<'_, '_>, bone_num: usize) -> Result<Vec<BodyRecord>> {
+    let body_num = read_physics_count(cursor)?;
+    read_array(cursor, body_num, |cursor| {
+        let name = decode_name(trim_name(cursor.take(20)?))?;
+        let bone = match cursor.u16()? {
+            NO_INDEX => None,
+            bone => Some(check_index(
+                bone.into(),
+                bone_num,
+                "剛体のボーンがありません",
+            )?),
+        };
+        BodyRecord::read(cursor, name, bone)
+    })
+}
+
+/// 剛体より後から、ジョイントを読む。
+fn read_joints(cursor: &mut Cursor<'_, '_>, body_num: usize) -> Result<Vec<Joint>> {
+    let joint_num = read_physics_count(cursor)?;
+    read_array(cursor, joint_num, |cursor| {
+        let name = decode_name(trim_name(cursor.take(20)?))?;
+        let mut body = || {
+            let index = to_usize(cursor.u32()?);
+            check_index(index, body_num, "ジョイントの剛体がありません").map(Some)
+        };
+        let bodies = [body()?, body()?];
+        read_joint(cursor, name, bodies)
+    })
 }
 
 /// `*`で区切った2つの名前に分ける。
@@ -360,11 +416,11 @@ impl Pmd<'_> {
     /// IKを、計算する順に並べる。
     ///
     /// 先端のボーンの番号の順で、同じ番号なら、ファイルで後のものが先になる。
-    fn pose_steps(&self, skeleton: &Skeleton) -> Vec<PoseStep> {
+    fn pose_steps(&self, skeleton: &Skeleton) -> PoseSteps {
         let frames = &skeleton.frames;
         let mut iks: Vec<_> = self.iks.iter().rev().collect();
         iks.sort_by_key(|ik| ik.chain.first().copied());
-        iks.into_iter()
+        let steps = (iks.into_iter())
             .map(|ik| {
                 let links = ik.chain.iter().map(|&bone| {
                     let is_knee = skeleton.bones[bone].name.contains("ひざ");
@@ -379,28 +435,33 @@ impl Pmd<'_> {
                     chain: links.collect(),
                 })
             })
-            .collect()
+            .collect();
+        PoseSteps {
+            before_physics: steps,
+            after_physics: Vec::new(),
+        }
     }
 }
 
 /// PMDファイルの内容から、モデルを作ります。`name`はモデルの名前です。
 ///
 /// フレームは、メッシュを持つ「Mesh」の後に、ボーンが続きます。表情は、「Mesh」のシェイプになります。
-/// ファイルに記録された、物理演算の情報は読みません。
+/// 物理演算の情報は、[`LoadModelOptions::use_physics_mode`]の設定に従って使います。
 ///
 /// `motions`の内容を、順に「Anim000」、「Anim001」という名前のアニメーションにします。ボーンと表情は、名前で対応を決めます。
 /// モデルにないボーンと表情の動きは使いません。カメラの動きは、[`load_vmd`](super::load_vmd)と同じ形で、
 /// アニメーションと同じ番号のフレーム「Camera000」に付けます。
 ///
 /// モデルにIKがあれば、`motions`のどの内容でも、IKで動くボーンの回転を計算して、アニメーションに記録します。
-/// [`LoadModelOptions::ignore_ik`]で省けます。
+/// [`LoadModelOptions::ignore_ik`]で省けます。モデルに物理演算の情報があれば、剛体で動くボーンの位置と回転も
+/// 計算して記録します。[`LoadModelOptions::use_physics_mode`]で省けます。
 ///
 /// # Errors
 ///
 /// - PMDファイルでないとき: [`ModelError::UnknownFormat`]
 /// - 途中で終わっているときや、番号の表す要素がないときや、`motions`がVMDファイルでないとき: [`ModelError::Corrupted`]
 /// - バージョンが1.0でないとき: [`ModelError::Unsupported`]
-/// - 頂点、アニメーションのキー、IKの計算が多すぎるとき: [`ModelError::TooLarge`]
+/// - 頂点、アニメーションのキー、剛体、IKの計算、物理演算の計算のどれかが多すぎるとき: [`ModelError::TooLarge`]
 /// - メモリが足りないとき: [`ModelError::OutOfMemory`]
 pub fn load_pmd(
     file_image: &[u8],
@@ -408,7 +469,10 @@ pub fn load_pmd(
     motions: &[VmdMotion],
     options: &LoadModelOptions,
 ) -> Result<ModelData> {
-    let mut pmd = Pmd::parse(file_image)?;
+    let mut pmd = Pmd::parse(
+        file_image,
+        options.use_physics_mode != UsePhysicsMode::Disable,
+    )?;
     let mut textures = Textures::default();
     for record in &mut pmd.materials {
         set_textures(record, &pmd.toons, &mut textures)?;
@@ -444,11 +508,18 @@ pub fn load_pmd(
         ..Default::default()
     };
 
+    let physics = physics(
+        std::mem::take(&mut pmd.bodies),
+        std::mem::take(&mut pmd.joints),
+        false,
+        &skeleton,
+        options,
+    )?;
     if !motions.is_empty() {
         let bone_names: Vec<_> = pmd.bone_names.iter().copied().map(Some).collect();
         let shape_names = pmd.skins.iter().skip(1).map(|skin| skin.name);
         let steps = if options.ignore_ik {
-            Vec::new()
+            PoseSteps::default()
         } else {
             pmd.pose_steps(&skeleton)
         };
@@ -458,8 +529,12 @@ pub fn load_pmd(
             skeleton.name_table(&bone_names),
             NameTable::new(shape_names.zip(0..shape_num)),
             steps,
+            physics.as_ref(),
             options,
         )?;
+    }
+    if options.use_physics_mode == UsePhysicsMode::RealTime {
+        model.physics = physics;
     }
     model.build(options)
 }

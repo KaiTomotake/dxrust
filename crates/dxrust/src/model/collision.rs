@@ -128,7 +128,7 @@ impl Dx {
 
     /// 当たり判定の情報を、モデルの現在の状態に合わせます。`MV1RefreshCollInfo`に当たります。
     ///
-    /// モデルの位置、フレーム、アニメーション、シェイプなどを変えた後に呼びます。まだ情報がなければ作ります。
+    /// モデルの位置、フレーム、アニメーション、シェイプなどを変えた後と、物理演算の後に呼びます。まだ情報がなければ作ります。
     /// 前に合わせたときから変わっていなければ、何もしません。
     #[doc(alias = "MV1RefreshCollInfo")]
     pub fn refresh_model_coll_info(&self, model: &Model, part: ModelPart) -> Result<(), Error> {

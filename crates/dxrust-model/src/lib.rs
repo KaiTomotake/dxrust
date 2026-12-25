@@ -7,6 +7,7 @@
 //! - [`load_pmd`]、[`load_pmx`]、[`load_vmd`]: PMDファイル、PMXファイル、VMDファイルの読み込み
 //! - [`AnimPlayback`][]: モデルに取り付けたアニメーションの再生
 //! - [`ReferenceMesh`]、[`Collision`][]: 動かした後の頂点と三角形、三角形との当たり判定
+//! - [`ModelPhysics`][]: モデルの物理演算
 //! - [`SourceModel`][]: MV1以外の形式と頂点データから、[`ModelData`]を作るための入力
 
 mod animation;
@@ -16,7 +17,9 @@ mod loader;
 mod model;
 mod mv1;
 mod options;
+mod physics;
 mod reference_mesh;
+mod rigid;
 
 pub use animation::{
     AnimKey,
@@ -33,10 +36,17 @@ pub use animation::{
 };
 pub use collision::{Collision, ModelCollHit, ModelCollPoly};
 pub use error::ModelError;
-pub use loader::{ModelFormat, VmdMotion, load_pmd, load_pmx, load_vmd};
+pub use loader::{ModelFormat, VmdGravity, VmdMotion, load_pmd, load_pmx, load_vmd};
 pub use model::*;
 pub use mv1::{SaveMv1Options, SaveMv1Type, load_mv1, save_mv1};
-pub use options::{LoadModelOptions, PmdPmxAnimationFpsMode};
+pub use options::{
+    DisablePhysicsNameWordMode,
+    LoadModelOptions,
+    PhysicsCalcPrecision,
+    PmdPmxAnimationFpsMode,
+    UsePhysicsMode,
+};
+pub use physics::ModelPhysics;
 pub use reference_mesh::{
     ModelPart,
     RefPolygon,

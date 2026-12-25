@@ -167,6 +167,7 @@ pub use dxrust_model::{
     AnimKeyTimeType,
     AnimKeyType,
     AnimTarget,
+    DisablePhysicsNameWordMode,
     GradTexture,
     LoadModelOptions,
     MaterialBlendType,
@@ -174,6 +175,7 @@ pub use dxrust_model::{
     ModelCollPoly,
     ModelError,
     ModelPart,
+    PhysicsCalcPrecision,
     PmdPmxAnimationFpsMode,
     RefPolygon,
     RefVertex,
@@ -183,6 +185,7 @@ pub use dxrust_model::{
     SaveMv1Type,
     SemiTransDrawMode,
     ShapeRateType,
+    UsePhysicsMode,
 };
 pub use error::{
     Error,

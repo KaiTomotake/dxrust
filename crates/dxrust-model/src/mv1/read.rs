@@ -65,6 +65,7 @@ use crate::{
     SkinBone,
     Texture,
     TriangleList,
+    UsePhysicsMode,
     VertexType,
     model::{build_tree, make_simple_normals, position_optimize, re_make_normals},
     options::USE_BONE_MAX_NUM,
@@ -100,6 +101,9 @@ pub fn load_mv1(data: &[u8], name: &str, options: &LoadModelOptions) -> Result<M
             frame.scale = to_vector([1.0; 3]);
         }
         model.clear_scale_keys();
+    }
+    if options.use_physics_mode == UsePhysicsMode::Disable {
+        model.physics = None;
     }
     if options.position_optimize {
         position_optimize(&mut model);
