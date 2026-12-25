@@ -1,23 +1,28 @@
 //! PMDファイル。MMDの最初のモデルの形式。
 
-use std::collections::HashMap;
-
-use dxrust_core::{
-    ColorF,
-    math::{Matrix, Vector},
-};
+use dxrust_core::{ColorF, math::Vector};
 
 use super::{
     Result,
     decode_name,
-    mmd_ik::{Ik, IkRig},
+    mmd::{
+        Bone,
+        Geometry,
+        Skeleton,
+        Textures,
+        Vertex,
+        VmdMotion,
+        add_missing_material,
+        add_motions,
+        check_index,
+        face_materials,
+        read_array,
+    },
+    mmd_ik::{Ik, Limit, PoseStep},
     trim_name,
-    vmd::{KeyBudget, Motion, MotionTarget, NameTable, steps_of},
+    vmd::NameTable,
 };
 use crate::{
-    AddressMode,
-    BoneWeight,
-    FilterMode,
     GradTexture,
     LayerBlendType,
     LoadModelOptions,
@@ -28,16 +33,9 @@ use crate::{
     MaterialType,
     ModelData,
     ModelError,
-    SkinBone,
-    SourceCorner,
-    SourceFace,
-    SourceFrame,
-    SourceMesh,
     SourceModel,
-    SourcePosition,
     SourceShape,
     SourceShapeVertex,
-    Texture,
     mv1::reader::{Cursor, File, to_floats, to_u16s, to_usize, to_vector},
 };
 
@@ -49,37 +47,12 @@ const TOON_NUM: usize = 10;
 /// トゥーンの画像が決まらない材質で使う画像。
 const DEFAULT_TOON: &[u8] = b"toon0.bmp";
 
-/// PMDのモデルと一緒に読み込む、VMDファイルの内容です。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VmdMotion {
-    /// ファイルの内容。
-    pub file_image: Vec<u8>,
-    /// 繰り返すアニメーションか。
-    pub is_loop: bool,
-}
-
-struct Vertex {
-    position: Vector,
-    normal: Vector,
-    uv: [f32; 2],
-    bones: [u16; 2],
-    /// 1つ目のボーンの強さ。0から100まで。
-    weight: u8,
-    is_edge_hidden: bool,
-}
-
 struct MaterialRecord<'a> {
     material: Material,
     toon: u8,
     face_num: usize,
     /// ディフューズマップとスフィアマップのファイルの名前。
     texture: &'a [u8],
-}
-
-struct Bone<'a> {
-    name: &'a [u8],
-    parent: Option<usize>,
-    position: Vector,
 }
 
 /// ファイルに記録されたIK。番号は、ボーンの番号。
@@ -102,19 +75,13 @@ struct Pmd<'a> {
     vertices: Vec<Vertex>,
     faces: Vec<[usize; 3]>,
     materials: Vec<MaterialRecord<'a>>,
-    bones: Vec<Bone<'a>>,
+    bones: Vec<Bone>,
+    /// `bones`の、Shift_JISの名前。
+    bone_names: Vec<&'a [u8]>,
     iks: Vec<IkRecord>,
     skins: Vec<Skin<'a>>,
     /// トゥーンの画像のファイルの名前。古いファイルにはない。
     toons: Vec<&'a [u8]>,
-}
-
-fn check_index(index: usize, num: usize, reason: &'static str) -> Result<usize> {
-    if index < num {
-        Ok(index)
-    } else {
-        Err(ModelError::Corrupted { reason })
-    }
 }
 
 impl<'a> Pmd<'a> {
@@ -145,8 +112,10 @@ impl<'a> Pmd<'a> {
         let materials = read_array(&mut cursor, material_num, |cursor| read_material(cursor))?;
 
         let bone_num = usize::from(cursor.u16()?);
+        let mut bone_names = Vec::new();
         let bones = read_array(&mut cursor, bone_num, |cursor| {
             let name = trim_name(cursor.take(20)?);
+            bone_names.push(name);
             let parent = match cursor.u16()? {
                 NO_INDEX => None,
                 parent => Some(check_index(
@@ -158,7 +127,7 @@ impl<'a> Pmd<'a> {
             // 先端のボーン、種類、IKのボーン。
             cursor.take(5)?;
             Ok(Bone {
-                name,
+                name: decode_name(name)?,
                 parent,
                 position: cursor.vector()?,
             })
@@ -203,35 +172,31 @@ impl<'a> Pmd<'a> {
             materials,
             toons: read_toons(&mut cursor, bone_num, skin_num)?,
             bones,
+            bone_names,
             iks,
             skins,
         })
     }
 }
 
-/// `num`個の要素を、`read`で順に読む。
-fn read_array<'a, 'f, T>(
-    cursor: &mut Cursor<'a, 'f>,
-    num: usize,
-    mut read: impl FnMut(&mut Cursor<'a, 'f>) -> Result<T>,
-) -> Result<Vec<T>> {
-    // 個数が誤っていれば、メモリを使い切る前に、データの終わりで失敗する。
-    let mut values = Vec::new();
-    for _ in 0..num {
-        values.push(read(cursor)?);
-    }
-    Ok(values)
-}
-
 fn read_vertex(record: [u8; 38]) -> Vertex {
     let [x, y, z, normal_x, normal_y, normal_z, u, v] = to_floats(&record);
+    let [first, second] = to_u16s(&record[32..]).map(usize::from);
+    let weight = f32::from(record[36]) / 100.0;
+    let weights = if first == second {
+        [(first, 1.0), (second, 0.0)]
+    } else {
+        // 強さが100を超えると、2つ目は負になり、使われない。
+        [(first, weight), (second, 1.0 - weight)]
+    };
+    let [first, second] = weights;
+    let is_edge_hidden = record[37] != 0;
     Vertex {
         position: Vector::new(x, y, z),
         normal: Vector::new(normal_x, normal_y, normal_z),
         uv: [u, v],
-        bones: to_u16s(&record[32..]),
-        weight: record[36],
-        is_edge_hidden: record[37] != 0,
+        weights: [first, second, (0, 0.0), (0, 0.0)],
+        toon_outline_scale: if is_edge_hidden { 0.0 } else { 1.0 },
     }
 }
 
@@ -307,74 +272,6 @@ fn read_toons<'a>(
     read_array(cursor, TOON_NUM, |cursor| Ok(trim_name(cursor.take(100)?)))
 }
 
-/// ボーンを、親の直後に子孫が続く順に並べた、ボーンの番号を返す。
-///
-/// 兄弟は、親より番号が大きいもの、小さいものの順で、それぞれ番号の順に並べる。
-fn sort_bones(bones: &[Bone<'_>]) -> Result<Vec<usize>> {
-    let mut children = vec![Vec::new(); bones.len()];
-    let mut roots = Vec::new();
-    for (index, bone) in bones.iter().enumerate() {
-        match bone.parent {
-            Some(parent) => children[parent].push(index),
-            None => roots.push(index),
-        }
-    }
-    let mut order = Vec::with_capacity(bones.len());
-    // 後ろから取り出すので、逆の順に積む。
-    let mut stack: Vec<_> = roots.into_iter().rev().collect();
-    while let Some(index) = stack.pop() {
-        order.push(index);
-        let children = &children[index];
-        let first_after = children.partition_point(|&child| child < index);
-        let (before, after) = children.split_at(first_after);
-        stack.extend(before.iter().rev());
-        stack.extend(after.iter().rev());
-    }
-    // 最上位からたどれないボーンは、親が循環している。
-    if order.len() < bones.len() {
-        return Err(ModelError::corrupted("ボーンの親が循環しています"));
-    }
-    Ok(order)
-}
-
-/// モデルのテクスチャ。同じ画像は1つにまとめる。
-#[derive(Default)]
-struct Textures<'a> {
-    textures: Vec<Texture>,
-    numbers: HashMap<(&'a [u8], bool), usize>,
-}
-
-impl<'a> Textures<'a> {
-    /// `file`の画像のテクスチャの番号を返す。`is_toon`は、トゥーンのグラデーションに使うか。
-    fn add(&mut self, file: &'a [u8], is_toon: bool) -> Result<usize> {
-        if let Some(&number) = self.numbers.get(&(file, is_toon)) {
-            return Ok(number);
-        }
-        let name = decode_name(file)?;
-        let address_mode = if is_toon {
-            AddressMode::Clamp
-        } else {
-            AddressMode::Wrap
-        };
-        let number = self.textures.len();
-        self.textures.push(Texture {
-            name: name.clone(),
-            color_file_path: Some(name),
-            alpha_file_path: None,
-            bump_image_next_pixel_length: None,
-            address_mode_u: address_mode,
-            address_mode_v: address_mode,
-            filter_mode: FilterMode::Anisotropic,
-            // トゥーンの描画は、180度回転した画像を使う。
-            reverse: is_toon,
-            bmp32_all_zero_alpha_to_xrgb8: true,
-            scale: [1.0, 1.0],
-        });
-        self.numbers.insert((file, is_toon), number);
-        Ok(number)
-    }
-}
-
 /// `*`で区切った2つの名前に分ける。
 fn split_star(name: &[u8]) -> (&[u8], &[u8]) {
     // Shift_JISの2バイト文字の2バイト目は、`*`にならない。
@@ -402,10 +299,10 @@ fn split_texture_name(name: &[u8]) -> (&[u8], &[u8]) {
 }
 
 /// 材質に、画像を加える。
-fn set_textures<'a>(
-    record: &mut MaterialRecord<'a>,
-    toons: &[&'a [u8]],
-    textures: &mut Textures<'a>,
+fn set_textures(
+    record: &mut MaterialRecord<'_>,
+    toons: &[&[u8]],
+    textures: &mut Textures,
 ) -> Result<()> {
     // 画像を選んでいない材質の番号は255なので、一覧にない。
     let toon = (toons.get(usize::from(record.toon)))
@@ -413,16 +310,17 @@ fn set_textures<'a>(
         .filter(|name| !name.is_empty())
         .unwrap_or(DEFAULT_TOON);
     let material = &mut record.material;
-    material.toon.diffuse_grad_texture = GradTexture::Texture(textures.add(toon, true)?);
+    material.toon.diffuse_grad_texture =
+        GradTexture::Texture(textures.add(decode_name(toon)?, true));
     let (diffuse, sphere) = split_texture_name(record.texture);
     if !diffuse.is_empty() {
         material.diffuse_layers.push(MaterialLayer {
-            texture: Some(textures.add(diffuse, false)?),
+            texture: Some(textures.add(decode_name(diffuse)?, false)),
             blend_type: LayerBlendType::Translucent,
         });
     }
     if !sphere.is_empty() {
-        material.toon.sphere_map_texture = Some(textures.add(sphere, false)?);
+        material.toon.sphere_map_texture = Some(textures.add(decode_name(sphere)?, false));
         // 名前が`spa`で終わるものは加算、`sph`で終わるものは乗算。
         if sphere.ends_with(b"a") || sphere.ends_with(b"A") {
             material.toon.sphere_map_blend_type = MaterialBlendType::Additive;
@@ -431,170 +329,55 @@ fn set_textures<'a>(
     Ok(())
 }
 
-/// 面ごとの材質の番号。材質は、面の並びの先頭から順に、`face_num`個ずつ使う。
-fn face_materials(materials: &[MaterialRecord<'_>], face_num: usize) -> Result<Vec<usize>> {
-    let mut numbers = Vec::with_capacity(face_num);
-    for (number, record) in materials.iter().enumerate() {
-        if record.face_num > face_num - numbers.len() {
-            return Err(ModelError::corrupted("材質が使う面がありません"));
-        }
-        numbers.resize(numbers.len() + record.face_num, number);
-    }
-    // どの材質にも割り当てられていない面は、最初に使う材質にする。
-    let first = numbers.first().copied().unwrap_or(0);
-    numbers.resize(face_num, first);
-    Ok(numbers)
-}
-
 impl Pmd<'_> {
-    /// `vertices`番の頂点と、その並びでの番号で表した面から、メッシュを作る。
-    ///
-    /// `frames`は、ボーンのフレームの番号。
-    fn mesh(&self, vertices: &[usize], faces: Vec<SourceFace>, frames: &[usize]) -> SourceMesh {
-        let mut is_used = vec![false; self.bones.len()];
-        let weights = |vertex: &Vertex| {
-            let [first, second] = vertex.bones.map(usize::from);
-            let weight = f32::from(vertex.weight) / 100.0;
-            let weights = if first == second {
-                [(first, 1.0), (second, 0.0)]
-            } else {
-                // 強さが100を超えると、2つ目は負になるので、下で除く。
-                [(first, weight), (second, 1.0 - weight)]
-            };
-            weights
-                .into_iter()
-                .filter(|&(bone, weight)| bone < self.bones.len() && weight > 0.0)
-        };
-        for &vertex in vertices {
-            for (bone, _) in weights(&self.vertices[vertex]) {
-                is_used[bone] = true;
-            }
-        }
-        // このメッシュが使うボーンだけを、番号の順に並べる。
-        let mut numbers = vec![0; self.bones.len()];
-        let mut bones = Vec::new();
-        for (index, bone) in self.bones.iter().enumerate() {
-            if is_used[index] {
-                numbers[index] = bones.len();
-                let Vector { x, y, z } = bone.position;
-                bones.push(SkinBone {
-                    frame: frames[index],
-                    model_local_matrix: Matrix::translation(Vector::new(-x, -y, -z)),
-                });
-            }
-        }
-        let vertices = || vertices.iter().map(|&vertex| &self.vertices[vertex]);
-        SourceMesh {
-            positions: vertices()
-                .map(|vertex| SourcePosition {
-                    position: vertex.position,
-                    toon_outline_scale: if vertex.is_edge_hidden { 0.0 } else { 1.0 },
-                    weights: weights(vertex)
-                        .map(|(bone, weight)| BoneWeight {
-                            bone: numbers[bone],
-                            weight,
-                        })
-                        .collect(),
-                })
-                .collect(),
-            normals: vertices().map(|vertex| vertex.normal).collect(),
-            uv_sets: vec![vertices().map(|vertex| vertex.uv).collect()],
-            faces,
-            bones,
-            ..Default::default()
-        }
-    }
-
-    /// モデルの形を表すメッシュを作る。表情があれば、表情で動く面を、2つ目のメッシュに分ける。
-    fn meshes(&self, materials: &[usize], frames: &[usize]) -> Result<Vec<SourceMesh>> {
-        let face = |vertices: [usize; 3], material| SourceFace {
-            material,
-            corners: (vertices.into_iter())
-                .map(|vertex| SourceCorner {
-                    position: vertex,
-                    normal: vertex,
-                    vertex_color: 0,
-                    uvs: vec![vertex],
-                })
-                .collect(),
-        };
-        let faces = || self.faces.iter().copied().zip(materials.iter().copied());
-        // 面が使わない材質を除き、材質の順にする。
-        let mut used_materials = materials.to_vec();
-        used_materials.sort_unstable();
-        used_materials.dedup();
-        let all: Vec<_> = (0..self.vertices.len()).collect();
+    /// 表情で動く頂点の番号と、表情のシェイプを返す。
+    fn shapes(&self) -> Result<(Vec<usize>, Vec<SourceShape>)> {
         let (base, skins) = match &self.skins[..] {
-            [base, skins @ ..] if !base.vertices.is_empty() && !skins.is_empty() => (base, skins),
-            _ => {
-                let faces = faces().map(|(vertices, material)| face(vertices, material));
-                let mut mesh = self.mesh(&all, faces.collect(), frames);
-                mesh.materials = used_materials;
-                return Ok(vec![mesh]);
-            }
+            [base, skins @ ..] if !base.vertices.is_empty() => (base, skins),
+            _ => return Ok(Default::default()),
         };
-
-        // 表情で動く頂点を先頭に、同じ面のほかの頂点を後ろに並べる。
-        let mut vertices: Vec<_> = base.vertices.iter().map(|&(vertex, _)| vertex).collect();
-        let mut numbers = vec![None; self.vertices.len()];
-        for (number, &vertex) in vertices.iter().enumerate() {
-            numbers[vertex] = Some(number);
-        }
-        let is_moved = |vertex: usize| numbers[vertex].is_some();
-        let (moved, fixed): (Vec<_>, Vec<_>) =
-            faces().partition(|(vertices, _)| vertices.iter().any(|&vertex| is_moved(vertex)));
-        let moved = moved
-            .into_iter()
-            .map(|(corners, material)| {
-                let corners = corners.map(|vertex| {
-                    *numbers[vertex].get_or_insert_with(|| {
-                        vertices.push(vertex);
-                        vertices.len() - 1
-                    })
-                });
-                face(corners, material)
+        let shapes = skins.iter().map(|skin| {
+            let vertices = skin.vertices.iter().map(|&(index, offset)| {
+                // 最初の表情の位置が、モデルの頂点と違えば、その差も加える。
+                let (vertex, base_position) = base.vertices[index];
+                SourceShapeVertex {
+                    position_index: index,
+                    position: base_position - self.vertices[vertex].position + offset,
+                    normal: Vector::default(),
+                }
+            });
+            Ok(SourceShape {
+                name: decode_name(skin.name)?,
+                vertices: vertices.collect(),
             })
-            .collect();
-        let mut skin_mesh = self.mesh(&vertices, moved, frames);
-        skin_mesh.shapes = skins
-            .iter()
-            .map(|skin| {
-                let vertices = skin.vertices.iter().map(|&(index, offset)| {
-                    // 最初の表情の位置が、モデルの頂点と違えば、その差も加える。
-                    let (vertex, base_position) = base.vertices[index];
-                    SourceShapeVertex {
-                        position_index: index,
-                        position: base_position - self.vertices[vertex].position + offset,
-                        normal: Vector::default(),
-                    }
-                });
-                Ok(SourceShape {
-                    name: decode_name(skin.name)?,
-                    vertices: vertices.collect(),
-                })
-            })
-            .collect::<Result<_>>()?;
-        let fixed = fixed
-            .into_iter()
-            .map(|(vertices, material)| face(vertices, material));
-        let mut mesh = self.mesh(&all, fixed.collect(), frames);
-        mesh.materials = used_materials;
-        Ok(vec![mesh, skin_mesh])
+        });
+        Ok((
+            base.vertices.iter().map(|&(vertex, _)| vertex).collect(),
+            shapes.collect::<Result<_>>()?,
+        ))
     }
 
     /// IKを、計算する順に並べる。
     ///
     /// 先端のボーンの番号の順で、同じ番号なら、ファイルで後のものが先になる。
-    fn iks(&self, frames: &[usize]) -> Vec<Ik> {
+    fn pose_steps(&self, skeleton: &Skeleton) -> Vec<PoseStep> {
+        let frames = &skeleton.frames;
         let mut iks: Vec<_> = self.iks.iter().rev().collect();
         iks.sort_by_key(|ik| ik.chain.first().copied());
         iks.into_iter()
-            .map(|ik| Ik {
-                goal: frames[ik.goal],
-                target: frames[ik.target],
-                iterations: ik.iterations,
-                limit_angle: ik.limit_angle,
-                chain: ik.chain.iter().map(|&bone| frames[bone]).collect(),
+            .map(|ik| {
+                let links = ik.chain.iter().map(|&bone| {
+                    let is_knee = skeleton.bones[bone].name.contains("ひざ");
+                    let limit = if is_knee { Limit::Knee } else { Limit::None };
+                    (frames[bone], limit)
+                });
+                PoseStep::Ik(Ik {
+                    goal: frames[ik.goal],
+                    target: frames[ik.target],
+                    iterations: ik.iterations.into(),
+                    limit_angle: ik.limit_angle.into(),
+                    chain: links.collect(),
+                })
             })
             .collect()
     }
@@ -630,81 +413,53 @@ pub fn load_pmd(
     for record in &mut pmd.materials {
         set_textures(record, &pmd.toons, &mut textures)?;
     }
-    let order = sort_bones(&pmd.bones)?;
-    // ボーンの番号から引く、フレームの番号。0番は、メッシュのフレーム。
-    let mut frames = vec![0; order.len()];
-    for (frame, &bone) in (1..).zip(&order) {
-        frames[bone] = frame;
-    }
-
     let mut materials: Vec<_> = (pmd.materials.iter().enumerate())
         .map(|(index, record)| Material {
             name: format!("Mat_{index}"),
             ..record.material.clone()
         })
         .collect();
-    if materials.is_empty() && !pmd.faces.is_empty() {
-        materials.push(Material {
-            name: "NoMaterial".to_owned(),
-            ..Default::default()
-        });
-    }
-    let face_materials = face_materials(&pmd.materials, pmd.faces.len())?;
+    add_missing_material(&mut materials, pmd.faces.len());
+    let face_nums = pmd.materials.iter().map(|record| record.face_num);
+    let face_materials = face_materials(face_nums, pmd.faces.len())?;
+    let skeleton = Skeleton::new(std::mem::take(&mut pmd.bones))?;
+    let geometry = Geometry {
+        vertices: &pmd.vertices,
+        faces: &pmd.faces,
+        materials: &face_materials,
+        skeleton: &skeleton,
+    };
+    let (moved_vertices, shapes) = pmd.shapes()?;
+    let shape_num = shapes.len();
     let mut model = SourceModel {
         name: name.to_owned(),
         material_number_order_draw: true,
-        double_sided_translucent: true,
-        frames: vec![SourceFrame {
-            name: "Mesh".to_owned(),
-            meshes: pmd.meshes(&face_materials, &frames)?,
-            ..Default::default()
-        }],
+        double_sided_materials: (materials.iter().enumerate())
+            .filter(|(_, material)| material.diffuse.a < 1.0)
+            .map(|(index, _)| index)
+            .collect(),
+        frames: skeleton.source_frames(geometry.meshes(moved_vertices, shapes)),
         materials,
         textures: textures.textures,
         ..Default::default()
     };
-    for &index in &order {
-        let bone = &pmd.bones[index];
-        let origin = bone.parent.map(|parent| pmd.bones[parent].position);
-        model.frames.push(SourceFrame {
-            name: decode_name(bone.name)?,
-            parent: bone.parent.map(|parent| frames[parent]),
-            translate: bone.position - origin.unwrap_or_default(),
-            ..Default::default()
-        });
-    }
 
     if !motions.is_empty() {
-        let iks = if options.ignore_ik {
+        let bone_names: Vec<_> = pmd.bone_names.iter().copied().map(Some).collect();
+        let shape_names = pmd.skins.iter().skip(1).map(|skin| skin.name);
+        let steps = if options.ignore_ik {
             Vec::new()
         } else {
-            pmd.iks(&frames)
+            pmd.pose_steps(&skeleton)
         };
-        let bones = order
-            .iter()
-            .map(|&bone| (pmd.bones[bone].name, frames[bone]));
-        let shapes = pmd.skins.iter().skip(1).map(|skin| skin.name);
-        let shape_num = model.frames[0]
-            .meshes
-            .last()
-            .map_or(0, |mesh| mesh.shapes.len());
-        let target = MotionTarget {
-            bones: NameTable::new(bones),
-            shapes: NameTable::new(shapes.zip(0..shape_num)),
-            ik: IkRig::new(&model.frames, iks),
-            steps: steps_of(options.pmd_pmx_animation_fps_mode),
-        };
-        let mut budget = KeyBudget::default();
-        for motion in motions {
-            let is_loop = motion.is_loop;
-            let motion = Motion::parse(&motion.file_image).map_err(|error| match error {
-                ModelError::UnknownFormat => {
-                    ModelError::corrupted("アニメーションのファイルが、VMDの形式ではありません")
-                }
-                error => error,
-            })?;
-            target.add_motion(&mut model, &motion, is_loop, &mut budget)?;
-        }
+        add_motions(
+            &mut model,
+            motions,
+            skeleton.name_table(&bone_names),
+            NameTable::new(shape_names.zip(0..shape_num)),
+            steps,
+            options,
+        )?;
     }
     model.build(options)
 }

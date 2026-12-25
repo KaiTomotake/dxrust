@@ -13,5 +13,6 @@ mod shape;
 pub use attach::{AnimPlayback, AnimPoseCache};
 pub use key::{AnimKey, AnimKeySetTable, AnimKeyTimeType, AnimKeyType};
 pub(crate) use key::{lerp, slerp};
+pub(crate) use pose::quaternion_matrix;
 pub use pose::{FramePose, blend_poses};
 pub use shape::{ShapeOffset, ShapeRate, ShapeRateType};

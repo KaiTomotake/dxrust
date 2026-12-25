@@ -68,6 +68,8 @@ pub struct LoadModelOptions {
     #[doc(alias = "MV1SetLoadModelTextureLoad")]
     pub texture_load: bool,
     /// IKの計算を省くか。既定は`false`です。PMDとPMXだけで使います。
+    ///
+    /// PMXでは、別のボーンの動きを加える「付与」の計算も省きます。
     #[doc(alias = "MV1SetLoadModelIgnoreIK")]
     pub ignore_ik: bool,
 }

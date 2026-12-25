@@ -1,4 +1,4 @@
-//! 形式を判定して、モデルのデータを作る処理と、PMDと一緒に読むVMDファイルの検索。
+//! 形式を判定して、モデルのデータを作る処理と、PMDやPMXと一緒に読むVMDファイルの検索。
 
 use std::{
     ffi::{OsStr, OsString},
@@ -13,6 +13,7 @@ use dxrust_model::{
     VmdMotion,
     load_mv1,
     load_pmd,
+    load_pmx,
     load_vmd,
 };
 
@@ -23,7 +24,7 @@ const MOTION_MAX_NUM: usize = 1000;
 
 /// 内容から形式を判定して、モデルのデータを作る。
 ///
-/// `motions`は、一緒に使うVMDファイルを読む関数。形式がPMDのときだけ呼ぶ。
+/// `motions`は、一緒に使うVMDファイルを読む関数。形式がPMDかPMXのときだけ呼ぶ。
 pub fn load_model_data(
     file_image: &[u8],
     name: &str,
@@ -33,6 +34,7 @@ pub fn load_model_data(
     Ok(match ModelFormat::detect(file_image) {
         Some(ModelFormat::Mv1) => load_mv1(file_image, name, options)?,
         Some(ModelFormat::Pmd) => load_pmd(file_image, name, &motions()?, options)?,
+        Some(ModelFormat::Pmx) => load_pmx(file_image, name, &motions()?, options)?,
         Some(ModelFormat::Vmd) => load_vmd(file_image, name, options)?,
         _ => return Err(ModelError::UnknownFormat.into()),
     })

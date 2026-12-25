@@ -110,11 +110,15 @@ fn 先頭の内容から形式を判定する() {
         (&b"MV11"[..], Some(ModelFormat::Mv1)),
         (b"Pmd", Some(ModelFormat::Pmd)),
         (b"Pmd\0\0\x80\x3f", Some(ModelFormat::Pmd)),
+        (b"PMX \0\0\0\x40", Some(ModelFormat::Pmx)),
         (b"Vocaloid Motion Data 0002\0\0", Some(ModelFormat::Vmd)),
         // 古い版。
         (b"Vocaloid Motion Data file\0", None),
         (b"Pm", None),
         (b"PMD", None),
+        (b"PMX", None),
+        // 1.0の版。
+        (b"Pmx ", None),
         (b"", None),
     ] {
         assert_eq!(ModelFormat::detect(bytes), expected, "{bytes:?}");

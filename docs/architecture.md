@@ -21,7 +21,7 @@
 | `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、フレームの検索や範囲は`frame.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
 | `crates/dxrust-model/src/animation/` | アニメーションとシェイプの計算。取り付けたアニメーションの状態は`attach.rs`、キーの補間は`key.rs`、フレームの姿勢と合成は`pose.rs`、シェイプの強さと頂点の変化は`shape.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
-| `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、VMDは`vmd.rs`、MMDの形式のIKは`mmd_ik.rs` |
+| `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、PMXは`pmx.rs`、両方に共通する処理は`mmd.rs`、VMDは`vmd.rs`、MMDの形式のIKと付与は`mmd_ik.rs` |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
 | `crates/dxrust/src/com.rs` | COMの寿命 |
@@ -246,8 +246,8 @@ MV1以外の形式は、ファイルを`SourceModel`に変換し、`SourceModel:
 `model/motion.rs`の`load_model_data`に加えます。テクスチャの画像は、どの形式でも`model/texture/loader.rs`で読みます。
 
 VMDは、MMDの形式のモデルと一緒に読みます。ファイルを探すのは`model/motion.rs`、動きをアニメーションに変えるのは
-`loader/vmd.rs`の`MotionTarget`です。IKは、読み込むときに`IkRig`がコマごとに計算して、回転のキーにします。
-再生では、ほかのアニメーションと同じように扱います。キーの個数は`KeyBudget`がモデルごとに、IKの計算の量は`IkRig`が動きのファイルごとに数えて、上限を超えればエラーにします。
+`loader/vmd.rs`の`MotionTarget`です。IKと、別のボーンの動きを加えるPMXの「付与」は、読み込むときに`IkRig`がコマごとに`PoseStep`の順に計算して、キーにします。
+再生では、ほかのアニメーションと同じように扱います。キーの個数は`KeyBudget`がモデルごとに、IKと付与の計算の量は`IkRig`が動きのファイルごとに数えて、上限を超えればエラーにします。
 
 モデルの描画は、次の順に進みます。
 

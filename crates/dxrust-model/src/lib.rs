@@ -4,7 +4,7 @@
 //!
 //! - [`ModelData`][]: 全ての形式に共通する、読み込んだ後のモデルの構造
 //! - [`load_mv1`]、[`save_mv1`]: MV1ファイルの読み書き
-//! - [`load_pmd`]、[`load_vmd`]: PMDファイルとVMDファイルの読み込み
+//! - [`load_pmd`]、[`load_pmx`]、[`load_vmd`]: PMDファイル、PMXファイル、VMDファイルの読み込み
 //! - [`AnimPlayback`][]: モデルに取り付けたアニメーションの再生
 //! - [`SourceModel`][]: MV1以外の形式と頂点データから、[`ModelData`]を作るための入力
 
@@ -29,7 +29,7 @@ pub use animation::{
     blend_poses,
 };
 pub use error::ModelError;
-pub use loader::{ModelFormat, VmdMotion, load_pmd, load_vmd};
+pub use loader::{ModelFormat, VmdMotion, load_pmd, load_pmx, load_vmd};
 pub use model::*;
 pub use mv1::{SaveMv1Options, SaveMv1Type, load_mv1, save_mv1};
 pub use options::{LoadModelOptions, PmdPmxAnimationFpsMode};

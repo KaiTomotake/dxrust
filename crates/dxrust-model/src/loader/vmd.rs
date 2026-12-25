@@ -4,7 +4,11 @@ use std::collections::HashMap;
 
 use dxrust_core::math::{Quaternion, QuaternionD, RotationOrder, Vector, VectorD};
 
-use super::{Result, mmd_ik::normalize, trim_name};
+use super::{
+    Result,
+    mmd_ik::{IkRig, normalize},
+    trim_name,
+};
 use crate::{
     Anim,
     AnimKeySet,
@@ -19,7 +23,6 @@ use crate::{
     SourceFrame,
     SourceModel,
     animation::{lerp, slerp},
-    loader::mmd_ik::IkRig,
     mv1::reader::{Cursor, File, to_vector},
 };
 
@@ -593,6 +596,19 @@ pub fn steps_of(fps_mode: PmdPmxAnimationFpsMode) -> u32 {
     }
 }
 
+/// IKと付与で動くフレームのキー。変わらない部分は`None`になる。
+#[derive(Default)]
+struct BakedKeySets {
+    translate: Option<AnimKeySet>,
+    rotate: Option<AnimKeySet>,
+}
+
+impl BakedKeySets {
+    fn is_empty(&self) -> bool {
+        self.translate.is_none() && self.rotate.is_none()
+    }
+}
+
 /// 動きを付けるモデルの情報。
 pub struct MotionTarget<'a> {
     /// ボーンの名前とフレームの番号。
@@ -618,16 +634,21 @@ impl MotionTarget<'_> {
         let tracks: Vec<_> = (motion.bones.iter())
             .filter_map(|(name, track)| Some((self.bones.get(name)?, track)))
             .collect();
-        let mut baked = self.bake_ik(&tracks, budget)?;
+        let mut baked = self.bake_poses(&tracks, budget)?;
         for &(frame, track) in &tracks {
-            let translate =
-                track.translate_keys(model.frames[frame].translate, self.steps, budget)?;
-            let (rotate, max_time) = match baked.remove(&frame) {
-                Some(rotate) => (rotate, set.max_time),
-                None => (
-                    track.rotate_keys(self.steps, budget)?,
-                    last_frame(&track.keys) as f32,
-                ),
+            let baked = baked.remove(&frame).unwrap_or_default();
+            let max_time = if baked.is_empty() {
+                last_frame(&track.keys) as f32
+            } else {
+                set.max_time
+            };
+            let translate = match baked.translate {
+                Some(translate) => translate,
+                None => track.translate_keys(model.frames[frame].translate, self.steps, budget)?,
+            };
+            let rotate = match baked.rotate {
+                Some(rotate) => rotate,
+                None => track.rotate_keys(self.steps, budget)?,
             };
             set.anims.push(Anim {
                 frame,
@@ -637,15 +658,15 @@ impl MotionTarget<'_> {
             });
         }
         motion.add_camera(model, &mut set, index, budget)?;
-        // ファイルに動きのないボーンも、IKで回転する。
+        // ファイルに動きのないボーンも、IKと付与で動く。
         let mut baked: Vec<_> = baked.into_iter().collect();
         baked.sort_unstable_by_key(|&(frame, _)| frame);
-        for (frame, rotate) in baked {
+        for (frame, baked) in baked {
             set.anims.push(Anim {
                 frame,
                 max_time: set.max_time,
                 rotate_order: RotationOrder::Xyz,
-                key_sets: vec![rotate],
+                key_sets: baked.translate.into_iter().chain(baked.rotate).collect(),
             });
         }
         let shapes: Vec<_> = (motion.shapes.iter())
@@ -672,12 +693,12 @@ impl MotionTarget<'_> {
         Ok(())
     }
 
-    /// IKで回転するフレームの、回転のキーを計算する。
-    fn bake_ik(
+    /// IKと付与で動くフレームのキーを計算する。
+    fn bake_poses(
         &self,
         tracks: &[(usize, &BoneTrack)],
         budget: &mut KeyBudget,
-    ) -> Result<HashMap<usize, AnimKeySet>> {
+    ) -> Result<HashMap<usize, BakedKeySets>> {
         let tracks: HashMap<_, _> = tracks.iter().copied().collect();
         // 最後のキーの後は、姿勢が変わらない。
         let end_frame = (self.ik.used_frames().iter())
@@ -699,7 +720,17 @@ impl MotionTarget<'_> {
             .ik
             .bake(end_frame, self.steps, motion, budget)?
             .into_iter()
-            .map(|(frame, keys)| (frame, rotate_key_set(times.clone(), keys)))
+            .map(|(frame, pose)| {
+                let key_sets = BakedKeySets {
+                    translate: (pose.translates).map(|keys| AnimKeySet {
+                        target: AnimTarget::Translate,
+                        times: times.clone(),
+                        keys: AnimKeys::Vector(keys),
+                    }),
+                    rotate: (pose.rotates).map(|keys| rotate_key_set(times.clone(), keys)),
+                };
+                (frame, key_sets)
+            })
             .collect())
     }
 }
@@ -715,7 +746,7 @@ impl MotionTarget<'_> {
 /// 4. 視野角([`AnimTarget::Other`])。単位は度です
 /// 5. 遠近法を使わないか([`AnimTarget::Other`])。使わなければ1です
 ///
-/// ボーンと表情の動きは、[`load_pmd`](super::load_pmd)で、動かすモデルと一緒に読みます。
+/// ボーンと表情の動きは、[`load_pmd`](super::load_pmd)か[`load_pmx`](super::load_pmx)で、動かすモデルと一緒に読みます。
 ///
 /// # Errors
 ///
