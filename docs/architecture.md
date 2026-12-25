@@ -44,6 +44,9 @@
 | `crates/dxrust/src/text_input/` | 文字列入力とIME。編集は`editor.rs`、描く位置の計算は`wrap.rs`と`ime_layout.rs`、IMEの関数の呼び出しは`ime/`に書く |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
 | `crates/dxrust/src/graphics/output.rs` | 画面の表示先、表示し直し、停止中の画像 |
+| `crates/dxrust/src/graphics/recovery.rs` | 失われたデバイスの作り直しと、利用者の関数 |
+| `crates/dxrust/src/graphics/contents.rs` | 画像の内容の作成元の記録と、内容の復元 |
+| `crates/dxrust/src/graphics/interop.rs` | Direct3D 11のオブジェクトの受け渡し。利用者のビューの描画先は`screen/external.rs` |
 | `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
 | `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`とテクスチャ`GraphTexture`、画像の読み込みと塗りつぶし、変形しない描画 |
 | `crates/dxrust/src/graphics/sprite.rs` | 画像の拡大、回転、自由変形、チップマップ、タイル、円グラフ。四角形と多角形の計算は`sprite/quad.rs` |
@@ -217,6 +220,8 @@ IMEの状態を試験で作るには、`testing::set_ime_composition`を使い�
 使用には`Handle::get`を使います。`get`は、終了した`Dx`や別の`Dx`のハンドルを`Error`にします。
 資源には`Resource`を実装します。`HANDLE_TYPE`に種類を書くと、`handle_num`と`dump_handle_info`の対象になります。
 解放の処理は、資源の型の`Drop`に書きます。`Dx`より後に呼ばれることがあります。
+Direct3D 11のオブジェクトを持つ資源では、`Resource::release_device`と`Resource::restore_device`も実装します
+([デバイスの復旧](#デバイスの復旧))。
 利用者が破棄するまでの資源の一覧が必要なら、`Handle::downgrade`で得た`WeakHandle`を持ちます。
 
 ### エラー
@@ -439,6 +444,41 @@ Zバッファを直接読み書きする処理では、`Device::depth`で値を�
 
 Zバッファの値は、`ZBuffer::shader_view`でシェーダーから読めます。機能レベルが10.0より低いデバイスと、マルチサンプルのZバッファでは`None`です。
 
+### デバイスの復旧
+
+デバイスが失われたことは、`GraphicsError::DeviceLost`で伝わります。描画も表示もしていないときは、`Device::check_removed`
+(`device.rs`)で調べます。Direct3D 11には、デバイスを失わせる公開の関数がありません。そのため、描画、作成、読み取り、表示で、失敗しうる主な関数を呼ぶ前に
+`Device::check`を呼び、`testing::lose_device`で失われたことにしていれば、その関数の代わりに失敗させます。
+
+復旧(`recovery.rs`)は、`screen_flip`か`restore_graph_system`で始まり、次の順に進みます。
+
+1. `Graphics`を手放し、デバイスによらない設定だけを`SavedGraphics`に移します。`Graphics`を`Rc`で借りている処理が
+   残っていると、手放せないので、`GraphicsError::DeviceInUse`にします。利用者の関数を呼ぶ前に、`Graphics`を手放してください。
+2. すべてのハンドルの`Resource::release_device`を呼び、前のデバイスのオブジェクトを手放します。
+3. 新しい`Graphics`を作り、すべてのハンドルの`Resource::restore_device`で、資源を同じ大きさと形式で作り直します。
+   途中で失敗したら2の状態に戻します。次の`screen_flip`が、ここからやり直します。
+4. `Resource::restore_contents`で、画像の内容を戻します。
+
+機能を加えるときは、次のことを確かめます。
+
+- `Graphics`に、利用者の設定か、作り直せないものを加えたら、`SavedGraphics`にも加えます。`Graph`を持つ設定は、
+  `remove_deleted_graphs`で、捨てた画像を外します。最初に使うときに作るもの(シェーダーや作業用のテクスチャ)は、
+  新しい`Graphics`でまた作られるので、何もしません。
+- 資源のうちデバイスに属する部分は、`DeviceCell`に入れます。作り直すための元の値(頂点やシェーダーのコード)は、外に残します。
+- `Graphics`の外にDirect3D 11のオブジェクトを残しません。残すと、前のデバイスが解放されません。
+- 繰り返しの中で`screen_flip`を呼ぶ処理では、描画の結果を`ignore_device_lost`に渡します。次の`screen_flip`で復旧します。
+
+画像の内容の作成元は、`GraphTexture::contents`(`contents.rs`)にあります。`GraphSource::restore_source`は、後でもう一度読める
+作成元を返します。ファイルならパス、メモリのデータなら複製です。`None`を返すと、作ったときの画素を複製します。
+画像の一部への転送は、`GraphTexture::record_part`で記録します。描いて作った内容は記録しません。
+モデルの画像は、`GraphTexture::set_library`で印を付け、利用者の関数の設定によらずに戻します。
+
+### Direct3D 11との連携
+
+利用者との受け渡しは`interop.rs`にあります。返すオブジェクトは参照を1つ持つ複製なので、`unsafe`な関数はありません。
+受け取るオブジェクトは、`Device::check_owner`で、同じデバイスのものかを確かめます。別のデバイスのものを使うと、
+Direct3D 11が動作を保証しないためです。利用者のビューの描画先は、`Screen::from_view`(`screen/external.rs`)で作ります。
+
 ### 利用者のシェーダー
 
 設定は`UserShaderSetting`にまとめ、ハンドルの複製を持ちます。利用者のシェーダーを使う描画だけに適用し、`Batch::draw`では使いません。
@@ -585,6 +625,9 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 一時フォルダーに出力します。
 画素は、`dxrust::testing::read_back_screen`と`read_back_graph`で読み戻し、`common::assert_pixels`で比べます。
 16ビットの形式とキューブマップの面は、`read_back_graph_surface`で、テクスチャの形式のまま読み戻します。
+
+デバイスの復旧の試験では、`dxrust::testing::lose_device`でデバイスが失われたことにします。`fail_device_rebuilds`は、
+作り直しを決めた回数だけ失敗させます。
 
 音の試験では、`dxrust::testing::ManualSoundOutput`を機器の代わりに使い、出力された標本を比べます。
 ストリーム再生の音では、`wait_stream_sound`で標本がそろうのを待ってから、次の音を受け取ります。
