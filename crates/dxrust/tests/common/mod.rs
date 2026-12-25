@@ -15,6 +15,7 @@ pub mod movie;
 pub mod scene;
 pub mod shader;
 pub mod sound;
+pub mod sound_codec;
 pub mod sprite;
 pub mod window;
 

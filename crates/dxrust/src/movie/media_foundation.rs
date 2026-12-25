@@ -1,23 +1,16 @@
 //! Media Foundationによる、動画ファイルの復号。
 
-use std::{ffi::c_void, sync::OnceLock};
-
 use dxrust_core::{BaseImage, ColorData, FileRead, MAX_CHANNELS};
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, E_OUTOFMEMORY},
+        Foundation::E_OUTOFMEMORY,
         Media::MediaFoundation::{
             IMF2DBuffer2,
-            IMFAttributes,
-            IMFByteStream,
             IMFMediaBuffer,
             IMFMediaType,
             IMFSample,
-            IMFSourceReader,
-            MF_BYTESTREAM_ORIGIN_NAME,
             MF_E_END_OF_STREAM,
             MF_E_INVALIDMEDIATYPE,
-            MF_E_INVALIDSTREAMNUMBER,
             MF_MT_AUDIO_BITS_PER_SAMPLE,
             MF_MT_AUDIO_CHANNEL_MASK,
             MF_MT_AUDIO_NUM_CHANNELS,
@@ -25,36 +18,20 @@ use windows::{
             MF_MT_DEFAULT_STRIDE,
             MF_MT_FRAME_RATE,
             MF_MT_FRAME_SIZE,
-            MF_MT_MAJOR_TYPE,
             MF_MT_MINIMUM_DISPLAY_APERTURE,
-            MF_MT_SUBTYPE,
-            MF_PD_DURATION,
-            MF_SOURCE_READER_ALL_STREAMS,
-            MF_SOURCE_READER_CONSTANTS,
-            MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
             MF_SOURCE_READER_FIRST_AUDIO_STREAM,
             MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-            MF_SOURCE_READER_MEDIASOURCE,
-            MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-            MF_SOURCE_READERF_ENDOFSTREAM,
-            MF_SOURCE_READERF_ERROR,
-            MF_VERSION,
             MF2DBuffer_LockFlags_Read,
             MFAudioFormat_Float,
             MFMediaType_Audio,
             MFMediaType_Video,
-            MFSTARTUP_LITE,
             MFVideoArea,
             MFVideoFormat_ARGB32,
             MFVideoFormat_RGB24,
             MFVideoFormat_RGB32,
         },
-        System::{
-            Com::{IStream, StructuredStorage::PROPVARIANT},
-            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-        },
     },
-    core::{GUID, HRESULT, HSTRING, Interface as _, PCSTR, PCWSTR, s, w},
+    core::{GUID, Interface as _},
 };
 
 use super::{
@@ -62,375 +39,18 @@ use super::{
     MovieError,
     decoder::{MovieDecoder, MovieInfo},
     sound::MAX_SAMPLES_PER_SEC,
-    stream::{SharedFile, StreamFailure},
     timeline::FrameRate,
 };
-use crate::error::{OsError, OsResultExt as _, required};
-
-type StartupFn = unsafe extern "system" fn(u32, u32) -> HRESULT;
-type ShutdownFn = unsafe extern "system" fn() -> HRESULT;
-type CreateAttributesFn = unsafe extern "system" fn(*mut Option<IMFAttributes>, u32) -> HRESULT;
-type CreateMediaTypeFn = unsafe extern "system" fn(*mut Option<IMFMediaType>) -> HRESULT;
-type CreateByteStreamFn =
-    unsafe extern "system" fn(*mut c_void, *mut Option<IMFByteStream>) -> HRESULT;
-type CreateReaderFn =
-    unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Option<IMFSourceReader>) -> HRESULT;
-
-/// Media Foundationの関数。この機能がないWindowsでも起動できるように、使うときに読み込む。
-#[derive(Clone, Copy)]
-struct Functions {
-    startup: StartupFn,
-    shutdown: ShutdownFn,
-    create_attributes: CreateAttributesFn,
-    create_media_type: CreateMediaTypeFn,
-    create_byte_stream: CreateByteStreamFn,
-    create_reader: CreateReaderFn,
-}
-
-/// DLLの関数を探す。
-///
-/// # Safety
-///
-/// `F`は関数ポインターの型で、`name`の関数の引数と戻り値に合わなければならない。`name`は終端付きの文字列とする。
-unsafe fn load<F: Copy>(library: PCWSTR, name: PCSTR) -> Result<F, OsError> {
-    const { assert!(size_of::<F>() == size_of::<unsafe extern "system" fn() -> isize>()) };
-    // SAFETY: OSに含まれるDLLを、システムのフォルダーだけから探す。Media Foundationの内部のスレッドが
-    // 残っていても安全なように、解放しない。
-    let library = unsafe { LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-        .os("LoadLibraryExW")?;
-    // SAFETY: `library`は読み込み済みで、`name`は終端付きの文字列である。
-    let function =
-        unsafe { GetProcAddress(library, name) }.ok_or_else(|| OsError::last("GetProcAddress"))?;
-    // SAFETY: 呼び出し側の約束により、`F`はこの関数の型である。大きさが等しいことは、上で確かめている。
-    Ok(unsafe { std::mem::transmute_copy(&function) })
-}
-
-impl Functions {
-    fn get() -> Result<Self, OsError> {
-        static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
-        if let Some(functions) = FUNCTIONS.get() {
-            return Ok(*functions);
-        }
-        let platform = w!("mfplat.dll");
-        // SAFETY: どの型も、`mfapi.h`と`mfreadwrite.h`の宣言に合わせてある。
-        // `Option<T>`は、インターフェイスのポインターと同じ表現である。
-        let functions = unsafe {
-            Self {
-                startup: load(platform, s!("MFStartup"))?,
-                shutdown: load(platform, s!("MFShutdown"))?,
-                create_attributes: load(platform, s!("MFCreateAttributes"))?,
-                create_media_type: load(platform, s!("MFCreateMediaType"))?,
-                create_byte_stream: load(platform, s!("MFCreateMFByteStreamOnStream"))?,
-                create_reader: load(
-                    w!("mfreadwrite.dll"),
-                    s!("MFCreateSourceReaderFromByteStream"),
-                )?,
-            }
-        };
-        Ok(*FUNCTIONS.get_or_init(|| functions))
-    }
-}
-
-/// Media Foundationを使える状態を保つ値。
-struct Platform(Functions);
-
-impl Platform {
-    fn start() -> Result<Self, OsError> {
-        let functions = Functions::get()?;
-        // SAFETY: 前提条件はない。成功時は、`Drop`で1回だけ終了する。
-        unsafe { (functions.startup)(MF_VERSION, MFSTARTUP_LITE) }
-            .ok()
-            .os("MFStartup")?;
-        Ok(Self(functions))
-    }
-
-    fn attributes(&self) -> Result<IMFAttributes, OsError> {
-        let mut attributes = None;
-        // SAFETY: `attributes`は書き込み可能である。
-        unsafe { (self.0.create_attributes)(&mut attributes, 1) }
-            .ok()
-            .os("MFCreateAttributes")?;
-        required(attributes, "MFCreateAttributes")
-    }
-
-    /// 復号した結果として求める形式を作る。
-    fn media_type(&self, major: &GUID, subtype: &GUID) -> Result<IMFMediaType, OsError> {
-        let mut media_type = None;
-        // SAFETY: `media_type`は書き込み可能である。
-        unsafe { (self.0.create_media_type)(&mut media_type) }
-            .ok()
-            .os("MFCreateMediaType")?;
-        let media_type = required(media_type, "MFCreateMediaType")?;
-        // SAFETY: 渡す参照は、どれも有効である。
-        unsafe {
-            media_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, major)
-                .and_then(|()| media_type.SetGUID(&MF_MT_SUBTYPE, subtype))
-        }
-        .os("SetGUID")?;
-        Ok(media_type)
-    }
-}
-
-impl Drop for Platform {
-    fn drop(&mut self) {
-        // SAFETY: `start`の成功と1対1で対応する。オブジェクトを持つ値は、この値より先に解放する。
-        let _ = unsafe { (self.0.shutdown)() };
-    }
-}
-
-/// 1つのストリームだけを読むリーダー。
-struct Reader {
-    reader: IMFSourceReader,
-    /// 失敗した後に開き直すための、ファイルと名前、復号した結果の形式。
-    file: SharedFile,
-    name: Option<HSTRING>,
-    output: Option<IMFMediaType>,
-    stream: u32,
-    /// `reader`が読むストリームの失敗。
-    failure: StreamFailure,
-    /// 失敗した後か。OSの文書は、`MF_SOURCE_READERF_ERROR`の後に、同じ`reader`を使わないよう求めている。
-    is_broken: bool,
-    // フィールドは宣言順に破棄される。上のオブジェクトを、Media Foundationの終了より先に解放する。
-    platform: Platform,
-}
-
-/// 読んだ標本。
-struct Sample {
-    /// ファイルに書かれた時刻(100ナノ秒)。
-    timestamp: i64,
-    sample: IMFSample,
-    /// この標本から、形式が変わったか。
-    format_changed: bool,
-}
-
-impl Reader {
-    /// `stream`がなければ`None`を返す。
-    fn open(
-        file: FileRead,
-        name: Option<&str>,
-        stream: MF_SOURCE_READER_CONSTANTS,
-    ) -> Result<Option<Self>, MovieError> {
-        let platform = Platform::start().map_err(MovieError::Unavailable)?;
-        let file = SharedFile::new(file);
-        let name = name.map(HSTRING::from);
-        let (bytes, failure) = file.open_stream();
-        let reader = match Self::create(&platform, bytes, name.as_ref()) {
-            Ok(reader) => reader,
-            Err(error) => {
-                // ファイルの破棄で起きたpanicも、`check`で再開する。
-                drop(file);
-                return failure.check(Err(error)).map_err(open_error);
-            }
-        };
-        failure.resume_panic();
-        let reader = Self {
-            reader,
-            file,
-            name,
-            output: None,
-            stream: stream.0 as u32,
-            failure,
-            is_broken: false,
-            platform,
-        };
-        match reader.select_stream() {
-            Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER.0 => Ok(None),
-            result => {
-                let result = reader.failure.check(result);
-                result.map_err(open_error)?;
-                Ok(Some(reader))
-            }
-        }
-    }
-
-    /// 失敗した`reader`を、新しいものに替える。
-    fn reopen(&mut self) -> Result<(), OsError> {
-        let (bytes, failure) = self.file.open_stream();
-        // 前のリーダーの処理がOSのスレッドに残っていても、その失敗は、新しい記録に混ざらない。
-        self.failure = failure;
-        let reader = Self::create(&self.platform, bytes, self.name.as_ref());
-        self.reader = self.failure.check(reader)?;
-        self.failure.check(self.select_stream())?;
-        self.apply_output()
-    }
-
-    /// `stream`だけを読むようにする。
-    fn select_stream(&self) -> Result<(), OsError> {
-        // SAFETY: ストリームの番号は、どれも文書で定められた値である。
-        unsafe {
-            (self.reader)
-                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-                .and_then(|()| self.reader.SetStreamSelection(self.stream, true))
-        }
-        .os("SetStreamSelection")
-    }
-
-    fn create(
-        platform: &Platform,
-        stream: IStream,
-        name: Option<&HSTRING>,
-    ) -> Result<IMFSourceReader, OsError> {
-        let mut bytes = None;
-        // SAFETY: `stream`は有効なストリームで、`bytes`は書き込み可能である。
-        unsafe { (platform.0.create_byte_stream)(stream.as_raw(), &mut bytes) }
-            .ok()
-            .os("MFCreateMFByteStreamOnStream")?;
-        let bytes = required(bytes, "MFCreateMFByteStreamOnStream")?;
-        // 中身から形式が分からないときに、拡張子で判定できるようにする。名前がなくても、中身だけで判定できる。
-        if let (Some(name), Ok(attributes)) = (name, bytes.cast::<IMFAttributes>()) {
-            // SAFETY: 文字列は、呼び出しの間有効である。
-            unsafe { attributes.SetString(&MF_BYTESTREAM_ORIGIN_NAME, name) }.os("SetString")?;
-        }
-        let attributes = platform.attributes()?;
-        // SAFETY: 渡す参照は有効である。
-        unsafe { attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1) }
-            .os("SetUINT32")?;
-        let mut reader = None;
-        // SAFETY: `bytes`と`attributes`は有効で、`reader`は書き込み可能である。
-        unsafe { (platform.0.create_reader)(bytes.as_raw(), attributes.as_raw(), &mut reader) }
-            .ok()
-            .os("MFCreateSourceReaderFromByteStream")?;
-        required(reader, "MFCreateSourceReaderFromByteStream")
-    }
-
-    /// ファイルに記録された形式。
-    fn native_type(&self) -> Result<IMFMediaType, OsError> {
-        // SAFETY: ストリームの番号は有効である。
-        unsafe { self.reader.GetNativeMediaType(self.stream, 0) }.os("GetNativeMediaType")
-    }
-
-    /// 復号した結果の形式。
-    fn current_type(&self) -> Result<IMFMediaType, OsError> {
-        // SAFETY: ストリームの番号は有効である。
-        unsafe { self.reader.GetCurrentMediaType(self.stream) }.os("GetCurrentMediaType")
-    }
-
-    fn set_video_type(&mut self, subtype: &GUID) -> Result<(), OsError> {
-        let media_type = self.platform.media_type(&MFMediaType_Video, subtype)?;
-        self.output = Some(media_type);
-        self.apply_output()
-    }
-
-    /// 音声を浮動小数点数で受け取るようにして、標本のビット数(32か64)を返す。
-    fn set_audio_type(&mut self) -> Result<u32, OsError> {
-        let native = self.native_type()?;
-        let native_bits = number(&native, &MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0);
-        // Windowsは、64ビットの浮動小数点数を変換できない。記録されたまま受け取る。
-        let bits = if subtype(&native)? == MFAudioFormat_Float && native_bits == F64_BITS {
-            F64_BITS
-        } else {
-            F32_BITS
-        };
-        let media_type = (self.platform).media_type(&MFMediaType_Audio, &MFAudioFormat_Float)?;
-        // SAFETY: 渡す参照は有効である。
-        unsafe { media_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bits) }.os("SetUINT32")?;
-        self.output = Some(media_type);
-        self.apply_output()?;
-        Ok(bits)
-    }
-
-    fn apply_output(&self) -> Result<(), OsError> {
-        // SAFETY: ストリームの番号と形式は有効である。
-        let result =
-            unsafe { (self.reader).SetCurrentMediaType(self.stream, None, self.output.as_ref()) };
-        self.failure.check(result.os("SetCurrentMediaType"))
-    }
-
-    /// 動画全体の長さ(100ナノ秒)。
-    fn duration(&self) -> Result<u64, OsError> {
-        let stream = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
-        // SAFETY: 渡す参照は有効である。
-        let result = unsafe {
-            self.reader
-                .GetPresentationAttribute(stream, &MF_PD_DURATION)
-        }
-        .and_then(|value| u64::try_from(&value));
-        self.failure.check(result.os("GetPresentationAttribute"))
-    }
-
-    /// 次の標本を読む。終わりに達していれば`None`を返す。
-    ///
-    /// 失敗した後は、`seek`に成功するまで呼ばない。
-    fn read(&mut self) -> Result<Option<Sample>, OsError> {
-        self.is_broken = true;
-        let sample = self.read_sample()?;
-        self.is_broken = false;
-        Ok(sample)
-    }
-
-    fn read_sample(&self) -> Result<Option<Sample>, OsError> {
-        let mut format_changed = false;
-        loop {
-            let mut flags = 0;
-            let mut timestamp = 0;
-            let mut sample = None;
-            // SAFETY: ストリームの番号は有効で、渡すポインターはどれも書き込み可能である。
-            let result = unsafe {
-                self.reader.ReadSample(
-                    self.stream,
-                    0,
-                    None,
-                    Some(&mut flags),
-                    Some(&mut timestamp),
-                    Some(&mut sample),
-                )
-            };
-            self.failure.check(result.os("ReadSample"))?;
-            let is_set = |flag: i32| flags & flag as u32 != 0;
-            if is_set(MF_SOURCE_READERF_ERROR.0) {
-                let error = OsError::new("ReadSample", E_FAIL);
-                return Err(self.failure.error().unwrap_or(error));
-            }
-            format_changed |= is_set(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0);
-            if let Some(sample) = sample {
-                return Ok(Some(Sample {
-                    timestamp,
-                    sample,
-                    format_changed,
-                }));
-            }
-            if is_set(MF_SOURCE_READERF_ENDOFSTREAM.0) {
-                // ファイルの終わりではなく、読み込みの失敗のことがある。
-                return self.failure.error().map_or(Ok(None), Err);
-            }
-        }
-    }
-
-    /// `time`(100ナノ秒)か、それより前の、復号を始められる位置に移る。
-    ///
-    /// 失敗した後なら開き直す。OSの先読みだけが失敗したときも、その後の呼び出しは失敗するので、同じく開き直す。
-    fn seek(&mut self, time: u64) -> Result<(), OsError> {
-        let is_broken = self.is_broken || self.failure.is_failed();
-        self.is_broken = true;
-        if is_broken {
-            self.reopen()?;
-        }
-        let position = PROPVARIANT::from(i64::try_from(time).unwrap_or(i64::MAX));
-        // SAFETY: 渡す参照は有効である。時刻の形式のヌルのGUIDは、100ナノ秒の単位を表す。
-        let result = unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &position) };
-        self.failure.check(result.os("SetCurrentPosition"))?;
-        self.is_broken = false;
-        Ok(())
-    }
-}
+use crate::{
+    error::{OsError, OsResultExt as _},
+    media_foundation::{OpenError, Reader, Sample, SharedFile, number, subtype},
+};
 
 /// 2つの値をまとめた属性を読む。
 fn pair(attributes: &IMFMediaType, key: &GUID) -> windows::core::Result<(u32, u32)> {
     // SAFETY: 渡す参照は有効である。
     let value = unsafe { attributes.GetUINT64(key) }?;
     Ok(((value >> 32) as u32, value as u32))
-}
-
-fn number(attributes: &IMFMediaType, key: &GUID) -> windows::core::Result<u32> {
-    // SAFETY: 渡す参照は有効である。
-    unsafe { attributes.GetUINT32(key) }
-}
-
-/// 形式の種類。
-fn subtype(media_type: &IMFMediaType) -> Result<GUID, OsError> {
-    // SAFETY: 渡す参照は有効である。
-    unsafe { media_type.GetGUID(&MF_MT_SUBTYPE) }.os("GetGUID")
 }
 
 /// 画像の画素の数の上限。画像ファイルの読み込みと同じ。
@@ -703,6 +323,21 @@ fn open_error(error: OsError) -> MovieError {
     MovieError::Open(error.into())
 }
 
+impl From<OpenError> for MovieError {
+    fn from(error: OpenError) -> Self {
+        match error {
+            OpenError::Unavailable(error) => Self::Unavailable(error),
+            OpenError::Open { error, .. } => open_error(error),
+        }
+    }
+}
+
+/// 映像を`subtype`の形式で受け取るようにする。
+fn set_video_type(reader: &mut Reader, subtype: &GUID) -> Result<(), OsError> {
+    let media_type = reader.media_type(&MFMediaType_Video, subtype)?;
+    reader.set_output(media_type)
+}
+
 impl VideoDecoder {
     /// `name`は、形式を判定するときの手掛かりにする、ファイルの名前。
     ///
@@ -712,8 +347,12 @@ impl VideoDecoder {
         name: Option<&str>,
         keep_alpha: bool,
     ) -> Result<Self, MovieError> {
-        let reader = Reader::open(file, name, MF_SOURCE_READER_FIRST_VIDEO_STREAM)?
-            .ok_or(MovieError::NoVideoStream)?;
+        let reader = Reader::open(
+            SharedFile::new(file),
+            name,
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        )?
+        .ok_or(MovieError::NoVideoStream)?;
         let mut decoder = Self::with_reader(reader, keep_alpha).map_err(open_error)?;
         // 復号して初めて、表示する範囲が分かる形式がある。
         decoder.pending = decoder.next().map_err(open_error)?;
@@ -739,7 +378,7 @@ impl VideoDecoder {
         } else {
             MFVideoFormat_RGB32
         };
-        reader.set_video_type(&output)?;
+        set_video_type(&mut reader, &output)?;
         let layout = Layout::new(&reader.current_type()?)?;
         let (numerator, denominator) = pair(&native, &MF_MT_FRAME_RATE).unwrap_or_default();
         let rate = FrameRate::new(numerator, denominator);
@@ -852,6 +491,23 @@ impl AudioFormat {
     }
 }
 
+/// 音声を浮動小数点数で受け取るようにして、標本のビット数(32か64)を返す。
+fn set_audio_type(reader: &mut Reader) -> Result<u32, OsError> {
+    let native = reader.native_type()?;
+    let native_bits = number(&native, &MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0);
+    // Windowsは、64ビットの浮動小数点数を変換できない。記録されたまま受け取る。
+    let bits = if subtype(&native)? == MFAudioFormat_Float && native_bits == F64_BITS {
+        F64_BITS
+    } else {
+        F32_BITS
+    };
+    let media_type = reader.media_type(&MFMediaType_Audio, &MFAudioFormat_Float)?;
+    // SAFETY: 渡す参照は有効である。
+    unsafe { media_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bits) }.os("SetUINT32")?;
+    reader.set_output(media_type)?;
+    Ok(bits)
+}
+
 /// 復号した音声。
 pub(super) struct AudioChunk {
     /// ファイルに書かれた時刻(100ナノ秒)。
@@ -874,14 +530,18 @@ pub(super) struct AudioDecoder {
 impl AudioDecoder {
     /// 音声がなければ`None`を返す。
     pub(super) fn open(file: FileRead, name: Option<&str>) -> Result<Option<Self>, MovieError> {
-        Reader::open(file, name, MF_SOURCE_READER_FIRST_AUDIO_STREAM)?
-            .map(Self::with_reader)
-            .transpose()
-            .map_err(open_error)
+        Reader::open(
+            SharedFile::new(file),
+            name,
+            MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+        )?
+        .map(Self::with_reader)
+        .transpose()
+        .map_err(open_error)
     }
 
     fn with_reader(mut reader: Reader) -> Result<Self, OsError> {
-        let bits = reader.set_audio_type()?;
+        let bits = set_audio_type(&mut reader)?;
         // AACの拡張(SBRとPS)のように、復号して初めて、周波数とチャンネルの数が分かる形式がある。
         let first = reader.read()?;
         let format = AudioFormat::of_media_type(&reader.current_type()?, bits)?;
@@ -922,18 +582,7 @@ impl AudioDecoder {
                 sample
             }
         };
-        // SAFETY: 前提条件はない。
-        let buffer =
-            unsafe { sample.sample.ConvertToContiguousBuffer() }.os("ConvertToContiguousBuffer")?;
-        let mut data = std::ptr::null_mut();
-        let mut len = 0;
-        // SAFETY: 渡すポインターは書き込み可能である。
-        unsafe { buffer.Lock(&mut data, None, Some(&mut len)) }.os("Lock")?;
-        let samples = if data.is_null() {
-            Vec::new()
-        } else {
-            // SAFETY: ロックしている間、`data`は`len`バイトの読み取り可能な領域である。
-            let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+        let samples = sample.with_bytes(|bytes| {
             let mut samples: Vec<_> = if self.bits == F64_BITS {
                 let (samples, _) = bytes.as_chunks::<8>();
                 let samples = samples.iter().copied();
@@ -946,9 +595,7 @@ impl AudioDecoder {
             };
             samples.truncate(samples.len() - samples.len() % usize::from(self.format.channels));
             samples
-        };
-        // SAFETY: 上で成功したロックと対応する。`bytes`は、もう使わない。
-        unsafe { buffer.Unlock() }.os("Unlock")?;
+        })?;
         Ok(Some(AudioChunk {
             timestamp: sample.timestamp,
             samples,
@@ -958,9 +605,13 @@ impl AudioDecoder {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::{Foundation::SIZE, Media::MediaFoundation::MFOffset};
+    use windows::{
+        Win32::{Foundation::SIZE, Media::MediaFoundation::MFOffset},
+        core::{HRESULT, s, w},
+    };
 
     use super::*;
+    use crate::dll::load;
 
     fn area(offset: (i16, i16), size: (i32, i32)) -> Option<MFVideoArea> {
         let offset_of = |value| MFOffset { fract: 0, value };
@@ -1196,17 +847,5 @@ mod tests {
             let error = short.image(&layout, (3, 2), true).unwrap_err();
             assert_eq!(error.code(), MF_E_INVALIDMEDIATYPE.0);
         }
-    }
-
-    #[test]
-    fn ないdllと関数をエラーにする() {
-        // SAFETY: どちらも見つからないため、型は使われない。
-        let library = unsafe { load::<ShutdownFn>(w!("dxrust_missing.dll"), s!("MFShutdown")) };
-        // HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)
-        assert_eq!(library.unwrap_err().code() as u32, 0x8007_007E);
-        // SAFETY: 同上。
-        let function = unsafe { load::<ShutdownFn>(w!("kernel32.dll"), s!("MFShutdown")) };
-        // HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND)
-        assert_eq!(function.unwrap_err().code() as u32, 0x8007_007F);
     }
 }

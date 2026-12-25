@@ -664,14 +664,19 @@ fn 読み込むときの設定に従う() {
         assert_eq!(sound_count(&dx), count);
         dx.set_create_sound_loop_area_sample_pos(None).unwrap();
 
-        dx.set_disable_read_sound_function_mask(&[ReadSoundFunction::Pcm]);
+        // OSのコーデックもWAVファイルを読めるので、使わないようにする。
+        let disable = |function| {
+            let os = [ReadSoundFunction::Acm, ReadSoundFunction::MediaFoundation];
+            dx.set_disable_read_sound_function_mask(&[&[function], &os[..]].concat());
+        };
+        disable(ReadSoundFunction::Pcm);
         let result = dx.load_sound_mem_by_mem_image(&image);
         assert!(matches!(
             data_error(result),
             SoundDataError::UnknownFileFormat
         ));
         dx.load_sound_mem_by_mem_image(OGG).unwrap();
-        dx.set_disable_read_sound_function_mask(&[ReadSoundFunction::Ogg]);
+        disable(ReadSoundFunction::Ogg);
         dx.load_sound_mem_by_mem_image(&image).unwrap();
         let result = dx.load_sound_mem_by_mem_image(OGG);
         assert_eq!(data_error(result), SoundDataError::UnknownFileFormat);

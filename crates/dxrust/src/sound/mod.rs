@@ -2,10 +2,14 @@
 //!
 //! 音を混ぜる処理は`dxrust_core::Mixer`にあり、ここでは公開する関数と、機器への出力を扱う。
 
+mod acm;
 pub(crate) mod backend;
 mod beep;
+mod codec;
 mod level;
 mod load;
+mod media_foundation;
+mod mp3;
 mod ogg;
 mod pitch;
 mod play;

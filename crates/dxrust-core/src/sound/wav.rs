@@ -17,8 +17,14 @@ const SUBFORMAT_BASE: [u8; 14] = [
     0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
 
+/// `WAVEFORMATEX`のバイト数。最後の2バイトは、後に続く、形式ごとの情報のバイト数を表す。
+const WAVE_FORMAT_BYTES: usize = 18;
+
 /// 標本のデータでないチャンクを読む、最大のバイト数。`smpl`チャンクの最初のループまでが収まる。
 const MAX_BODY: usize = 64;
+
+/// `fmt `チャンクを読む、最大のバイト数。形式ごとの情報の最大の大きさまでが収まる。
+const MAX_FORMAT: usize = WAVE_FORMAT_BYTES + u16::MAX as usize;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Wav {
@@ -40,55 +46,142 @@ pub(super) fn is_rf64(header: &[u8; 12]) -> Option<bool> {
 
 /// WAVファイルを調べる。チャンクの順序は問わない。標本のデータは読まない。
 pub(super) fn read(source: &mut (impl Read + Seek)) -> Result<Wav, SoundDataError> {
-    let file_size = source.seek(SeekFrom::End(0)).map_err(read_error)?;
-    let mut header = [0; 12];
-    if file_size < header.len() as u64 {
-        return Err(SoundDataError::UnknownFileFormat);
-    }
-    read_at(source, 0, &mut header)?;
-    let rf64 = is_rf64(&header).ok_or(SoundDataError::UnknownFileFormat)?;
-
-    let mut format = None;
-    let mut data = None;
-    let mut data_size_64 = None;
-    let mut loop_area = None;
-    let mut position = header.len() as u64;
-    while file_size.saturating_sub(position) >= 8 {
-        let mut header = [0; 8];
-        read_at(source, position, &mut header)?;
-        let (id, size) = header.split_at(4);
-        let start = position + 8;
-        let mut size = u64::from(u32_at(size, 0).unwrap_or_default());
-        if rf64
-            && id == b"data"
-            && let Some(size_64) = data_size_64
-        {
-            size = size_64;
-        }
-        // 大きさが実際より大きく書かれたファイルは多いため、ある分だけを使う。
-        let size = size.min(file_size - start);
-        let mut body = [0; MAX_BODY];
-        let body = &mut body[..size.min(MAX_BODY as u64) as usize];
-        if matches!(id, b"ds64" | b"fmt " | b"smpl") {
-            read_at(source, start, body)?;
-        }
-        match id {
-            b"ds64" if rf64 => data_size_64 = u64_at(body, 8),
-            b"fmt " if format.is_none() => format = Some(parse_format(body)?),
-            b"data" if data.is_none() => data = Some(start..start + size),
-            b"smpl" if loop_area.is_none() => loop_area = parse_loop(body),
-            _ => {}
-        }
-        // チャンクは偶数の位置から始まる。
-        position = (start + size).saturating_add(size % 2);
-    }
-
-    let invalid = |reason| SoundDataError::InvalidWav { reason };
+    let chunks = Chunks::read(source)?;
     Ok(Wav {
-        format: format.ok_or(invalid("fmtチャンクがありません"))?,
-        data: data.ok_or(invalid("dataチャンクがありません"))?,
-        loop_area,
+        format: parse_format(chunks.format()?)?,
+        data: chunks.data()?,
+        loop_area: chunks.loop_area,
     })
+}
+
+fn invalid(reason: &'static str) -> SoundDataError {
+    SoundDataError::InvalidWav { reason }
+}
+
+/// 音を読むために使うチャンク。
+#[derive(Default)]
+struct Chunks {
+    format: Option<Vec<u8>>,
+    data: Option<Range<u64>>,
+    /// `fact`チャンクに書かれた、音の長さ。
+    fact: Option<u32>,
+    loop_area: Option<LoopArea>,
+}
+
+impl Chunks {
+    fn read(source: &mut (impl Read + Seek)) -> Result<Self, SoundDataError> {
+        let file_size = source.seek(SeekFrom::End(0)).map_err(read_error)?;
+        let mut header = [0; 12];
+        if file_size < header.len() as u64 {
+            return Err(SoundDataError::UnknownFileFormat);
+        }
+        read_at(source, 0, &mut header)?;
+        let rf64 = is_rf64(&header).ok_or(SoundDataError::UnknownFileFormat)?;
+
+        let mut chunks = Self::default();
+        let mut data_size_64 = None;
+        let mut position = header.len() as u64;
+        while file_size.saturating_sub(position) >= 8 {
+            let mut header = [0; 8];
+            read_at(source, position, &mut header)?;
+            let (id, size) = header.split_at(4);
+            let start = position + 8;
+            let mut size = u64::from(u32_at(size, 0).unwrap_or_default());
+            if rf64
+                && id == b"data"
+                && let Some(size_64) = data_size_64
+            {
+                size = size_64;
+            }
+            // 大きさが実際より大きく書かれたファイルは多いため、ある分だけを使う。
+            let size = size.min(file_size - start);
+            let mut body = |max: usize| {
+                let mut body = vec![0; size.min(max as u64) as usize];
+                read_at(source, start, &mut body).map(|()| body)
+            };
+            match id {
+                b"ds64" if rf64 => data_size_64 = u64_at(&body(MAX_BODY)?, 8),
+                b"fmt " if chunks.format.is_none() => chunks.format = Some(body(MAX_FORMAT)?),
+                b"data" if chunks.data.is_none() => chunks.data = Some(start..start + size),
+                b"fact" if chunks.fact.is_none() => chunks.fact = u32_at(&body(MAX_BODY)?, 0),
+                b"smpl" if chunks.loop_area.is_none() => {
+                    chunks.loop_area = parse_loop(&body(MAX_BODY)?);
+                }
+                _ => {}
+            }
+            // チャンクは偶数の位置から始まる。
+            position = (start + size).saturating_add(size % 2);
+        }
+        Ok(chunks)
+    }
+
+    fn format(&self) -> Result<&[u8], SoundDataError> {
+        (self.format.as_deref()).ok_or(invalid("fmtチャンクがありません"))
+    }
+
+    fn data(&self) -> Result<Range<u64>, SoundDataError> {
+        (self.data.clone()).ok_or(invalid("dataチャンクがありません"))
+    }
+}
+
+/// WAVファイルの、標本の形式によらない情報です。圧縮した音を、ほかの処理で復号するときに使います。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WavInfo {
+    wave_format: Vec<u8>,
+    data: Range<u64>,
+    fact: Option<u32>,
+    loop_area: Option<LoopArea>,
+}
+
+impl WavInfo {
+    /// WAVファイルを調べます。音のデータは読みません。
+    ///
+    /// # Errors
+    ///
+    /// - ファイルを読めないときは[`SoundDataError::Read`]。
+    /// - WAVファイルでないときは[`SoundDataError::UnknownFileFormat`]。
+    /// - 内容が壊れているときは[`SoundDataError::InvalidWav`]。
+    pub fn read(source: &mut (impl Read + Seek)) -> Result<Self, SoundDataError> {
+        let chunks = Chunks::read(source)?;
+        let mut wave_format = chunks.format()?.to_vec();
+        if wave_format.len() < WAVE_FORMAT_BYTES - 2 {
+            return Err(invalid("fmtチャンクが短すぎます"));
+        }
+        // 古い形式では、続く情報の大きさが省略されている。
+        let extra = u16_at(&wave_format, WAVE_FORMAT_BYTES - 2).unwrap_or(0);
+        wave_format.resize(wave_format.len().max(WAVE_FORMAT_BYTES), 0);
+        wave_format.truncate(WAVE_FORMAT_BYTES + usize::from(extra));
+        let extra = (wave_format.len() - WAVE_FORMAT_BYTES) as u16;
+        wave_format[WAVE_FORMAT_BYTES - 2..WAVE_FORMAT_BYTES].copy_from_slice(&extra.to_le_bytes());
+        Ok(Self {
+            wave_format,
+            data: chunks.data()?,
+            fact: chunks.fact,
+            loop_area: chunks.loop_area,
+        })
+    }
+
+    /// `WAVEFORMATEX`と、それに続く、形式ごとの情報を返します。
+    ///
+    /// 長さは18バイト以上で、続く情報の長さは、`cbSize`の値に等しくなります。
+    pub fn wave_format(&self) -> &[u8] {
+        &self.wave_format
+    }
+
+    /// ファイルの中で、音のデータが並ぶ範囲を返します。
+    pub fn data(&self) -> Range<u64> {
+        self.data.clone()
+    }
+
+    /// `fact`チャンクに書かれた、音の長さ(サンプル数)を返します。実際の長さと合うとは限りません。
+    pub fn fact(&self) -> Option<u32> {
+        self.fact
+    }
+
+    /// `smpl`チャンクに書かれたループ範囲を返します。音の長さと合うかは確かめていません。
+    pub fn loop_area(&self) -> Option<LoopArea> {
+        self.loop_area
+    }
 }
 
 fn read_at(
@@ -102,7 +195,7 @@ fn read_at(
         .map_err(read_error)
 }
 
-fn read_error(error: io::Error) -> SoundDataError {
+pub(super) fn read_error(error: io::Error) -> SoundDataError {
     SoundDataError::Read {
         source: error.into(),
     }
@@ -723,6 +816,67 @@ mod tests {
             bytes[at] ^= 1;
             assert_eq!(parse(&bytes), Err(SoundDataError::UnknownFileFormat));
         }
+    }
+
+    #[test]
+    fn 圧縮した音の情報を読む() {
+        let info = |chunks: &[Vec<u8>]| {
+            let bytes = riff(b"RIFF", chunks);
+            WavInfo::read(&mut Cursor::new(&bytes))
+        };
+        let with_extra = |declared: u16, extra: &[u8]| {
+            [&fmt(2, 1, 8000, 256, 4)[..], &declared.to_le_bytes(), extra].concat()
+        };
+        let extra: Vec<u8> = (1..=70).collect();
+        let bytes = riff(
+            b"RIFF",
+            &[
+                chunk(b"fmt ", &with_extra(70, &extra)),
+                chunk(b"fact", &500_u32.to_le_bytes()),
+                chunk(b"fact", &600_u32.to_le_bytes()),
+                chunk(b"data", &[1, 2, 3]),
+                chunk(b"smpl", &smpl(1, 1, 2)),
+            ],
+        );
+        let wav = WavInfo::read(&mut Cursor::new(&bytes)).unwrap();
+        assert_eq!(wav.wave_format(), with_extra(70, &extra));
+        assert_eq!(wav.fact(), Some(500));
+        let data = wav.data();
+        assert_eq!(bytes[data.start as usize..data.end as usize], [1, 2, 3]);
+        assert_eq!(wav.loop_area(), Some((1..3).into()));
+
+        // 続く情報の大きさを、実際にある分に合わせる。
+        let data = chunk(b"data", &[]);
+        for (body, expected) in [
+            (fmt(2, 1, 8000, 256, 4), with_extra(0, &[])),
+            (with_extra(0, &[])[..17].to_vec(), with_extra(0, &[])),
+            (with_extra(0, &[]), with_extra(0, &[])),
+            (with_extra(2, &[5, 6, 7]), with_extra(2, &[5, 6])),
+            (with_extra(0, &[5, 6, 7]), with_extra(0, &[])),
+            (with_extra(9, &[5, 6, 7]), with_extra(3, &[5, 6, 7])),
+            (
+                with_extra(u16::MAX, &[7; 65535]),
+                with_extra(u16::MAX, &[7; 65535]),
+            ),
+        ] {
+            let wav = info(&[chunk(b"fmt ", &body), data.clone()]).unwrap();
+            assert_eq!(wav.wave_format(), expected);
+            assert_eq!((wav.fact(), wav.loop_area()), (None, None));
+        }
+        for chunks in [
+            vec![chunk(b"fmt ", &fmt(2, 1, 8000, 256, 4)[..15]), data.clone()],
+            vec![data],
+            vec![chunk(b"fmt ", &with_extra(0, &[]))],
+        ] {
+            assert!(matches!(
+                info(&chunks),
+                Err(SoundDataError::InvalidWav { .. })
+            ));
+        }
+        assert_eq!(
+            WavInfo::read(&mut Cursor::new(b"OggS")),
+            Err(SoundDataError::UnknownFileFormat)
+        );
     }
 
     #[test]

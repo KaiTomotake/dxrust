@@ -9,7 +9,6 @@ mod media_foundation;
 mod open;
 mod play;
 mod sound;
-mod stream;
 mod theora;
 mod timeline;
 

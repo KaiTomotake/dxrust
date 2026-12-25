@@ -2,6 +2,7 @@
 //!
 //! 利用者は通常、このクレートを直接使わず、`dxrust`が再公開する型を使います。
 
+pub mod id3;
 pub mod image;
 mod ogg;
 pub mod theora;
