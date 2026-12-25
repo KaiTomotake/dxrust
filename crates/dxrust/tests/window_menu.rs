@@ -59,6 +59,7 @@ use dxrust::{
                     HTCLIENT,
                     IsIconic,
                     IsMenu,
+                    IsWindowVisible,
                     IsZoomed,
                     MENUITEMINFOW,
                     MFS_CHECKED,
@@ -1415,6 +1416,32 @@ fn メニューを隠す途中で最小化が解けても元の大きさに戻�
     assert_eq!(countdown.get(), 0);
     assert!(!is_minimized(&dx));
     assert_eq!(common::client_size(&dx), (320, 240));
+}
+
+#[test]
+fn 様式を変える直前に変わった表示の状態を残す() {
+    let _lock = common::lock();
+    // 拡張様式を先に変えるので、1回目は、様式を変える前に届く。
+    let (dx, countdown) = with_countdown(WM_STYLECHANGED, |dx| sys_command(dx, SC_RESTORE));
+    sys_command(&dx, SC_MINIMIZE);
+    countdown.set(1);
+    dx.set_window_style_mode(WindowStyleMode::ToolWindow)
+        .unwrap();
+    assert_eq!(countdown.get(), 0);
+    assert!(!is_minimized(&dx));
+    assert_eq!(common::client_size(&dx), (320, 240));
+    drop(dx);
+
+    let (dx, countdown) = with_countdown(WM_STYLECHANGED, |dx| {
+        dx.set_window_visible_flag(true).unwrap();
+    });
+    dx.set_window_visible_flag(false).unwrap();
+    countdown.set(1);
+    dx.set_window_style_mode(WindowStyleMode::ToolWindow)
+        .unwrap();
+    assert_eq!(countdown.get(), 0);
+    // SAFETY: 状態を調べるだけである。
+    assert!(unsafe { IsWindowVisible(handle(&dx)) }.as_bool());
 }
 
 #[test]
