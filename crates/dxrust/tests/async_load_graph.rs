@@ -737,7 +737,7 @@ fn 待つ間にフックがpanicしても読み込みを失わない() {
 
 /// 待つ関数が処理を行う間に呼ばれたフックは、その読み込みが終わるのを待てない。
 #[test]
-fn 待つ間のフックの中では同じ読み込みを待てない() {
+fn 待つ間のフックの中では処理中の読み込みを待てない() {
     let _lock = common::lock();
     let dx = Rc::new(init());
     let after = image(4, 2, 90);
@@ -751,24 +751,33 @@ fn 待つ間のフックの中では同じ読み込みを待てない() {
     let load = dx.async_load();
     let first = Cell::new(Some(load.re_create_graph(&graph, "a", &options)));
     let second = load.re_create_graph(&graph, "b", &options);
+    let third = Cell::new(Some(load.re_create_graph(&graph, "c", &options)));
+    let other = Cell::new(Some(load.create_graph("d", &options)));
+    let other_pixels = Rc::new(RefCell::new(None));
     let results = Rc::new(RefCell::new(Vec::new()));
     let (weak, record) = (Rc::downgrade(&dx), Rc::clone(&results));
+    let record_pixels = Rc::clone(&other_pixels);
     set_message_hook(&dx, move |message, _| {
         if message == WM_APP
             && let Some(task) = first.take()
         {
             let dx = weak.upgrade().unwrap();
             let all = dx.wait_handle_async_load_all().map(drop);
-            record
-                .borrow_mut()
-                .extend([all, dx.wait_handle_async_load(task)]);
+            let third = dx.wait_handle_async_load(third.take().unwrap());
+            let first = dx.wait_handle_async_load(task);
+            record.borrow_mut().extend([all, third, first]);
+            // 関係のない読み込みは、待てる。
+            let other = dx.wait_handle_async_load(other.take().unwrap()).unwrap();
+            record_pixels.replace(Some(pixels(&dx, &other)));
         }
     });
     dx.wait_handle_async_load(second).unwrap();
     let busy = Err(AsyncLoadError::Busy.into());
-    assert_eq!(*results.borrow(), [busy.clone(), busy]);
+    assert_eq!(*results.borrow(), [busy.clone(), busy.clone(), busy]);
     let expected = dx.create_graph(&after, &options).unwrap();
-    assert_eq!(pixels(&dx, &graph), pixels(&dx, &expected));
+    let expected = pixels(&dx, &expected);
+    assert_eq!(pixels(&dx, &graph), expected);
+    assert_eq!(other_pixels.take(), Some(expected));
     hold.release(&dx);
     assert_eq!(dx.wait_handle_async_load_all(), Ok(true));
 }
@@ -998,10 +1007,12 @@ fn フォルダーを変えた後に復旧しても同じファイルを読む()
         dir.write("mask.png", png(&dx, image));
     }
     let _restore = common::RestoreDir::change(&dir.0);
+    let full_path = std::env::current_dir().unwrap().join("i.png");
     let _count = CountOpened::install(&dx);
     let expected = dx.create_graph(&image, &options).unwrap();
     let expected = pixels(&dx, &expected);
     let whole = finish(&dx, load.load_graph("i.png")).unwrap();
+    assert_eq!(dx.graph_file_path(&whole), Ok(Some(full_path)));
     let divided = finish(&dx, load.load_div_graph("i.png", &division)).unwrap();
     let replaced = dx.make_graph(4, 2).unwrap();
     finish(&dx, load.re_create_graph(&replaced, "i.png", &options)).unwrap();

@@ -58,7 +58,8 @@ pub enum AsyncLoadError {
     ///
     /// [`Dx::set_async_load_finish_callback`]の関数の中で、同じ読み込みを[`Dx::wait_handle_async_load`]に渡すと起きます。
     /// 終わるのを待つ関数は、始まっていない読み込みを、呼び出したスレッドで行います。その途中で呼ばれた
-    /// [`Dx::set_hook_win_proc`]などの関数の中で、同じ読み込みか、すべての読み込みを待ったときも同じです。
+    /// [`Dx::set_hook_win_proc`]などの関数の中で、処理中の読み込みが終わらないと進められないものを待ったときも同じです。
+    /// 処理中の読み込みそのもの、同じ画像などを変える後の読み込み、すべての読み込みが当たります。
     #[error("非同期読み込みを終える処理の途中です")]
     Busy,
 }
@@ -622,6 +623,7 @@ impl Dx {
     ///
     /// - 読み込みに失敗したときは、その原因。
     /// - [`Dx::set_async_load_finish_callback`]の関数の中で、同じ読み込みを渡したときなどは[`AsyncLoadError::Busy`]。
+    ///   渡した読み込みは、[`AsyncLoadTask`]を破棄したときと同じように取り消します。
     pub fn wait_handle_async_load<T>(&self, task: AsyncLoadTask<T>) -> Result<T, Error> {
         task.check_owner(self.enter())?;
         self.finish_async_load(task.guard.id, &task.guard);

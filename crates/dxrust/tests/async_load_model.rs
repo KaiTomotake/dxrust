@@ -45,6 +45,7 @@ use dxrust_model::{
     SourceFrame,
     SourceModel,
     save_mv1,
+    save_x,
 };
 use mmd::{NO_PARENT, Pmd, PmdBody, PmdBone, PmdEnd, Vmd, VmdBone};
 
@@ -162,6 +163,18 @@ fn モデルを読み込む() {
         assert_eq!(threads.is_empty(), !options.texture_load);
         assert!(!threads.contains(&thread::current().id()));
     }
+
+    let x = save_x(
+        &model_data(&dx, &expected).unwrap(),
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let path = dir.write("m.x", &x);
+    let expected = dx.load_model(&path).unwrap();
+    assert!(state(&dx, &expected).1.iter().any(Option::is_some));
+    let actual = finish(&dx, load.load_model(&path)).unwrap();
+    assert_same(&dx, &actual, &expected);
 
     let expected = dx.load_model_texture(dir.0.join("a.png")).unwrap();
     let actual = finish(&dx, load.load_model_texture(dir.0.join("a.png"))).unwrap();
