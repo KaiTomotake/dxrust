@@ -2,22 +2,22 @@
 
 mod write;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 use dxrust_core::{CharCodeFormat, ColorF};
 
 use self::write::{FILE_MAX_SIZE, Writer};
 use crate::{
+    Anim,
     AnimKeySet,
-    AnimPlayback,
-    AnimPoseCache,
     AnimTarget,
     Frame,
-    Material,
     Mesh,
     ModelData,
     ModelError,
     SaveMv1Type,
+    Texture,
+    animation::{AnimValues, match_frames},
 };
 
 type Result<T> = std::result::Result<T, ModelError>;
@@ -136,6 +136,19 @@ fn to_x_name(name: &str) -> Vec<u8> {
     })
 }
 
+/// 色の画像のパスを、Shift_JISにする。パスがなければ`None`を返す。
+fn to_x_path(texture: &Texture) -> Result<Option<Vec<u8>>> {
+    let path = (texture.color_file_path.as_ref()).filter(|path| !path.is_empty());
+    path.map(|path| {
+        (CharCodeFormat::ShiftJis.encode(path).ok())
+            .filter(|_| !path.contains('"'))
+            .ok_or(ModelError::Unsupported {
+                reason: "Xファイルに記録できないテクスチャのパス",
+            })
+    })
+    .transpose()
+}
+
 /// 参照に使えるように、空でなく、重複しない名前を付ける。空の名前は、`prefix`と番号にする。
 fn unique_names<'a>(prefix: &str, names: impl Iterator<Item = &'a str>) -> Vec<Vec<u8>> {
     let names: Vec<_> = names
@@ -180,8 +193,21 @@ impl Saver<'_> {
         let materials = &self.model.materials;
         self.material_names =
             unique_names("Material", materials.iter().map(|material| &*material.name));
+        // 長いパスを多くの材質が使っても時間がかからないように、テクスチャごとに1回だけ変換する。
+        let mut paths = HashMap::new();
         for (name, material) in self.material_names.iter().zip(materials) {
-            let path = self.texture_path(material)?;
+            // 1枚目のディフューズマップだけを保存する。
+            let texture = material
+                .diffuse_layers
+                .first()
+                .and_then(|layer| layer.texture);
+            let path = match texture {
+                Some(texture) => match paths.entry(texture) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(to_x_path(&self.model.textures[texture])?),
+                },
+                None => &mut None,
+            };
             let writer = &mut *self.writer;
             writer.open("Material", name);
             // 不透明度は、合成の強さで表す。
@@ -197,27 +223,12 @@ impl Saver<'_> {
             }
             if let Some(path) = path {
                 writer.open("TextureFilename", b"");
-                writer.line(&[b"\"", &*path, b"\";"]);
+                writer.line(&[b"\"", path, b"\";"]);
                 writer.close();
             }
             writer.close();
         }
         Ok(())
-    }
-
-    /// 1枚目のディフューズマップの、色の画像のパス。
-    fn texture_path(&self, material: &Material) -> Result<Option<Vec<u8>>> {
-        let path = (material.diffuse_layers.first())
-            .and_then(|layer| self.model.textures[layer.texture?].color_file_path.as_ref())
-            .filter(|path| !path.is_empty());
-        path.map(|path| {
-            (CharCodeFormat::ShiftJis.encode(path).ok())
-                .filter(|_| !path.contains('"'))
-                .ok_or(ModelError::Unsupported {
-                    reason: "Xファイルに記録できないテクスチャのパス",
-                })
-        })
-        .transpose()
     }
 
     fn write_frames(&mut self, has_mesh: bool) {
@@ -394,22 +405,23 @@ impl Saver<'_> {
             .checked_mul(self.model.frames.len() + source.frames.len())
             .filter(|&num| num <= limits.match_num)
             .ok_or(too_large("保存するアニメーションとフレームの個数"))?;
+        // フレームに対応する、`source`のフレームの番号。
+        let source_frames = match_frames(self.model, source, name_check);
+        let matched: HashSet<_> = source_frames.iter().flatten().collect();
         let mut remaining = limits.matrix_num;
         let mut key_set_remaining = limits.key_set_num;
-        for (index, set) in source.anim_sets.iter().enumerate() {
-            let mut playback = AnimPlayback::new(self.model, source, index, name_check);
-            // フレームを動かすキーがあるかと、保存するモデルに対応するフレームがあるか。
-            let is_saved: Vec<_> = (set.anims.iter())
-                .map(|anim| anim.key_sets.iter().any(is_frame_key_set))
+        for set in &source.anim_sets {
+            let is_saved = |anim: &Anim| anim.key_sets.iter().any(is_frame_key_set);
+            // `source`のフレームごとの動き。同じフレームを動かすものが複数あれば、最後のものを使う。
+            let mut anims = vec![None; source.frames.len()];
+            for anim in &set.anims {
+                anims[anim.frame] = Some(anim).filter(|anim| is_saved(anim));
+            }
+            // 動かすフレームの番号と、その動き。
+            let frames: Vec<_> = (source_frames.iter().enumerate())
+                .filter_map(|(index, source_frame)| Some((index, anims[(*source_frame)?]?)))
                 .collect();
-            let frames: Vec<_> = (0..self.model.frames.len())
-                .filter(|&frame| playback.anim(frame).is_some_and(|anim| is_saved[anim]))
-                .collect();
-            let matched: HashSet<_> = (frames.iter())
-                .filter_map(|&frame| playback.anim(frame))
-                .map(|anim| set.anims[anim].frame)
-                .collect();
-            for (anim, _) in (set.anims.iter().zip(&is_saved)).filter(|(_, is_saved)| **is_saved) {
+            for anim in set.anims.iter().filter(|anim| is_saved(anim)) {
                 if !matched.contains(&anim.frame) {
                     return Err(ModelError::AnimTargetNotFound {
                         name: source.frames[anim.frame].name.clone(),
@@ -427,16 +439,13 @@ impl Saver<'_> {
             remaining = (times.len().checked_mul(frames.len()))
                 .and_then(|num| remaining.checked_sub(num))
                 .ok_or(too_large("保存するアニメーションの行列の個数"))?;
-            let key_set_num: usize = (frames.iter())
-                .filter_map(|&frame| playback.anim(frame))
-                .map(|anim| set.anims[anim].key_sets.len())
-                .sum();
+            let key_set_num: usize = frames.iter().map(|(_, anim)| anim.key_sets.len()).sum();
             key_set_remaining = (times.len().checked_mul(key_set_num))
                 .and_then(|num| key_set_remaining.checked_sub(num))
                 .ok_or(too_large("保存するアニメーションの、時刻とキーの組の個数"))?;
 
             self.writer.open("AnimationSet", &to_x_name(&set.name));
-            for index in frames {
+            for (index, anim) in frames {
                 let frame = &self.model.frames[index];
                 self.writer.open("Animation", b"");
                 self.writer.line(&[b"{", &*self.frame_names[index], b"}"]);
@@ -445,13 +454,11 @@ impl Saver<'_> {
                 self.writer.count(4);
                 self.writer.count(times.len());
                 self.writer.list(&times, |writer, &time| {
-                    playback.set_time(time as f32);
-                    let pose = playback.pose(source, index, frame, &mut AnimPoseCache::default());
-                    if let Some(pose) = pose {
-                        writer.text(&format!("{time};16;"));
-                        writer.matrix_values(&pose.local_matrix().to_f32());
-                        writer.text(";;");
-                    }
+                    let play_time = (time as f32).min(set.max_time).max(0.0);
+                    let pose = AnimValues::new(set, anim, play_time).pose(frame);
+                    writer.text(&format!("{time};16;"));
+                    writer.matrix_values(&pose.local_matrix().to_f32());
+                    writer.text(";;");
                 });
                 self.writer.close();
                 self.writer.close();
@@ -486,20 +493,23 @@ mod tests {
         SourceModel,
     };
 
-    /// 2つのフレームを、`key_num`個のキーで動かすアニメーションが`set_num`個あるモデル。フレームは3つ。
+    /// 2つのフレームを、`key_num`個のキーの組3つで動かすアニメーションが`set_num`個あるモデル。フレームは3つ。
     fn model(set_num: usize, key_num: usize) -> ModelData {
         let anim = |frame| Anim {
             frame,
             max_time: 0.0,
             rotate_order: RotationOrder::Xyz,
-            key_sets: vec![AnimKeySet {
-                target: AnimTarget::Translate,
-                times: AnimTimes::Unit {
-                    start: 0.0,
-                    unit: 1.0,
-                },
-                keys: AnimKeys::Vector(vec![Vector::default(); key_num]),
-            }],
+            key_sets: vec![
+                AnimKeySet {
+                    target: AnimTarget::Translate,
+                    times: AnimTimes::Unit {
+                        start: 0.0,
+                        unit: 1.0,
+                    },
+                    keys: AnimKeys::Vector(vec![Vector::default(); key_num]),
+                };
+                3
+            ],
         };
         let set = AnimSet {
             anims: vec![anim(0), anim(1)],
@@ -521,7 +531,7 @@ mod tests {
 
     #[test]
     fn 量の上限() {
-        // アニメーションは4つ。それぞれ、キーの組を1つずつ持つ2つのフレームを、5つの時刻で動かす。
+        // アニメーションは4つ。それぞれ、キーの組を3つずつ持つ2つのフレームを、5つの時刻で動かす。
         let save = |limits: Limits| {
             let options = SaveXOptions::default();
             save_x_with(&model(4, 5), Some(&model(4, 5)), &options, &limits)
@@ -531,7 +541,7 @@ mod tests {
             matrix_num: 4 * 2 * 5,
             // 両方のモデルのフレームは、合わせて6つ。
             match_num: 4 * 6,
-            key_set_num: 4 * 2 * 5,
+            key_set_num: 4 * 2 * 5 * 3,
         };
         let file = save(limits(1 << 20)).unwrap();
         assert_eq!(save(limits(file.len())).as_ref(), Ok(&file));

@@ -249,11 +249,6 @@ impl AnimPlayback {
         Some(value * f64::from(frame.blend_rate))
     }
 
-    /// `frame`番目のフレームを動かす、`AnimSet::anims`の番号。
-    pub(crate) fn anim(&self, frame: usize) -> Option<usize> {
-        self.frames[frame].anim
-    }
-
     fn anim_set<'a>(&self, source: &'a ModelData) -> &'a AnimSet {
         &source.anim_sets[self.anim_index]
     }
@@ -306,7 +301,11 @@ impl<'a> MatchKey<'a> {
 }
 
 /// `target`のフレームごとに、対応する`source`のフレームの番号を返す。
-fn match_frames(target: &ModelData, source: &ModelData, name_check: bool) -> Vec<Option<usize>> {
+pub(crate) fn match_frames(
+    target: &ModelData,
+    source: &ModelData,
+    name_check: bool,
+) -> Vec<Option<usize>> {
     // 親と、兄弟の中での名前か順番から、`source`のフレームの番号を引く表。同じ名前なら、最初のもの。
     let mut sources = HashMap::new();
     for (index, key) in sibling_keys(source, name_check).enumerate() {

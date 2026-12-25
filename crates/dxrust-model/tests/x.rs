@@ -736,7 +736,7 @@ fn 使わないオブジェクトを読み飛ばす() {
             vec![
                 ints(&[1, 2]),
                 floats(&[0.5]),
-                string("a}b{//"),
+                string("}a{{//"),
                 triangle("", vec![]).into(),
                 Item::Reference("a"),
             ],

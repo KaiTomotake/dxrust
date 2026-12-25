@@ -872,3 +872,27 @@ fn シェイプのアニメーションは保存しない() {
     assert_eq!((anims.len(), anims[0].frame), (1, 1));
     assert_eq!(anims[0].key_sets[0].times, AnimTimes::Keys(vec![3.0]));
 }
+
+#[test]
+fn 同じフレームの動きは最後のものを保存する() {
+    let translate = |x| {
+        let keys = AnimKeys::Vector(vec![f(x, 0.0, 0.0)]);
+        vec![key_set(AnimTarget::Translate, &[0.0], keys)]
+    };
+    let save_anims = |last| {
+        let model = build(SourceModel {
+            frames: vec![frame("a", None)],
+            anim_sets: vec![anim_set("s", vec![anim(0, translate(1.0)), anim(0, last)])],
+            ..Default::default()
+        });
+        reload(&model).anim_sets()[0].anims.clone()
+    };
+    let anims = save_anims(translate(2.0));
+    assert_eq!(anims.len(), 1);
+    let AnimKeys::Matrix4x4(keys) = &anims[0].key_sets[0].keys else {
+        panic!("{:?}", anims[0].key_sets[0].keys);
+    };
+    assert_eq!(keys[0].m[3], [2.0, 0.0, 0.0, 1.0]);
+    // 最後のものにキーがなければ、動かない。
+    assert_eq!(save_anims(vec![]), []);
+}

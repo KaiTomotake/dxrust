@@ -3,6 +3,8 @@
 mod object;
 mod token;
 
+use std::collections::{HashMap, hash_map::Entry};
+
 use dxrust_core::{
     ColorF,
     math::{Matrix, MatrixD, RotationOrder, Vector, VectorD},
@@ -116,6 +118,8 @@ impl<'a> Builder<'a> {
         let mut numbers = vec![0; document.objects.len()];
         let mut materials = Vec::new();
         let mut textures = Textures::default();
+        // `TextureFilename`のオブジェクトの番号から引く、テクスチャの番号。長いパスを何度も変換しないために使う。
+        let mut texture_numbers = HashMap::new();
         for (index, object) in document.objects.iter().enumerate() {
             let Data::Material(source) = &object.data else {
                 continue;
@@ -125,12 +129,16 @@ impl<'a> Builder<'a> {
             let texture = document
                 .linked(index, Template::TextureFilename)
                 .find_map(|texture| match document.objects[texture].data {
-                    Data::TextureFilename(path) => Some(path),
+                    Data::TextureFilename(path) => Some((texture, path)),
                     _ => None,
                 });
-            if let Some(path) = texture.filter(|path| !path.is_empty()) {
+            if let Some((texture, path)) = texture.filter(|(_, path)| !path.is_empty()) {
+                let number = match texture_numbers.entry(texture) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => *entry.insert(textures.add(decode_name(path)?, false)),
+                };
                 material.diffuse_layers.push(MaterialLayer {
-                    texture: Some(textures.add(decode_name(path)?, false)),
+                    texture: Some(number),
                     blend_type: LayerBlendType::Translucent,
                 });
             }
