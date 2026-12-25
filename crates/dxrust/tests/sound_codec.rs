@@ -1010,7 +1010,7 @@ fn タグの付いたmp3も再生できる() {
 
 #[test]
 fn 最も低いビットレートのmp3も欠けずに復号する() {
-    const FRAMES: usize = 1000;
+    const FRAMES: u64 = 1000;
 
     let _lock = common::lock();
     let (dx, _output) = manual();
@@ -1024,7 +1024,7 @@ fn 最も低いビットレートのmp3も欠けずに復号する() {
         format.extend([24_000, byte_rate].map(u32::to_le_bytes).concat());
         format.extend([1, 0, 12].map(u16::to_le_bytes).concat());
         format.extend([1, 0, 2, 24, 1, 0].map(u16::to_le_bytes).concat());
-        let image = wav_file(&format, &frame.repeat(FRAMES), &[], None);
+        let image = wav_file(&format, &frame.repeat(FRAMES as usize), &[], None);
         let sound = dx.load_soft_sound_from_mem_image(&image).unwrap();
         // 始まりと終わりの1フレームずつは、復号器によって出ないことがある。途中の欠けは、フレームの倍数にならないか、
         // 2フレームを超える。
