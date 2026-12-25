@@ -876,10 +876,16 @@ fn 鏡の面の上の頂点を共有する() {
 #[test]
 fn 回転したオブジェクトでも鏡の面の上の頂点を共有する() {
     // 映した面も含めて、使う頂点の個数。
-    let position_num = |axis: i32, transform: &str, vertices: &str| {
-        let model = load_object(&format!(
-            "{transform} mirror 1 mirror_axis {axis} vertex 3 {{ {vertices} }} face 1 {{ 3 V(0 1 2) }}"
-        ));
+    let count = |parents: &str, axis: i32, transform: &str, vertices: &str| {
+        let model = load(
+            &(parents.to_owned()
+                + &object(
+                    "物",
+                    &format!(
+                        "{transform} mirror 1 mirror_axis {axis} vertex 3 {{ {vertices} }} face 1 {{ 3 V(0 1 2) }}"
+                    ),
+                )),
+        );
         let mut used: Vec<_> = (model.meshes()[0].vertices.iter())
             .map(|vertex| vertex.position)
             .collect();
@@ -887,6 +893,7 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
         used.dedup();
         used.len()
     };
+    let position_num = |axis, transform: &str, vertices: &str| count("", axis, transform, vertices);
     // X軸で45度回した鏡の面では、Y座標とZ座標が等しい。最後の頂点は、面の上にない。
     // 軸ごとに違う拡大率は、距離と誤差を同じ割合で変えるので、結果を変えない。
     let turned = "rotation 0 45 0 scale 4 8 0.5";
@@ -957,8 +964,58 @@ fn 回転したオブジェクトでも鏡の面の上の頂点を共有する()
     ] {
         assert_eq!(position_num(axis, transform, vertices), 4, "{transform}");
     }
+    // 親子の平行移動が打ち消し合っても、それぞれの誤差を見込む。
+    for (parents, axis, transform, vertices) in [
+        (
+            object("a", "translation 100.1 0 0") + &object("b", "depth 1 translation 200.2 0 0"),
+            1,
+            "depth 2 translation -300.3 0 0",
+            "0 0 0  0 1 0  1 0 0",
+        ),
+        (
+            object("a", "rotation 0 45 0 translation 0 100 0"),
+            4,
+            "depth 1 translation 0 -70.71068 70.71068",
+            "0 0 0  3 1 1  0 5 0",
+        ),
+        (
+            object("a", "rotation 30 0 0 translation 100 0 0"),
+            1,
+            "depth 1 translation -86.60254 0 -50",
+            "0 0 0  0 3 0  5 0 0",
+        ),
+        (
+            object("a", "rotation 0 45 0"),
+            4,
+            "depth 1 translation 0 100 0",
+            "0 0 0  3 1 1  0 5 0",
+        ),
+        (
+            object("a", "rotation 0 -45 0"),
+            4,
+            "depth 1 translation 0 100 0",
+            "0 0 0  3 1 -1  0 5 0",
+        ),
+        (
+            object("a", "translation 0 100 100"),
+            4,
+            "depth 1 rotation 0 45 0",
+            "0 0 0  3 1 1  0 5 0",
+        ),
+    ] {
+        assert_eq!(count(&parents, axis, transform, vertices), 4, "{transform}");
+    }
+    // 合計は、100 + 200 × 2 + 400 = 900と、頂点の座標の100。親の拡大率は、子の平行移動の誤差も拡大する。
+    let parents = object("a", "scale 2 5 7 translation 100 0 0")
+        + &object("b", "depth 1 scale 0.5 1 1 translation -200 0 0");
+    for (x, expected) in [("100.0009", 4), ("100.0011", 6)] {
+        let vertices = format!("{x} 0 0  {x} 1 0  105 0 1");
+        let num = count(&parents, 1, "depth 2 translation 400 0 0", &vertices);
+        assert_eq!(num, expected, "{x}");
+    }
     // 映す軸の座標に誤差がなければ、ほかの軸の座標がどれほど大きくても、離れた頂点は共有しない。
     assert_eq!(position_num(1, "", "0 0 0  0 2000000 0  1 0 0"), 4);
+    assert_eq!(position_num(1, "", "0 0 0  1 2000000 0  1 0 0"), 5);
     assert_eq!(position_num(2, "scale 1e-7 1 1", "0 0 0  0 1 0  1 0 0"), 4);
     assert_eq!(position_num(1, "", "0 0 0  0 1 0  1e-9 0 0"), 4);
 }

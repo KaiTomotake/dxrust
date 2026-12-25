@@ -485,13 +485,24 @@ const BAD_POSITION: ModelError =
     ModelError::corrupted("オブジェクトの変換か頂点の座標が、小さすぎるか大きすぎます");
 const NO_VERTEX: ModelError = ModelError::corrupted("面の頂点がありません");
 
+struct Parent {
+    /// フレームの番号。
+    frame: usize,
+    /// モデルの座標への変換。
+    matrix: MatrixD,
+    /// 軸ごとの、最上位からの平行移動の大きさの合計。モデルの座標の単位で表す。
+    ///
+    /// 平行移動が打ち消し合っても、元の値にあった誤差は残るので、`matrix`からは分からない。
+    translate_size: [f64; 3],
+}
+
 /// オブジェクトから、モデルを組み立てる。
 struct Builder<'a> {
     document: &'a Document<'a>,
     model: SourceModel,
     budget: Budget,
-    /// 親になれるフレームの、番号と、モデルの座標への変換。最上位から順に並べる。
-    parents: Vec<(usize, MatrixD)>,
+    /// 親になれるフレーム。最上位から順に並べる。
+    parents: Vec<Parent>,
     /// 材質ごとの、最後に使ったフレームの番号。最後の要素は、材質のない面のもの。
     material_users: Vec<Option<usize>>,
 }
@@ -534,9 +545,18 @@ impl<'a> Builder<'a> {
             &mut self.budget,
         )?;
         let mut matrix = local_matrix(&frame);
-        if let Some((parent, parent_matrix)) = self.parents.last() {
-            frame.parent = Some(*parent);
-            matrix = matrix * *parent_matrix;
+        let mut translate_size = [matrix.m[3][0], matrix.m[3][1], matrix.m[3][2]].map(f64::abs);
+        if let Some(parent) = self.parents.last() {
+            frame.parent = Some(parent.frame);
+            let size = translate_size;
+            translate_size = std::array::from_fn(|axis| {
+                let turned = size
+                    .iter()
+                    .zip(&parent.matrix.m)
+                    .map(|(size, row)| size * row[axis].abs());
+                parent.translate_size[axis] + turned.sum::<f64>()
+            });
+            matrix = matrix * parent.matrix;
         }
         if !matrix
             .m
@@ -546,7 +566,11 @@ impl<'a> Builder<'a> {
         {
             return Err(BAD_POSITION);
         }
-        self.parents.push((self.model.frames.len(), matrix));
+        self.parents.push(Parent {
+            frame: self.model.frames.len(),
+            matrix,
+            translate_size,
+        });
 
         if let Some(mut mesh) = self.mesh(&object)? {
             // ファイルの頂点は、親や、このオブジェクトの変換を済ませた、モデルの座標で書かれている。
@@ -567,10 +591,10 @@ impl<'a> Builder<'a> {
                     // `value`は、平行移動を引いて、残りの逆の変換を掛けた値。
                     let terms = [source.x, source.y, source.z]
                         .into_iter()
-                        .zip(matrix.m[3])
+                        .zip(translate_size)
                         .zip(&inverse.m)
                         .map(|((value, translate), row)| {
-                            (value.abs() + translate.abs()) * row[axis].abs()
+                            (value.abs() + translate) * row[axis].abs()
                         });
                     let tolerance = terms.sum::<f64>() * MIRROR_TOLERANCE;
                     u32::from(value.abs() > tolerance) << axis
