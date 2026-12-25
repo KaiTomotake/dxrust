@@ -565,6 +565,27 @@ impl Painter<'_> {
     }
 }
 
+/// 2D描画の頂点に使える座標と`rhw`かを確かめて、視点からの奥行きを返す。
+pub(super) fn check_position_2d(position: Vector, rhw: f32) -> Result<f32, CoreError> {
+    let Vector { x, y, z } = position;
+    check_finite("vertices", [x, y, z])?;
+    if !(0.0..=1.0).contains(&z) {
+        return Err(CoreError::invalid_argument(
+            "vertices",
+            "Z値は0から1までの値にしてください",
+        ));
+    }
+    let w = rhw.recip();
+    // 非正規化数は、GPUでは0になる。
+    if !(rhw > 0.0 && rhw.is_normal() && w.is_normal()) {
+        return Err(CoreError::invalid_argument(
+            "vertices",
+            "rhwは、逆数も表せる正の値にしてください",
+        ));
+    }
+    Ok(w)
+}
+
 /// `Painter::draw_2d`に渡す頂点にする。
 fn vertices_2d(painter: &Painter<'_>, vertices: &[Vertex2d]) -> Result<Vec<Vertex>, CoreError> {
     vertices
@@ -572,21 +593,8 @@ fn vertices_2d(painter: &Painter<'_>, vertices: &[Vertex2d]) -> Result<Vec<Verte
         .map(|vertex| {
             let Vector { x, y, z } = vertex.position;
             let (u, v) = vertex.uv;
-            check_finite("vertices", [x, y, z, u, v])?;
-            if !(0.0..=1.0).contains(&z) {
-                return Err(CoreError::invalid_argument(
-                    "vertices",
-                    "Z値は0から1までの値にしてください",
-                ));
-            }
-            let w = vertex.rhw.recip();
-            // 非正規化数は、GPUでは0になる。
-            if !(vertex.rhw > 0.0 && vertex.rhw.is_normal() && w.is_normal()) {
-                return Err(CoreError::invalid_argument(
-                    "vertices",
-                    "rhwは、逆数も表せる正の値にしてください",
-                ));
-            }
+            let w = check_position_2d(vertex.position, vertex.rhw)?;
+            check_finite("vertices", [u, v])?;
             let color = painter.vertex_color(vertex.diffuse);
             Ok(Vertex::new_2d_with_z([x, y, z], w, [u, v], color))
         })

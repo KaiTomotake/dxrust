@@ -29,7 +29,7 @@ use crate::Error;
 const MIN_SPECULAR: f32 = 0.00001;
 
 /// 補間し、範囲の外は端の色にする読み方。
-pub(super) const LINEAR_CLAMP: SamplerKey = SamplerKey {
+pub(in crate::graphics) const LINEAR_CLAMP: SamplerKey = SamplerKey {
     draw_mode: DrawMode::Bilinear,
     max_anisotropy: 1,
     address: [TextureAddressMode::Clamp; 2],

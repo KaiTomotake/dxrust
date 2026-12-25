@@ -370,8 +370,14 @@ fn 種類と番号ごとに設定する() {
     let _lock = common::lock();
     let dx = common::builder().init().unwrap();
     use_slots(&dx);
-    // 設定していない番号は0になる。
-    assert_eq!(draw_slots(&dx), [[0, 0, 0, 255]; 14]);
+    // 設定していない番号は、0から3ではライブラリの定数、ほかでは0になる。
+    let mut unset = [[0, 0, 0, 255]; 14];
+    // 頂点シェーダーのb1の最初は、画素の座標をクリップ座標にする倍率(2/16)。
+    unset[1][0] = 32;
+    // ピクセルシェーダーのb1の最初は、色に掛ける値(1.0)。b2の最初は、使わない影のずれ(1.0)。
+    unset[1][2] = 255;
+    unset[2][2] = 255;
+    assert_eq!(draw_slots(&dx), unset);
 
     for (i, shader_type) in TYPES.into_iter().enumerate() {
         for slot in 0..14 {

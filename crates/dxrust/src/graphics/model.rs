@@ -7,7 +7,6 @@ mod convert;
 mod layout;
 mod list;
 mod material;
-mod shader_constants;
 
 use std::{collections::HashMap, rc::Rc};
 
@@ -53,10 +52,9 @@ use self::{
     buffers::{ListBuffers, ListGeometry, UserGeometry, create_map_vertices},
     layout::SkinInput,
     list::{ListData, Movement, Point, to_floats},
-    material::{LINEAR_CLAMP, MapImage, MapSource, MapUse, has_specular, is_toon, parameter_value},
-    shader_constants::{ShaderConstants, ShaderInput},
+    material::{MapImage, MapSource, MapUse, has_specular, is_toon, parameter_value},
 };
-pub(super) use self::{layout::ModelVertexLayout, shader_constants::ShaderConstantBuffers};
+pub(super) use self::{layout::ModelVertexLayout, material::LINEAR_CLAMP};
 use super::{
     Graphics,
     GraphicsState,
@@ -74,9 +72,10 @@ use super::{
     },
     device::FeatureLevel,
     lighting::{Lighting, NormalTransform, Surface},
+    shader_constants::{ShaderConstants, ShaderInput},
     state::{BlendKey, CmpType, DrawMode, DrawSetting, DrawState, SamplerKey},
     transform::{Transform, rows_fit, view_rows},
-    user_shader::ShaderDefaults,
+    user_shader::{ShaderDefaults, ShaderDraw},
     vertex_buffer::VertexLayout,
 };
 use crate::{Error, GraphicsError, app::Inner};
@@ -824,6 +823,7 @@ impl<'a> ModelPainter<'a> {
             setting: &self.setting,
             lights: &self.state.lights,
             transform: &self.transform,
+            projection: &self.transform.projection_viewport,
             shadow: shadow.as_ref(),
             target_size: self.graphics.target.borrow().screen.size(),
             reversed_z: self.graphics.device.reversed_z,
@@ -963,7 +963,7 @@ impl<'a> ModelPainter<'a> {
                     shadow_maps,
                 } => {
                     let mut defaults = ShaderDefaults {
-                        constant_buffers: (graphics.model_constants)
+                        constant_buffers: (graphics.shader_constants)
                             .update(&graphics.device, constants)?,
                         ..Default::default()
                     };
@@ -972,14 +972,15 @@ impl<'a> ModelPainter<'a> {
                     let texture = command.texture.as_ref().unwrap_or(white);
                     defaults.textures[0] = Some((texture.clone(), sampler));
                     defaults.textures[1..8].clone_from_slice(maps);
-                    for (slot, map) in defaults.textures[8..].iter_mut().zip(shadow_maps) {
-                        *slot = map.clone().map(|map| (map, LINEAR_CLAMP));
-                    }
+                    defaults.set_shadow_maps(shadow_maps);
                     graphics.draw_with_user_shader(
                         &self.setting,
                         &command.state,
-                        geometry,
-                        Some(VertexLayout::Model(*layout)),
+                        &ShaderDraw {
+                            geometry,
+                            layout: Some(VertexLayout::Model(*layout)),
+                            texture: None,
+                        },
                         &defaults,
                         Some(view),
                     )?;

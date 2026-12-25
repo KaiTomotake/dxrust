@@ -385,7 +385,9 @@ const fn screen_bit_depth() -> u32 {
 }
 
 /// `image`の画素を、余白のない赤、緑、青、アルファの順の並びにする。アルファは255にする。
-fn to_screen_pixels<D: ImageData>(image: &BaseImage<D>) -> Result<Vec<[u8; 4]>, CoreError> {
+pub(super) fn to_screen_pixels<D: ImageData>(
+    image: &BaseImage<D>,
+) -> Result<Vec<[u8; 4]>, CoreError> {
     let width = image.width() as usize;
     let rows = image
         .data()
@@ -478,10 +480,19 @@ impl Graphics {
                 texture
             }
         };
+        self.write_screen(&texture, &pixels);
+        Ok(texture)
+    }
+
+    /// `to_screen_pixels`で作った、`screen`と同じ大きさの画素を書き込む。
+    pub(super) fn write_screen(&self, screen: &Screen, pixels: &[[u8; 4]]) {
+        let (width, height) = screen.size();
+        assert_eq!(pixels.len(), width as usize * height as usize);
         // SAFETY: `pixels`は、テクスチャと同じ大きさと形式の画素を、`width * 4`バイトごとの行に並べたものである。
+        // 大きさは、上で確かめた。
         unsafe {
             self.context().UpdateSubresource(
-                &texture.texture,
+                &screen.texture,
                 0,
                 None,
                 pixels.as_ptr().cast(),
@@ -489,7 +500,6 @@ impl Graphics {
                 0,
             );
         }
-        Ok(texture)
     }
 }
 
@@ -803,6 +813,7 @@ impl Dx {
         let graphics = inner.graphics.get()?;
         graphics.check_not_shadow_map()?;
         let source = graphics.user_screen(image)?;
+        graphics.shown_image.replace(Some(source.clone()));
         let result = inner.present_screen(&source);
         self.enter();
         result

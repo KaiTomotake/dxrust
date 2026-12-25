@@ -56,6 +56,7 @@ use super::{
     model::ModelVertexLayout,
     polygon::{PrimitiveType, Vertex3d, check_finite},
     transform::to_f64,
+    user_shader::ShaderDraw,
 };
 use crate::{
     Dx,
@@ -74,7 +75,8 @@ const SCAN_CACHE_NUM: usize = 256;
 
 /// 利用者のシェーダーに渡す、3D描画の頂点です。DxLibの`VERTEX3DSHADER`に当たります。
 ///
-/// [`Dx::create_vertex_buffer`]で作る頂点バッファに入れ、名前が`_to_shader_use_vertex_buffer`で終わる関数で描きます。
+/// [`Dx::draw_primitive_3d_to_shader`]などに渡すか、[`Dx::create_vertex_buffer`]で作る頂点バッファに入れて、
+/// 名前が`_to_shader_use_vertex_buffer`で終わる関数で描きます。
 /// 値は、変換や検査をせずに頂点シェーダーへ渡します。頂点シェーダーでは、次の入力として読みます。
 /// 使わない値は、宣言しなくてもかまいません。
 ///
@@ -129,9 +131,26 @@ struct ShaderVertexLayout {
     sub_uv: [f32; 2],
 }
 
-/// 利用者の頂点シェーダーに渡す、頂点のデータの並び。
+/// GPUに送る[`Vertex2dShader`](super::Vertex2dShader)の並び。
+#[repr(C)]
+pub(super) struct ShaderVertex2dLayout {
+    /// 画面の座標、Zバッファの値、視点からの奥行き。
+    position: [f32; 4],
+    diffuse: [u8; 4],
+    specular: [u8; 4],
+    uv: [f32; 2],
+    sub_uv: [f32; 2],
+}
+
+/// 頂点シェーダーに渡す、頂点のデータの並び。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum VertexLayout {
+    /// [`Vertex2d`](super::Vertex2d)。データは、[`VertexLayout::Vertex2dShader`]と同じように並べる。
+    Vertex2d,
+    /// [`Vertex2dShader`](super::Vertex2dShader)。
+    Vertex2dShader,
+    /// [`Vertex3d`]。データは、[`VertexLayout::Vertex3dShader`]と同じように並べる。
+    Vertex3d,
     /// [`Vertex3dShader`]。
     Vertex3dShader,
     /// モデルの頂点。
@@ -145,24 +164,46 @@ impl VertexLayout {
         device: &Device,
         code: &[u8],
     ) -> Result<ID3D11InputLayout, GraphicsError> {
-        type Layout = ShaderVertexLayout;
         const FLOAT2: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
         const FLOAT3: DXGI_FORMAT = DXGI_FORMAT_R32G32B32_FLOAT;
         const FLOAT4: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
         const COLOR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 
         let elements = match self {
-            Self::Vertex3dShader => vec![
-                (s!("POSITION"), 0, FLOAT3, offset_of!(Layout, position)),
-                (s!("POSITION"), 1, FLOAT4, offset_of!(Layout, sub_position)),
-                (s!("NORMAL"), 0, FLOAT3, offset_of!(Layout, normal)),
-                (s!("TANGENT"), 0, FLOAT3, offset_of!(Layout, tangent)),
-                (s!("BINORMAL"), 0, FLOAT3, offset_of!(Layout, binormal)),
-                (s!("COLOR"), 0, COLOR, offset_of!(Layout, diffuse)),
-                (s!("COLOR"), 1, COLOR, offset_of!(Layout, specular)),
-                (s!("TEXCOORD"), 0, FLOAT2, offset_of!(Layout, uv)),
-                (s!("TEXCOORD"), 1, FLOAT2, offset_of!(Layout, sub_uv)),
-            ],
+            Self::Vertex2d | Self::Vertex2dShader => {
+                type Layout = ShaderVertex2dLayout;
+                let mut elements = vec![
+                    (s!("POSITION"), 0, FLOAT4, offset_of!(Layout, position)),
+                    (s!("COLOR"), 0, COLOR, offset_of!(Layout, diffuse)),
+                    (s!("TEXCOORD"), 0, FLOAT2, offset_of!(Layout, uv)),
+                ];
+                if self == Self::Vertex2dShader {
+                    elements.extend([
+                        (s!("COLOR"), 1, COLOR, offset_of!(Layout, specular)),
+                        (s!("TEXCOORD"), 1, FLOAT2, offset_of!(Layout, sub_uv)),
+                    ]);
+                }
+                elements
+            }
+            Self::Vertex3d | Self::Vertex3dShader => {
+                type Layout = ShaderVertexLayout;
+                let mut elements = vec![
+                    (s!("POSITION"), 0, FLOAT3, offset_of!(Layout, position)),
+                    (s!("NORMAL"), 0, FLOAT3, offset_of!(Layout, normal)),
+                    (s!("COLOR"), 0, COLOR, offset_of!(Layout, diffuse)),
+                    (s!("COLOR"), 1, COLOR, offset_of!(Layout, specular)),
+                    (s!("TEXCOORD"), 0, FLOAT2, offset_of!(Layout, uv)),
+                    (s!("TEXCOORD"), 1, FLOAT2, offset_of!(Layout, sub_uv)),
+                ];
+                if self == Self::Vertex3dShader {
+                    elements.extend([
+                        (s!("POSITION"), 1, FLOAT4, offset_of!(Layout, sub_position)),
+                        (s!("TANGENT"), 0, FLOAT3, offset_of!(Layout, tangent)),
+                        (s!("BINORMAL"), 0, FLOAT3, offset_of!(Layout, binormal)),
+                    ]);
+                }
+                elements
+            }
             Self::Model(layout) => layout.elements(),
         };
         let elements: Vec<_> = (elements.into_iter())
@@ -218,7 +259,10 @@ use sealed::Element;
 /// [`VertexBuffer`]に入れられる頂点です。[`Vertex3d`]と[`Vertex3dShader`]が実装しています。
 ///
 /// ほかの型には実装できません。項目は内部用で、互換性を保証しません。
-pub trait BufferVertex: Element {}
+pub trait BufferVertex: Element {
+    #[doc(hidden)]
+    fn position(&self) -> Vector;
+}
 
 impl Element for Vertex3d {
     const ZERO: Self = Self {
@@ -261,30 +305,18 @@ impl Element for Vertex3d {
     }
 }
 
-impl BufferVertex for Vertex3d {}
-
-impl Element for Vertex3dShader {
-    const ZERO: Self = Self {
-        position: Vector::new(0.0, 0.0, 0.0),
-        sub_position: Float4::new(0.0, 0.0, 0.0, 0.0),
-        normal: Vector::new(0.0, 0.0, 0.0),
-        tangent: Vector::new(0.0, 0.0, 0.0),
-        binormal: Vector::new(0.0, 0.0, 0.0),
-        uv: (0.0, 0.0),
-        sub_uv: (0.0, 0.0),
-        diffuse: ColorU8::new(0, 0, 0, 0),
-        specular: ColorU8::new(0, 0, 0, 0),
-    };
-    const BYTE: usize = size_of::<ShaderVertexLayout>();
-    const BIND: D3D11_BIND_FLAG = D3D11_BIND_VERTEX_BUFFER;
-    const HANDLE_TYPE: HandleType = HandleType::VertexBuffer;
-    const NAME: &'static str = "Vertex3dShader";
-
-    fn check(&self) -> Result<(), CoreError> {
-        Ok(())
+impl BufferVertex for Vertex3d {
+    fn position(&self) -> Vector {
+        self.position
     }
+}
 
-    fn append_to(&self, bytes: &mut Vec<u8>) {
+impl Vertex3dShader {
+    /// GPUに送るときの、1つの頂点のバイト数。
+    pub(super) const LAYOUT_BYTE: usize = size_of::<ShaderVertexLayout>();
+
+    /// GPUに送るバイト列を、`bytes`の後に加える。
+    pub(super) fn append_layout_to(&self, bytes: &mut Vec<u8>) {
         let mut floats = |values: &[f32]| {
             bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
         };
@@ -304,7 +336,37 @@ impl Element for Vertex3dShader {
     }
 }
 
-impl BufferVertex for Vertex3dShader {}
+impl Element for Vertex3dShader {
+    const ZERO: Self = Self {
+        position: Vector::new(0.0, 0.0, 0.0),
+        sub_position: Float4::new(0.0, 0.0, 0.0, 0.0),
+        normal: Vector::new(0.0, 0.0, 0.0),
+        tangent: Vector::new(0.0, 0.0, 0.0),
+        binormal: Vector::new(0.0, 0.0, 0.0),
+        uv: (0.0, 0.0),
+        sub_uv: (0.0, 0.0),
+        diffuse: ColorU8::new(0, 0, 0, 0),
+        specular: ColorU8::new(0, 0, 0, 0),
+    };
+    const BYTE: usize = Self::LAYOUT_BYTE;
+    const BIND: D3D11_BIND_FLAG = D3D11_BIND_VERTEX_BUFFER;
+    const HANDLE_TYPE: HandleType = HandleType::VertexBuffer;
+    const NAME: &'static str = "Vertex3dShader";
+
+    fn check(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn append_to(&self, bytes: &mut Vec<u8>) {
+        self.append_layout_to(bytes);
+    }
+}
+
+impl BufferVertex for Vertex3dShader {
+    fn position(&self) -> Vector {
+        self.position
+    }
+}
 
 /// [`IndexBuffer`]に入れられる番号です。[`u16`]と[`u32`]が実装しています。
 ///
@@ -538,14 +600,14 @@ impl Dx {
 
 /// 頂点の番号と図形の数の上限。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Limits {
-    max_vertex_index: u32,
+pub(super) struct Limits {
+    pub(super) max_vertex_index: u32,
     max_primitive_count: u32,
 }
 
 impl Limits {
     /// Direct3D 11の仕様で決まっている値。
-    fn new(level: FeatureLevel) -> Self {
+    pub(super) fn new(level: FeatureLevel) -> Self {
         use FeatureLevel::*;
         let (max_vertex_index, max_primitive_count) = match level {
             Level9_1 => (65534, 65535),
@@ -559,7 +621,7 @@ impl Limits {
     }
 
     /// `num`個の頂点か番号で、`primitive_type`の図形を描けるかを確かめる。
-    fn check(
+    pub(super) fn check(
         self,
         name: &'static str,
         primitive_type: PrimitiveType,
@@ -593,7 +655,7 @@ fn primitive_count(primitive_type: PrimitiveType, num: usize) -> usize {
 }
 
 /// Direct3D 11での図形の作り方。Direct3D 11にない種類なら`None`。
-fn primitive_topology(primitive_type: PrimitiveType) -> Option<D3D_PRIMITIVE_TOPOLOGY> {
+pub(super) fn primitive_topology(primitive_type: PrimitiveType) -> Option<D3D_PRIMITIVE_TOPOLOGY> {
     match primitive_type {
         PrimitiveType::PointList => Some(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST),
         PrimitiveType::LineList => Some(D3D11_PRIMITIVE_TOPOLOGY_LINELIST),
@@ -604,18 +666,26 @@ fn primitive_topology(primitive_type: PrimitiveType) -> Option<D3D_PRIMITIVE_TOP
     }
 }
 
-/// 索引バッファの範囲を調べた結果。
+/// 続けて描く種類のうち、番号で図形を切れるものか。
+pub(super) fn is_strip(primitive_type: PrimitiveType) -> bool {
+    matches!(
+        primitive_type,
+        PrimitiveType::LineStrip | PrimitiveType::TriangleStrip
+    )
+}
+
+/// 番号の並びを調べた結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IndexScan {
+pub(super) struct IndexScan {
     /// 図形を切る番号を除いた、番号の最小と最大。番号がなければ`None`。
-    min_max: Option<(u32, u32)>,
+    pub(super) min_max: Option<(u32, u32)>,
     /// 図形を切る番号があるか。
     has_cut: bool,
 }
 
 impl IndexScan {
     /// `cut`は、図形を切る番号。切らない種類の図形なら`None`。
-    fn new(indices: impl IntoIterator<Item = u32>, cut: Option<u32>) -> Self {
+    pub(super) fn new(indices: impl IntoIterator<Item = u32>, cut: Option<u32>) -> Self {
         let mut scan = Self {
             min_max: None,
             has_cut: false,
@@ -653,16 +723,24 @@ impl<I: BufferIndex> BufferResource<I> {
     }
 }
 
-impl BufferResource<Vertex3d> {
-    /// 頂点の座標の絶対値の最大。
+/// 座標の絶対値の最大。有限でない値があれば無限大。
+pub(super) fn position_extent(positions: impl IntoIterator<Item = Vector>) -> f32 {
+    (positions.into_iter())
+        .flat_map(|Vector { x, y, z }| [x, y, z])
+        .fold(0.0, |extent, value| {
+            if value.is_finite() {
+                value.abs().max(extent)
+            } else {
+                f32::INFINITY
+            }
+        })
+}
+
+impl<V: BufferVertex> BufferResource<V> {
+    /// 頂点の座標の絶対値の最大。有限でない値があれば無限大。
     fn extent(&self) -> f32 {
-        let extent = self.extent.get().unwrap_or_else(|| {
-            self.data
-                .borrow()
-                .iter()
-                .flat_map(|vertex| [vertex.position.x, vertex.position.y, vertex.position.z])
-                .fold(0.0, |extent, value| value.abs().max(extent))
-        });
+        let extent = (self.extent.get())
+            .unwrap_or_else(|| position_extent(self.data.borrow().iter().map(V::position)));
         self.extent.set(Some(extent));
         extent
     }
@@ -671,7 +749,11 @@ impl BufferResource<Vertex3d> {
 /// `num`個の頂点を、`PrimitiveType::order`の順の番号に直しても、GPUのバッファに入るかを確かめる。
 ///
 /// 続けて描く種類のうち、番号に直すのは`TriangleFan`だけなので、ほかの種類では番号が増えないとみなす。
-fn check_order_size(primitive_type: PrimitiveType, num: usize) -> Result<(), CoreError> {
+pub(super) fn check_order_size(
+    name: &'static str,
+    primitive_type: PrimitiveType,
+    num: usize,
+) -> Result<(), CoreError> {
     let indices = if primitive_type == PrimitiveType::TriangleFan {
         primitive_count(primitive_type, num) as u64 * 3
     } else {
@@ -679,15 +761,15 @@ fn check_order_size(primitive_type: PrimitiveType, num: usize) -> Result<(), Cor
     };
     if indices * size_of::<u32>() as u64 > u64::from(u32::MAX) {
         return Err(CoreError::invalid_argument(
-            "range",
-            "GPUに送る番号が、4GiBより小さくなる範囲にしてください",
+            name,
+            "GPUに送る番号が、4GiBより小さくなる数にしてください",
         ));
     }
     Ok(())
 }
 
 /// `scan`の番号で描ける機能レベルかを確かめる。
-fn check_index_level(
+pub(super) fn check_index_level(
     level: FeatureLevel,
     primitive_type: PrimitiveType,
     scan: IndexScan,
@@ -752,7 +834,7 @@ fn vertex_geometry<V: BufferVertex>(
         geometry.primitive_topology = topology;
     } else {
         // Direct3D 11にない種類は、三角形ごとの番号で描く。
-        check_order_size(primitive_type, num)?;
+        check_order_size("range", primitive_type, num)?;
         let order = primitive_type.order(num);
         let indices: Vec<_> = order.iter().map(|i| (range.start + i) as u32).collect();
         geometry.indices = Some(create_indices(device, &indices)?);
@@ -773,10 +855,7 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
     let range = check_range("range", range, indices.len())?;
     let num = range.len();
     Limits::new(device.feature_level).check("range", primitive_type, num)?;
-    let strip = matches!(
-        primitive_type,
-        PrimitiveType::LineStrip | PrimitiveType::TriangleStrip
-    );
+    let strip = is_strip(primitive_type);
     let scan = indices.scan(range.clone(), strip);
     let vertex_num = vertices.len() as i64;
     let base = i64::from(base_vertex);
@@ -809,7 +888,7 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
     }
     // 図形を切る番号は、続けて描かない種類でも、頂点の番号として使えない。32ビットでは、頂点がこの番号に届かない。
     if topology.is_none() || max == I::CUT {
-        check_order_size(primitive_type, num)?;
+        check_order_size("range", primitive_type, num)?;
         let source = &indices.data.borrow()[range];
         let order = primitive_type.order(num);
         let indices: Vec<_> = order
@@ -826,13 +905,21 @@ fn indexed_geometry<V: BufferVertex, I: BufferIndex>(
 }
 
 impl Inner {
-    fn draw_shader_geometry(&self, geometry: Option<&Geometry>) -> Result<(), Error> {
-        match geometry {
-            Some(geometry) => {
-                self.draw_with_user_shader(geometry, Some(VertexLayout::Vertex3dShader), true)
-            }
-            None => Ok(()),
-        }
+    /// `vertices`の頂点を使う`geometry`を、利用者のシェーダーで描く。
+    fn draw_shader_geometry(
+        &self,
+        geometry: Option<&Geometry>,
+        vertices: &BufferResource<Vertex3dShader>,
+    ) -> Result<(), Error> {
+        let Some(geometry) = geometry else {
+            return Ok(());
+        };
+        let draw = ShaderDraw {
+            geometry,
+            layout: Some(VertexLayout::Vertex3dShader),
+            texture: None,
+        };
+        self.draw_with_user_shader(&draw, true, ("vertex_buffer", &|| vertices.extent()))
     }
 }
 
@@ -1080,6 +1167,8 @@ fn check_index_format(level: FeatureLevel, format: DXGI_FORMAT) -> Result<(), Gr
 /// 名前に`to_shader`が付く関数は、[`Vertex3dShader`]の頂点バッファを、[`Dx::set_use_vertex_shader`]と
 /// [`Dx::set_use_pixel_shader`]で設定したシェーダーで描きます。座標の変換や色の計算は、シェーダーでします。
 /// ブレンドモード、カリング、描く範囲、Zバッファの設定には従います。
+/// 頂点シェーダーを設定していないときと、シェーダーが読めるライブラリの定数は、[`Dx::draw_primitive_3d_to_shader`]などの
+/// 頂点を渡す関数と同じです。
 ///
 /// 次の描画では、頂点シェーダーの`SV_VertexID`が、頂点バッファの中の位置になります。
 ///
@@ -1132,7 +1221,9 @@ fn check_index_format(level: FeatureLevel, format: DXGI_FORMAT) -> Result<(), Gr
 ///
 /// 利用者のシェーダーを使う描画では、`range`が空でなければ、次のエラーもあります。
 ///
-/// - 頂点シェーダーかピクセルシェーダーを設定していないとき: [`CoreError::InvalidArgument`]
+/// - ピクセルシェーダーを設定していないとき: [`CoreError::InvalidArgument`]
+/// - 頂点シェーダーを設定していないときに、カメラから見た頂点の位置が、`f32`で表せる範囲を超えることがあるとき:
+///   [`CoreError::InvalidArgument`]。バッファのすべての頂点の、座標の絶対値の最大から判断します。
 /// - 頂点シェーダーが、[`Vertex3dShader`]にない値を読むとき: [`GraphicsError::VertexLayoutMismatch`]
 /// - 描画先にしている画像を、[`Dx::set_use_texture_to_shader`]で設定しているとき: [`GraphicsError::DrawScreenInUse`]
 /// - 描画先の組み合わせを使えないとき: [`GraphicsError::RenderTargetMismatch`]
@@ -1247,7 +1338,7 @@ impl Dx {
         let vertices = vertex_buffer.0.get(inner)?;
         let device = &inner.graphics.get()?.device;
         let geometry = vertex_geometry(device, vertices, primitive_type, &range)?;
-        inner.draw_shader_geometry(geometry.as_ref())
+        inner.draw_shader_geometry(geometry.as_ref(), vertices)
     }
 
     /// 索引バッファの全体の番号で、利用者のシェーダーを使って三角形を描きます。
@@ -1281,7 +1372,7 @@ impl Dx {
         let buffers = (vertex_buffer.0.get(inner)?, index_buffer.0.get(inner)?);
         let device = &inner.graphics.get()?.device;
         let geometry = indexed_geometry(device, buffers, primitive_type, base_vertex, &range)?;
-        inner.draw_shader_geometry(geometry.as_ref())
+        inner.draw_shader_geometry(geometry.as_ref(), buffers.0)
     }
 }
 
@@ -1351,11 +1442,14 @@ mod tests {
         const MAX_TRIANGLES: usize = u32::MAX as usize / 12;
         assert_eq!(MAX_TRIANGLES, 357_913_941);
         for num in [0, 3, MAX_TRIANGLES + 2] {
-            assert_eq!(check_order_size(PrimitiveType::TriangleFan, num), Ok(()));
+            assert_eq!(
+                check_order_size("range", PrimitiveType::TriangleFan, num),
+                Ok(())
+            );
         }
         const MAX_INDICES: usize = u32::MAX as usize / 4;
         assert_eq!(
-            check_order_size(PrimitiveType::LineList, MAX_INDICES),
+            check_order_size("range", PrimitiveType::LineList, MAX_INDICES),
             Ok(())
         );
         for (primitive_type, num) in [
@@ -1363,7 +1457,7 @@ mod tests {
             (PrimitiveType::TriangleFan, u32::MAX as usize),
             (PrimitiveType::LineList, MAX_INDICES + 1),
         ] {
-            let error = check_order_size(primitive_type, num).unwrap_err();
+            let error = check_order_size("range", primitive_type, num).unwrap_err();
             assert!(
                 matches!(error, CoreError::InvalidArgument { name: "range", .. }),
                 "{error:?}"

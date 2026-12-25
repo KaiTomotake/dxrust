@@ -36,12 +36,14 @@
 | `crates/dxrust/src/soft_image.rs` | ソフトウェア画像。`BaseImage`の別名`SoftImage`だけを置き、処理は`dxrust-core`に書く |
 | `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
-| `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
+| `crates/dxrust/src/window/` | ウィンドウとメッセージ処理、画面の取得 |
+| `crates/dxrust/src/gdi.rs` | GDIのデバイスコンテキストと画素の転送 |
 | `crates/dxrust/src/window/full_screen.rs` | フルスクリーンのための、画面モードの変更と復元 |
 | `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
 | `crates/dxrust/src/input/joypad/` | ジョイパッド。値の変換は`state.rs`、装置の検出と操作は`device.rs`、振動の強さと時間は`vibration.rs`、OSの関数の呼び出しは`api.rs`に書く |
 | `crates/dxrust/src/text_input/` | 文字列入力とIME。編集は`editor.rs`、描く位置の計算は`wrap.rs`と`ime_layout.rs`、IMEの関数の呼び出しは`ime/`に書く |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
+| `crates/dxrust/src/graphics/output.rs` | 画面の表示先、表示し直し、停止中の画像 |
 | `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
 | `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`とテクスチャ`GraphTexture`、画像の読み込みと塗りつぶし、変形しない描画 |
 | `crates/dxrust/src/graphics/sprite.rs` | 画像の拡大、回転、自由変形、チップマップ、タイル、円グラフ。四角形と多角形の計算は`sprite/quad.rs` |
@@ -57,7 +59,8 @@
 | `crates/dxrust/src/graphics/batch.rs` | 図形をまとめて描く`Batch` |
 | `crates/dxrust/src/graphics/batch/geometry.rs` | GPUのバッファにある頂点の並び`Geometry`と、頂点バッファの図形を描く命令 |
 | `crates/dxrust/src/graphics/batch/user_shader.rs` | 利用者のシェーダーで描く命令 |
-| `crates/dxrust/src/graphics/user_shader.rs` | 利用者のシェーダーの読み込みと、シェーダーを使う描画の設定。データの検査は`shader_code.rs` |
+| `crates/dxrust/src/graphics/user_shader.rs` | 利用者のシェーダーの読み込みと、シェーダーを使う描画の設定。データの検査は`shader_code.rs`、シェーダーに渡すライブラリの定数は`shader_constants.rs` |
+| `crates/dxrust/src/graphics/shader_draw.rs` | 渡された頂点を利用者のシェーダーで描く処理と、接線の計算 |
 | `crates/dxrust/src/graphics/constant_buffer.rs` | 利用者のシェーダーに値を渡す定数バッファ |
 | `crates/dxrust/src/graphics/readback.rs` | 描いた内容の読み取りと保存、イメージの描画、領域の塗りつぶし。塗る範囲の計算は`paint.rs` |
 | `crates/dxrust/src/graphics/shader_target.rs` | 画像の面とミップマップ`GraphSurface`と、シェーダーが同時に描く2つ目以降の描画先 |
@@ -65,7 +68,7 @@
 | `crates/dxrust/src/graphics/polygon.rs` | 頂点を渡して描くポリゴン、線、点と、3D描画に共通の`Painter` |
 | `crates/dxrust/src/graphics/vertex_buffer.rs` | 頂点バッファと索引バッファの作成、更新と、それを使う描画 |
 | `crates/dxrust/src/graphics/shape3d.rs` | 3Dの図形の描画。頂点と法線の計算は`shape3d/mesh.rs` |
-| `crates/dxrust/src/graphics/model.rs` | モデルの描画。三角形のリストは`model/list.rs`、頂点バッファは`model/buffers.rs`、材質の種類と画像の使い方は`model/material.rs`、ファイルに記録する値との変換は`model/convert.rs`、利用者のシェーダーに渡す頂点の並びは`model/layout.rs`、定数は`model/shader_constants.rs` |
+| `crates/dxrust/src/graphics/model.rs` | モデルの描画。三角形のリストは`model/list.rs`、頂点バッファは`model/buffers.rs`、材質の種類と画像の使い方は`model/material.rs`、ファイルに記録する値との変換は`model/convert.rs`、利用者のシェーダーに渡す頂点の並びは`model/layout.rs` |
 | `crates/dxrust/src/graphics/light.rs` | ライトハンドル`Light`と、ライトの設定 |
 | `crates/dxrust/src/graphics/material.rs` | マテリアルと、ライトの使い方の設定 |
 | `crates/dxrust/src/graphics/toon.rs` | トゥーンレンダリングで使う、ライブラリの画像 |
@@ -78,7 +81,7 @@
 | `crates/dxrust/src/graphics/transform.rs` | 3Dの座標変換`Transform`、2D描画の変換行列 |
 | `crates/dxrust/src/graphics/camera.rs` | カメラの位置、向き、射影、視界の判定 |
 | `crates/dxrust/src/graphics/filter/` | 画像のフィルター。種類と引数の`GraphFilter`、範囲の計算、書き込み先ごとの描き方は`mod.rs`、画素ごとに色を変える種類は`color.rs`、周りの画素を使う種類は`spatial.rs`。2つの画像の合成は`graph_blend.rs` |
-| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`model_material.hlsl`がモデルの材質の画像の計算、`shadow.hlsl`が影の計算、`mask.hlsl`がマスクを使った描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルター、`graph_blend.hlsl`が2つの画像の合成に使う |
+| `crates/dxrust/shaders/` | HLSL。`base.hlsl`が2D描画と3D描画、`lighting.hlsl`がライトの計算、`model_material.hlsl`がモデルの材質の画像の計算、`shadow.hlsl`が影の計算、`mask.hlsl`がマスクを使った描画、`present.hlsl`が表示、`filter_color.hlsl`が画素ごとに色を変えるフィルター、`filter_spatial.hlsl`が周りの画素を使うフィルター、`graph_blend.hlsl`が2つの画像の合成、`user_vertex.hlsl`が利用者の頂点シェーダーの代わりに使う |
 | `crates/dxrust/src/font/` | フォントハンドル`Font`、既定のフォント、字形のキャッシュ |
 | `crates/dxrust/src/font/source.rs` | 字形の取得元`Source`(GDIのフォントか、フォントデータファイル) |
 | `crates/dxrust/src/font/gdi.rs` | GDIによるフォントの作成と、縮める前の字形の取得。フォントの処理では、ここと`enumerate.rs`、`font_file.rs`だけがGDIを使う |
@@ -136,6 +139,26 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 
 利用者のコールバックを保持する状態は、`Inner::shut_down`の中で、`panics.catch`で囲んで手放します。
 `Inner`の最後の解放は、ウィンドウプロシージャの中で起きることがあるためです。
+
+`Dx::set_hook_win_proc`の関数は、`HANDLERS`の中で最初に呼びます。利用者の関数が`Dx`のどの関数も呼べるため、
+Win32の関数を呼んだ後は、設定、ウィンドウの状態、`Graphics`が変わっていることがあります。
+
+利用者が用意したウィンドウ(`DxBuilder::user_window`)では、プロシージャを`user_window_proc`に替え、
+`USER_WINDOW_HANDLERS`の処理だけを行います。利用者のウィンドウでも必要な処理は、両方の一覧に加えます。
+ウィンドウを変える関数は、`WindowState::hwnd`の代わりに`library_hwnd`を使い、`WindowError::UserWindow`を返します。
+描画画面を表示するウィンドウは`display_hwnd`です。
+
+### ウィンドウの表示
+
+`Inner::show_screen`(`graphics/output.rs`)が、設定に合わせて、メインウィンドウ、`set_screen_flip_target_window`のウィンドウ、
+透明な部分を持つウィンドウのどれかに表示します。`WM_PAINT`では`Inner::repaint`が、前に表示した画面を表示し直します。
+`repaint`はメッセージの処理の中で呼ばれるため、溜まっている描画をせず、失敗も伝えません。
+
+表示した画面をCPUで読むときは、`Inner::client_image`を使います。クライアント領域と同じ大きさのイメージを返します。
+GDIのデバイスコンテキストは、`gdi.rs`の`WindowDc`と`MemoryDc`を使います。
+
+配置や最小化の途中で、利用者のコールバックがウィンドウを隠すことがあります。ウィンドウの表示を変えるWin32の関数を
+呼んだら、最後に`WindowState::keep_hidden`を呼びます。
 
 ### ウィンドウの大きさと位置
 
@@ -421,15 +444,21 @@ Zバッファの値は、`ZBuffer::shader_view`でシェーダーから読めま
 設定は`UserShaderSetting`にまとめ、ハンドルの複製を持ちます。利用者のシェーダーを使う描画だけに適用し、`Batch::draw`では使いません。
 そのため、利用者は、定数バッファと画像のすべての番号を自由に使えます。
 
-DxLibのシェーダーは、設定していない定数バッファの0から3の番号で、ライブラリの行列などを読めます。頂点シェーダーを設定しなければ、
-既定のものを使います。モデルの描画では、`ShaderDefaults`で、定数バッファと画像の、利用者が設定していない番号に入れるものを渡します。
-頂点バッファなどのほかの描画では、シェーダーを使う描画の単位で加えます。利用者が設定した番号では、利用者のものを優先します。
+利用者のシェーダーは、設定していない定数バッファの0から3の番号で、ライブラリの行列などを読めます。値は`ShaderConstants`が、
+`ShaderInput`から、描くたびに求めます。モデルのほかの描画の`ShaderInput`は、`Inner::draw_with_user_shader`が作ります。
+`ShaderDefaults`は、定数バッファと画像の、利用者が設定していない番号に入れるものです。利用者が設定した番号では、利用者のものを優先します。
+
+利用者の頂点シェーダーがない3D描画と、2D描画では、`user_vertex.hlsl`からコンパイルした`DefaultVertexShader`を使います。
+このシェーダーは、いつもライブラリの定数を読みます。2Dの頂点は変換済みなので、利用者の頂点シェーダーは使いません。
 
 描く処理は`Inner::draw_with_user_shader`から始めます。先に呼ばれた描画を済ませ、使うものを確かめてから、
 `Batch::draw_with_shaders`がすぐに描きます。描いた後は、画像、描画先、定数バッファの結び付きを外します。
 同時に使えない描画先の組み合わせは、Direct3D 11が知らせずに拒むため、`Graphics::shader_target_views`で調べます。
-頂点は`Geometry`で渡し、その並びを`VertexLayout`で選びます。入力レイアウトは、シェーダーごとに最初に使うときに作って残します。
+`ShaderDraw`に、頂点の`Geometry`と、その並びの`VertexLayout`を入れて渡します。入力レイアウトは、シェーダーごとに最初に使うときに作って残します。
 頂点シェーダーが、並びにない値を読むなら、`GraphicsError::VertexLayoutMismatch`にします。
+
+頂点の配列を渡す描画(`shader_draw.rs`)では、頂点と番号を、`ShaderDrawBuffers`のバッファに書き込みます。描くたびに以前の内容を捨て、
+足りなければ大きいバッファに替えます。描ける頂点の型は、外部から実装できない`ShaderVertex2d`と`ShaderVertex3d`で表します。
 
 シェーダーのデータは、`ShaderCode::parse`で種類と必要な機能レベルを調べてから、Direct3D 11に渡します。
 

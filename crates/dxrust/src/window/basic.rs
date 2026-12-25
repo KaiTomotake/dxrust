@@ -42,6 +42,7 @@ use windows::{
 use super::{
     ActiveCallback,
     WindowState,
+    client_size_of,
     instance,
     message::Message,
     placement::{Layout, Position},
@@ -158,22 +159,26 @@ impl WindowIcon {
     }
 }
 
+/// `hwnd`のクライアント領域の矩形を、画面座標で返す。
+fn client_rect_of(hwnd: HWND) -> Result<Rect, WindowError> {
+    let (width, height) = client_size_of(hwnd)?;
+    let mut origin = POINT::default();
+    // SAFETY: `origin`は読み書き可能である。
+    if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        return Err(OsError::last("ClientToScreen").into());
+    }
+    Ok(Rect::new(
+        origin.x,
+        origin.y,
+        origin.x + width as i32,
+        origin.y + height as i32,
+    ))
+}
+
 impl WindowState {
-    /// クライアント領域の矩形を、画面座標で返す。
+    /// 描画画面を表示するクライアント領域の矩形を、画面座標で返す。
     pub(crate) fn client_rect(&self) -> Result<Rect, WindowError> {
-        let hwnd = self.hwnd()?;
-        let (width, height) = self.client_size()?;
-        let mut origin = POINT::default();
-        // SAFETY: `origin`は読み書き可能である。
-        if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
-            return Err(OsError::last("ClientToScreen").into());
-        }
-        Ok(Rect::new(
-            origin.x,
-            origin.y,
-            origin.x + width as i32,
-            origin.y + height as i32,
-        ))
+        client_rect_of(self.display_hwnd()?)
     }
 
     /// 影などを除いた、見えている枠の矩形を返す。
@@ -223,7 +228,7 @@ impl WindowState {
         )))
     }
 
-    fn extend_rate(&self) -> Result<(f64, f64), WindowError> {
+    pub(super) fn extend_rate(&self) -> Result<(f64, f64), WindowError> {
         let layout = self.layout.get();
         if !layout.window_mode {
             return Ok((1.0, 1.0));
@@ -259,7 +264,7 @@ impl Inner {
         order: WindowZOrder,
         activate: bool,
     ) -> Result<(), WindowError> {
-        let hwnd = self.window.hwnd()?;
+        let hwnd = self.window.library_hwnd()?;
         let order = if self.window.window_mode() {
             order
         } else {
@@ -296,12 +301,12 @@ impl Inner {
     }
 
     /// 1つの設定を変える。今と同じなら何もしない。
-    fn change_layout(
+    pub(super) fn change_layout(
         &self,
         position: Position,
         change: impl Fn(&mut Layout),
     ) -> Result<(), WindowError> {
-        self.window.hwnd()?;
+        self.window.library_hwnd()?;
         let old = self.window.layout.get();
         let mut new = old;
         change(&mut new);
@@ -313,7 +318,7 @@ impl Inner {
 
     fn set_window_style_mode(&self, style: WindowStyleMode) -> Result<(), WindowError> {
         if self.window.layout.get().style == style {
-            self.window.hwnd()?;
+            self.window.library_hwnd()?;
             return Ok(());
         }
         self.change_layout(Position::Center, |layout| layout.style = style)?;
@@ -324,7 +329,7 @@ impl Inner {
     }
 
     fn set_window_size_extend_rate(&self, rate: (f64, f64)) -> Result<(), WindowError> {
-        self.window.hwnd()?;
+        self.window.library_hwnd()?;
         if self.window.layout.get().extend_rate == rate && self.window.is_rate_applied()? {
             return Ok(());
         }
@@ -342,7 +347,7 @@ impl Inner {
     }
 
     fn set_window_visible(&self, visible: bool) -> Result<(), WindowError> {
-        let hwnd = self.window.hwnd()?;
+        let hwnd = self.window.library_hwnd()?;
         if self.window.visible.replace(visible) == visible {
             return Ok(());
         }
@@ -359,18 +364,19 @@ impl Inner {
     }
 
     fn set_window_minimized(&self, minimize: bool) -> Result<(), WindowError> {
-        let hwnd = self.window.hwnd()?;
+        let hwnd = self.window.library_hwnd()?;
         if !self.window.defer_show(|state| state.minimized = minimize)?
             && self.window.is_minimized() != minimize
         {
             show_window(hwnd, if minimize { SW_MINIMIZE } else { SW_RESTORE });
         }
+        self.window.keep_hidden();
         Ok(())
     }
 
     fn set_window_icon(&self, icon: WindowIcon) -> Result<(), Error> {
         icon.validate()?;
-        let hwnd = self.window.hwnd()?;
+        let hwnd = self.window.library_hwnd()?;
         let icon = icon.load(instance()?).map_err(WindowError::from)?;
         // SAFETY: ハンドルの値を設定するだけで、メモリを参照しない。無効な値は、OSが使うときに失敗する。
         unsafe {
@@ -642,7 +648,7 @@ impl Dx {
     /// ウィンドウがないときと、変更に失敗したときは[`Error::Window`]を返します。
     pub fn set_window_z_order(&self, order: WindowZOrder, activate: bool) -> Result<(), Error> {
         let inner = self.enter();
-        inner.window.hwnd()?;
+        inner.window.library_hwnd()?;
         // 固定したまま手前に出したときは、固定した設定が続く。
         if order != WindowZOrder::Top || inner.window.z_order.get() != WindowZOrder::Topmost {
             inner.window.z_order.set(order);
@@ -770,7 +776,7 @@ impl Dx {
     pub fn set_window_max_size(&self, width: u32, height: u32) -> Result<(), Error> {
         let inner = self.enter();
         validate_screen_size(width, height)?;
-        inner.window.hwnd()?;
+        inner.window.library_hwnd()?;
         inner
             .window
             .update_layout(|layout| layout.max_size = Some((width, height)));
@@ -789,7 +795,7 @@ impl Dx {
     pub fn set_window_min_size(&self, width: u32, height: u32) -> Result<(), Error> {
         let inner = self.enter();
         validate_screen_size(width, height)?;
-        inner.window.hwnd()?;
+        inner.window.library_hwnd()?;
         inner
             .window
             .update_layout(|layout| layout.min_size = Some((width, height)));
@@ -806,7 +812,9 @@ impl Dx {
     ///
     /// ウィンドウがないときと、変更に失敗したときは[`Error::Window`]を返します。
     pub fn set_window_position(&self, x: i32, y: i32) -> Result<(), Error> {
-        let result = self.enter().relayout(Position::At(x, y), |_| {});
+        let inner = self.enter();
+        inner.window.library_hwnd()?;
+        let result = inner.relayout(Position::At(x, y), |_| {});
         self.enter();
         Ok(result?)
     }
@@ -830,7 +838,16 @@ impl Dx {
     /// ウィンドウがないときと、取得に失敗したときは[`Error::Window`]を返します。
     pub fn window_edge_width(&self) -> Result<(u32, u32, u32, u32), Error> {
         let window = &self.enter().window;
-        window.hwnd()?;
+        let hwnd = window.hwnd()?;
+        if window.is_user_window() {
+            let (outer, client) = (window.window_rect()?, client_rect_of(hwnd)?);
+            return Ok((
+                Rect::new(outer.left, 0, client.left, 1).width(),
+                Rect::new(client.right, 0, outer.right, 1).width(),
+                Rect::new(0, outer.top, 1, client.top).height(),
+                Rect::new(0, client.bottom, 1, outer.bottom).height(),
+            ));
+        }
         let layout = window.layout.get();
         let (width, height) = layout.screen_size;
         let frame = layout.frame((width, height)).map_err(WindowError::from)?;

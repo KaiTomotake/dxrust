@@ -102,6 +102,8 @@ pub(crate) struct InputState {
     clicks: RefCell<VecDeque<MouseInputLog>>,
     button_history: RefCell<ButtonHistory>,
     touch: RefCell<TouchState>,
+    /// ライブラリが、ウィンドウをタッチの情報を受け取るようにしたか。
+    registered_touch: Cell<bool>,
     /// 最後に得た、マウスカーソルの位置。描画画面の座標で表す。
     mouse_point: Cell<(i32, i32)>,
     /// マウスカーソルを表示するか。`None`なら、ウィンドウモードのときだけ表示する。
@@ -127,6 +129,7 @@ impl InputState {
             clicks: RefCell::default(),
             button_history: RefCell::default(),
             touch: RefCell::default(),
+            registered_touch: Cell::default(),
             mouse_point: Cell::default(),
             mouse_visible: Cell::new(config.mouse_visible),
             confine_mouse: Cell::new(config.confine_mouse),

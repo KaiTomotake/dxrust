@@ -42,6 +42,7 @@ use windows::{
                     DXGI_FORMAT_R32_TYPELESS,
                 },
                 IDXGIDevice1,
+                IDXGISwapChain1,
             },
         },
         UI::Input::Touch::TOUCHINPUT,
@@ -88,7 +89,15 @@ use crate::{
     ZBufferBitDepth,
     app::Inner,
     error::{OsResultExt as _, required},
-    graphics::{Composition, Geometry, Graphics, Screen, Topology, compile_all_shaders},
+    graphics::{
+        Composition,
+        Geometry,
+        Graphics,
+        Screen,
+        ShaderDraw,
+        Topology,
+        compile_all_shaders,
+    },
     handle::{Handle, HandleType, Resource},
     window::Message,
 };
@@ -297,7 +306,13 @@ pub fn bound_sampler(dx: &Dx) -> Result<(i32, u32), Error> {
 /// `three_d`なら、3D描画用のZバッファの設定を使います。
 pub fn draw_with_user_shader(dx: &Dx, vertex_num: u32, three_d: bool) -> Result<(), Error> {
     let geometry = Geometry::without_vertices(Topology::Triangles, vertex_num);
-    dx.enter().draw_with_user_shader(&geometry, None, three_d)
+    let draw = ShaderDraw {
+        geometry: &geometry,
+        layout: None,
+        texture: None,
+    };
+    dx.enter()
+        .draw_with_user_shader(&draw, three_d, ("vertex_num", &|| 0.0))
 }
 
 /// 裏画面を、`width`×`height`のウィンドウに表示するときの画像にします。
@@ -365,11 +380,22 @@ pub struct Presentation {
 /// 同じ内容を2回表示しておきます。
 pub fn presentation(dx: &Dx) -> Result<Presentation, Error> {
     let graphics = dx.enter().graphics.get()?;
-    Ok(inspect(&graphics)?)
+    Ok(inspect(&graphics, graphics.swap_chain())?)
 }
 
-fn inspect(graphics: &Graphics) -> Result<Presentation, GraphicsError> {
-    let swap_chain = graphics.swap_chain();
+/// [`Dx::set_screen_flip_target_window`]で設定したウィンドウに、次に表示するバッファの内容を返します。設定していなければ`None`です。
+pub fn flip_target_presentation(dx: &Dx) -> Result<Option<Presentation>, Error> {
+    let graphics = dx.enter().graphics.get()?;
+    let Some(swap_chain) = graphics.flip_target_swap_chain() else {
+        return Ok(None);
+    };
+    Ok(Some(inspect(&graphics, &swap_chain)?))
+}
+
+fn inspect(
+    graphics: &Graphics,
+    swap_chain: &IDXGISwapChain1,
+) -> Result<Presentation, GraphicsError> {
     let device = &graphics.device.device;
     // SAFETY: どれも状態の取得だけで、取得したオブジェクトの参照数は`windows`クレートが管理する。
     unsafe {

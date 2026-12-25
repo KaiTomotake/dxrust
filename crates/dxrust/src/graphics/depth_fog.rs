@@ -228,7 +228,7 @@ pub(super) struct DepthFogSetting {
     culling: Culling,
     /// 画像の番号ごとの、U方向とV方向の設定。
     pub(super) texture_address: [[TextureAddressMode; 2]; STAGE_NUM],
-    texture_transform: TextureTransform,
+    pub(super) texture_transform: TextureTransform,
     fog: FogSetting,
     vertical_fog: FogSetting,
 }
