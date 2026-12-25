@@ -7,10 +7,11 @@
 mod common;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fmt::Debug,
     io,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Mutex},
     thread,
 };
@@ -38,9 +39,11 @@ use dxrust::{
     FontOptions,
     Graph,
     GraphDivision,
+    GraphImage,
     GraphOptions,
     GraphicsError,
     HandleType,
+    ImageFileError,
     LoadImageOptions,
     Mask,
     PixelShader,
@@ -388,6 +391,8 @@ fn 画像を作る() {
     assert_same(&dx, &graph, &dx.make_graph(3, 5).unwrap());
     let screen = finish(&dx, load.make_screen(7, 2, true)).unwrap();
     assert_same(&dx, &screen, &dx.make_screen(7, 2, true).unwrap());
+    let opaque = finish(&dx, load.make_screen(7, 2, false)).unwrap();
+    assert_same(&dx, &opaque, &dx.make_screen(7, 2, false).unwrap());
     // 描画先にできる。
     dx.set_draw_screen(&screen).unwrap();
     clear(&dx, RED);
@@ -435,6 +440,9 @@ fn 画像の内容を置き換える() {
     assert_eq!(pixels(&dx, &graph), pixels(&dx, &expected));
     let full_path = dx.convert_full_path(&path, None).unwrap();
     assert_eq!(dx.graph_file_path(&graph), Ok(Some(full_path.clone())));
+    // ファイルではない作成元で置き換えると、パスはなくなる。
+    finish(&dx, load.re_create_graph(&graph, &after, &options)).unwrap();
+    assert_eq!(dx.graph_file_path(&graph), Ok(None));
 
     // 大きさが違うと、読んでから失敗し、内容は変わらない。
     let small = image(3, 2, 0);
@@ -591,9 +599,17 @@ fn 設定と画像の種類に合わせて置き換える() {
     }
 }
 
-/// ファイルとメモリの画像を組み合わせると、ファイルがなくなっても、作ったときの画素に戻す。
+/// 読み直せないものを組み合わせた画像は、作成元を読めなくなっても、作ったときの画素に戻す。
 #[test]
-fn ファイルとメモリの画像を組み合わせて復旧する() {
+fn 読み直せない作成元を組み合わせた画像を復旧する() {
+    struct Mine(BaseImage);
+
+    impl UserGraphLoadFunction for Mine {
+        fn load(&self, file_image: &[u8]) -> Result<Option<GraphImage>, ImageFileError> {
+            Ok((file_image == b"mine").then(|| self.0.clone().into()))
+        }
+    }
+
     let _lock = common::lock();
     let dir = TempDir::new();
     let dx = init();
@@ -602,6 +618,9 @@ fn ファイルとメモリの画像を組み合わせて復旧する() {
     let color = image(2, 2, 5);
     let mask = base_image(ColorData::XRGB8, 2, &[[0; 4], [90; 4], [180; 4], [255; 4]]);
     let path = dir.write("color.png", png(&dx, &color));
+    let function: Arc<dyn UserGraphLoadFunction> = Arc::new(Mine(color.clone()));
+    dx.add_user_graph_load_function(Arc::clone(&function))
+        .unwrap();
     let source = AlphaMasked {
         image: path.as_path(),
         alpha_mask: &mask,
@@ -614,40 +633,79 @@ fn ファイルとメモリの画像を組み合わせて復旧する() {
     let divided = dx.create_div_graph(&color, &division, &options).unwrap();
     let task = load.re_create_div_graph(&divided, source, &division, &options);
     finish(&dx, task).unwrap();
+    let source = AlphaMasked {
+        image: b"mine",
+        alpha_mask: &mask,
+    };
+    let memory = finish(&dx, load.create_graph(source, &options)).unwrap();
+    // 24ビットの、1×1画素のビットマップのリソース。
+    let mut bitmap = vec![0_u8; 40];
+    bitmap[..16].copy_from_slice(&[40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0]);
+    bitmap.extend([1, 2, 3, 0]);
+    let bitmap_type = PCWSTR(std::ptr::without_provenance(2));
+    let module = common::resource_module(&dir.0, bitmap_type, w!("MASK"), &bitmap);
+    let small = dir.write("small.png", png(&dx, &image(1, 1, 5)));
+    // SAFETY: 設定を戻すまで、モジュールを解放しない。
+    unsafe { dx.set_resource_module(Some(module)) };
+    let source = AlphaMasked {
+        image: small.as_path(),
+        alpha_mask: ResourceGraph::Bitmap("MASK".into()),
+    };
+    let resource = finish(&dx, load.create_graph(source, &options)).unwrap();
+    // SAFETY: 設定を戻した後で解放し、以後は使わない。
+    unsafe {
+        dx.set_resource_module(None);
+        FreeLibrary(module).unwrap();
+    }
     let expected = pixels(&dx, &sync);
+    let expected_resource = pixels(&dx, &resource);
+    // 赤の成分が、アルファになる。
+    assert_eq!(expected_resource[0][3], 3);
+
     std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&small).unwrap();
+    dx.sub_user_graph_load_function(&function).unwrap();
     common::device::recover(&dx);
-    for graph in [&sync, &created, &replaced, &divided[0]] {
+    for graph in [&sync, &created, &replaced, &divided[0], &memory] {
         assert_eq!(pixels(&dx, graph), expected);
+    }
+    assert_eq!(pixels(&dx, &resource), expected_resource);
+}
+
+/// 開くと、ウィンドウにメッセージを送る読み込み方法。
+struct Notify {
+    window: usize,
+    file: Vec<u8>,
+}
+
+impl StreamFunction for Notify {
+    fn open(&self, _: &Path) -> io::Result<Box<dyn Stream>> {
+        let window = HWND(self.window as *mut _);
+        // SAFETY: ポインターを含まないメッセージだけを送る。
+        unsafe { SendMessageW(window, WM_APP, None, None) };
+        Ok(Box::new(io::Cursor::new(self.file.clone())))
+    }
+
+    fn current_dir(&self) -> io::Result<PathBuf> {
+        std::env::current_dir()
+    }
+
+    fn find(&self, _: &Path) -> io::Result<FindIterator> {
+        unreachable!()
+    }
+}
+
+impl Notify {
+    /// 開くと`file`を返す、`dx`の読み込み方法にする。
+    fn install(dx: &Dx, file: Vec<u8>) {
+        let window = dx.main_window_handle().unwrap().0 as usize;
+        dx.change_stream_function(Some(Arc::new(Self { window, file })));
     }
 }
 
 /// 待つ間に利用者のフックがpanicしても、先に始めた読み込みは、後で終わる。
 #[test]
 fn 待つ間にフックがpanicしても読み込みを失わない() {
-    /// 開くと、ウィンドウにメッセージを送る読み込み方法。
-    struct Notify {
-        window: usize,
-        file: Vec<u8>,
-    }
-
-    impl StreamFunction for Notify {
-        fn open(&self, _: &Path) -> io::Result<Box<dyn Stream>> {
-            let window = HWND(self.window as *mut _);
-            // SAFETY: ポインターを含まないメッセージだけを送る。
-            unsafe { SendMessageW(window, WM_APP, None, None) };
-            Ok(Box::new(io::Cursor::new(self.file.clone())))
-        }
-
-        fn current_dir(&self) -> io::Result<PathBuf> {
-            std::env::current_dir()
-        }
-
-        fn find(&self, _: &Path) -> io::Result<FindIterator> {
-            unreachable!()
-        }
-    }
-
     let _lock = common::lock();
     let dx = init();
     let after = image(4, 2, 90);
@@ -657,10 +715,7 @@ fn 待つ間にフックがpanicしても読み込みを失わない() {
     };
     let graph = dx.make_graph(4, 2).unwrap();
     let hold = Hold::start(&dx);
-    dx.change_stream_function(Some(Arc::new(Notify {
-        window: dx.main_window_handle().unwrap().0 as usize,
-        file: png(&dx, &after),
-    })));
+    Notify::install(&dx, png(&dx, &after));
     let load = dx.async_load();
     let first = load.re_create_graph(&graph, "a", &options);
     let second = load.re_create_graph(&graph, "b", &options);
@@ -678,6 +733,44 @@ fn 待つ間にフックがpanicしても読み込みを失わない() {
     assert_eq!(dx.async_load_num(), 0);
     let expected = dx.create_graph(&after, &options).unwrap();
     assert_eq!(pixels(&dx, &graph), pixels(&dx, &expected));
+}
+
+/// 待つ関数が処理を行う間に呼ばれたフックは、その読み込みが終わるのを待てない。
+#[test]
+fn 待つ間のフックの中では同じ読み込みを待てない() {
+    let _lock = common::lock();
+    let dx = Rc::new(init());
+    let after = image(4, 2, 90);
+    let options = GraphOptions {
+        alpha_image_load: false,
+        ..Default::default()
+    };
+    let graph = dx.make_graph(4, 2).unwrap();
+    let hold = Hold::start(&dx);
+    Notify::install(&dx, png(&dx, &after));
+    let load = dx.async_load();
+    let first = Cell::new(Some(load.re_create_graph(&graph, "a", &options)));
+    let second = load.re_create_graph(&graph, "b", &options);
+    let results = Rc::new(RefCell::new(Vec::new()));
+    let (weak, record) = (Rc::downgrade(&dx), Rc::clone(&results));
+    set_message_hook(&dx, move |message, _| {
+        if message == WM_APP
+            && let Some(task) = first.take()
+        {
+            let dx = weak.upgrade().unwrap();
+            let all = dx.wait_handle_async_load_all().map(drop);
+            record
+                .borrow_mut()
+                .extend([all, dx.wait_handle_async_load(task)]);
+        }
+    });
+    dx.wait_handle_async_load(second).unwrap();
+    let busy = Err(AsyncLoadError::Busy.into());
+    assert_eq!(*results.borrow(), [busy.clone(), busy]);
+    let expected = dx.create_graph(&after, &options).unwrap();
+    assert_eq!(pixels(&dx, &graph), pixels(&dx, &expected));
+    hold.release(&dx);
+    assert_eq!(dx.wait_handle_async_load_all(), Ok(true));
 }
 
 /// 同じ画像を直接には共有しない読み込みも、間の読み込みを通して、始めた順に終える。

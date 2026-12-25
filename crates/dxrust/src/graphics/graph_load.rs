@@ -130,16 +130,15 @@ impl LoadSource {
 impl LoadSource {
     /// 読み込んだものと、内容を戻すために持ち続けるものを返す。
     ///
-    /// `Dx::create_graph`と同じく、ファイルとメモリの画像を組み合わせたものは、読み込んだ画素を持ち続ける。
+    /// `Dx::create_graph`と同じく、読み直せないものを組み合わせたときは、読み込んだ画素を持ち続ける。
     fn load_and_keep(
         self,
         loader: &Loader,
         options: &GraphOptions,
     ) -> Result<(GraphData, Self), Error> {
         let data = self.load(loader, options)?;
-        let is_file = |source: &Self| matches!(source, Self::File { .. });
         let is_image = |source: &Self| matches!(source, Self::Image(_) | Self::Bitmap(_));
-        let kept = if self.any(is_file) && self.any(is_image) {
+        let kept = if self.any(is_image) && !is_image(&self) {
             let GraphData {
                 image, alpha_mask, ..
             } = copy_data(&data).map_err(image_error)?;

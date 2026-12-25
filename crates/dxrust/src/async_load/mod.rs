@@ -57,6 +57,8 @@ pub enum AsyncLoadError {
     /// 読み込みを終える処理の途中です。
     ///
     /// [`Dx::set_async_load_finish_callback`]の関数の中で、同じ読み込みを[`Dx::wait_handle_async_load`]に渡すと起きます。
+    /// 終わるのを待つ関数は、始まっていない読み込みを、呼び出したスレッドで行います。その途中で呼ばれた
+    /// [`Dx::set_hook_win_proc`]などの関数の中で、同じ読み込みか、すべての読み込みを待ったときも同じです。
     #[error("非同期読み込みを終える処理の途中です")]
     Busy,
 }
@@ -97,6 +99,8 @@ pub(crate) type OrderKey = *const ();
 pub(crate) struct AsyncLoadState {
     pool: RefCell<Pool>,
     loads: RefCell<Loads>,
+    /// 待つ関数が、`Dx`のスレッドで処理を行っている読み込み。
+    running_here: RefCell<Vec<LoadId>>,
 }
 
 #[derive(Default)]
@@ -119,6 +123,7 @@ impl AsyncLoadState {
         Rc::new(Self {
             pool: RefCell::new(Pool::new(thread_num)),
             loads: RefCell::default(),
+            running_here: RefCell::default(),
         })
     }
 
@@ -616,7 +621,7 @@ impl Dx {
     /// # Errors
     ///
     /// - 読み込みに失敗したときは、その原因。
-    /// - [`Dx::set_async_load_finish_callback`]の関数の中で、同じ読み込みを渡したときは[`AsyncLoadError::Busy`]。
+    /// - [`Dx::set_async_load_finish_callback`]の関数の中で、同じ読み込みを渡したときなどは[`AsyncLoadError::Busy`]。
     pub fn wait_handle_async_load<T>(&self, task: AsyncLoadTask<T>) -> Result<T, Error> {
         task.check_owner(self.enter())?;
         self.finish_async_load(task.guard.id, &task.guard);
@@ -633,8 +638,13 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// [`Dx::process_message`]と同じです。
+    /// [`Dx::process_message`]と同じです。ほかの読み込みを待つ間に呼ばれた関数の中では、[`AsyncLoadError::Busy`]を
+    /// 返すことがあります。
     pub fn wait_handle_async_load_all(&self) -> Result<bool, Error> {
+        // 待っても、終わらない。
+        if !self.enter().async_load.running_here.borrow().is_empty() {
+            return Err(AsyncLoadError::Busy.into());
+        }
         while self.async_load_num() > 0 {
             if !self.process_message()? {
                 return Ok(false);
@@ -771,11 +781,18 @@ impl Dx {
             if !state.loads.borrow().entries.contains_key(&id) {
                 continue;
             }
+            // この関数の途中で呼ばれたフックからは、待っても終わらない。
+            if state.running_here.borrow().contains(&id) {
+                return;
+            }
             // panicの再開で、取り出した読み込みを失わないように、取り出す前に`enter`を呼ぶ。
             let com = Ok(self.enter().com());
             let job = state.pool.borrow().take(id);
             if let Some(job) = job {
+                state.running_here.borrow_mut().push(id);
+                // panicしないので、必ず次の行に進む。
                 run_job(job, &com);
+                state.running_here.borrow_mut().pop();
             } else {
                 let waiter = state.pool.borrow().waiter();
                 waiter.wait(id);

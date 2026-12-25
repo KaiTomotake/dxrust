@@ -772,6 +772,62 @@ fn 終了するときの破棄のpanicを報告する() {
     );
 }
 
+/// 受け取っていない結果には、利用者の値が入っていることがある。
+#[test]
+fn 終了するときの結果の破棄のpanicを報告する() {
+    struct PanicOnDrop(io::Cursor<Vec<u8>>);
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("破棄");
+        }
+    }
+
+    impl io::Read for PanicOnDrop {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl io::Seek for PanicOnDrop {
+        fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+            self.0.seek(position)
+        }
+    }
+
+    struct Open;
+
+    impl StreamFunction for Open {
+        fn open(&self, _: &Path) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(PanicOnDrop(io::Cursor::default())))
+        }
+
+        fn current_dir(&self) -> io::Result<PathBuf> {
+            std::env::current_dir()
+        }
+
+        fn find(&self, _: &Path) -> io::Result<FindIterator> {
+            unreachable!()
+        }
+    }
+
+    let _lock = common::lock();
+    let dx = init(1);
+    dx.change_stream_function(Some(Arc::new(Open)));
+    let _task = dx.async_load().file_read_open("a");
+    // スレッドは1つなので、次の処理が始まれば、前の処理は終わっている。
+    let gate = Gate::install(&dx, &["b"]);
+    let _next = read(&dx, "b");
+    gate.wait_opened(1);
+    gate.release("b");
+    assert_eq!(
+        dx.end(),
+        Err(Error::CallbackPanicked {
+            message: "破棄".to_owned()
+        })
+    );
+}
+
 /// 始まっていない読み込みが、利用者の値の最後の参照を持っていることがある。
 #[test]
 fn 終了するときに捨てた読み込みの破棄のpanicを報告する() {

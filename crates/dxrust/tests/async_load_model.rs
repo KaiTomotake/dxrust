@@ -507,6 +507,18 @@ fn 物理演算を破棄や初期化で取り消す() {
     }
     assert_eq!(position(&dx, &model), position(&dx, &expected));
 
+    // 終わっていて、まだ受け取っていない結果も、初期化すると捨てる。
+    let task = load.model_physics_calculation(&model, 300.0);
+    // スレッドは1つなので、次の処理が始まれば、計算は終わっている。
+    let gate = Gate::install(&dx, &["a"]);
+    let blocked = load.file_read_fully_load("a");
+    gate.wait_opened(1);
+    dx.model_physics_reset_state(&model).unwrap();
+    gate.release("a");
+    result(&dx, task).unwrap();
+    result(&dx, blocked).unwrap();
+    assert_eq!(position(&dx, &model), START);
+
     // 始まっていない計算の時間は、初期化すると捨てる。
     let gate = Gate::install(&dx, &["a"]);
     let blocked = load.file_read_fully_load("a");
