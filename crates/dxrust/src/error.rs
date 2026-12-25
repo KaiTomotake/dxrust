@@ -41,7 +41,7 @@ pub enum Error {
     /// 描画のエラーです。
     #[error(transparent)]
     Graphics(#[from] GraphicsError),
-    /// キーボード、マウス、タッチの入力のエラーです。
+    /// キーボード、マウス、タッチ、ジョイパッドの入力のエラーです。
     #[error(transparent)]
     Input(#[from] InputError),
     /// ログのエラーです。
@@ -239,6 +239,12 @@ pub enum InputError {
     /// 入力された文字を保管する場所がいっぱいです。
     #[error("入力された文字を保管する場所がいっぱいです")]
     CharBufferFull,
+    /// 指定した番号のジョイパッドが接続されていません。
+    #[error("指定した番号のジョイパッドが接続されていません")]
+    JoypadNotConnected,
+    /// ジョイパッドが、指定した機能に対応していません。
+    #[error("ジョイパッドが、指定した機能に対応していません")]
+    JoypadUnsupported,
     /// OSの機能が失敗しました。
     #[error(transparent)]
     Os(#[from] OsError),

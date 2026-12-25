@@ -2,6 +2,7 @@
 //!
 //! 公開APIから見えない状態を、`tests/`の試験で確かめるために使います。
 
+mod joypad;
 mod sound;
 mod text_input;
 
@@ -49,6 +50,7 @@ use windows::{
 };
 
 pub use self::{
+    joypad::{JoypadApi, use_joypad_api},
     sound::{
         ManualSoundOutput,
         player_count,
@@ -498,6 +500,8 @@ fn read_back_rows(
 pub fn set_message_hook(dx: &Dx, hook: impl Fn(u32, usize) + 'static) {
     *dx.enter().message_hook.borrow_mut() = Some(Rc::new(hook));
 }
+
+pub(crate) use self::joypad::joypad_api;
 
 pub(crate) fn handle_message(inner: &Inner, message: &Message) -> Option<LRESULT> {
     if inner.panics.is_pending() {

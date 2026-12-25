@@ -55,6 +55,7 @@ impl DxBuilder {
         self.graphics.validate()?;
         self.log.validate()?;
         self.font.validate()?;
+        self.input.validate()?;
         let file = FileState::new(&self.file)?;
         let graphics = GraphicsState::new(&self.graphics, self.window.draw_screen_size())?;
 

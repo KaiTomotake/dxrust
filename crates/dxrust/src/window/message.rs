@@ -124,6 +124,7 @@ impl Inner {
             self.process_net_message();
             self.update_display_mode()?;
             self.update_clip();
+            self.update_joypad_vibration();
             if self.window.quit.get() {
                 return Ok(false);
             }
