@@ -208,6 +208,13 @@ impl Dx {
         stream_function.unwrap_or_else(|| file.archive.stream_function())
     }
 
+    /// `stream_function`と同じ。ただし、後でDXアーカイブの設定を変えても、影響しない。
+    pub(crate) fn stream_function_copy(&self) -> Arc<dyn StreamFunction> {
+        let file = &self.enter().file;
+        let stream_function = file.stream_function.borrow().clone();
+        stream_function.unwrap_or_else(|| file.archive.stream_function_copy())
+    }
+
     /// パスをフルパスに変換します。`ConvertFullPath`に当たります。
     ///
     /// `current_dir`は、相対パスの基準になるフォルダーのフルパスです。

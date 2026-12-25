@@ -18,6 +18,7 @@ use std::{
 use builder::Builder;
 use common::{
     TempDir,
+    async_load::{Hold, result},
     font::wide_font_file,
     font_data::DataFont,
     sound::{manual, mono},
@@ -219,6 +220,57 @@ fn 書庫を使うかを設定する() {
     assert_eq!(read(&dx, &path).unwrap(), b"archive");
     dx.set_use_dx_archive_flag(false);
     assert_eq!(read(&dx, &path), Err(ErrorKind::NotFound));
+}
+
+/// 読み込みを始めた後、書庫を開く前に設定を変えても、始めたときの設定で開く。
+#[test]
+fn 非同期読み込みは始めたときの設定で書庫を開く() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let secret = |key: &'static [u8]| {
+        let builder = Builder {
+            key: Some(key),
+            ..Default::default()
+        };
+        builder.file("a", key).build()
+    };
+    dir.write("first.dxa", secret(b"first"));
+    dir.write("second.dxa", secret(b"second"));
+    dir.write("third.bin", secret(b"second"));
+    for name in ["archive", "folder", "none"] {
+        std::fs::create_dir(dir.0.join(name)).unwrap();
+        dir.write(&format!("{name}/a"), b"folder");
+        dir.write(&format!("{name}.dxa"), secret(b"second"));
+    }
+    let dx = dx();
+    let load = dx.async_load();
+    let read = |name: &str| load.file_read_fully_load(dir.0.join(name).join("a"));
+    let hold = Hold::start(&dx);
+    let mut tasks = Vec::new();
+    dx.set_dx_archive_key_string(Some("first")).unwrap();
+    tasks.push((read("first"), &b"first"[..]));
+    dx.set_dx_archive_key_string(Some("second")).unwrap();
+    tasks.push((read("second"), b"second"));
+    tasks.push((read("archive"), b"second"));
+    dx.set_dx_archive_priority(DxArchivePriority::Folder);
+    tasks.push((read("folder"), b"folder"));
+    dx.set_dx_archive_priority(DxArchivePriority::Archive);
+    dx.set_dx_archive_extension(Some("bin")).unwrap();
+    tasks.push((read("third"), b"second"));
+    dx.set_dx_archive_extension(None).unwrap();
+    dx.set_use_dx_archive_flag(false);
+    tasks.push((read("none"), b"folder"));
+    dx.set_use_dx_archive_flag(true);
+    dx.set_dx_archive_key_string(None).unwrap();
+    hold.release(&dx);
+    for (task, expected) in tasks {
+        assert_eq!(result(&dx, task).unwrap(), expected);
+    }
+    // 開いた書庫は、`Dx`と共有する。
+    for (name, is_opened) in [("first", true), ("none", false)] {
+        let path = dir.0.join(name).with_extension("dxa");
+        assert_eq!(dx.dx_archive_release(path), Ok(is_opened));
+    }
 }
 
 #[test]

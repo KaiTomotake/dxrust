@@ -34,7 +34,7 @@ pub(crate) struct Loader {
 impl Dx {
     pub(crate) fn load_settings(&self) -> LoadSettings {
         LoadSettings {
-            stream_function: self.stream_function(),
+            stream_function: self.stream_function_copy(),
             graph_load_functions: self.user_graph_load_functions(),
         }
     }

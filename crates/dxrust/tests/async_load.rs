@@ -22,7 +22,7 @@ use std::{
 use common::{
     RestoreDir,
     TempDir,
-    async_load::{CountOpened, Gate, process_task, process_until},
+    async_load::{CountOpened, Gate, Hold, process_task, process_until},
 };
 use dxrust::{
     AsyncLoadError,
@@ -668,7 +668,8 @@ fn 終了するときは進んでいる処理だけを待つ() {
     let releaser = thread::spawn({
         let gate = Arc::clone(&gate);
         move || {
-            thread::sleep(Duration::from_millis(100));
+            // 次の処理が始まらないように、`end`が先に始まるまで待つ。
+            thread::sleep(Duration::from_secs(1));
             gate.release("a");
         }
     });
@@ -694,7 +695,7 @@ fn 終了する関数は進んでいる処理が終わるまで戻らない() {
     impl StreamFunction for Slow {
         fn open(&self, _: &Path) -> io::Result<Box<dyn Stream>> {
             self.is_started.store(true, Ordering::SeqCst);
-            // ウィンドウなどの終了処理より、十分に長い時間。
+            // ほかの終了処理より、十分に長い時間。ウィンドウがなければ、すぐに終わる。
             thread::sleep(Duration::from_millis(1500));
             self.is_finished.store(true, Ordering::SeqCst);
             Err(io::ErrorKind::NotFound.into())
@@ -710,7 +711,8 @@ fn 終了する関数は進んでいる処理が終わるまで戻らない() {
     }
 
     let _lock = common::lock();
-    let dx = init(1);
+    let builder = common::builder().not_win(true).not_draw(true);
+    let dx = builder.async_load_thread_num(1).init().unwrap();
     let function = Arc::new(Slow::default());
     dx.change_stream_function(Some(function.clone()));
     let _task = read(&dx, "a");
@@ -765,6 +767,65 @@ fn 終了するときの破棄のpanicを報告する() {
             message: "破棄".to_owned()
         })
     );
+}
+
+/// 始まっていない読み込みが、利用者の値の最後の参照を持っていることがある。
+#[test]
+fn 終了するときに捨てた読み込みの破棄のpanicを報告する() {
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("破棄");
+        }
+    }
+
+    impl StreamFunction for PanicOnDrop {
+        fn open(&self, _: &Path) -> io::Result<Box<dyn Stream>> {
+            unreachable!()
+        }
+
+        fn current_dir(&self) -> io::Result<PathBuf> {
+            std::env::current_dir()
+        }
+
+        fn find(&self, _: &Path) -> io::Result<FindIterator> {
+            unreachable!()
+        }
+    }
+
+    let _lock = common::lock();
+    let dx = init(1);
+    let hold = Hold::start(&dx);
+    dx.change_stream_function(Some(Arc::new(PanicOnDrop)));
+    let _task = read(&dx, "a");
+    dx.change_stream_function(None);
+    let _releaser = hold.release_later();
+    assert_eq!(
+        dx.end(),
+        Err(Error::CallbackPanicked {
+            message: "破棄".to_owned()
+        })
+    );
+}
+
+/// 始まる前に失敗した読み込みは、ほかの読み込みに影響しない。
+#[test]
+fn 始まる前に失敗した読み込みを破棄しても影響しない() {
+    let _lock = common::lock();
+    let dx = init(1);
+    let gate = Gate::install(&dx, &["a"]);
+    let first = read(&dx, "a");
+    let finished = Rc::default();
+    record(&dx, &first, &finished);
+    let failed = dx.async_load().load_sound_mem_base("b", 0);
+    assert_eq!(dx.check_handle_async_load(&failed), Ok(false));
+    dx.set_async_load_finish_delete_flag(failed).unwrap();
+    drop(dx.async_load().load_sound_mem_base("b", 0));
+    gate.release("a");
+    process_task(&dx, &first);
+    assert_eq!(names(&finished), ["a"]);
+    assert_eq!(dx.wait_handle_async_load(first), Ok(b"a".to_vec()));
 }
 
 #[test]

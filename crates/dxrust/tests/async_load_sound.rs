@@ -10,7 +10,7 @@ use std::{path::Path, sync::atomic::Ordering, thread, time::Duration};
 
 use common::{
     TempDir,
-    async_load::{CountOpened, Gate, failed, finish, result},
+    async_load::{CountOpened, Gate, Hold, failed, finish, result},
     movie::{self, Source},
     sound::{area, manual, mono, wav},
 };
@@ -152,6 +152,9 @@ fn 重ねて再生できる数を指定する() {
     let load = dx.async_load();
     let file = mono(&[1000; 2 * ManualSoundOutput::BLOCK_FRAMES]);
     let path = dir.write("a.wav", &file);
+    let module = common::resource_module(&dir.0, w!("WAVE"), w!("SHOT"), &file);
+    // SAFETY: 設定を戻すまで、モジュールを解放しない。
+    unsafe { dx.set_resource_module(Some(module)) };
     let layers = |sound: Sound| {
         for _ in 0..12 {
             dx.play_sound_mem(&sound, PlayType::Loop, true).unwrap();
@@ -172,6 +175,8 @@ fn 重ねて再生できる数を指定する() {
         assert_eq!(layers(finish(&dx, task).unwrap()), expected);
         let task = load.load_sound_mem_by_mem_image_base(&file[..], buffer_num);
         assert_eq!(layers(finish(&dx, task).unwrap()), expected);
+        let task = load.load_sound_mem_by_resource("SHOT", "WAVE", buffer_num);
+        assert_eq!(layers(finish(&dx, task).unwrap()), expected);
     }
     for buffer_num in [0, 11] {
         let expected = dx.load_sound_mem_base(&path, buffer_num).map(drop);
@@ -180,7 +185,42 @@ fn 重ねて再生できる数を指定する() {
         assert_eq!(failed(&dx, task), expected);
         let task = load.load_sound_mem_by_mem_image_base(&file[..], buffer_num);
         assert_eq!(failed(&dx, task), expected);
+        let task = load.load_sound_mem_by_resource("SHOT", "WAVE", buffer_num);
+        assert_eq!(failed(&dx, task), expected);
     }
+    // SAFETY: 設定を戻した後で解放し、以後は使わない。
+    unsafe {
+        dx.set_resource_module(None);
+        FreeLibrary(module).unwrap();
+    }
+}
+
+/// 読み込みを始めた後、ファイルを開く前にフォルダーを変えても、始めたときのフォルダーのファイルを読む。
+#[test]
+fn 始めたときのフォルダーのファイルを読む() {
+    let _lock = common::lock();
+    let (dir, other) = (TempDir::new(), TempDir::new());
+    dir.write("a.wav", mono(&samples(2000, 7)));
+    dir.write("a.avi", MOVIE.avi(32));
+    let output = ManualSoundOutput::default();
+    let dx = output.apply(common::builder()).init().unwrap();
+    let load = dx.async_load();
+    let _restore = common::RestoreDir::change(&dir.0);
+    let hold = Hold::start(&dx);
+    let sound = load.load_sound_mem("a.wav");
+    let bgm = load.load_bgm("a.wav");
+    let joined = load.load_sound_mem2("a.wav", "a.wav");
+    let soft_sound = load.load_soft_sound("a.wav");
+    let music = load.load_music_mem("a.wav");
+    let movie = load.open_movie_to_graph("a.avi");
+    std::env::set_current_dir(&other.0).unwrap();
+    hold.release(&dx);
+    result(&dx, sound).unwrap();
+    result(&dx, bgm).unwrap();
+    result(&dx, joined).unwrap();
+    result(&dx, soft_sound).unwrap();
+    result(&dx, music).unwrap();
+    result(&dx, movie).unwrap();
 }
 
 /// ファイルから少しずつ読む音は、複製できないことで区別する。

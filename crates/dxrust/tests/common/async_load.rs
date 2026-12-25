@@ -117,6 +117,38 @@ impl StreamFunction for Gate {
     }
 }
 
+/// 作業スレッドをふさぎ、後で始める読み込みを待たせるもの。
+///
+/// `release`を呼ぶまで、フォルダーや設定を変えても、待っている読み込みは始まらない。
+pub struct Hold(Arc<Gate>, AsyncLoadTask<Vec<u8>>);
+
+impl Hold {
+    /// `dx`の読み込み方法は、既定のものにする。
+    pub fn start(dx: &Dx) -> Self {
+        dx.set_async_load_thread_num(1).unwrap();
+        let gate = Gate::install(dx, &["hold"]);
+        let task = dx.async_load().file_read_fully_load("hold");
+        gate.wait_opened(1);
+        dx.change_stream_function(None);
+        Self(gate, task)
+    }
+
+    pub fn release(self, dx: &Dx) {
+        self.0.release("hold");
+        assert_eq!(result(dx, self.1), Ok(b"hold".to_vec()));
+    }
+
+    /// `Dx`の終了処理が作業スレッドを待ち始めるように、少し後に進める。
+    pub fn release_later(self) -> impl Sized {
+        let Self(gate, task) = self;
+        let thread = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(1));
+            gate.release("hold");
+        });
+        (thread, task)
+    }
+}
+
 /// 開いたストリームがどれだけ残っているかを数える読み込み方法。OSのファイルを開く。
 #[derive(Default)]
 pub struct CountOpened(Arc<AtomicUsize>);

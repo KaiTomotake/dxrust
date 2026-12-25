@@ -347,9 +347,12 @@ mod tests {
         let mut pool = Pool::new(1);
         for id in 0..3 {
             let (started, count) = (started.clone(), Arc::clone(&count));
+            let shared = Arc::clone(&pool.shared);
             let job = move |_: &ThreadCom| {
                 started.send(id).unwrap();
-                thread::sleep(Duration::from_millis(100));
+                // 終了処理が始まってから終わる。
+                wait_until(|| shared.lock().max_thread_num == 0);
+                thread::sleep(Duration::from_millis(50));
                 count.fetch_add(1, Ordering::Relaxed);
             };
             pool.push(id, Box::new(job)).unwrap();

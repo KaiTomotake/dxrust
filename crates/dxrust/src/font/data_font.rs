@@ -227,11 +227,15 @@ impl AsyncLoad<'_> {
         options: &FontDataOptions,
         read: fn(&Loader, P) -> Result<Vec<u8>, Error>,
     ) -> AsyncLoadTask<Font> {
-        let prepared = options.validate().map(|()| source).map_err(Error::from);
         let options = options.clone();
+        let work_options = options.clone();
         self.start(
-            prepared,
-            move |loader, source| DataFile::parse(read(loader, source)?),
+            Ok(source),
+            move |loader, source| {
+                let data = read(loader, source)?;
+                work_options.validate()?;
+                DataFile::parse(data)
+            },
             move |dx, file| dx.create_font_of(file, &options),
         )
     }

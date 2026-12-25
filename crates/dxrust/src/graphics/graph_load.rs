@@ -48,10 +48,10 @@ use crate::{
 
 mod sealed {
     use super::LoadSource;
-    use crate::{Dx, Error};
+    use crate::{Dx, Error, GraphOptions};
 
     pub trait IntoLoadSource {
-        fn into_load_source(self, dx: &Dx) -> Result<LoadSource, Error>;
+        fn into_load_source(self, dx: &Dx, options: &GraphOptions) -> Result<LoadSource, Error>;
     }
 }
 use sealed::IntoLoadSource;
@@ -88,7 +88,7 @@ pub enum LoadSource {
     Image(GraphImage),
     AlphaMasked {
         image: Box<Self>,
-        alpha_mask: Box<Self>,
+        alpha_mask: Option<Box<Self>>,
     },
 }
 
@@ -114,11 +114,12 @@ impl LoadSource {
                     ..options.clone()
                 };
                 let mut data = image.load(loader, &options)?;
-                data.alpha_mask = if options.blend_graph {
-                    None
-                } else {
-                    let mask = alpha_mask.load(loader, &options)?;
-                    Some(mask.image.into_base_image().map_err(image_error)?)
+                data.alpha_mask = match alpha_mask {
+                    Some(mask) => {
+                        let mask = mask.load(loader, &options)?;
+                        Some(mask.image.into_base_image().map_err(image_error)?)
+                    }
+                    None => None,
                 };
                 data
             }
@@ -138,7 +139,7 @@ impl LoadSource {
             },
             Self::AlphaMasked { image, alpha_mask } => Self::AlphaMasked {
                 image: Box::new(image.into_kept()),
-                alpha_mask: Box::new(alpha_mask.into_kept()),
+                alpha_mask: alpha_mask.map(|mask| Box::new(mask.into_kept())),
             },
             source => source,
         }
@@ -154,7 +155,7 @@ impl GraphSource for LoadSource {
 macro_rules! impl_path_source {
     ($($type:ty),*) => {$(
         impl IntoLoadSource for $type {
-            fn into_load_source(self, dx: &Dx) -> Result<LoadSource, Error> {
+            fn into_load_source(self, dx: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
                 let path: &Path = self.as_ref();
                 Ok(LoadSource::File {
                     path: dx.async_load_path(path),
@@ -167,7 +168,7 @@ macro_rules! impl_path_source {
 impl_path_source!(&str, String, &String, &Path, PathBuf, &PathBuf);
 
 impl IntoLoadSource for Vec<u8> {
-    fn into_load_source(self, _: &Dx) -> Result<LoadSource, Error> {
+    fn into_load_source(self, _: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
         Ok(LoadSource::Memory(self))
     }
 }
@@ -175,7 +176,7 @@ impl IntoLoadSource for Vec<u8> {
 macro_rules! impl_memory_source {
     ($([$($n:ident)?] $type:ty),*) => {$(
         impl$(<const $n: usize>)? IntoLoadSource for $type {
-            fn into_load_source(self, _: &Dx) -> Result<LoadSource, Error> {
+            fn into_load_source(self, _: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
                 Ok(LoadSource::Memory(copy_bytes(self.as_ref())?))
             }
         }
@@ -186,7 +187,7 @@ impl_memory_source!([] &[u8], [] &Vec<u8>, [N] [u8; N], [N] &[u8; N]);
 macro_rules! impl_image_source {
     ($($type:ty),*) => {$(
         impl IntoLoadSource for $type {
-            fn into_load_source(self, _: &Dx) -> Result<LoadSource, Error> {
+            fn into_load_source(self, _: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
                 Ok(LoadSource::Image(self.into()))
             }
         }
@@ -195,21 +196,21 @@ macro_rules! impl_image_source {
 impl_image_source!(BaseImage, TextureImage, GraphImage);
 
 impl<D: ImageData> IntoLoadSource for &BaseImage<D> {
-    fn into_load_source(self, _: &Dx) -> Result<LoadSource, Error> {
+    fn into_load_source(self, _: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
         let copy = copy_base_image(self).map_err(image_error)?;
         Ok(LoadSource::Image(copy.into()))
     }
 }
 
 impl IntoLoadSource for &TextureImage {
-    fn into_load_source(self, _: &Dx) -> Result<LoadSource, Error> {
+    fn into_load_source(self, _: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
         let copy = copy_texture_image(self).map_err(image_error)?;
         Ok(LoadSource::Image(copy.into()))
     }
 }
 
 impl IntoLoadSource for &GraphImage {
-    fn into_load_source(self, _: &Dx) -> Result<LoadSource, Error> {
+    fn into_load_source(self, _: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
         Ok(LoadSource::Image(
             copy_graph_image(self).map_err(image_error)?,
         ))
@@ -217,26 +218,26 @@ impl IntoLoadSource for &GraphImage {
 }
 
 impl IntoLoadSource for BmpImage<'_> {
-    fn into_load_source(self, _: &Dx) -> Result<LoadSource, Error> {
+    fn into_load_source(self, _: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
         let image = conv_bitmap_to_graph_image(self.bmp_info, self.graph_data)?;
         Ok(LoadSource::Image(image.into()))
     }
 }
 
 impl IntoLoadSource for DibGraph {
-    fn into_load_source(self, dx: &Dx) -> Result<LoadSource, Error> {
-        (&self).into_load_source(dx)
+    fn into_load_source(self, dx: &Dx, options: &GraphOptions) -> Result<LoadSource, Error> {
+        (&self).into_load_source(dx, options)
     }
 }
 
 impl IntoLoadSource for &DibGraph {
-    fn into_load_source(self, _: &Dx) -> Result<LoadSource, Error> {
+    fn into_load_source(self, _: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
         Ok(LoadSource::Image(self.base_image()?.into()))
     }
 }
 
 impl IntoLoadSource for ResourceGraph<'_> {
-    fn into_load_source(self, dx: &Dx) -> Result<LoadSource, Error> {
+    fn into_load_source(self, dx: &Dx, _: &GraphOptions) -> Result<LoadSource, Error> {
         Ok(match self {
             Self::Bitmap(name) => {
                 LoadSource::Bitmap(copy_bytes(dx.resource_info(name, RT_BITMAP)?)?)
@@ -251,8 +252,8 @@ impl IntoLoadSource for ResourceGraph<'_> {
 macro_rules! impl_copied_source {
     ($($type:ty),*) => {$(
         impl IntoLoadSource for &$type {
-            fn into_load_source(self, dx: &Dx) -> Result<LoadSource, Error> {
-                (*self).into_load_source(dx)
+            fn into_load_source(self, dx: &Dx, options: &GraphOptions) -> Result<LoadSource, Error> {
+                (*self).into_load_source(dx, options)
             }
         }
     )*};
@@ -260,10 +261,15 @@ macro_rules! impl_copied_source {
 impl_copied_source!(BmpImage<'_>, ResourceGraph<'_>);
 
 impl<I: IntoLoadSource, M: IntoLoadSource> IntoLoadSource for AlphaMasked<I, M> {
-    fn into_load_source(self, dx: &Dx) -> Result<LoadSource, Error> {
+    fn into_load_source(self, dx: &Dx, options: &GraphOptions) -> Result<LoadSource, Error> {
         Ok(LoadSource::AlphaMasked {
-            image: Box::new(self.image.into_load_source(dx)?),
-            alpha_mask: Box::new(self.alpha_mask.into_load_source(dx)?),
+            image: Box::new(self.image.into_load_source(dx, options)?),
+            // ブレンド画像には使わないので、誤りがあっても失敗しないように、用意もしない。
+            alpha_mask: if options.blend_graph {
+                None
+            } else {
+                Some(Box::new(self.alpha_mask.into_load_source(dx, options)?))
+            },
         })
     }
 }
@@ -404,7 +410,7 @@ impl AsyncLoad<'_> {
     ) -> AsyncLoadTask<Graph> {
         let prepared = (self.dx)
             .graph_support()
-            .and_then(|support| Ok((support, source.into_load_source(self.dx)?)));
+            .and_then(|support| Ok((support, source.into_load_source(self.dx, options)?)));
         let options = options.clone();
         self.start(
             prepared,
@@ -431,7 +437,7 @@ impl AsyncLoad<'_> {
     ) -> AsyncLoadTask<Vec<Graph>> {
         let prepared = self.dx.graph_support().and_then(|support| {
             check_create_div(division, options)?;
-            Ok((support, source.into_load_source(self.dx)?))
+            Ok((support, source.into_load_source(self.dx, options)?))
         });
         let (division, options) = (*division, options.clone());
         self.start(
@@ -473,7 +479,7 @@ impl AsyncLoad<'_> {
                 size: resource.size(),
                 is_whole: resource.uses_whole_texture(),
             };
-            let source = source.into_load_source(self.dx)?;
+            let source = source.into_load_source(self.dx, options)?;
             Ok(((target, source), order_key(texture)))
         };
         let (prepared, order) = split_order(prepare(), |key| vec![key]);
@@ -525,7 +531,7 @@ impl AsyncLoad<'_> {
                 .collect::<Result<Vec<_>, Error>>()?;
             order.sort_unstable();
             order.dedup();
-            let source = source.into_load_source(self.dx)?;
+            let source = source.into_load_source(self.dx, options)?;
             Ok(((target, source), order))
         };
         let (prepared, order) = split_order(prepare(), |order| order);
@@ -619,7 +625,7 @@ impl AsyncLoad<'_> {
     /// [`Dx::create_mask`]の、別のスレッドで行う版です。
     pub fn create_mask(&self, source: impl AsyncGraphSource) -> AsyncLoadTask<Mask> {
         self.start(
-            source.into_load_source(self.dx),
+            source.into_load_source(self.dx, &mask_options()),
             |loader, source| whole_mask(&load_mask_image(loader, &source)?),
             |_, mask| Ok(mask),
         )
@@ -643,7 +649,7 @@ impl AsyncLoad<'_> {
         let prepared = division
             .check()
             .map_err(Error::from)
-            .and_then(|()| source.into_load_source(self.dx));
+            .and_then(|()| source.into_load_source(self.dx, &mask_options()));
         let division = *division;
         self.start(
             prepared,

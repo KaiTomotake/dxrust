@@ -325,6 +325,8 @@ impl Drop for CancelGuard {
 ///
 /// [`Dx`]と同じ名前の関数を呼ぶと、すぐに戻り、読み込みを表す[`AsyncLoadTask`]を返します。
 /// 読み込みに使う設定([`Dx::change_stream_function`]や[`Dx::set_create_sound_data_type`]など)は、呼んだときのものを使います。
+/// ただし、[`Dx::change_stream_function`]に渡した読み込み方法の中で[`Dx::stream_function`]の値を使うときは、
+/// ファイルを開くときのDXアーカイブの設定になります。
 ///
 /// # 読み込みの進み方
 ///
@@ -339,6 +341,9 @@ impl Drop for CancelGuard {
 /// - [`create_font_to_handle`](Self::create_font_to_handle)
 /// - [`create_shader_constant_buffer`](Self::create_shader_constant_buffer)
 /// - [`duplicate_model`](Self::duplicate_model)、[`create_clone_model`](Self::create_clone_model)
+///
+/// [`Dx`]が終了するときは、始まっていない読み込みを取り消し、進んでいる処理が終わるのを待ちます。
+/// 別のスレッドで動く利用者の関数の中で、[`Dx`]のスレッドからの合図を待たないでください。終了が止まることがあります。
 ///
 /// # エラー
 ///

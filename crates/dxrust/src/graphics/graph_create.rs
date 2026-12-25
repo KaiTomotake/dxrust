@@ -172,7 +172,7 @@ impl Dx {
         self.transfer(graph, source, data, (x, y), options)
     }
 
-    /// 同じ内容の、別のテクスチャを使う画像を作る。`PreparedGraph::with_mip_maps`で作った画像だけに使える。
+    /// 同じ内容の、別のテクスチャを使う画像を作る。`PreparedModelGraph`から作った画像だけに使える。
     pub(crate) fn clone_graph(&self, graph: &Graph) -> Result<Graph, Error> {
         let inner = self.enter();
         let resource = graph.get(inner)?;

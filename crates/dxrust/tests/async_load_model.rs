@@ -16,7 +16,7 @@ use std::{
 
 use common::{
     TempDir,
-    async_load::{Gate, failed, finish, process_until, result},
+    async_load::{Gate, Hold, failed, finish, process_until, result},
     graph::{Rgba, base_image},
     model::{f, layer, polygon, source, texture, textured_polygon},
     scene::{builder, v},
@@ -325,6 +325,7 @@ fn アニメーションと物理演算の結果も読み込む() {
     };
     let path = dir.write("a.pmd", pmd.bytes());
     dir.write("a000.vmd", vmd.bytes());
+    dir.write("b.pmd", pmd.bytes());
     let options = LoadModelOptions {
         physics_world_gravity: -2.0,
         ..Default::default()
@@ -342,6 +343,22 @@ fn アニメーションと物理演算の結果も読み込む() {
     assert_eq!(actual, expected);
     // 計算した動きで、落ちている。
     assert!(actual.y < 0.0, "{actual:?}");
+
+    // 名前で指定した動き。読み込みを始めた後にフォルダーを変えても、始めたときのフォルダーのファイルを読む。
+    let options = LoadModelOptions {
+        anim_file_path: Some("a000.vmd".into()),
+        ..options
+    };
+    let other = TempDir::new();
+    let _restore = common::RestoreDir::change(&dir.0);
+    let expected = dx.load_model_with_options("b.pmd", &options).unwrap();
+    let hold = Hold::start(&dx);
+    let task = dx.async_load().load_model_with_options("b.pmd", &options);
+    std::env::set_current_dir(&other.0).unwrap();
+    hold.release(&dx);
+    let actual = result(&dx, task).unwrap();
+    assert_same(&dx, &actual, &expected);
+    assert_eq!(dx.model_anim_num(&actual), Ok(1));
 }
 
 const FALLING: usize = 1;

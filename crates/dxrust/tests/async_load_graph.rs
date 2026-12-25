@@ -15,7 +15,7 @@ use std::{
 
 use common::{
     TempDir,
-    async_load::{CountOpened, Gate, failed, finish, result},
+    async_load::{CountOpened, Gate, Hold, failed, finish, result},
     font_data::{DataChar, DataFont},
     graph::{Rgba, base_image, clear, color, screen},
     shader::{FULL_SCREEN, compile},
@@ -207,6 +207,34 @@ fn アルファマスクを付けて作る() {
         finish(&dx, dx.async_load().create_graph(small, &options)).map(drop),
         Err(expected)
     );
+    // 置き換えるときも、マスクの大きさを確かめ、内容は変わらない。
+    let division = GraphDivision::new(2, 2, 1, 1, 2);
+    let graphs = dx.create_div_graph(&color, &division, &options).unwrap();
+    let before = pixels(&dx, &graphs[0]);
+    let expected = dx.re_create_graph(&actual, &small, &options).unwrap_err();
+    let task = dx.async_load().re_create_graph(&actual, small, &options);
+    assert_eq!(finish(&dx, task), Err(expected));
+    let expected = dx
+        .re_create_div_graph(&graphs, &small, &division, &options)
+        .unwrap_err();
+    let task = dx
+        .async_load()
+        .re_create_div_graph(&graphs, small, &division, &options);
+    assert_eq!(finish(&dx, task), Err(expected));
+    assert_eq!(pixels(&dx, &graphs[0]), before);
+
+    // 名前に`_a`を付けたファイルは探さない。
+    let image = dir.0.join("color.png");
+    dx.save_base_image_to_png(&image, &color, 6).unwrap();
+    dx.save_base_image_to_png(dir.0.join("color_a.png"), &alpha, 6)
+        .unwrap();
+    let gate = Gate::install(&dx, &[]);
+    let source = AlphaMasked {
+        image: image.as_path(),
+        alpha_mask: path.as_path(),
+    };
+    finish(&dx, dx.async_load().create_graph(source, &options)).unwrap();
+    assert_eq!(gate.opened().len(), 2, "{:?}", gate.opened());
 }
 
 #[test]
@@ -393,7 +421,7 @@ fn 画像の内容を置き換える() {
     finish(&dx, task).unwrap();
     assert_eq!(pixels(&dx, &graph), pixels(&dx, &expected));
     let full_path = dx.convert_full_path(&path, None).unwrap();
-    assert_eq!(dx.graph_file_path(&graph), Ok(Some(full_path)));
+    assert_eq!(dx.graph_file_path(&graph), Ok(Some(full_path.clone())));
 
     // 大きさが違うと、読んでから失敗し、内容は変わらない。
     let small = image(3, 2, 0);
@@ -408,6 +436,12 @@ fn 画像の内容を置き換える() {
     let task = load.re_create_div_graph(&graphs, &after, &division, &options);
     finish(&dx, task).unwrap();
     assert_eq!(pixels(&dx, &graphs[1]), pixels(&dx, &expected));
+    assert_eq!(dx.graph_file_path(&graphs[0]), Ok(None));
+    let task = load.re_create_div_graph(&graphs, path.as_path(), &division, &options);
+    finish(&dx, task).unwrap();
+    for graph in &graphs {
+        assert_eq!(dx.graph_file_path(graph), Ok(Some(full_path.clone())));
+    }
     let expected_error = dx
         .re_create_div_graph(&graphs[..1], &after, &division, &options)
         .unwrap_err();
@@ -474,6 +508,31 @@ fn 同じ画像は始めた順に置き換える() {
     finish(&dx, second).unwrap();
     assert_eq!(pixels(&dx, &graphs[0]), old);
     gate.release(name);
+}
+
+/// 同じ画像を直接には共有しない読み込みも、間の読み込みを通して、始めた順に終える。
+#[test]
+fn 順番のつながった読み込みをすべて終える() {
+    let _lock = common::lock();
+    let dx = common::builder().async_load_thread_num(1).init().unwrap();
+    let options = GraphOptions::default();
+    let division = GraphDivision::new(2, 2, 1, 2, 2);
+    let graphs = [(); 2].map(|()| dx.make_graph(2, 2).unwrap());
+    let small = image(2, 2, 200);
+    let both = base_image(ColorData::ARGB8, 4, &[GREEN; 8]);
+    let expected = dx.create_graph(&small, &options).unwrap();
+    let expected = [vec![GREEN; 4], pixels(&dx, &expected)];
+    let load = dx.async_load();
+    let first = load.re_create_graph(&graphs[0], &small, &options);
+    let second = load.re_create_div_graph(&graphs, &both, &division, &options);
+    let last = load.re_create_graph(&graphs[1], &small, &options);
+    dx.wait_handle_async_load(last).unwrap();
+    for task in [&first, &second] {
+        assert_eq!(dx.check_handle_async_load(task), Ok(false));
+    }
+    for (actual, expected) in graphs.iter().zip(&expected) {
+        assert_eq!(&pixels(&dx, actual), expected);
+    }
 }
 
 #[test]
@@ -757,7 +816,7 @@ fn いろいろな作成元から同じ画像を作る() {
         assert_same(&dx, &result(&dx, by_reference).unwrap(), &expected);
     }
 
-    // ブレンド画像では、アルファマスクを使わない。
+    // ブレンド画像では、アルファマスクを使わない。誤りがあっても、気にしない。
     let options = GraphOptions {
         blend_graph: true,
         ..Default::default()
@@ -769,6 +828,43 @@ fn いろいろな作成元から同じ画像を作る() {
     let expected = dx.create_graph(&masked, &options).unwrap();
     let actual = finish(&dx, load.create_graph(masked, &options)).unwrap();
     assert_same(&dx, &actual, &expected);
+    let masked = AlphaMasked {
+        image: &image,
+        alpha_mask: ResourceGraph::Bitmap("NONE".into()),
+    };
+    let same = dx.create_graph(&masked, &options).unwrap();
+    assert_same(&dx, &same, &expected);
+    let actual = finish(&dx, load.create_graph(masked, &options)).unwrap();
+    common::device::recover(&dx);
+    assert_same(&dx, &actual, &expected);
+}
+
+/// 読み込みを始めた後、ファイルを開く前にフォルダーを変えても、始めたときのフォルダーのファイルを読む。
+#[test]
+fn 始めたときのフォルダーのファイルを読む() {
+    let _lock = common::lock();
+    let (dir, other) = (TempDir::new(), TempDir::new());
+    let dx = init();
+    let load = dx.async_load();
+    let options = LoadImageOptions::default();
+    dir.write("i.png", png(&dx, &image(4, 2, 5)));
+    dir.write("font.dft", DataFont::default().build());
+    let code = "float4 main() : SV_Target { return 1; }";
+    dir.write("ps", compile(code, "ps_4_0"));
+    let _restore = common::RestoreDir::change(&dir.0);
+    let hold = Hold::start(&dx);
+    let graph = load.load_graph("i.png");
+    let base_image = load.create_base_image_to_file("i.png", &options);
+    let graph_image = load.create_graph_image_to_file("i.png", &options);
+    let font = load.load_font_data_to_handle("font.dft", &FontDataOptions::default());
+    let shader = load.load_pixel_shader("ps");
+    std::env::set_current_dir(&other.0).unwrap();
+    hold.release(&dx);
+    result(&dx, graph).unwrap();
+    result(&dx, base_image).unwrap();
+    result(&dx, graph_image).unwrap();
+    result(&dx, font).unwrap();
+    result(&dx, shader).unwrap();
 }
 
 #[test]
@@ -965,6 +1061,22 @@ fn フォントを読み込む() {
     let missing = dx.convert_full_path(dir.0.join("none"), None).unwrap();
     let expected = dx.load_font_data_to_handle(&missing, &options).unwrap_err();
     let task = load.load_font_data_to_handle(&missing, &options);
+    assert_eq!(finish(&dx, task).map(drop), Err(expected));
+    // 設定の誤りは、ファイルを読んでから返す。
+    let invalid = FontDataOptions {
+        cache_char_num: Some(0),
+        ..Default::default()
+    };
+    let missing = dx.convert_full_path(dir.0.join("none"), None).unwrap();
+    for path in [&path, &missing] {
+        let expected = dx.load_font_data_to_handle(path, &invalid).unwrap_err();
+        let task = load.load_font_data_to_handle(path, &invalid);
+        assert_eq!(finish(&dx, task).map(drop), Err(expected));
+    }
+    let expected = dx
+        .load_font_data_from_mem_to_handle(b"broken", &invalid)
+        .unwrap_err();
+    let task = load.load_font_data_from_mem_to_handle(b"broken", &invalid);
     assert_eq!(finish(&dx, task).map(drop), Err(expected));
     let zero = FontOptions {
         size: 0,
