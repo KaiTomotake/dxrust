@@ -296,6 +296,20 @@ mod tests {
     }
 
     #[test]
+    fn 箱に入れた処理を呼ぶ() {
+        let mut sound = PacketSound::new(Box::new(counter(10, 4)), None).unwrap();
+        assert_eq!(sound.format(), counter(0, 1).format());
+        assert_eq!((sound.total_samples(), sound.decoder.closed), (10, 1));
+        let mut samples = [9.0; 4];
+        sound.decode(6, &mut samples).unwrap();
+        assert_eq!(
+            samples.map(|v| (v * 32768.0) as i16),
+            expected(6..8).as_slice()
+        );
+        assert_eq!(sound.decoder.seeks, [0, 4]);
+    }
+
+    #[test]
     fn 先に進むときは復号し直さない() {
         let mut sound = PacketSound::new(counter(30, 1), None).unwrap();
         sound.decoder.seeks.clear();

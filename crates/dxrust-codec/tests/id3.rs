@@ -246,6 +246,21 @@ fn 版ごとのフレームを読む() {
 }
 
 #[test]
+fn 大きなフレームの長さを読む() {
+    // 128以上の長さは、7ビットずつ書く版と、8ビットずつ書く版で、表し方が異なる。
+    for len in [127, 128, 300, 20_000] {
+        let title = "a".repeat(len);
+        for version in [3, 4] {
+            let title_frame = frame_with(version, b"TIT2", 0, &text(0, title.as_bytes()));
+            let artist = frame_with(version, b"TPE1", 0, &text(0, b"b"));
+            let info = read(&tag(version, 0, &[title_frame, artist].concat())).unwrap();
+            assert_eq!(info.title, Some(title.clone()), "{version}");
+            assert_eq!(info.artist, some("b"), "{version}");
+        }
+    }
+}
+
+#[test]
 fn 文字コードごとに読む() {
     let text_of =
         |encoding, bytes: &[u8]| title_of(&tag(3, 0, &frame(b"TIT2", &text(encoding, bytes))));
