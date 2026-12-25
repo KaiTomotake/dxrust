@@ -7,8 +7,10 @@
 mod common;
 
 use std::{
+    cell::Cell,
     fmt::Debug,
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
 };
@@ -30,6 +32,7 @@ use dxrust::{
     DibGraphOptions,
     Dx,
     Error,
+    FindIterator,
     Font,
     FontDataOptions,
     FontOptions,
@@ -43,19 +46,29 @@ use dxrust::{
     PixelShader,
     ResourceGraph,
     ShaderType,
+    Stream,
+    StreamFunction,
     TextureImage,
     TransColor,
     UserGraphLoadFunction,
     VertexShader,
     get_color,
-    testing::{fail_device_rebuilds, lose_device, read_back_graph, read_back_shadow_map},
+    testing::{
+        fail_device_rebuilds,
+        lose_device,
+        read_back_graph,
+        read_back_graph_surface,
+        read_back_shadow_map,
+        set_message_hook,
+    },
     windows::{
         Win32::{
-            Foundation::FreeLibrary,
+            Foundation::{FreeLibrary, HWND},
             Graphics::{
                 Dxgi::DXGI_ERROR_DEVICE_REMOVED,
                 Gdi::{BITMAPINFOHEADER, RGBQUAD},
             },
+            UI::WindowsAndMessaging::{SendMessageW, WM_APP},
         },
         core::{PCWSTR, w},
     },
@@ -508,6 +521,163 @@ fn 同じ画像は始めた順に置き換える() {
     finish(&dx, second).unwrap();
     assert_eq!(pixels(&dx, &graphs[0]), old);
     gate.release(name);
+}
+
+/// 渡した設定を使い、画像がテクスチャの一部でも、キューブマップでも、同期版と同じ内容にする。
+#[test]
+fn 設定と画像の種類に合わせて置き換える() {
+    let _lock = common::lock();
+    let dx = init();
+    let load = dx.async_load();
+    let default = GraphOptions::default();
+    let division = GraphDivision::new(2, 2, 1, 2, 2);
+    let after = image(4, 2, 90);
+    let [actual, expected] = [(); 2].map(|()| dx.create_graph(&image(4, 2, 5), &default).unwrap());
+    let options = options();
+    dx.re_create_graph(&expected, &after, &options).unwrap();
+    let task = load.re_create_graph(&actual, &after, &options);
+    finish(&dx, task).unwrap();
+    assert_eq!(pixels(&dx, &actual), pixels(&dx, &expected));
+    assert_ne!(
+        pixels(&dx, &actual),
+        pixels(&dx, &dx.create_graph(&after, &default).unwrap())
+    );
+
+    let sheets = [(); 2].map(|()| {
+        dx.create_div_graph(&image(4, 2, 5), &division, &default)
+            .unwrap()
+    });
+    let [actual, expected] = &sheets;
+    dx.re_create_div_graph(expected, &after, &division, &options)
+        .unwrap();
+    let task = load.re_create_div_graph(actual, &after, &division, &options);
+    finish(&dx, task).unwrap();
+    assert_eq!(pixels(&dx, &actual[0]), pixels(&dx, &expected[0]));
+
+    // 分割した画像の1つだけを置き換えても、復旧で元に戻せる。
+    let part = image(2, 2, 160);
+    dx.re_create_graph(&expected[1], &part, &default).unwrap();
+    let task = load.re_create_graph(&actual[1], &part, &default);
+    finish(&dx, task).unwrap();
+    let cube_options = GraphOptions {
+        cube_map: true,
+        ..Default::default()
+    };
+    let cube = |seed: u8| {
+        let data = (0..6 * 4 * 4).map(|index| seed + index).collect::<Vec<_>>();
+        TextureImage::new(ColorData::ARGB8.into(), 2, 2, 1, true, data.into()).unwrap()
+    };
+    let [cube_actual, cube_expected] =
+        [(); 2].map(|()| dx.create_graph(&cube(0), &cube_options).unwrap());
+    let options = [&default, &cube_options];
+    for (options, seed) in options.into_iter().zip([50, 100]) {
+        dx.re_create_graph(&cube_expected, &cube(seed), options)
+            .unwrap();
+        let task = load.re_create_graph(&cube_actual, &cube(seed), options);
+        finish(&dx, task).unwrap();
+        for recovers in [false, true] {
+            if recovers {
+                common::device::recover(&dx);
+            }
+            assert_eq!(pixels(&dx, &actual[0]), pixels(&dx, &expected[0]));
+            for face in 0..6 {
+                let face = |graph| {
+                    let image = read_back_graph_surface(&dx, graph, face, 0).unwrap();
+                    format!("{image:?}")
+                };
+                assert_eq!(face(&cube_actual), face(&cube_expected));
+            }
+        }
+    }
+}
+
+/// ファイルとメモリの画像を組み合わせると、ファイルがなくなっても、作ったときの画素に戻す。
+#[test]
+fn ファイルとメモリの画像を組み合わせて復旧する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let options = GraphOptions::default();
+    let color = image(2, 2, 5);
+    let mask = base_image(ColorData::XRGB8, 2, &[[0; 4], [90; 4], [180; 4], [255; 4]]);
+    let path = dir.write("color.png", png(&dx, &color));
+    let source = AlphaMasked {
+        image: path.as_path(),
+        alpha_mask: &mask,
+    };
+    let sync = dx.create_graph(&source, &options).unwrap();
+    let created = finish(&dx, load.create_graph(source, &options)).unwrap();
+    let replaced = dx.make_graph(2, 2).unwrap();
+    finish(&dx, load.re_create_graph(&replaced, source, &options)).unwrap();
+    let division = GraphDivision::new(2, 2, 1, 1, 2);
+    let divided = dx.create_div_graph(&color, &division, &options).unwrap();
+    let task = load.re_create_div_graph(&divided, source, &division, &options);
+    finish(&dx, task).unwrap();
+    let expected = pixels(&dx, &sync);
+    std::fs::remove_file(&path).unwrap();
+    common::device::recover(&dx);
+    for graph in [&sync, &created, &replaced, &divided[0]] {
+        assert_eq!(pixels(&dx, graph), expected);
+    }
+}
+
+/// 待つ間に利用者のフックがpanicしても、先に始めた読み込みは、後で終わる。
+#[test]
+fn 待つ間にフックがpanicしても読み込みを失わない() {
+    /// 開くと、ウィンドウにメッセージを送る読み込み方法。
+    struct Notify {
+        window: usize,
+        file: Vec<u8>,
+    }
+
+    impl StreamFunction for Notify {
+        fn open(&self, _: &Path) -> io::Result<Box<dyn Stream>> {
+            let window = HWND(self.window as *mut _);
+            // SAFETY: ポインターを含まないメッセージだけを送る。
+            unsafe { SendMessageW(window, WM_APP, None, None) };
+            Ok(Box::new(io::Cursor::new(self.file.clone())))
+        }
+
+        fn current_dir(&self) -> io::Result<PathBuf> {
+            std::env::current_dir()
+        }
+
+        fn find(&self, _: &Path) -> io::Result<FindIterator> {
+            unreachable!()
+        }
+    }
+
+    let _lock = common::lock();
+    let dx = init();
+    let after = image(4, 2, 90);
+    let options = GraphOptions {
+        alpha_image_load: false,
+        ..Default::default()
+    };
+    let graph = dx.make_graph(4, 2).unwrap();
+    let hold = Hold::start(&dx);
+    dx.change_stream_function(Some(Arc::new(Notify {
+        window: dx.main_window_handle().unwrap().0 as usize,
+        file: png(&dx, &after),
+    })));
+    let load = dx.async_load();
+    let first = load.re_create_graph(&graph, "a", &options);
+    let second = load.re_create_graph(&graph, "b", &options);
+    let panicked = Cell::new(false);
+    set_message_hook(&dx, move |message, _| {
+        if message == WM_APP && !panicked.replace(true) {
+            panic!("フック");
+        }
+    });
+    let wait = std::panic::AssertUnwindSafe(|| dx.wait_handle_async_load(second));
+    let payload = std::panic::catch_unwind(wait).unwrap_err();
+    assert_eq!(*payload.downcast::<&str>().unwrap(), "フック");
+    hold.release(&dx);
+    result(&dx, first).unwrap();
+    assert_eq!(dx.async_load_num(), 0);
+    let expected = dx.create_graph(&after, &options).unwrap();
+    assert_eq!(pixels(&dx, &graph), pixels(&dx, &expected));
 }
 
 /// 同じ画像を直接には共有しない読み込みも、間の読み込みを通して、始めた順に終える。

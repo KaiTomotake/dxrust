@@ -596,12 +596,15 @@ fn 始めたときの設定とフォルダーで読み込む() {
     std::env::set_current_dir(&dir.0).unwrap();
     let by_default = read(&dx, "name");
     let missing = read(&dx, "missing");
+    let opened = dx.async_load().file_read_open("name");
     std::env::set_current_dir(&other.0).unwrap();
     gate.release("a");
     assert_eq!(dx.wait_handle_async_load_all(), Ok(true));
     drop(blocked);
     assert_eq!(dx.wait_handle_async_load(by_gate), Ok(b"name".to_vec()));
     assert_eq!(dx.wait_handle_async_load(by_default), Ok(b"dir".to_vec()));
+    let opened = dx.wait_handle_async_load(opened).unwrap();
+    assert_eq!(opened.fully_load().unwrap(), b"dir");
     // エラーのパスは、フルパスになる。
     std::env::set_current_dir(&dir.0).unwrap();
     let expected = dx.convert_full_path("missing", None).unwrap();

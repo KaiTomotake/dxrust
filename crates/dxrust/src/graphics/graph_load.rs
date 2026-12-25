@@ -11,7 +11,7 @@ use dxrust_codec::image::bmp;
 use dxrust_core::{BaseImage, ImageData, TextureImage};
 
 use super::{
-    contents::KeptData,
+    contents::{KeptData, copy_data},
     graph::{Graph, GraphSupport, GraphTexture, image_error},
     graph_create::{check_same_size, surfaces_for},
     graph_div::{GraphDivision, check_create_div, divided_graphs},
@@ -128,6 +128,41 @@ impl LoadSource {
 }
 
 impl LoadSource {
+    /// 読み込んだものと、内容を戻すために持ち続けるものを返す。
+    ///
+    /// `Dx::create_graph`と同じく、ファイルとメモリの画像を組み合わせたものは、読み込んだ画素を持ち続ける。
+    fn load_and_keep(
+        self,
+        loader: &Loader,
+        options: &GraphOptions,
+    ) -> Result<(GraphData, Self), Error> {
+        let data = self.load(loader, options)?;
+        let is_file = |source: &Self| matches!(source, Self::File { .. });
+        let is_image = |source: &Self| matches!(source, Self::Image(_) | Self::Bitmap(_));
+        let kept = if self.any(is_file) && self.any(is_image) {
+            let GraphData {
+                image, alpha_mask, ..
+            } = copy_data(&data).map_err(image_error)?;
+            Self::AlphaMasked {
+                image: Box::new(Self::Image(image)),
+                alpha_mask: alpha_mask.map(|mask| Box::new(Self::Image(mask.into()))),
+            }
+        } else {
+            self.into_kept()
+        };
+        Ok((data, kept))
+    }
+
+    /// 組み合わせた作成元のどれかが、`predicate`を満たすか。
+    fn any(&self, predicate: fn(&Self) -> bool) -> bool {
+        match self {
+            Self::AlphaMasked { image, alpha_mask } => {
+                image.any(predicate) || alpha_mask.as_ref().is_some_and(|mask| mask.any(predicate))
+            }
+            source => predicate(source),
+        }
+    }
+
     /// 読み込んだ後に、内容を戻すために持ち続ける形にする。
     ///
     /// 後でカレントディレクトリが変わっても同じファイルを読むように、読み込み方法によらず、フルパスで開く。
@@ -290,12 +325,12 @@ impl PreparedGraph {
         source: LoadSource,
         options: GraphOptions,
     ) -> Result<Self, Error> {
-        let mut data = source.load(loader, &options)?;
+        let (mut data, kept) = source.load_and_keep(loader, &options)?;
         let file_path = data.file_path.take();
         Ok(Self {
             surfaces: support.surfaces(data, &options)?,
             options,
-            kept: Some(source.into_kept()),
+            kept: Some(kept),
             file_path,
         })
     }
@@ -490,16 +525,12 @@ impl AsyncLoad<'_> {
             prepared,
             order,
             move |loader, (target, source)| {
-                let mut data = source.load(loader, &work_options)?;
+                let (mut data, kept) = source.load_and_keep(loader, &work_options)?;
                 data.check_alpha_mask()?;
                 check_same_size(&data, target.size)?;
                 let file_path = data.file_path.take();
                 let surfaces = surfaces_for(target.format, target.cube_map, data, &work_options)?;
-                Ok((
-                    surfaces,
-                    target.is_whole.then(|| source.into_kept()),
-                    file_path,
-                ))
+                Ok((surfaces, target.is_whole.then_some(kept), file_path))
             },
             move |dx, (surfaces, kept, file_path)| {
                 let kept = kept.map(|kept| Rc::new(kept) as Rc<dyn GraphSource>);
@@ -543,15 +574,15 @@ impl AsyncLoad<'_> {
             prepared,
             order,
             move |loader, (target, source)| {
-                let mut data = source.load(loader, &work_options)?;
+                let (mut data, kept) = source.load_and_keep(loader, &work_options)?;
                 data.check_alpha_mask()?;
                 let sheet = target.sheet(&division, &data, &work_options)?;
                 let file_path = data.file_path.take();
                 let surfaces = target.surfaces(&sheet, data, &work_options)?;
-                Ok((surfaces, sheet, source.into_kept(), file_path))
+                Ok((surfaces, sheet, kept, file_path))
             },
-            move |dx, (surfaces, sheet, source, file_path)| {
-                let kept = (sheet.is_whole).then(|| Rc::new(source) as Rc<dyn GraphSource>);
+            move |dx, (surfaces, sheet, kept, file_path)| {
+                let kept = (sheet.is_whole).then(|| Rc::new(kept) as Rc<dyn GraphSource>);
                 let file_path = file_path.map(Rc::from);
                 dx.write_div_graphs(&graphs, &sheet.areas, &surfaces, kept, file_path, &options)
             },

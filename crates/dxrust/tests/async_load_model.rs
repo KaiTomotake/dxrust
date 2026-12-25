@@ -175,6 +175,32 @@ fn モデルを読み込む() {
     }
 }
 
+/// 読み込みを始めた後、ファイルを開く前にフォルダーを変えても、始めたときのフォルダーの画像を読む。
+#[test]
+fn 始めたときのフォルダーの画像を貼る() {
+    let _lock = common::lock();
+    let (dir, other) = (TempDir::new(), TempDir::new());
+    let dx = builder().init().unwrap();
+    save_image(&dx, &dir, "a.png");
+    dir.write("m.mv1", file(textured()));
+    let _restore = common::RestoreDir::change(&dir.0);
+    let expected = dx.load_model("m.mv1").unwrap();
+    let expected_texture = dx.load_model_texture("a.png").unwrap();
+    let hold = Hold::start(&dx);
+    let model = dx.async_load().load_model("m.mv1");
+    let texture = dx.async_load().load_model_texture("a.png");
+    std::env::set_current_dir(&other.0).unwrap();
+    hold.release(&dx);
+    assert_same(&dx, &result(&dx, model).unwrap(), &expected);
+    let texture = result(&dx, texture).unwrap();
+    let image = |graph| format!("{:?}", read_back_graph_surface(&dx, graph, 0, 0).unwrap());
+    assert_eq!(image(&texture), image(&expected_texture));
+    assert_eq!(
+        dx.graph_file_path(&texture),
+        dx.graph_file_path(&expected_texture)
+    );
+}
+
 #[test]
 fn 読めないモデルはエラーになる() {
     let _lock = common::lock();

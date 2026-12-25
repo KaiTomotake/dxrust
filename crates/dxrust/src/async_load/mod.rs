@@ -771,13 +771,19 @@ impl Dx {
             if !state.loads.borrow().entries.contains_key(&id) {
                 continue;
             }
+            // panicの再開で、取り出した読み込みを失わないように、取り出す前に`enter`を呼ぶ。
+            let com = Ok(self.enter().com());
             let job = state.pool.borrow().take(id);
             if let Some(job) = job {
-                run_job(job, &Ok(self.enter().com()));
+                run_job(job, &com);
             } else {
                 let waiter = state.pool.borrow().waiter();
                 waiter.wait(id);
             }
+            // 処理の間に呼ばれたフックのpanicを、ここで再開しても、後で`process_message`が終わらせる。
+            state.pool.borrow().push_finished(id);
+            self.enter();
+            (state.pool.borrow()).pop_finished(|finished| finished == id);
             self.complete_async_load(id);
         }
     }
