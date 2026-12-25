@@ -271,7 +271,7 @@ fn 各方式で機器に出力する() {
             buffer_samples: Some(1000),
         },
     ] {
-        for samples_per_sec in [44100, 48000] {
+        for samples_per_sec in [44100, 8000] {
             let builder = builder().sound_samples_per_sec(samples_per_sec);
             let dx = builder.sound_output(&[output]).init().unwrap();
             let sound = load(&dx, &[0; 44100 / 5]);
@@ -400,6 +400,27 @@ fn 機器がなければ無音で続け見つかれば鳴らす() {
         dx.current_position_sound_mem(&sound).unwrap() != before
     });
     assert_eq!(dx.check_sound_mem(&sound), Ok(true));
+}
+
+#[test]
+fn キャプチャの間の時間を無音で取り戻さない() {
+    let _lock = common::lock();
+    let dx = builder()
+        .sound_output(&[SoundOutput::Silent])
+        .init()
+        .unwrap();
+    let sound = load(&dx, &[0; 10 * 44100]);
+    for _ in 0..3 {
+        dx.set_enable_sound_capture_flag(true).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        let start = Instant::now();
+        dx.set_enable_sound_capture_flag(false).unwrap();
+        dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let position = dx.current_position_sound_mem(&sound).unwrap();
+        let elapsed = start.elapsed().as_millis() as u64 * 441 / 10;
+        assert!(position <= elapsed + BLOCK as u64, "{position} {elapsed}");
+    }
 }
 
 #[test]

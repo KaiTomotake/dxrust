@@ -980,6 +980,8 @@ fn 読み込みが遅くてもキャプチャした音は欠けない() {
     dx.set_enable_sound_capture_flag(true).unwrap();
     dx.set_create_sound_data_type(SoundDataType::File);
     let sound = dx.load_sound_mem("long.wav").unwrap();
+    // 後から別の音を読み込んでも、待つ対象に残る。
+    let _other = dx.load_sound_mem("long.wav").unwrap();
     dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
     files.set_mode(SLOW);
     // 先に用意する約2秒より長く受け取る。

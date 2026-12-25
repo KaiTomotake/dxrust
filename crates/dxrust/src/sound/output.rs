@@ -125,16 +125,13 @@ impl SoundConfig {
     pub(super) fn create_backend(&self, slot: &DirectSoundSlot) -> Arc<dyn Backend> {
         let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
         for output in &self.outputs {
-            if *output == SoundOutput::Silent {
-                // 先に試した方式があれば、使えるようになったかを調べ直す。
-                let retry = (!backends.is_empty()).then_some(RETRY);
-                backends.push(Arc::new(Silent::new(retry)));
-                // 無音での続行は必ず成功するため、後の方式は使わない。
-                break;
-            }
             backends.push(match (&self.backend, *output) {
+                // 必ず成功するため、後の方式は使わない。先に試した方式があれば、使えるようになったかを調べ直す。
+                (_, SoundOutput::Silent) => {
+                    Arc::new(Silent::new((!backends.is_empty()).then_some(RETRY)))
+                }
                 (Some(backend), _) => Arc::clone(backend),
-                (None, SoundOutput::XAudio2 | SoundOutput::Silent) => Arc::new(XAudio2::default()),
+                (None, SoundOutput::XAudio2) => Arc::new(XAudio2::default()),
                 (
                     None,
                     SoundOutput::Wasapi {

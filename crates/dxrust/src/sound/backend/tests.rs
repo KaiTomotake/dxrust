@@ -249,3 +249,35 @@ fn 機器がない間も周波数に合わせて進める() {
         "{mixed} {elapsed}"
     );
 }
+
+#[test]
+fn 機器を探す時間がかかっても再生が遅れない() {
+    const SEARCH: Duration = Duration::from_millis(300);
+    let shared = Arc::new(Shared::new(8000));
+    let (sender, receiver) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let state = Mutex::new((0, resumed));
+    let backend = Scripted(move |_: Body<'_>| {
+        let mut state = lock(&state);
+        state.0 += 1;
+        sender.send(Instant::now()).unwrap();
+        if state.0 == 4 {
+            // 試験が、混ぜた数を調べ終えるまで待つ。
+            let _ = state.1.recv();
+        } else {
+            thread::sleep(SEARCH);
+        }
+        Err(error(E_FAIL))
+    });
+    let thread = OutputThread::start(Arc::clone(&shared), Arc::new(backend)).unwrap();
+    let times: Vec<Instant> = receiver.iter().take(4).collect();
+    let mixed = Duration::from_millis(shared.mixer().mixed() / 8);
+    drop(resume);
+    drop(thread);
+    // 初めの失敗の後から混ぜる。続けて探した2回の時間も、遅れにならない。
+    let elapsed = times[3] - times[0] - SEARCH;
+    assert!(
+        mixed <= elapsed && elapsed - mixed < SEARCH,
+        "{mixed:?} {elapsed:?}"
+    );
+}

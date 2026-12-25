@@ -19,7 +19,7 @@ const INTERVAL: Duration = Duration::from_millis(10);
 pub(crate) struct Silent {
     /// 開き直すまでの時間。使えなかった機器を探し直すために使う。`None`なら続ける。
     retry: Option<Duration>,
-    /// 前に受け取り終えた時点。機器を探し直す間の遅れを、続きで取り戻すために使う。
+    /// 機器を探し直すために閉じたときの、受け取り終えた時点。探す間の遅れを、続きで取り戻すために使う。
     last: Mutex<Option<Mark>>,
 }
 
@@ -41,13 +41,11 @@ impl Silent {
 
     /// `mixed`フレームを混ぜた後に`now`で開くとき、時間を数え始める時刻を返す。
     ///
-    /// 前に受け取り終えてから、ほかの方式が音を受け取っておらず、長い時間も過ぎていなければ、続きから数える。
+    /// 機器を探し直した後で、ほかの方式が音を受け取っていなければ、続きから数える。
     fn start(&self, mixed: u64, now: Instant) -> Instant {
-        let last = *self.lock();
-        last.filter(|last| {
-            last.mixed == mixed && now.saturating_duration_since(last.time) <= MAX_DELAY
-        })
-        .map_or(now, |last| last.time)
+        let last = self.lock().take();
+        last.filter(|last| last.mixed == mixed)
+            .map_or(now, |last| last.time)
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Mark>> {
@@ -65,9 +63,11 @@ impl Backend for Silent {
             mixed: 0,
             opened_at: now,
             timeline: Timeline::default(),
+            is_reopening: false,
         };
         let result = body(&mut stream);
-        *self.lock() = Some(Mark {
+        // 出力を終えたときは、始め直すまでの時間を遅れとしない。
+        *self.lock() = stream.is_reopening.then(|| Mark {
             mixed: stream.mixed + stream.timeline.received,
             time: stream.opened_at + stream.timeline.received_time(samples_per_sec),
         });
@@ -85,6 +85,8 @@ struct Stream<'a> {
     /// 時間を数え始めた時刻。
     opened_at: Instant,
     timeline: Timeline,
+    /// 開き直すことを求めたか。
+    is_reopening: bool,
 }
 
 /// 経過した時間と、受け取ったフレームの数の対応。
@@ -127,9 +129,14 @@ impl OutputStream for Stream<'_> {
     fn demand(&mut self) -> Result<Demand, OsError> {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.opened_at);
-        Ok(match self.timeline.demand(elapsed, self.samples_per_sec) {
-            Demand::Wait if self.retry_at.is_some_and(|retry_at| now >= retry_at) => Demand::Reopen,
-            demand => demand,
+        let demand = self.timeline.demand(elapsed, self.samples_per_sec);
+        // 残りを受け取ってから開き直す。混ぜる処理が追いつかないときは、残っていても開き直す。
+        let late = self.retry_at.and_then(|at| now.checked_duration_since(at));
+        self.is_reopening = late.is_some_and(|late| demand == Demand::Wait || late >= MAX_DELAY);
+        Ok(if self.is_reopening {
+            Demand::Reopen
+        } else {
+            demand
         })
     }
 
@@ -215,6 +222,26 @@ mod tests {
         );
         assert!(received >= 400, "{received}");
         assert_eq!(last, Demand::Reopen);
+        let (_, last) = run(
+            &Silent::new(Some(Duration::from_secs(3600))),
+            0,
+            Duration::from_millis(50),
+        );
+        assert_eq!(last, Demand::Wait);
+    }
+
+    #[test]
+    fn 混ぜる処理が追いつかなくても開き直す() {
+        let silent = Silent::new(Some(Duration::ZERO));
+        let result = silent.run(8000, &mut |stream| {
+            assert_eq!(stream.demand()?, Demand::Reopen);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(stream.demand()?, Demand::Frames(80));
+            std::thread::sleep(MAX_DELAY);
+            assert_eq!(stream.demand()?, Demand::Reopen);
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
@@ -227,28 +254,35 @@ mod tests {
             // 機器を探し直す時間に当たる。
             std::thread::sleep(Duration::from_millis(7));
         }
+        let before = start.elapsed().as_millis() as u64 * 8;
         received += run(&silent, received, Duration::ZERO).0;
-        let elapsed = start.elapsed().as_millis() as u64 * 8;
+        let after = start.elapsed().as_millis() as u64 * 8;
         // 1ブロックに満たない端数だけが残る。
         assert!(
-            received <= elapsed + 80 && elapsed < received + 160,
-            "{received} {elapsed}"
+            received <= after + 80 && before < received + 80,
+            "{received} {before} {after}"
         );
     }
 
     #[test]
     fn 続きでなければ今から数える() {
+        let now = Instant::now();
+        let time = now + Duration::from_secs(10);
         let silent = Silent::new(None);
-        let now = Instant::now() + Duration::from_secs(10);
-        assert_eq!(silent.start(0, now), now);
-        let recent = now - MAX_DELAY;
-        let set = |time| *silent.lock() = Some(Mark { mixed: 80, time });
-        set(recent);
-        assert_eq!(silent.start(80, now), recent);
+        let set = || {
+            *silent.lock() = Some(Mark {
+                mixed: 80,
+                time: now,
+            })
+        };
+        assert_eq!(silent.start(0, time), time);
+        set();
+        assert_eq!(silent.start(80, time), now);
         // ほかの方式が、音を受け取った後。
-        assert_eq!(silent.start(81, now), now);
-        // 長く使わなかった後。
-        set(recent - Duration::from_millis(1));
-        assert_eq!(silent.start(80, now), now);
+        set();
+        assert_eq!(silent.start(81, time), time);
+        // 開き直すためではなく、出力を終えた後。
+        let (received, _) = run(&silent, 0, Duration::from_millis(50));
+        assert_eq!(silent.start(received, time), time);
     }
 }
