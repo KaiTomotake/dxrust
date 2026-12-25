@@ -46,15 +46,6 @@ impl Rigid {
             translation: self.translation + (next.translation - self.translation) * rate,
         }
     }
-
-    pub fn is_finite(&self) -> bool {
-        let QuaternionD { x, y, z, w } = self.rotation;
-        is_finite(self.translation) && [x, y, z, w].iter().all(|value| value.is_finite())
-    }
-}
-
-pub fn is_finite(VectorD { x, y, z }: VectorD) -> bool {
-    [x, y, z].iter().all(|value| value.is_finite())
 }
 
 pub fn rotate(rotation: QuaternionD, point: VectorD) -> VectorD {

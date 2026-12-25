@@ -3,6 +3,7 @@
 //! 剛体の運動の計算は[`world`]にあり、ここでは、モデルの剛体とフレームを対応させる。
 
 mod contact;
+mod forest;
 mod joint;
 mod math;
 mod shape;
@@ -27,6 +28,9 @@ use crate::{
 
 /// 1つのモデルで計算できる剛体の個数の上限。原典が使うBulletの設定と同じ。
 pub const MAX_BODY_NUM: usize = 2048;
+
+/// 1つのモデルで計算できるジョイントの個数の上限。
+pub const MAX_JOINT_NUM: usize = 8192;
 
 /// 1秒を分ける回数。
 pub const STEPS_PER_SECOND: u32 = 60;
@@ -155,7 +159,12 @@ impl PhysicsRig {
                 springs,
             })
         });
-        let joints = joints.collect();
+        let joints: Vec<_> = joints.collect();
+        if joints.len() > MAX_JOINT_NUM {
+            return Err(ModelError::TooLarge {
+                reason: "物理演算のジョイントの個数",
+            });
+        }
         Ok(Self {
             world: World::new(bodies, joints),
             links,
@@ -256,18 +265,48 @@ fn rotation_matrix(rotation: QuaternionD) -> MatrixD {
     MatrixD::from_axes(x, y, z, VectorD::new(0.0, 0.0, 0.0))
 }
 
-/// モデルを拡大する行列の、平均の倍率。計算に使えなければ`None`を返す。
-fn scale_of(model: &MatrixD) -> Option<f64> {
-    let [x, y, z] = axes_of(model);
-    let scale = x.cross(y).dot(z).abs().cbrt();
-    (scale > 1e-6 && scale < 1e6).then_some(scale)
+/// 物理演算を計算する空間でのモデルの姿勢と、その空間とワールド座標の関係。
+///
+/// 物理演算は、モデルを拡大や反転する前の大きさと形で計算する。剛体の形は、拡大や反転で変えられないためである。
+#[derive(Debug, Clone, Copy)]
+struct Space {
+    pose: Rigid,
+    /// モデルの原点の、ワールド座標での位置。
+    origin: VectorD,
+    /// モデルが反転しているか。反転していれば、ワールド座標のZ軸を反転した空間で計算する。反転したまま計算すると、
+    /// モデルを動かしたときに、剛体が遅れる向きが逆になる。
+    is_mirrored: bool,
 }
 
-/// モデルの大きさの倍率と位置。物理演算は、拡大する前の大きさで計算する。
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Unit {
-    scale: f64,
-    position: VectorD,
+impl Space {
+    /// `model`の平行移動は使わない。`pose`の位置は0にする。
+    ///
+    /// ワールド座標での移動や重力を、この空間での値に変える行列も返す。モデルをほとんど見えない大きさか、つぶれた形に
+    /// するときは、`None`を返す。
+    fn new(model: &MatrixD) -> Option<(Self, MatrixD)> {
+        let [x, y, z] = axes_of(model);
+        let determinant = x.cross(y).dot(z);
+        let scale = determinant.abs().cbrt();
+        if !(scale > 1e-6 && scale < 1e6) {
+            return None;
+        }
+        let is_mirrored = determinant < 0.0;
+        let zero = VectorD::new(0.0, 0.0, 0.0);
+        let side = if is_mirrored { -1.0 } else { 1.0 };
+        let mirror = MatrixD::scaling(VectorD::new(1.0, 1.0, side));
+        let linear = MatrixD::from_axes(x, y, z, zero) * mirror;
+        let rotation = decompose(&linear).rotation;
+        let from_world = mirror * linear.inverse()? * rotation_matrix(rotation);
+        let space = Self {
+            pose: Rigid {
+                rotation,
+                translation: zero,
+            },
+            origin: model.translation_element(),
+            is_mirrored,
+        };
+        Some((space, from_world))
+    }
 }
 
 /// 実時間で計算する、モデルの物理演算の状態です。
@@ -275,11 +314,13 @@ struct Unit {
 /// モデルごとに1つ作ります。[`ModelPhysics::calculate`]に、アニメーションで決まるフレームの姿勢を渡して時間を進めると、
 /// 剛体で動くフレームの姿勢を返します。
 ///
-/// モデルの大きさを変えたときは、拡大する前の大きさで計算し、結果を拡大します。大きさによらず、同じように動きます。
+/// 拡大や反転したモデルでは、拡大や反転する前の形で計算し、結果を拡大や反転します。大きさによらず、同じように動きます。
 pub struct ModelPhysics {
     rig: PhysicsRig,
-    unit: Option<Unit>,
-    needs_reset: bool,
+    /// ワールド座標での重力。
+    gravity: VectorD,
+    /// 前に計算したときの値。`None`なら、次の計算で、剛体をフレームの姿勢に合わせる。
+    space: Option<Space>,
 }
 
 impl std::fmt::Debug for ModelPhysics {
@@ -298,11 +339,11 @@ impl ModelPhysics {
     ///
     /// # Errors
     ///
-    /// 剛体が2048個を超えるとき: [`ModelError::TooLarge`]
+    /// 剛体が2048個か、ジョイントが8192個を超えるとき: [`ModelError::TooLarge`]
     ///
     /// # Panics
     ///
-    /// 剛体のフレームが`initial`にないとき。
+    /// 剛体のフレームが`initial`にないときと、ジョイントの剛体が`physics`にないとき。
     pub fn new(physics: &Physics, initial: &[MatrixD]) -> Result<Self, ModelError> {
         let initial = |frame: Option<usize>| {
             frame.map_or(Rigid::IDENTITY, |frame| Rigid {
@@ -310,24 +351,22 @@ impl ModelPhysics {
                 translation: initial[frame].translation_element(),
             })
         };
-        let mut rig = PhysicsRig::new(physics, initial, |_| true)?;
-        rig.world.gravity = VectorD::new(0.0, finite_or_zero(physics.world_gravity), 0.0);
         Ok(Self {
-            rig,
-            unit: None,
-            needs_reset: true,
+            rig: PhysicsRig::new(physics, initial, |_| true)?,
+            gravity: VectorD::new(0.0, finite_or_zero(physics.world_gravity), 0.0),
+            space: None,
         })
     }
 
     /// 重力を設定します。
     pub fn set_world_gravity(&mut self, gravity: Vector) {
         let [x, y, z] = to_array(gravity);
-        self.rig.world.gravity = VectorD::new(x, y, z);
+        self.gravity = VectorD::new(x, y, z);
     }
 
     /// 次に計算するときに、剛体をフレームの姿勢に合わせて、止まった状態から始めます。
     pub fn reset_state(&mut self) {
-        self.needs_reset = true;
+        self.space = None;
     }
 
     /// `time`秒だけ進めて、物理演算で動くフレームの番号と、フレームの座標をワールド座標に変える行列を返します。
@@ -347,34 +386,48 @@ impl ModelPhysics {
         model: &MatrixD,
         time: f64,
     ) -> Vec<(usize, MatrixD)> {
-        let Some(scale) = scale_of(model) else {
-            self.needs_reset = true;
+        let previous = self.space.take();
+        // 透視投影のような成分は使わない。
+        let [x, y, z] = axes_of(model);
+        let model = MatrixD::from_axes(x, y, z, model.translation_element());
+        let (Some((mut space, from_world)), Some(to_model)) = (Space::new(&model), model.inverse())
+        else {
             return Vec::new();
         };
-        let unit = Unit {
-            scale,
-            position: model.translation_element() * (1.0 / scale),
-        };
-        let bodies: Vec<_> = (self.rig.links.iter())
+        let world = &mut self.rig.world;
+        if let Some(previous) = previous {
+            // 動いた分だけを加えると、途中で大きさを変えても、剛体が振り回されない。
+            let motion = (space.origin - previous.origin).transform_sr(&from_world);
+            space.pose.translation = previous.pose.translation;
+            if space.is_mirrored != previous.is_mirrored {
+                world.move_with(&previous.pose, &space.pose);
+            }
+            space.pose.translation += motion;
+        }
+        // 倍率が軸ごとに違っても、重力の強さは変えない。
+        world.gravity = (self.gravity.transform_sr(&from_world).normalize())
+            .map_or(self.gravity, |direction| direction * self.gravity.size());
+
+        // モデルの座標での、フレームの姿勢。
+        let matrices: Vec<_> = (self.rig.links.iter())
             .map(|link| {
-                let matrix = link.frame.map_or(model, |frame| &frames[frame]);
-                let origin = link.offset.translation.transform(matrix);
-                let rotation = decompose(matrix).rotation;
-                Rigid {
-                    rotation: rotation * link.offset.rotation,
-                    translation: origin * (1.0 / scale),
-                }
+                link.frame
+                    .map_or(MatrixD::IDENTITY, |frame| frames[frame] * to_model)
             })
             .collect();
-        let world = &mut self.rig.world;
-        if self.needs_reset {
-            self.needs_reset = false;
+        let bodies: Vec<_> = (self.rig.links.iter().zip(&matrices))
+            .map(|(link, matrix)| {
+                let pose = Rigid {
+                    rotation: decompose(matrix).rotation * link.offset.rotation,
+                    translation: link.offset.translation.transform(matrix),
+                };
+                pose.then(&space.pose)
+            })
+            .collect();
+        if previous.is_none() {
             world.reset(&bodies);
-        } else if let Some(previous) = self.unit.filter(|previous| previous.scale != scale) {
-            // モデルに対する剛体の位置を保つ。
-            world.translate(previous.position * (previous.scale / scale) - previous.position);
         }
-        self.unit = Some(unit);
+        self.space = Some(space);
         if time > 0.0 {
             let time = time.min(Self::MAX_TIME);
             // 16.67ミリ秒のように、丸めた時間を2回に分けない。
@@ -382,16 +435,16 @@ impl ModelPhysics {
             world.advance(&bodies, time, step_num as u32);
         }
 
-        (self.rig.links.iter().enumerate())
-            .filter(|(_, link)| link.drives)
-            .filter_map(|(body, link)| {
+        (self.rig.links.iter().zip(&matrices).enumerate())
+            .filter(|(_, (link, _))| link.drives)
+            .filter_map(|(body, (link, matrix))| {
                 let frame = link.frame?;
-                let pose = self.rig.world.pose(body);
+                let pose = self.rig.world.pose(body).relative_to(&space.pose);
                 let rotation = pose.rotation * link.offset.rotation.conjugate();
-                let matrix = decompose(&frames[frame]).stretch * rotation_matrix(rotation);
+                let matrix = decompose(matrix).stretch * rotation_matrix(rotation);
                 let origin = link.offset.translation.transform_sr(&matrix);
-                let position = pose.translation * scale - origin;
-                Some((frame, matrix * MatrixD::translation(position)))
+                let position = pose.translation - origin;
+                Some((frame, matrix * MatrixD::translation(position) * model))
             })
             .collect()
     }

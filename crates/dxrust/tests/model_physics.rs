@@ -505,12 +505,39 @@ fn ジョイントは初期状態の姿勢でつなぐ() {
         spring_position: Vector::default(),
         spring_rotation: Vector::default(),
     }];
-    let model = load(&dx, source);
+    let model = load(&dx, source.clone());
     // 最初の計算の前に動かしても、初期状態のとおりにつながる。
     let offset = v(100.0, 20.0, 0.0);
     dx.set_model_position(&model, offset).unwrap();
     dx.model_physics_calculation(&model, 1000.0).unwrap();
     assert_near(position(&dx, &model), START + offset, GRAVITY * H * H);
+
+    // 最初の計算の前に、つながれたフレームだけを動かしても、つなぐ位置は変わらない。
+    let model = load(&dx, source);
+    let shifted = MatrixD::translation(v(4.0, 5.0, 0.0));
+    dx.set_model_frame_user_local_matrix(&model, FALLING, shifted)
+        .unwrap();
+    assert_near(position(&dx, &model), START + v(1.0, 0.0, 0.0), 1e-6);
+    dx.model_physics_calculation(&model, 1000.0).unwrap();
+    assert_near(position(&dx, &model), START, GRAVITY * H * H);
+    dx.end().unwrap();
+}
+
+#[test]
+fn 拡大や反転したモデルは元の形と同じ速さで落ちる() {
+    let _lock = common::lock();
+    let (dx, model) = init();
+    for scale in [v(2.0, 2.0, 2.0), v(-1.0, 1.0, 1.0)] {
+        dx.set_model_scale(&model, scale.to_f32()).unwrap();
+        dx.model_physics_reset_state(&model).unwrap();
+        dx.model_physics_calculation(&model, 1000.0).unwrap();
+        let start = v(START.x * scale.x, START.y * scale.y, START.z * scale.z);
+        let actual = position(&dx, &model);
+        assert_fallen(actual, start, DOWN * scale.y, 1.0);
+        // すべてのフレームの行列を使う描画の結果と、1つのフレームの行列は、同じ姿勢を表す。
+        let child = dx.model_frame_position(&model, CHILD).unwrap();
+        assert_near(child, actual + v(0.0, 2.0 * scale.y, 0.0), 1e-5);
+    }
     dx.end().unwrap();
 }
 

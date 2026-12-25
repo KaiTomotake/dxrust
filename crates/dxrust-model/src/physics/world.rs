@@ -4,7 +4,8 @@
 //!
 //! 1. 重力と減衰で速度を変え、その速度で触れ得る接点を探す。
 //! 2. ジョイントと接点の条件を満たす速度を、力積を順に加えて繰り返し求める。範囲の外に出た分を戻す速度も加える。
-//!    1つのジョイントの6つの軸の条件は、同時に解く([`JointRows`])。
+//!    木の形につながるジョイントの条件は、すべて同時に解く([`Forest`])。輪を作るジョイントは、1つずつ、6つの軸の条件を
+//!    同時に解く([`JointRows`])。
 //! 3. 剛体を動かす。
 //! 4. 範囲の外に出た分を戻すために加えた速度を、力積を順に加えて取り除く。
 //! 5. ぶつかった剛体を跳ね返らせる。
@@ -17,11 +18,12 @@ use dxrust_core::math::{QuaternionD, VectorD};
 
 use super::{
     contact::{Collider, Point, Points, collide},
-    joint::{JointRows, Limit, Spring},
+    forest::{Forest, ForestSolver},
+    joint::{JointRows, Limit, Spring, State},
     math::{Basis, Symmetric, tangents},
     shape::Shape,
 };
-use crate::rigid::{Rigid, is_finite, normalize, rotation_vector};
+use crate::rigid::{Rigid, normalize, rotate, rotation_vector};
 
 const ZERO: VectorD = VectorD::new(0.0, 0.0, 0.0);
 
@@ -52,6 +54,24 @@ const STIFF_SPRING: f64 = 0.5;
 /// 1回の計算で調べる、触れ得る剛体の組の個数の上限。
 const MAX_PAIR_NUM: usize = 1 << 15;
 
+// 計算の量。数え方は[`World::work`]を参照。
+
+/// 1回の計算での、剛体ごとの量。
+const BODY_WORK: u64 = 20;
+/// 1回の計算での、ジョイントごとの量。力積を加える計算は除く。
+const JOINT_WORK: u64 = 100;
+/// 木の剛体を1回解く量。
+const NODE_WORK: u64 = 60;
+/// 輪を作るジョイントを1回解く量。
+const LOOP_WORK: u64 = 40;
+/// 触れ得る剛体の組ごとの量。
+const PAIR_WORK: u64 = 100;
+/// 接点の準備の量と、接点を1回解く量。
+const CONTACT_WORK: [u64; 2] = [40, 5];
+
+/// 位置と速度の大きさの上限。これを超えるのは、値が壊れたモデルだけである。
+const MAX_VALUE: f64 = 1e15;
+
 /// 剛体の性質。
 #[derive(Debug, Clone, Copy)]
 pub struct BodySetting {
@@ -79,6 +99,8 @@ pub struct Body {
     /// 剛体の軸ごとの、慣性モーメントの逆数。
     inverse_inertia: [f64; 3],
     basis: Basis,
+    /// 質量と、軸ごとの慣性モーメントの、逆数の平方根。
+    scale: (f64, [f64; 3]),
     /// ワールド座標での、慣性モーメントの逆行列。
     world_inverse_inertia: Symmetric,
 }
@@ -86,6 +108,15 @@ pub struct Body {
 impl Body {
     fn is_dynamic(&self) -> bool {
         self.inverse_mass > 0.0
+    }
+
+    /// 位置と速度を、計算に使えるか。
+    fn is_usable(&self) -> bool {
+        let is_small = |vector: VectorD| vector.size() <= MAX_VALUE;
+        is_small(self.pose.translation)
+            && is_small(self.linear)
+            && is_small(self.angular)
+            && normalize(self.pose.rotation).is_some()
     }
 
     fn stop(&mut self) {
@@ -110,6 +141,31 @@ impl Body {
         }
     }
 
+    /// 速度に掛けるベクトルを、質量と慣性モーメントが1になるように変えた速度に掛けるものに変える。
+    ///
+    /// 変えた速度の成分は、移動のX、Y、Zと、剛体の軸の周りの回転のX、Y、Zの順に並ぶ。
+    pub fn scale_row(&self, linear: VectorD, angular: VectorD) -> [f64; 6] {
+        let (mass, inertia) = self.scale;
+        let VectorD { x, y, z } = linear * mass;
+        let [turn_x, turn_y, turn_z] = self.basis.apply_inverse(angular);
+        let [scale_x, scale_y, scale_z] = inertia;
+        [
+            x,
+            y,
+            z,
+            turn_x * scale_x,
+            turn_y * scale_y,
+            turn_z * scale_z,
+        ]
+    }
+
+    /// [`Body::scale_row`]で変えた座標での、速度の変化を加える。
+    pub fn add_scaled(&mut self, &[x, y, z, turn_x, turn_y, turn_z]: &[f64; 6]) {
+        let (mass, [scale_x, scale_y, scale_z]) = self.scale;
+        self.linear += VectorD::new(x, y, z) * mass;
+        self.angular += (self.basis).apply([turn_x * scale_x, turn_y * scale_y, turn_z * scale_z]);
+    }
+
     /// 1秒動く間に、形のどこかが動く長さの上限。
     fn reach(&self, extent: VectorD) -> f64 {
         self.linear.size() + self.angular.size() * extent.size()
@@ -130,8 +186,8 @@ pub struct JointSetting {
 
 struct Joint {
     setting: JointSetting,
-    /// 前の計算で、軸ごとに加えた力積。
-    impulses: [f64; 6],
+    /// 前の計算で、制限に触れた軸。
+    states: [State; 6],
 }
 
 /// 2つの剛体の速度の1つの成分と、それを変える力積。
@@ -256,6 +312,7 @@ struct ContactMemory {
 pub struct World {
     bodies: Vec<Body>,
     joints: Vec<Joint>,
+    forest: Forest,
     pub gravity: VectorD,
     /// 剛体の番号の順に並ぶ。
     contacts: Vec<ContactMemory>,
@@ -276,16 +333,17 @@ impl World {
         };
         let bodies: Vec<_> = (bodies.into_iter())
             .map(|(setting, pose)| {
+                let inverse_mass = inverse(setting.mass);
+                let inverse_inertia =
+                    (setting.shape.inertia()).map(|inertia| inverse(inertia * setting.mass));
                 let mut body = Body {
                     setting,
                     pose,
                     linear: ZERO,
                     angular: ZERO,
-                    inverse_mass: inverse(setting.mass),
-                    inverse_inertia: setting
-                        .shape
-                        .inertia()
-                        .map(|inertia| inverse(inertia * setting.mass)),
+                    inverse_mass,
+                    inverse_inertia,
+                    scale: (inverse_mass.sqrt(), inverse_inertia.map(f64::sqrt)),
                     basis: Basis::new(pose.rotation),
                     world_inverse_inertia: Symmetric::ZERO,
                 };
@@ -293,17 +351,28 @@ impl World {
                 body
             })
             .collect();
-        let joints = (joints.into_iter())
+        let joints: Vec<_> = (joints.into_iter())
             // 力で動く剛体がなければ、つなぐ意味がない。
             .filter(|joint| joint.bodies.iter().any(|&body| bodies[body].is_dynamic()))
             .map(|setting| Joint {
                 setting,
-                impulses: [0.0; 6],
+                states: [State::Free; 6],
             })
             .collect();
+        let is_dynamic: Vec<_> = bodies.iter().map(Body::is_dynamic).collect();
+        let links: Vec<_> = (joints.iter())
+            .map(|joint| {
+                let is_fixed =
+                    |limit: &&Option<(f64, f64)>| limit.is_some_and(|(min, max)| min == max);
+                let fixed_num = joint.setting.limits.iter().filter(is_fixed).count();
+                (joint.setting.bodies, fixed_num)
+            })
+            .collect();
+        let forest = Forest::new(&is_dynamic, &links);
         Self {
             bodies,
             joints,
+            forest,
             gravity: ZERO,
             contacts: Vec::new(),
             work: 0,
@@ -314,20 +383,27 @@ impl World {
         &self.bodies[body].pose
     }
 
-    /// これまでの計算の量。力積の1つの計算を1と数える。かかる時間に、ほぼ比例する。
+    /// これまでの計算の量。かかる時間にほぼ比例し、1は約10ナノ秒に当たる。
     pub fn work(&self) -> u64 {
         self.work
     }
 
     /// [`World::advance`]で`step_num`回進めるときに、少なくともかかる計算の量。
     pub fn min_work(&self, step_num: u64) -> u64 {
-        (self.solver_work(0) * u64::from(SUBSTEP_NUM)).saturating_mul(step_num)
+        let solve_num = if self.forest.loops().is_empty() {
+            2
+        } else {
+            ITERATION_NUM + RELAX_ITERATION_NUM
+        };
+        let work = self.step_work(solve_num) + (solve_num * self.forest.len()) as u64 * NODE_WORK;
+        (work * u64::from(SUBSTEP_NUM)).saturating_mul(step_num)
     }
 
-    fn solver_work(&self, contact_num: usize) -> u64 {
-        // ジョイントの6つの軸を合わせた計算は、接点の3つの向きの計算の約4倍の時間がかかる。
-        let row_num = self.joints.len() * 12 + contact_num * 3;
-        (self.bodies.len() + row_num * (ITERATION_NUM + RELAX_ITERATION_NUM)) as u64
+    /// 接点と木の計算を除く、1回の計算の量。`solve_num`は、力積を加える繰り返しの回数。
+    fn step_work(&self, solve_num: usize) -> u64 {
+        self.bodies.len() as u64 * BODY_WORK
+            + self.joints.len() as u64 * JOINT_WORK
+            + (solve_num * self.forest.loops().len()) as u64 * LOOP_WORK
     }
 
     /// 剛体を`poses`の姿勢にして、止める。
@@ -339,22 +415,27 @@ impl World {
         }
         self.contacts.clear();
         for joint in &mut self.joints {
-            joint.impulses = [0.0; 6];
+            joint.states = [State::Free; 6];
         }
     }
 
-    /// すべての剛体を、速度を変えずに`offset`だけ動かす。
-    pub fn translate(&mut self, offset: VectorD) {
+    /// `from`にある座標軸が`to`に動くのに付けて、すべての剛体を動かす。速度も一緒に回す。
+    pub fn move_with(&mut self, from: &Rigid, to: &Rigid) {
+        let rotation = to.rotation * from.rotation.conjugate();
         for body in &mut self.bodies {
-            body.pose.translation += offset;
+            body.pose = body.pose.relative_to(from).then(to);
+            body.linear = rotate(rotation, body.linear);
+            body.angular = rotate(rotation, body.angular);
+            body.update_basis();
         }
+        self.contacts.clear();
     }
 
     /// `time`秒を`step_num`回の計算に分けて進める。1回の計算は、さらに[`SUBSTEP_NUM`]回に分ける。
     ///
     /// 力で動かない剛体は、`poses`の姿勢まで動かす。
     ///
-    /// 計算の結果が表せない値になった剛体は、`poses`の姿勢に戻す。
+    /// 位置や速度が[`MAX_VALUE`]を超えた剛体は、`poses`の姿勢に戻す。
     pub fn advance(&mut self, poses: &[Rigid], time: f64, step_num: u32) {
         let step_num = step_num.saturating_mul(SUBSTEP_NUM);
         let step = time / f64::from(step_num);
@@ -373,7 +454,7 @@ impl World {
             };
             self.step(target, step);
             for (body, pose) in self.bodies.iter_mut().zip(poses) {
-                if !(body.pose.is_finite() && is_finite(body.linear) && is_finite(body.angular)) {
+                if !body.is_usable() {
                     body.pose = *pose;
                     body.stop();
                 }
@@ -399,24 +480,28 @@ impl World {
 
         let mut contacts = self.contact_rows(step);
         let mut joints = self.joint_rows(step);
-        self.work += self.solver_work(contacts.len());
 
         let bodies = &mut self.bodies;
-        for joint in &joints {
-            joint.push(bodies, joint.impulses);
-        }
         for contact in &contacts {
             for row in contact.tangents.iter().chain([&contact.normal]) {
                 row.push(bodies, row.impulse);
             }
         }
-        for _ in 0..ITERATION_NUM {
-            for joint in &mut joints {
-                joint.solve(bodies, inverse_step, CORRECTION_RATE);
-            }
-            for contact in &mut contacts {
-                contact.solve(bodies, inverse_step, CORRECTION_RATE);
-            }
+        let mut forest = self.forest.solver(bodies, &joints);
+        // 木だけなら、1回で条件を満たす。
+        let is_exact = contacts.is_empty() && self.forest.loops().is_empty();
+        let repeat = |num: usize| if is_exact { 1 } else { num };
+        let mut node_num = 0;
+        for _ in 0..repeat(ITERATION_NUM) {
+            node_num += solve(
+                bodies,
+                &mut forest,
+                self.forest.loops(),
+                &mut joints,
+                &mut contacts,
+                inverse_step,
+                CORRECTION_RATE,
+            );
         }
 
         // 動いた後の、制限までの長さと接点の距離。
@@ -437,13 +522,16 @@ impl World {
             body.pose.rotation = normalize(rotation).unwrap_or(rotation);
         }
 
-        for _ in 0..RELAX_ITERATION_NUM {
-            for joint in &mut joints {
-                joint.solve(bodies, inverse_step, 0.0);
-            }
-            for contact in &mut contacts {
-                contact.solve(bodies, inverse_step, 0.0);
-            }
+        for _ in 0..repeat(RELAX_ITERATION_NUM) {
+            node_num += solve(
+                bodies,
+                &mut forest,
+                self.forest.loops(),
+                &mut joints,
+                &mut contacts,
+                inverse_step,
+                0.0,
+            );
         }
         // 重力で1回に増える速さより遅くぶつかった剛体は、止まっているとみなす。
         let threshold = 2.0 * self.gravity.size() * step;
@@ -456,8 +544,12 @@ impl World {
             }
         }
 
+        let solve_num = repeat(ITERATION_NUM) + repeat(RELAX_ITERATION_NUM);
+        self.work += self.step_work(solve_num)
+            + node_num as u64 * NODE_WORK
+            + (solve_num * contacts.len()) as u64 * CONTACT_WORK[1];
         for joint in &joints {
-            self.joints[joint.number].impulses = joint.impulses;
+            self.joints[joint.number].states = joint.states;
         }
         self.contacts.clear();
         self.contacts.extend(contacts.iter().map(|contact| {
@@ -535,7 +627,6 @@ impl World {
         for (pair, margin) in self.pairs(step) {
             let [a, b] = pair.map(|index| &self.bodies[index]);
             collide(&a.collider(), &b.collider(), margin, &mut found);
-            self.work += 10;
             let start = (self.contacts).partition_point(|memory| memory.bodies < pair);
             let memories = &self.contacts[start..];
             let num = memories.partition_point(|memory| memory.bodies == pair);
@@ -582,6 +673,7 @@ impl World {
                 }
                 rows.push(contact);
             }
+            self.work += PAIR_WORK + found.points.len() as u64 * CONTACT_WORK[0];
         }
         rows
     }
@@ -610,7 +702,7 @@ impl World {
                 if stiffness > 0.0 {
                     // 角振動数と時間の刻みの積の2乗。
                     let square = stiffness * row.response * step * step;
-                    let implicit = (1.0 - STIFF_SPRING / square).max(0.0) / 2.0;
+                    let implicit = (1.0 - STIFF_SPRING / square).max(0.0);
                     if implicit > 0.0 {
                         springs[index] = Some(Spring {
                             softness: 1.0 / (implicit * step * step * stiffness),
@@ -635,19 +727,33 @@ impl World {
                     }
                 });
             }
-            joints.push(JointRows::new(
-                number,
-                rows,
-                limits,
-                springs,
-                joint.impulses,
-            ));
+            joints.push(JointRows::new(number, rows, limits, springs, joint.states));
         }
         for (row, impulse) in pushes {
             row.push(&mut self.bodies, impulse);
         }
         joints
     }
+}
+
+/// すべての条件を1回ずつ解く。木の剛体を解いた回数を返す。
+fn solve(
+    bodies: &mut [Body],
+    forest: &mut ForestSolver<'_>,
+    loops: &[usize],
+    joints: &mut [JointRows],
+    contacts: &mut [ContactRow],
+    inverse_step: f64,
+    correction: f64,
+) -> usize {
+    for contact in contacts {
+        contact.solve(bodies, inverse_step, correction);
+    }
+    for &index in loops {
+        joints[index].solve(bodies, inverse_step, correction);
+    }
+    // つなぎ目のずれが最も目立つので、最後に解く。
+    forest.solve(bodies, joints, inverse_step, correction)
 }
 
 /// ジョイントの1つの軸。
@@ -807,66 +913,145 @@ mod tests {
         (bodies, rows)
     }
 
-    /// 解いた結果が、制限とばねの条件をすべて満たすかを調べる。
+    /// ばらばらな値の制限とばね。
+    fn random_limits(numbers: &mut Numbers) -> ([Option<Limit>; 6], [Option<Spring>; 6]) {
+        let limits = std::array::from_fn(|axis| {
+            (axis != 5).then(|| {
+                let [min, max] = [0.0, 1.0].map(|start| 0.01 * (start + numbers.next()));
+                Limit {
+                    // 下限が上限より大きくならないようにする。
+                    room: [min, max.max(0.001 - min)],
+                    rate: 1.0 + 0.5 * numbers.next(),
+                    is_fixed: false,
+                }
+            })
+        });
+        let springs = std::array::from_fn(|axis| {
+            (axis % 2 == 1).then(|| Spring {
+                softness: 1.0 + 0.9 * numbers.next(),
+                bias: 5.0 * numbers.next(),
+            })
+        });
+        (limits, springs)
+    }
+
+    /// 解いた結果が、制限とばねの条件をすべて満たすかを調べる。下限、上限、制限のない所にある軸の個数を数える。
+    fn check_joint(
+        joint: &JointRows,
+        rows: &[Row; 6],
+        (limits, springs): &([Option<Limit>; 6], [Option<Spring>; 6]),
+        bodies: &[Body],
+        correction: f64,
+        counts: &mut [i32; 3],
+    ) {
+        for axis in 0..6 {
+            let velocity = rows[axis].velocity(bodies);
+            let spring =
+                springs[axis].map_or(0.0, |spring| -(velocity + spring.bias) / spring.softness);
+            // 制限が加えた力積。
+            let push = joint.impulses[axis] - spring;
+            let Some(limit) = limits[axis] else {
+                assert!(push.abs() < 1e-6, "{push}");
+                counts[2] += 1;
+                continue;
+            };
+            let speed = |room: f64| {
+                let rate = if room < 0.0 { correction } else { 1.0 };
+                room * rate * INVERSE_STEP * limit.rate
+            };
+            let [min, max] = [-speed(limit.room[0]), speed(limit.room[1])];
+            assert!(velocity > min - 1e-6, "{velocity} {min}");
+            assert!(velocity < max + 1e-6, "{velocity} {max}");
+            if push > 1e-6 {
+                assert!((velocity - min).abs() < 1e-6, "{velocity} {min} {push}");
+                counts[0] += 1;
+            } else if push < -1e-6 {
+                assert!((velocity - max).abs() < 1e-6, "{velocity} {max} {push}");
+                counts[1] += 1;
+            } else {
+                counts[2] += 1;
+            }
+        }
+    }
+
     #[test]
     fn ジョイントの力積は制限とばねの条件を同時に満たす() {
         let mut numbers = Numbers(1);
-        // 下限、上限、制限のない所にある軸の個数。
         let mut counts = [0; 3];
         for _ in 0..300 {
             let (mut bodies, rows) = random_rows(&mut numbers);
-            let limits: [_; 6] = std::array::from_fn(|axis| {
-                (axis != 5).then(|| Limit {
-                    room: [0.0, 1.0].map(|start| 0.01 * (start + numbers.next())),
-                    rate: 1.0 + 0.5 * numbers.next(),
-                    is_fixed: false,
-                })
-            });
-            let springs: [_; 6] = std::array::from_fn(|axis| {
-                (axis % 2 == 1).then(|| Spring {
-                    softness: 1.0 + 0.9 * numbers.next(),
-                    bias: 5.0 * numbers.next(),
-                })
-            });
-            // 下限が上限より大きくならないようにする。
-            let limits = limits.map(|limit| {
-                limit.map(|limit| Limit {
-                    room: [limit.room[0], limit.room[1].max(0.001 - limit.room[0])],
-                    ..limit
-                })
-            });
+            let settings = random_limits(&mut numbers);
             let start = std::array::from_fn(|_| numbers.next());
-            let mut joint = JointRows::new(0, rows, limits, springs, start);
+            let mut joint = JointRows::new(0, rows, settings.0, settings.1, [State::Free; 6]);
+            joint.impulses = start;
             joint.push(&mut bodies, start);
             for correction in [0.2, 0.0] {
                 joint.solve(&mut bodies, INVERSE_STEP, correction);
-                for axis in 0..6 {
-                    let velocity = rows[axis].velocity(&bodies);
-                    let spring = springs[axis]
-                        .map_or(0.0, |spring| -(velocity + spring.bias) / spring.softness);
-                    // 制限が加えた力積。
-                    let push = joint.impulses[axis] - spring;
-                    let Some(limit) = limits[axis] else {
-                        assert!(push.abs() < 1e-6, "{push}");
-                        counts[2] += 1;
-                        continue;
-                    };
-                    let speed = |room: f64| {
-                        let rate = if room < 0.0 { correction } else { 1.0 };
-                        room * rate * INVERSE_STEP * limit.rate
-                    };
-                    let [min, max] = [-speed(limit.room[0]), speed(limit.room[1])];
-                    assert!(velocity > min - 1e-6, "{velocity} {min}");
-                    assert!(velocity < max + 1e-6, "{velocity} {max}");
-                    if push > 1e-6 {
-                        assert!((velocity - min).abs() < 1e-6, "{velocity} {min} {push}");
-                        counts[0] += 1;
-                    } else if push < -1e-6 {
-                        assert!((velocity - max).abs() < 1e-6, "{velocity} {max} {push}");
-                        counts[1] += 1;
-                    } else {
-                        counts[2] += 1;
-                    }
+                check_joint(&joint, &rows, &settings, &bodies, correction, &mut counts);
+            }
+        }
+        assert!(counts.iter().all(|&count| count > 100), "{counts:?}");
+    }
+
+    #[test]
+    fn 木の形につながるすべてのジョイントの条件を同時に満たす() {
+        // 0番と1番は力で動かない。5番から先は、動かない剛体につながらない。枝分かれと、逆の向きのジョイントを含む。
+        let links = [[0, 2], [3, 2], [2, 4], [1, 9], [5, 6], [7, 6], [6, 8]];
+        let mut numbers = Numbers(1);
+        let mut counts = [0; 3];
+        for _ in 0..60 {
+            let settings: Vec<_> = (0..10)
+                .map(|index| {
+                    let size = [(); 3].map(|()| (1.0 + 0.5 * numbers.next()) as f32);
+                    let mut setting = setting(RigidBodyShape::Box, size);
+                    setting.mass = if index < 2 { 0.0 } else { 2.0 + numbers.next() };
+                    let rotation = rotation_vector(numbers.vector());
+                    let translation = numbers.vector();
+                    (
+                        setting,
+                        Rigid {
+                            rotation,
+                            translation,
+                        },
+                    )
+                })
+                .collect();
+            let mut bodies = World::new(settings, Vec::new()).bodies;
+            for body in &mut bodies {
+                body.linear = numbers.vector() * 5.0;
+                body.angular = numbers.vector() * 5.0;
+            }
+            let rows = links.map(|link| {
+                std::array::from_fn(|_| {
+                    let arms = [numbers.vector(), numbers.vector()];
+                    Row::new(&bodies, link, numbers.vector(), arms)
+                })
+            });
+            let settings = links.map(|_| random_limits(&mut numbers));
+            let mut joints: Vec<_> = (rows.iter().zip(&settings).enumerate())
+                .map(|(number, (rows, (limits, springs)))| {
+                    JointRows::new(number, *rows, *limits, *springs, [State::Free; 6])
+                })
+                .collect();
+            let is_dynamic: Vec<_> = bodies.iter().map(Body::is_dynamic).collect();
+            let forest = Forest::new(&is_dynamic, &links.map(|link| (link, 0)));
+            assert_eq!((forest.len(), forest.loops()), (8, &[][..]));
+
+            let start = bodies.clone();
+            let mut solver = forest.solver(&bodies, &joints);
+            for correction in [0.2, 0.0] {
+                solver.solve(&mut bodies, &mut joints, INVERSE_STEP, correction);
+                for ((joint, rows), settings) in joints.iter().zip(&rows).zip(&settings) {
+                    check_joint(joint, rows, settings, &bodies, correction, &mut counts);
+                }
+                // 速度は、力積の合計を1つずつ加えたときと同じになる。
+                let mut expected = start.clone();
+                for joint in &joints {
+                    joint.push(&mut expected, joint.impulses);
+                }
+                for (body, expected) in bodies.iter().zip(&expected) {
+                    assert!((body.linear - expected.linear).size() < 1e-6);
+                    assert!((body.angular - expected.angular).size() < 1e-6);
                 }
             }
         }
@@ -874,11 +1059,42 @@ mod tests {
     }
 
     #[test]
+    fn 輪を作るジョイントのうち固定した軸の少ないものを木から外す() {
+        let is_dynamic = [false, true, true, true, false];
+        // 0番と4番は、どちらも力で動かないので、1番から3番までと合わせて輪になる。
+        let joints = [([0, 1], 3), ([1, 2], 2), ([3, 2], 6), ([3, 4], 3)];
+        let forest = Forest::new(&is_dynamic, &joints);
+        assert_eq!((forest.len(), forest.loops()), (3, &[1][..]));
+        // 同じ剛体をつなぐ2つ目のジョイント。個数が同じなら、後のものを外す。
+        let forest = Forest::new(&is_dynamic, &[([1, 2], 3), ([2, 1], 3), ([2, 3], 3)]);
+        assert_eq!((forest.len(), forest.loops()), (3, &[1][..]));
+
+        // 動ける範囲のある軸は、固定した軸に数えない。
+        let ball = setting(RigidBodyShape::Sphere, [1.0, 0.0, 0.0]);
+        let joints = [0.1, 0.0].map(|max| JointSetting {
+            bodies: [0, 1],
+            frames: [Rigid::IDENTITY; 2],
+            limits: [Some((0.0, max)); 6],
+            springs: [0.0; 6],
+        });
+        let world = World::new(vec![(ball, Rigid::IDENTITY); 2], joints.into());
+        assert_eq!(world.forest.loops(), [0]);
+    }
+
+    #[test]
     fn 向きのそろった軸があっても力積が大きくならない() {
         let mut numbers = Numbers(1);
         for _ in 0..50 {
             let (mut bodies, mut rows) = random_rows(&mut numbers);
-            rows[3] = rows[1];
+            // 2つの軸の間の向き。
+            let mix = |a: VectorD, b: VectorD| a * 0.7 + b * 0.3;
+            let [one, two] = [rows[1], rows[2]];
+            rows[3] = Row {
+                linear: mix(one.linear, two.linear),
+                angular: std::array::from_fn(|side| mix(one.angular[side], two.angular[side])),
+                turned: std::array::from_fn(|side| mix(one.turned[side], two.turned[side])),
+                ..one
+            };
             // 同時には満たせない条件。
             let limits = std::array::from_fn(|axis| {
                 Some(Limit {
@@ -887,7 +1103,7 @@ mod tests {
                     is_fixed: true,
                 })
             });
-            let mut joint = JointRows::new(0, rows, limits, [None; 6], [0.0; 6]);
+            let mut joint = JointRows::new(0, rows, limits, [None; 6], [State::Free; 6]);
             joint.solve(&mut bodies, INVERSE_STEP, 0.2);
             assert!(joint.impulses.iter().all(|impulse| impulse.abs() < 1e4));
         }
@@ -905,7 +1121,7 @@ mod tests {
                 is_fixed: true,
             });
             let mut bodies = bodies.clone();
-            let mut joint = JointRows::new(0, rows, limits, [None; 6], [0.0; 6]);
+            let mut joint = JointRows::new(0, rows, limits, [None; 6], [State::Free; 6]);
             for (correction, expected) in [(0.2, -0.2 * error * INVERSE_STEP), (0.0, 0.0)] {
                 joint.solve(&mut bodies, INVERSE_STEP, correction);
                 let velocity = rows[2].velocity(&bodies);
@@ -924,7 +1140,7 @@ mod tests {
             is_fixed: false,
         };
         let limits = [Some(limit); 6];
-        let mut joint = JointRows::new(0, rows, limits, [None; 6], [0.0; 6]);
+        let mut joint = JointRows::new(0, rows, limits, [None; 6], [State::Free; 6]);
         joint.update_positions(&bodies, STEP);
         // 動いた後は、下限と上限の位置で止まる速さが、残りの長さから決まる。
         for (axis, row) in rows.iter().enumerate() {
@@ -970,11 +1186,18 @@ mod tests {
             springs: [0.0; 6],
         };
         // 40回の計算で、2つの剛体を動かす。
-        assert_eq!(work(9.0, vec![]), (80, 80));
-        // ジョイントは12、接点は3の力積の計算を、4回繰り返す。
-        assert_eq!(work(9.0, vec![joint]), (40 * 50, 40 * 50));
-        // 組を探すのに1、接点を探すのに10かかる。
-        assert_eq!(work(2.0, vec![]), (80, 40 * (2 + 1 + 10 + 12)));
+        let bodies = 2 * BODY_WORK;
+        assert_eq!(work(9.0, vec![]), (40 * bodies, 40 * bodies));
+        // 木の2つの剛体を、動かす前と後の2回解く。
+        let expected = 40 * (bodies + JOINT_WORK + 2 * 2 * NODE_WORK);
+        assert_eq!(work(9.0, vec![joint]), (expected, expected));
+        // 輪があれば、2回ずつ繰り返す。
+        let expected = 40 * (bodies + 2 * JOINT_WORK + 4 * (LOOP_WORK + 2 * NODE_WORK));
+        assert_eq!(work(9.0, vec![joint; 2]), (expected, expected));
+        // 組を探すのに1、接点を探すのに`PAIR_WORK`かかる。
+        let contact = CONTACT_WORK[0] + 4 * CONTACT_WORK[1];
+        let expected = 40 * (bodies + 1 + PAIR_WORK + contact);
+        assert_eq!(work(2.0, vec![]), (40 * bodies, expected));
     }
 
     #[test]
@@ -982,6 +1205,8 @@ mod tests {
         let ball = setting(RigidBodyShape::Sphere, [1.0, 0.0, 0.0]);
         for (linear, angular) in [
             (VectorD::new(f64::MAX, 0.0, 0.0), ZERO),
+            (VectorD::new(1e13, 0.0, 0.0), ZERO),
+            (ZERO, VectorD::new(0.0, 1e16, 0.0)),
             (ZERO, VectorD::new(0.0, f64::NAN, 0.0)),
         ] {
             let mut world = world(vec![(ball, Rigid::IDENTITY)], ZERO);
@@ -991,6 +1216,9 @@ mod tests {
             world.advance(&[pose], 1.0 / 60.0, 1);
             assert_eq!(*world.pose(0), pose);
         }
+        let mut world = world(vec![(ball, at(1e16, 0.0, 0.0))], ZERO);
+        world.advance(&[Rigid::IDENTITY], 1.0 / 60.0, 1);
+        assert_eq!(*world.pose(0), Rigid::IDENTITY);
     }
 
     /// 1回の計算で相手を越えて進む速い剛体が、触れずに横を通る。

@@ -20,7 +20,7 @@
 | `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す。RGBへの変換は`rgb.rs`、映像の時刻に合わせた音声の読み取りは`sound.rs` |
 | `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、フレームの検索や範囲は`frame.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
 | `crates/dxrust-model/src/animation/` | アニメーションとシェイプの計算。取り付けたアニメーションの状態は`attach.rs`、キーの補間は`key.rs`、フレームの姿勢と合成は`pose.rs`、シェイプの強さと頂点の変化は`shape.rs` |
-| `crates/dxrust-model/src/physics/` | 物理演算。剛体とフレームの対応と、実行中に計算する`ModelPhysics`は`mod.rs`、時間を進める処理は`world.rs`、関節は`joint.rs`、形は`shape.rs`、接触の検出は`contact.rs` |
+| `crates/dxrust-model/src/physics/` | 物理演算。剛体とフレームの対応と、実行中に計算する`ModelPhysics`は`mod.rs`、時間を進める処理は`world.rs`、木の形につながる関節の計算は`forest.rs`、1つの関節は`joint.rs`、形は`shape.rs`、接触の検出は`contact.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
 | `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、PMXは`pmx.rs`、両方に共通する処理は`mmd.rs`、VMDは`vmd.rs`、MMDの形式のIKと付与は`mmd_ik.rs`、剛体の読み込みと、読み込むときの物理演算は`mmd_physics.rs` |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
@@ -288,8 +288,10 @@ VMDは、MMDの形式のモデルと一緒に読みます。ファイルを探�
 1つのアニメーションだけの姿勢を調べる関数は、`locals`ではなく、取り付けたものごとの`AnimPoseCache`を使います。
 キーセットの番号は、`ModelBase`に1回だけ作る`AnimKeySetTable`で引きます。
 
-物理演算は、`World`が60分の1秒を`SUBSTEP_NUM`回に分けて進めます。1つの関節の6つの向きは、可動範囲を含めて一度に解き(`JointRows`)、
-関節と接触の間は反復して合わせます。剛体の姿勢は、回転と平行移動だけの`Rigid`で表します。
+物理演算は、`World`が60分の1秒を`SUBSTEP_NUM`回に分けて進めます。1つの関節の6つの軸は、可動範囲を含めて同時に解きます(`JointRows`)。
+輪を作らずに木の形につながる関節も、葉から根へ順に消去して、まとめて解きます(`Forest`)。1つずつ解くと、長い鎖や先の重い鎖で
+誤差が積み重なり、発散するためです。輪を作る関節と接触は、木と交互に反復して合わせます。
+剛体の姿勢は、回転と平行移動だけの`Rigid`で表します。拡大や反転したモデルは、元の形で計算し、結果を変換します(`Space`)。
 読み込むときの計算は、`IkRig`がコマごとの姿勢を決める間に進め、結果をアニメーションのキーにします。
 実行中の計算では、`PhysicsState`が結果の行列を持ち、`ModelResource::frame_matrices`が、ほかの行列の代わりに使います。
 計算した後にフレームの行列が変わったら、優先する設定でなければ、結果を使いません。

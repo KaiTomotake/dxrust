@@ -27,15 +27,16 @@ pub(super) struct PhysicsState {
 }
 
 impl PhysicsState {
-    pub(super) fn has_result(&self) -> bool {
-        !self.results.is_empty()
+    /// 結果を使うかを決めるのに、[`PhysicsState::is_used`]に渡す行列が要るか。
+    pub(super) fn needs_check(&self) -> bool {
+        !self.results.is_empty() && !self.is_prioritized
     }
 
     /// 物理演算の結果を使うか。`frames`は、物理演算の結果を含まない、今の行列。
     ///
     /// 計算した後にモデルを動かしたら、動かした姿勢を使う。
     pub(super) fn is_used(&self, frames: &[MatrixD]) -> bool {
-        self.has_result() && (self.is_prioritized || self.frames == frames)
+        !self.results.is_empty() && (self.is_prioritized || self.frames == frames)
     }
 
     pub(super) fn result(&self, frame: usize) -> Option<MatrixD> {
@@ -136,7 +137,7 @@ impl Dx {
     /// 物理演算の重力を設定します。`MV1SetPhysicsWorldGravity`に当たります。
     ///
     /// ワールド座標での向きと強さです。既定値は、モデルに記録された強さの、Y軸に沿う向きです。
-    /// モデルを拡大しているときは、拡大する前の長さの単位で表します。
+    /// モデルを拡大しているときの強さは、拡大する前の長さの単位で表します。
     ///
     /// # Errors
     ///
@@ -164,13 +165,16 @@ impl Dx {
     /// 60分の1秒ごとに分けて計算します。1秒より長い時間は、1秒とみなします。0では、時間を進めずに、剛体の今の位置を
     /// 結果にします。最初の計算と、[`Dx::model_physics_reset_state`]の後の計算では、剛体を今の姿勢に合わせてから進めます。
     ///
-    /// [`Dx::set_model_scale`]などでモデルを拡大しても、拡大する前と同じ速さで揺れます。見えないほど小さいか、
+    /// [`Dx::set_model_scale`]などでモデルを拡大や反転しても、元の形と同じ速さで揺れます。見えないほど小さいか、
     /// つぶれているモデルでは、計算しません。
+    ///
+    /// かかる時間は、剛体とジョイントの個数と、進める時間に比例します。200個ずつなら、60分の1秒を進めるのに
+    /// 数ミリ秒かかります。処理が遅れたときに、遅れた時間をすべて渡すと、さらに遅れることがあるので、上限を決めてください。
     ///
     /// # Errors
     ///
     /// - `milliseconds`が負か、無限大か、非数のとき: [`CoreError::InvalidArgument`]
-    /// - モデルの剛体が2048個を超えるとき: [`ModelError::TooLarge`](crate::ModelError::TooLarge)
+    /// - モデルの剛体が2048個か、ジョイントが8192個を超えるとき: [`ModelError::TooLarge`](crate::ModelError::TooLarge)
     #[doc(alias = "MV1PhysicsCalculation")]
     pub fn model_physics_calculation(&self, model: &Model, milliseconds: f32) -> Result<(), Error> {
         let resource = model.0.get(self.enter())?;

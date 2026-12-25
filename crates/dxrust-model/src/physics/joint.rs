@@ -25,12 +25,20 @@ pub struct Spring {
 
 /// 軸の速度の決まり方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub enum State {
     /// 制限に触れない。ばねがあれば、その力積が加わる。
     Free,
     /// 下限か上限に触れて、速度が決まる。
     Min,
     Max,
+}
+
+/// 軸ごとの、目標の速度と、ばねの柔らかさ。`is_used`が`false`の軸には、力積を加えない。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Targets {
+    pub velocity: [f64; 6],
+    pub softness: [f64; 6],
+    pub is_used: [bool; 6],
 }
 
 /// 6つの軸の制限とばね。
@@ -47,19 +55,20 @@ pub struct JointRows {
     springs: [Option<Spring>; 6],
     /// 列の軸の力積が1のときの、行の軸の速度の変化。
     responses: [[f64; 6]; 6],
-    states: [State; 6],
+    pub states: [State; 6],
     /// 前に解いたときの、力積が加わる軸と、その連立方程式の分解。
     factor: Option<([bool; 6], Factor)>,
 }
 
 impl JointRows {
-    /// `impulses`は、前の計算の結果。
+    /// `states`は、前の計算の結果。力積は、前の計算の値を使わずに0から始める。輪を作るジョイントで前の値から始めると、
+    /// 少ない繰り返しでは残る誤差が積み重なり、発散することがある。
     pub fn new(
         number: usize,
         rows: [Row; 6],
         limits: [Option<Limit>; 6],
         springs: [Option<Spring>; 6],
-        impulses: [f64; 6],
+        states: [State; 6],
     ) -> Self {
         let responses = std::array::from_fn(|i| {
             std::array::from_fn(|j| {
@@ -71,17 +80,17 @@ impl JointRows {
         });
         let mut joint = Self {
             number,
-            impulses,
+            impulses: [0.0; 6],
             rows,
             limits,
             springs,
             responses,
-            states: [State::Free; 6],
+            states,
             factor: None,
         };
-        for axis in 0..6 {
-            if limits[axis].is_some_and(|limit| limit.is_fixed) {
-                joint.states[axis] = State::Min;
+        for (state, limit) in joint.states.iter_mut().zip(&limits) {
+            if limit.is_some_and(|limit| limit.is_fixed) {
+                *state = State::Min;
             }
         }
         joint
@@ -113,12 +122,9 @@ impl JointRows {
         self.limits[axis].map_or([f64::INFINITY; 2], |limit| limit.room)
     }
 
-    /// 6つの軸の条件を満たすように、力積を加える。
-    ///
-    /// `correction`は、範囲の外に出た分のうち、1回の計算で戻す割合。
-    pub fn solve(&mut self, bodies: &mut [Body], inverse_step: f64, correction: f64) {
-        // 軸ごとの、速度の下限と上限。
-        let ranges = self.limits.map(|limit| {
+    /// 軸ごとの、速度の下限と上限。`correction`は、[`JointRows::solve`]と同じ。
+    pub fn ranges(&self, inverse_step: f64, correction: f64) -> [Option<[f64; 2]>; 6] {
+        self.limits.map(|limit| {
             let limit = limit?;
             let speed = |room: f64| {
                 let rate = if room < 0.0 || limit.is_fixed {
@@ -129,7 +135,46 @@ impl JointRows {
                 room * rate * inverse_step * limit.rate
             };
             Some([-speed(limit.room[0]), speed(limit.room[1])])
-        });
+        })
+    }
+
+    /// 軸ごとの、今の速度。
+    pub fn velocities(&self, bodies: &[Body]) -> [f64; 6] {
+        std::array::from_fn(|axis| self.rows[axis].velocity(bodies))
+    }
+
+    /// `side`番目の剛体の、[`Body::scale_row`]で変えた座標での速度に掛けると、軸ごとの速度になる行列。
+    pub fn scaled_rows(&self, bodies: &[Body], side: usize) -> [[f64; 6]; 6] {
+        let sign = if side == 0 { -1.0 } else { 1.0 };
+        std::array::from_fn(|axis| {
+            let row = &self.rows[axis];
+            bodies[row.bodies[side]].scale_row(row.linear * sign, row.angular[side] * sign)
+        })
+    }
+
+    /// 今の`states`で決まる、目標の速度。
+    pub fn targets(&self, ranges: &[Option<[f64; 2]>; 6]) -> Targets {
+        let mut targets = Targets::default();
+        for axis in 0..6 {
+            targets.velocity[axis] = match (self.states[axis], ranges[axis], self.springs[axis]) {
+                (State::Min, Some([min, _]), _) => min,
+                (State::Max, Some([_, max]), _) => max,
+                (.., Some(spring)) => {
+                    targets.softness[axis] = spring.softness;
+                    -spring.bias
+                }
+                _ => continue,
+            };
+            targets.is_used[axis] = true;
+        }
+        targets
+    }
+
+    /// 6つの軸の条件を満たすように、力積を加える。
+    ///
+    /// `correction`は、範囲の外に出た分のうち、1回の計算で戻す割合。
+    pub fn solve(&mut self, bodies: &mut [Body], inverse_step: f64, correction: f64) {
+        let ranges = self.ranges(inverse_step, correction);
         // 力積を加えないときの速度。
         let free: [f64; 6] = std::array::from_fn(|axis| {
             self.rows[axis].velocity(bodies) - dot(&self.responses[axis], &self.impulses)
@@ -138,7 +183,9 @@ impl JointRows {
         for number in 0..MAX_SEARCH_NUM {
             impulses = self.solve_states(&free, &ranges);
             // 同じ組み合わせを繰り返さないように、途中からは1つずつ変える。
-            if !self.update_states(&free, &ranges, &impulses, number >= MAX_SEARCH_NUM / 2) {
+            let velocity =
+                std::array::from_fn(|axis| free[axis] + dot(&self.responses[axis], &impulses));
+            if !self.update_states(&velocity, &ranges, &impulses, number >= MAX_SEARCH_NUM / 2) {
                 break;
             }
         }
@@ -151,32 +198,26 @@ impl JointRows {
 
     /// 今の`states`で決まる力積。
     fn solve_states(&mut self, free: &[f64; 6], ranges: &[Option<[f64; 2]>; 6]) -> [f64; 6] {
-        let mut softness = [0.0; 6];
-        let mut is_pushed = [true; 6];
-        let mut values = [0.0; 6];
-        for axis in 0..6 {
-            let target = match (self.states[axis], ranges[axis], self.springs[axis]) {
-                (State::Min, Some([min, _]), _) => min,
-                (State::Max, Some([_, max]), _) => max,
-                (.., Some(spring)) => {
-                    softness[axis] = spring.softness;
-                    -spring.bias
-                }
-                _ => {
-                    is_pushed[axis] = false;
-                    continue;
-                }
-            };
-            values[axis] = target - free[axis];
-        }
+        let Targets {
+            velocity,
+            softness,
+            is_used,
+        } = self.targets(ranges);
+        let values = std::array::from_fn(|axis| {
+            if is_used[axis] {
+                velocity[axis] - free[axis]
+            } else {
+                0.0
+            }
+        });
         // ばねの柔らかさは軸ごとに決まるので、制限に触れる軸が同じなら、分解も同じになる。
-        let key = std::array::from_fn(|axis| is_pushed[axis] && softness[axis] == 0.0);
+        let key = std::array::from_fn(|axis| is_used[axis] && softness[axis] == 0.0);
         if self
             .factor
             .as_ref()
             .is_none_or(|(factored, _)| *factored != key)
         {
-            let factor = Factor::new(&self.responses, &softness, &is_pushed);
+            let factor = Factor::new(&self.responses, &softness, &is_used);
             self.factor = Some((key, factor));
         }
         match &self.factor {
@@ -185,10 +226,12 @@ impl JointRows {
         }
     }
 
-    /// `impulses`を加えた結果に合うように、`states`を変える。変えたら`true`を返す。
-    fn update_states(
+    /// 力積の合計を`impulses`にした結果に合うように、`states`を変える。変えたら`true`を返す。
+    ///
+    /// `velocity`は、その力積を加えた後の速度。
+    pub fn update_states(
         &mut self,
-        free: &[f64; 6],
+        velocity: &[f64; 6],
         ranges: &[Option<[f64; 2]>; 6],
         impulses: &[f64; 6],
         changes_one: bool,
@@ -201,7 +244,7 @@ impl JointRows {
             if limit.is_fixed {
                 continue;
             }
-            let velocity = free[axis] + dot(&self.responses[axis], impulses);
+            let velocity = velocity[axis];
             // 制限が加えた力積。ばねの力積は除く。
             let push = impulses[axis]
                 + self.springs[axis]
@@ -231,53 +274,77 @@ fn dot(a: &[f64; 6], b: &[f64; 6]) -> f64 {
 }
 
 /// 対称な行列の、下三角行列と対角行列への分解。
-struct Factor {
-    /// 対角の要素より左の要素。
-    lower: [[f64; 6]; 6],
+pub struct Factor {
+    /// 列ごとの、下三角行列の要素。使うのは、対角の要素より下だけ。
+    columns: [[f64; 6]; 6],
     /// 対角の要素の逆数。計算に使わない軸では0。
     diagonal: [f64; 6],
 }
 
 impl Factor {
     /// `responses`の対角の要素に`softness`を足した行列を分解する。`is_used`が`false`の軸は除く。
-    fn new(responses: &[[f64; 6]; 6], softness: &[f64; 6], is_used: &[bool; 6]) -> Self {
-        let mut lower = [[0.0; 6]; 6];
+    pub fn new(responses: &[[f64; 6]; 6], softness: &[f64; 6], is_used: &[bool; 6]) -> Self {
+        // 列ごとに並べると、まとめて計算できる。
+        let mut columns = [[0.0; 6]; 6];
         let mut diagonal = [0.0; 6];
         let mut values = [0.0; 6];
-        for row in (0..6).filter(|&row| is_used[row]) {
-            for column in (0..row).filter(|&column| is_used[column]) {
-                let known: f64 = (0..column)
-                    .map(|index| lower[row][index] * lower[column][index] * values[index])
-                    .sum();
-                lower[row][column] = (responses[row][column] - known) * diagonal[column];
+        for column in (0..6).filter(|&column| is_used[column]) {
+            let mut products: [f64; 6] = std::array::from_fn(|row| {
+                if is_used[row] {
+                    responses[row][column]
+                } else {
+                    0.0
+                }
+            });
+            for index in 0..column {
+                let known = columns[index][column] * values[index];
+                for (product, element) in products.iter_mut().zip(columns[index]) {
+                    *product -= element * known;
+                }
             }
-            let known: f64 = (0..row)
-                .map(|index| lower[row][index] * lower[row][index] * values[index])
-                .sum();
-            let value = responses[row][row] + softness[row] - known;
+            let value = products[column] + softness[column];
             // ほかの軸と向きがそろって、決められない軸は使わない。
-            if value > responses[row][row] * 1e-9 {
-                values[row] = value;
-                diagonal[row] = 1.0 / value;
+            if value > responses[column][column] * 1e-9 {
+                values[column] = value;
+                diagonal[column] = 1.0 / value;
+                columns[column] = products.map(|product| product / value);
             }
         }
-        Self { lower, diagonal }
+        Self { columns, diagonal }
     }
 
-    fn solve(&self, mut values: [f64; 6]) -> [f64; 6] {
-        for row in 0..6 {
-            for column in 0..row {
-                values[row] -= self.lower[row][column] * values[column];
+    pub fn solve(&self, values: [f64; 6]) -> [f64; 6] {
+        self.solve_columns(values.map(|value| [value]))
+            .map(|[value]| value)
+    }
+
+    /// `values`の列ごとに解く。
+    pub fn solve_columns<const N: usize>(&self, mut values: [[f64; N]; 6]) -> [[f64; N]; 6] {
+        for (column, elements) in self.columns.iter().enumerate() {
+            let known = values[column];
+            for row in column + 1..6 {
+                subtract(&mut values[row], &known, elements[row]);
             }
         }
-        for (value, diagonal) in values.iter_mut().zip(self.diagonal) {
-            *value *= diagonal;
-        }
-        for row in (0..6).rev() {
-            for column in row + 1..6 {
-                values[row] -= self.lower[column][row] * values[column];
+        for (values, diagonal) in values.iter_mut().zip(self.diagonal) {
+            for value in values {
+                *value *= diagonal;
             }
+        }
+        for (column, elements) in self.columns.iter().enumerate().rev() {
+            let mut rest = values[column];
+            for row in column + 1..6 {
+                subtract(&mut rest, &values[row], elements[row]);
+            }
+            values[column] = rest;
         }
         values
+    }
+}
+
+/// `values`から、`known`の`rate`倍を引く。
+fn subtract<const N: usize>(values: &mut [f64; N], known: &[f64; N], rate: f64) {
+    for (value, known) in values.iter_mut().zip(known) {
+        *value -= known * rate;
     }
 }

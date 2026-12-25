@@ -123,13 +123,25 @@ pub struct PoseKeys {
     rotates: Vec<(usize, Vec<Quaternion>)>,
 }
 
+/// 表せない値を、0か、表せる最も大きい値に変える。
+fn to_finite(VectorD { x, y, z }: VectorD) -> Vector {
+    let [x, y, z] = [x, y, z].map(|value| {
+        if value.is_nan() {
+            0.0
+        } else {
+            (value as f32).clamp(f32::MIN, f32::MAX)
+        }
+    });
+    Vector::new(x, y, z)
+}
+
 impl PoseKeys {
     pub fn push(&mut self, pose: &[Rigid]) {
         for (frame, keys) in &mut self.rotates {
             keys.push(pose[*frame].rotation.to_f32());
         }
         for (frame, keys) in &mut self.translates {
-            keys.push(pose[*frame].translation.to_f32());
+            keys.push(to_finite(pose[*frame].translation));
         }
     }
 

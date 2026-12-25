@@ -10,7 +10,7 @@ mod pmx;
 
 use dxrust_core::math::{MatrixD, Vector, VectorD};
 use dxrust_model::*;
-use mmd::{NO_PARENT, Pmd, PmdBody, PmdBone, PmdEnd, PmdJoint, Vmd, VmdBone};
+use mmd::{NO_PARENT, Pmd, PmdBody, PmdBone, PmdEnd, PmdIk, PmdJoint, Vmd, VmdBone};
 use pmx::{Pmx, PmxAppend, PmxBody, PmxBone, PmxDisplay, PmxJoint, Sizes};
 
 const TRUNCATED: ModelError = ModelError::Corrupted {
@@ -1092,25 +1092,261 @@ fn 物理演算の前の付与に剛体が付いて動く() {
     assert_near(fall(&model, 3.0), moved.into(), tolerance);
 }
 
+/// 90度の半分の正弦と余弦。
+const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+fn row(matrix: &MatrixD, index: usize) -> VectorD {
+    let [x, y, z, _] = matrix.m[index];
+    d(x, y, z)
+}
+
 #[test]
-fn 細かく計算するときは計算の量の上限が増える() {
-    // ボーンの姿勢の計算が大半になる動き。上限を超えなければ、続くキーの個数の検査でエラーになる。
+fn 回して付けた剛体でもボーンの向きは変わらない() {
+    let mut pmd = fixed();
+    pmd.bodies[0].rotation = f(0.2, 0.0, 0.0);
+    pmd.bodies[1].rotation = f(0.4, -0.7, 1.1);
+    let model = bake(&pmd, still(3), &LoadModelOptions::default());
+    let matrix = matrix(&model, "揺れ", 3.0);
+    let tolerance = GRAVITY / 3600.0;
+    assert_near(row(&matrix, 0), d(1.0, 0.0, 0.0), 1e-3);
+    assert_near(row(&matrix, 1), d(0.0, 1.0, 0.0), 1e-3);
+    assert_near(fall(&model, 3.0), VectorD::default(), tolerance);
+}
+
+#[test]
+fn 使わない剛体の後ろにある剛体のジョイントも使う() {
+    let mut pmd = fixed();
+    let unused = PmdBody {
+        name: "除く",
+        bone: 2,
+        ..Default::default()
+    };
+    pmd.bodies.insert(0, unused.clone());
+    pmd.joints[0].bodies = [1, 2];
+    // 使わない剛体をつなぐジョイントは、使わない。
+    pmd.joints.push(PmdJoint {
+        bodies: [0, 1],
+        ..pmd.joints[0].clone()
+    });
+    let options = LoadModelOptions {
+        disable_physics_name_words: vec!["除く".into()],
+        ..Default::default()
+    };
+    let model = bake(&pmd, still(3), &options);
+    assert_near(fall(&model, 3.0), VectorD::default(), GRAVITY / 3600.0);
+
+    // 剛体の個数の上限は、使う剛体だけで数える。
     let mut pmd = falling();
-    for index in 0..20 {
-        let bone = pmd_bone("間", index + 2, f(1.0, 7.0, 3.0));
-        pmd.bones.push(bone);
+    pmd.bodies.splice(0..0, vec![unused; 2048]);
+    let model = bake(&pmd, still(1), &options);
+    assert!(fall(&model, 1.0).y < -500.0);
+}
+
+#[test]
+fn 物理演算を使わない印のキーでは回転も元の動きに戻る() {
+    // 剛体は、減衰が1なので、始めの姿勢から動かない。
+    let mut pmd = falling();
+    pmd.bodies[0].rates = [1.0, 1.0, 0.0, 0.0];
+    let key = |frame, rotation, disables_physics| VmdBone {
+        rotation,
+        disables_physics,
+        ..vmd_key("揺れ", frame, Vector::default())
+    };
+    let keys = vec![
+        key(0, [0.0, 0.0, 0.0, 1.0], false),
+        key(6, [HALF, 0.0, 0.0, HALF], true),
+    ];
+    let model = bake(&pmd, motion(keys), &LoadModelOptions::default());
+    // ボーンの動きの角度と、それを使う割合の積。
+    for (time, angle) in [(0.0_f32, 0.0_f64), (3.0, 45.0 * 0.5), (6.0, 90.0)] {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let axis = row(&matrix(&model, "揺れ", time), 1);
+        assert_near(axis, d(0.0, cos, sin), 1e-5);
     }
-    pmd.bodies[0].bone = 22;
-    let reason = |physics_calc_precision| {
+}
+
+#[test]
+fn 親だけが元の動きに戻っても子は自分の剛体の位置にある() {
+    let mut pmd = falling();
+    pmd.bodies.push(PmdBody {
+        bone: 2,
+        ..Default::default()
+    });
+    let keys = [0, 3].map(|frame| VmdBone {
+        disables_physics: true,
+        ..vmd_key("揺れ", frame, Vector::default())
+    });
+    let model = bake(&pmd, motion(keys.into()), &LoadModelOptions::default());
+    assert_near(fall(&model, 3.0), VectorD::default(), 1e-5);
+    let (expected, tolerance) = fallen(d(0.0, -GRAVITY, 0.0), SETTLING + 0.1, 1.0);
+    let child = position(&model, "先", 3.0) - d(2.0, 7.0, 3.0);
+    assert_near(child, expected, tolerance);
+}
+
+#[test]
+fn 繰り返す動きは回転も始めの姿勢で終わる() {
+    let mut pmd = fixed();
+    pmd.bones[1].parent = NO_PARENT;
+    let turned = VmdBone {
+        rotation: [0.0, 0.0, HALF, HALF],
+        ..vmd_key("支え", 10, Vector::default())
+    };
+    let motion = VmdMotion {
+        is_loop: true,
+        ..motion(vec![vmd_key("支え", 0, Vector::default()), turned])
+    };
+    let model = bake(&pmd, motion, &LoadModelOptions::default());
+    let [start, end] = [0.0, 10.0].map(|time| matrix(&model, "揺れ", time));
+    for index in [0, 1, 3] {
+        assert_near(row(&end, index), row(&start, index), 1e-4);
+    }
+    // 終わりの近くまでは、支えに付いて回る。7コマ目では63度。
+    assert!(row(&matrix(&model, "揺れ", 7.0), 0).y > 0.7);
+}
+
+#[test]
+fn 終わりを始めに近付けるのは6コマ以上の動きだけ() {
+    for (end, is_near) in [(2_u8, false), (3, true)] {
+        let motion = VmdMotion {
+            is_loop: true,
+            ..still(end.into())
+        };
+        let model = bake(&falling(), motion, &LoadModelOptions::default());
+        let gap = (fall(&model, end.into()) - fall(&model, 0.0)).size();
+        assert_eq!(gap < 1e-3, is_near, "{end} {gap}");
+    }
+}
+
+#[test]
+fn 物理演算を使わない印は2バイトとも合うときだけ使う() {
+    let keys = [0, 3].map(|frame| vmd_key("揺れ", frame, Vector::default()));
+    for (mark, is_disabled) in [
+        ([0x63, 0x0f], true),
+        ([0x63, 0x10], false),
+        ([0x62, 0x0f], false),
+    ] {
+        let mut motion = motion(keys.clone().into());
+        // ヘッダーと個数の後に、111バイトの記録が並ぶ。印は、曲線の3バイト目から。
+        for index in 0..2 {
+            motion.file_image[54 + 111 * index + 49..][..2].copy_from_slice(&mark);
+        }
+        let model = bake(&falling(), motion, &LoadModelOptions::default());
+        assert_eq!(fall(&model, 3.0).size() < 1e-3, is_disabled, "{mark:?}");
+    }
+}
+
+#[test]
+fn ボーンに複数の剛体が付いていれば最後の剛体で動く() {
+    let falls = falling().bodies[0].clone();
+    let stays = PmdBody {
+        rates: [1.0, 1.0, 0.0, 0.0],
+        ..falls.clone()
+    };
+    for (bodies, is_falling) in [
+        (vec![falls.clone(), stays.clone()], false),
+        (vec![stays, falls], true),
+    ] {
+        let pmd = Pmd {
+            bodies,
+            ..falling()
+        };
+        let model = bake(&pmd, still(3), &LoadModelOptions::default());
+        assert_eq!(fall(&model, 3.0).y < -500.0, is_falling);
+    }
+}
+
+#[test]
+fn ikで動いたボーンに剛体が付いて動く() {
+    // 「腕」の先が目標に向くように、Z軸の周りに90度回る。
+    let pmd = Pmd {
+        bones: vec![
+            pmd_bone("腕", NO_PARENT, Vector::default()),
+            pmd_bone("腕の先", 0, f(3.0, 0.0, 0.0)),
+            pmd_bone("目標", NO_PARENT, f(3.0, 0.0, 0.0)),
+            pmd_bone("揺れ", NO_PARENT, f(1.0, 7.0, 3.0)),
+        ],
+        iks: vec![PmdIk {
+            goal: 2,
+            target: 1,
+            iterations: 40,
+            limit_angle: 1.0,
+            chain: vec![0],
+        }],
+        bodies: vec![
+            PmdBody {
+                bone: 0,
+                body_type: 0,
+                ..Default::default()
+            },
+            PmdBody {
+                bone: 3,
+                ..Default::default()
+            },
+        ],
+        joints: vec![PmdJoint {
+            bodies: [0, 1],
+            ..Default::default()
+        }],
+        end: PmdEnd::Physics,
+        ..Default::default()
+    };
+    let keys = [0, 3].map(|frame| vmd_key("目標", frame, f(-3.0, 3.0, 0.0)));
+    let tolerance = GRAVITY / 3600.0;
+    for (ignore_ik, expected) in [(false, d(-7.0, 1.0, 3.0)), (true, d(1.0, 7.0, 3.0))] {
         let options = LoadModelOptions {
-            physics_calc_precision,
+            ignore_ik,
             ..Default::default()
         };
-        match load_pmd(&pmd.bytes(), "", &[still(1 << 24)], &options) {
-            Err(ModelError::TooLarge { reason }) => reason,
-            result => panic!("{result:?}"),
-        }
+        let model = bake(&pmd, motion(keys.clone().into()), &options);
+        assert_near(position(&model, "揺れ", 3.0), expected, tolerance);
+    }
+}
+
+#[test]
+fn 極端な値でも有限のキーになる() {
+    let is_finite = |model: &ModelData| {
+        (model.anim_sets().iter())
+            .flat_map(|set| &set.anims)
+            .flat_map(|anim| &anim.key_sets)
+            .all(|key_set| match &key_set.keys {
+                AnimKeys::Vector(keys) => (keys.iter())
+                    .all(|key| [key.x, key.y, key.z].iter().all(|value| value.is_finite())),
+                AnimKeys::QuaternionVmd(keys) => (keys.iter()).all(|key| {
+                    [key.x, key.y, key.z, key.w]
+                        .iter()
+                        .all(|value| value.is_finite())
+                }),
+                _ => true,
+            })
     };
-    assert_eq!(reason(PhysicsCalcPrecision::Fps60), "物理演算の計算の量");
-    assert_ne!(reason(PhysicsCalcPrecision::Fps1920), "物理演算の計算の量");
+    let options = LoadModelOptions {
+        physics_world_gravity: f32::MIN,
+        ..Default::default()
+    };
+    for pmd in [falling(), fixed()] {
+        assert!(is_finite(&bake(&pmd, still(3), &options)));
+    }
+    // 物理演算で動くボーンのキーは、親のボーンの値が正しくなくても有限になる。
+    let mut pmd = fixed();
+    pmd.bones[1].parent = NO_PARENT;
+    // 物理演算で動くボーンの初めの位置とキーの和も、表せる範囲を超える。
+    pmd.bones[1].position.y = f32::MAX;
+    for value in [f32::NAN, f32::INFINITY, f32::MAX] {
+        let keys = vec![
+            vmd_key("支え", 0, f(value, 0.0, 0.0)),
+            vmd_key("揺れ", 0, f(0.0, value, 0.0)),
+        ];
+        let model = bake(&pmd, motion(keys), &LoadModelOptions::default());
+        let driven = frame(&model, "揺れ");
+        let mut anims = model.anim_sets()[0].anims.iter();
+        assert!(anims.any(|anim| anim.frame == driven));
+        let matrix = matrix(&model, "揺れ", 0.0);
+        assert!(
+            matrix
+                .m
+                .as_flattened()
+                .iter()
+                .all(|value| value.is_finite())
+        );
+    }
 }

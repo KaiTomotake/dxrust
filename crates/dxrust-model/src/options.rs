@@ -23,6 +23,8 @@ pub enum UsePhysicsMode {
     /// PMDとPMXでは、読み込むときに計算して、一緒に読み込むVMDのアニメーションに結果を加えます。
     ///
     /// アニメーションを再生するだけで、髪や服が動きます。VMDがなければ、物理演算の情報を使いません。
+    /// 計算にかかる時間は、剛体とジョイントの個数と、動きの長さに比例します。200個ずつのモデルでは、1分の動きに数秒から
+    /// 十数秒かかります。量が多すぎるときは、読み込みが[`ModelError::TooLarge`](crate::ModelError::TooLarge)になります。
     /// MV1では、[`UsePhysicsMode::RealTime`]と同じです。
     #[default]
     #[doc(alias = "DX_LOADMODEL_PHYSICS_LOADCALC")]

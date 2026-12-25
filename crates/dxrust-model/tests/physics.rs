@@ -1127,14 +1127,122 @@ fn 軸ごとの拡大はフレームの形に残る() {
 }
 
 #[test]
-fn 裏返したモデルでも形を保つ() {
-    let model = MatrixD::scaling(d(-1.0, 1.0, 1.0)) * at(1.0, 2.0, 3.0);
-    let expected = swing(&|_| MatrixD::IDENTITY, 30);
-    let actual = swing(&|_| model, 30);
-    // 左右が逆になるだけで、高さは変わらない。
-    assert!((position(&actual).y - 2.0 - position(&expected).y).abs() < 0.05);
-    let determinant = row(&actual, 0).cross(row(&actual, 1)).dot(row(&actual, 2));
-    assert!((determinant + 1.0).abs() < 1e-6, "{determinant}");
+fn 反転したモデルは反転した形のまま同じように動く() {
+    let expected = swing(&|_| MatrixD::IDENTITY, 50);
+    for scale in [d(-1.0, 1.0, 1.0), d(1.0, 1.0, -1.0), d(-3.0, 3.0, 3.0)] {
+        // Y軸の周りに回しても、重力の向きは変わらない。
+        let original = turn(1, 0.7) * at(1.0, 2.0, 3.0);
+        let model = MatrixD::scaling(scale) * original;
+        let actual = swing(&|_| model, 50);
+        let expected = expected * model;
+        for index in 0..4 {
+            assert_near(row(&actual, index), row(&expected, index), 1e-6);
+        }
+        // 途中で反転しても、モデルに対する位置と速さを保つ。
+        let actual = swing(&|step| if step < 20 { original } else { model }, 50);
+        assert_near(position(&actual), position(&expected), 1e-6);
+    }
+}
+
+#[test]
+fn 反転や軸ごとの拡大をしても重力の向きは変わらない() {
+    let falling = Physics {
+        world_gravity: 0.0,
+        rigid_bodies: vec![RigidBody {
+            target_frame: Some(0),
+            ..ball(0.5)
+        }],
+        joints: vec![],
+    };
+    let gravity = d(2.0, -3.0, 6.0);
+    for (scale, keeps_size) in [
+        (d(1.0, 1.0, -1.0), true),
+        (d(-1.0, 1.0, 1.0), true),
+        (d(-1.0, 2.0, 4.0), false),
+        (d(1.0, 2.0, 4.0), false),
+    ] {
+        let model = MatrixD::scaling(scale) * turn(0, 0.8) * turn(1, 0.3) * at(1.0, 2.0, 3.0);
+        let mut physics = ModelPhysics::new(&falling, &[MatrixD::IDENTITY]).unwrap();
+        physics.set_world_gravity(single(gravity));
+        let matrix = physics.calculate(&[model], &model, 1.0)[0].1;
+        let moved = position(&matrix) - position(&model);
+        let size = moved.dot(gravity) / gravity.square_size();
+        assert_near(moved, gravity * size, 1e-6);
+        if keeps_size {
+            assert!((size - 0.5).abs() <= H, "{size}");
+        } else {
+            // 軸ごとの倍率の、最も小さい値と最も大きい値の間。
+            assert!(size > 0.5 && size < 2.0, "{size}");
+        }
+    }
+}
+
+#[test]
+fn 動いた後のモデルでは何にも付かない剛体はその場に残る() {
+    let free = Physics {
+        world_gravity: 0.0,
+        rigid_bodies: vec![RigidBody {
+            target_frame: Some(0),
+            position: f(0.0, 0.5, 0.0),
+            rotation: f(0.3, 0.2, 0.1),
+            ..ball(0.5)
+        }],
+        joints: vec![],
+    };
+    let local = at(2.0, 1.0, 0.5);
+    for scale in [
+        d(1.0, 1.0, 1.0),
+        d(3.0, 3.0, 3.0),
+        d(1.0, 1.0, -1.0),
+        d(-2.0, 2.0, 2.0),
+        d(-0.5, -0.5, -0.5),
+    ] {
+        let mut physics = ModelPhysics::new(&free, &[local]).unwrap();
+        let first = MatrixD::scaling(scale) * turn(0, 0.4) * at(100.0, 0.0, 7.0);
+        let start = physics.calculate(&[local * first], &first, 0.0)[0].1;
+        for step in 1..=20 {
+            let time = f64::from(step) * H;
+            let motion = turn(1, 3.0 * time) * turn(2, 2.0 * time) * at(5.0 * time, 0.0, time);
+            let model = MatrixD::scaling(scale) * turn(0, 0.4) * motion * at(100.0, 0.0, 7.0);
+            let actual = physics.calculate(&[local * model], &model, H)[0].1;
+            for index in 0..4 {
+                assert_near(row(&actual, index), row(&start, index), 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn 軸ごとに拡大したモデルでもつながった剛体は初めの形を保つ() {
+    let count = 5;
+    let locals: Vec<_> = (0..=count)
+        .map(|index| turn(2, 0.4) * at(0.0, -f64::from(index), 0.3))
+        .collect();
+    let bodies = (0..=count).map(|index| RigidBody {
+        target_frame: Some(index as usize),
+        ..if index == 0 { fixed_ball() } else { ball(0.3) }
+    });
+    let joints = (0..count as usize).map(|index| Joint {
+        rotation: f(0.2, 0.5, 0.3),
+        ..joint(index, index + 1, f(0.1, -(index as f32) - 0.5, 0.2))
+    });
+    let physics = Physics {
+        world_gravity: 0.0,
+        rigid_bodies: bodies.collect(),
+        joints: joints.collect(),
+    };
+    for scale in [d(1.0, 2.0, 4.0), d(-0.5, 1.0, 3.0)] {
+        let model = MatrixD::scaling(scale) * turn(0, 0.8) * turn(1, 0.3) * at(1.0, 2.0, 3.0);
+        let frames: Vec<_> = locals.iter().map(|&local| local * model).collect();
+        let mut physics = ModelPhysics::new(&physics, &locals).unwrap();
+        for _ in 0..60 {
+            for (frame, matrix) in physics.calculate(&frames, &model, H) {
+                for index in 0..4 {
+                    assert_near(row(&matrix, index), row(&frames[frame], index), 1e-6);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1152,6 +1260,9 @@ fn つぶれたモデルでは計算しない() {
     for model in [
         MatrixD::scaling(d(0.0, 0.0, 0.0)),
         MatrixD::scaling(d(1.0, 0.0, 1.0)),
+        // 見えないほど小さいか、大きすぎる。
+        MatrixD::scaling(d(1e-7, 1e-7, 1e-7)),
+        MatrixD::scaling(d(1e7, 1e7, 1e7)),
         nan,
     ] {
         assert_eq!(physics.calculate(&[model], &model, H), []);
@@ -1174,6 +1285,22 @@ fn 剛体は2048個まで計算する() {
         ModelPhysics::new(&physics(2049), &[]).unwrap_err(),
         ModelError::TooLarge {
             reason: "物理演算の剛体の個数"
+        }
+    );
+}
+
+#[test]
+fn ジョイントは8192個まで計算する() {
+    let physics = |count| Physics {
+        world_gravity: 0.0,
+        rigid_bodies: vec![ball(0.5); 2],
+        joints: vec![joint(0, 1, Vector::default()); count],
+    };
+    assert!(ModelPhysics::new(&physics(8192), &[]).is_ok());
+    assert_eq!(
+        ModelPhysics::new(&physics(8193), &[]).unwrap_err(),
+        ModelError::TooLarge {
+            reason: "物理演算のジョイントの個数"
         }
     );
 }
@@ -1533,5 +1660,548 @@ fn 初期化した後は初めて計算するときと同じ結果になる() {
         used.run(1);
         fresh.run(1);
         assert_eq!(used.poses, fresh.poses);
+    }
+}
+
+/// ほかの剛体と摩擦のある箱。
+fn cube(size: Vector) -> RigidBody {
+    RigidBody {
+        group_target: ALL,
+        friction: 1.0,
+        ..body(RigidBodyShape::Box, size, RigidBodyType::Physics)
+    }
+}
+
+#[test]
+fn 傾けて落とした箱は低い姿勢に倒れる() {
+    let tall = RigidBody {
+        rotation_damping: 0.5,
+        position_damping: 0.5,
+        ..cube(f(0.2, 1.0, 0.6))
+    };
+    let bodies = vec![floor(), (tall, turn(2, 0.5) * at(0.0, 1.2, 0.0))];
+    let mut scene = Scene::new(bodies, vec![], f(0.0, -G as f32, 0.0));
+    scene.run(600);
+    assert!((scene.position(1).y - 0.2).abs() <= G * H * H);
+}
+
+#[test]
+fn 回るボーンの剛体は回った後の面で押す() {
+    let plate = RigidBody {
+        body_type: RigidBodyType::Bone,
+        ..cube(f(2.0, 0.1, 2.0))
+    };
+    let pushed = RigidBody {
+        group_target: ALL,
+        position_damping: 0.99,
+        ..ball(0.25)
+    };
+    let bodies = vec![(plate, MatrixD::IDENTITY), (pushed, at(1.5, 1.0, 0.0))];
+    let mut scene = Scene::new(bodies, vec![], Vector::default());
+    for step in 0..=60 {
+        scene.frames[0] = turn(2, 0.6 * f64::from(step) * H);
+        scene.advance(H);
+    }
+    // 回さなければ、板の面から0.65離れている。球は、面の上まで押し上げられる。
+    let normal = row(&scene.poses[0], 1);
+    let height = normal.dot(scene.position(1));
+    assert!((height - 0.35).abs() <= 0.01, "{height}");
+}
+
+#[test]
+fn 慣性モーメントは剛体の向きに付いて回る() {
+    // Z軸の周りに90度回した箱を、ワールド座標のX軸の周りに揺らす。箱のY軸の慣性モーメントが効く。
+    let size = f(0.3, 0.6, 1.1);
+    let (omega, amplitude) = (TAU, 0.3);
+    let stiffness = inertia(RigidBodyShape::Box, size)[1] * omega * omega;
+    let turned = RigidBody {
+        rotation: f(0.0, 0.0, FRAC_PI_2 as f32),
+        ..body(RigidBodyShape::Box, size, RigidBodyType::Physics)
+    };
+    let spring = Joint {
+        spring_rotation: f(stiffness as f32, 0.0, 0.0),
+        constrain_rotation: [f(-1.0, -1.0, -1.0), f(1.0, 1.0, 1.0)],
+        ..joint(0, 1, Vector::default())
+    };
+    let bodies = vec![
+        (fixed_ball(), MatrixD::IDENTITY),
+        (turned, MatrixD::IDENTITY),
+    ];
+    let mut scene = Scene::new(bodies, vec![spring], Vector::default());
+    scene.frames[1] = turn(0, amplitude);
+    for step in 1..=120 {
+        scene.advance(H);
+        let time = f64::from(step) * H;
+        let axis = row(&scene.poses[1], 1);
+        let difference = axis.z.atan2(axis.y) - amplitude * (omega * time).cos();
+        assert!(difference.abs() <= vibration_tolerance(amplitude, omega, time));
+    }
+}
+
+#[test]
+fn 二つの軸で続けて回るボーンに付いて動く() {
+    let bodies = vec![
+        (fixed_ball(), MatrixD::IDENTITY),
+        (ball(0.1), at(1.0, 0.0, 0.0)),
+    ];
+    let hinge = joint(0, 1, Vector::default());
+    let mut scene = Scene::new(bodies, vec![hinge], Vector::default());
+    for step in 0..=60 {
+        let holder = turn(2, 1.5) * turn(0, 2.0 * f64::from(step) * H);
+        scene.frames[0] = holder;
+        scene.frames[1] = at(1.0, 0.0, 0.0) * holder;
+        scene.advance(H);
+        // 1回の計算の間の、円の弧と弦の差に、向きを変える力が遅れる分を加えた長さ。
+        let tolerance = 4.0 * H * H;
+        assert_near(scene.position(1), position(&scene.frames[1]), tolerance);
+    }
+}
+
+#[test]
+fn 固いばねは重さと釣り合う長さだけ伸びる() {
+    for stiffness in [5e4_f64, 1e5, 1e6] {
+        let stretch = 0.02;
+        let value = stiffness as f32;
+        let spring = Joint {
+            spring_position: f(value, value, value),
+            constrain_position: [f(-9.0, -9.0, -9.0), f(9.0, 9.0, 9.0)],
+            ..joint(0, 1, Vector::default())
+        };
+        let hanging = RigidBody {
+            position_damping: 0.5,
+            ..ball(0.5)
+        };
+        let bodies = vec![
+            (fixed_ball(), MatrixD::IDENTITY),
+            (hanging, MatrixD::IDENTITY),
+        ];
+        let gravity = f(0.0, -(stiffness * stretch) as f32, 0.0);
+        let mut scene = Scene::new(bodies, vec![spring], gravity);
+        scene.run(1200);
+        assert_near(scene.position(1), d(0.0, -stretch, 0.0), stretch * 0.005);
+    }
+}
+
+#[test]
+fn 二つの剛体の間の力は運動量と角運動量を変えない() {
+    let spring = Joint {
+        spring_position: f(30.0, 20.0, 10.0),
+        constrain_position: [f(-9.0, -9.0, -9.0), f(9.0, 9.0, 9.0)],
+        constrain_rotation: [f(1.0, 1.0, 1.0), f(-1.0, -1.0, -1.0)],
+        ..joint(0, 1, f(1.0, 0.0, 0.0))
+    };
+    let heavy = RigidBody {
+        weight: 2.0,
+        ..ball(0.5)
+    };
+    let bodies = vec![(heavy, MatrixD::IDENTITY), (ball(0.5), at(2.0, 0.0, 0.0))];
+    let mut scene = Scene::new(bodies, vec![spring], Vector::default());
+    scene.frames[1] = at(2.5, 1.0, 0.0);
+    scene.advance(0.0);
+    let masses = [2.0, 1.0];
+    let center = |scene: &Scene| (scene.position(0) * 2.0 + scene.position(1)) * (1.0 / 3.0);
+    let start = center(&scene);
+    let mut moved = 0.0_f64;
+    for _ in 0..60 {
+        let before = scene.poses.clone();
+        scene.advance(H);
+        assert_near(center(&scene), start, 1e-9);
+        // Z軸の周りの角運動量。
+        let mut momentum = 0.0;
+        for (index, mass) in masses.into_iter().enumerate() {
+            let [from, to] = [&before[index], &scene.poses[index]];
+            let velocity = (position(to) - position(from)) * (1.0 / H);
+            let middle = (position(to) + position(from)) * 0.5;
+            let spin = row(from, 0).cross(row(to, 0)).z.asin() / H;
+            momentum += middle.cross(velocity).z * mass + 0.4 * 0.25 * mass * spin;
+            moved = moved.max(velocity.size());
+        }
+        // 加わる力は、始めに伸びた長さとばねの固さの積以下で、腕の長さは2.5以下。
+        assert!(momentum.abs() <= 30.0 * 0.5 * 2.5 * H, "{momentum}");
+    }
+    assert!(moved > 1.0);
+}
+
+#[test]
+fn 移動の範囲の軸は1つ目の剛体に付く() {
+    let slide = Joint {
+        constrain_position: [f(-1.0, 0.0, 0.0), f(1.0, 0.0, 0.0)],
+        constrain_rotation: [f(0.0, 0.0, -3.0), f(0.0, 0.0, 3.0)],
+        ..joint(0, 1, Vector::default())
+    };
+    let bodies = vec![
+        (fixed_ball(), MatrixD::IDENTITY),
+        (ball(0.5), MatrixD::IDENTITY),
+    ];
+    let mut scene = Scene::new(bodies, vec![slide], f(1.0, 0.0, 0.0));
+    // 2つ目の剛体が傾いていても、1つ目の剛体のX軸に沿って動く。
+    scene.frames[1] = turn(2, 0.6);
+    scene.run(60);
+    assert_near(scene.position(1), d(0.5, 0.0, 0.0), H);
+}
+
+#[test]
+fn 斜めに滑る剛体の摩擦は向きによらず同じ強さになる() {
+    let (floor, floor_pose) = floor();
+    let sliding = RigidBody {
+        friction: 0.3,
+        ..cube(f(0.5, 0.25, 0.5))
+    };
+    for (x, z) in [(4.0, 4.0), (4.0, -4.0), (32_f64.sqrt(), 0.0)] {
+        let bodies = vec![
+            (floor.clone(), floor_pose),
+            (sliding.clone(), at(0.0, 0.25, 0.0)),
+        ];
+        let mut scene = Scene::new(bodies, vec![], single(d(x, -G, z)));
+        scene.run(60);
+        let expected = (32_f64.sqrt() - 0.3 * G) / 2.0;
+        let direction = d(x, 0.0, z) * (1.0 / 32_f64.sqrt());
+        assert_near(
+            scene.position(1),
+            d(0.0, 0.25, 0.0) + direction * expected,
+            G * H,
+        );
+    }
+}
+
+#[test]
+fn 摩擦の係数が1を超えれば急な斜面でも止まる() {
+    // 斜面の傾きの正接は1.26。
+    let slope = turn(2, 0.9);
+    let (floor, floor_pose) = floor();
+    let start = at(0.0, 0.1, 0.0) * slope;
+    let steady = RigidBody {
+        friction: 2.0,
+        ..cube(f(0.5, 0.1, 0.5))
+    };
+    let bodies = vec![(floor, floor_pose * slope), (steady, start)];
+    let mut scene = Scene::new(bodies, vec![], f(0.0, -G as f32, 0.0));
+    scene.run(120);
+    assert_near(scene.position(1), position(&start), 2.0 * G * H * H);
+}
+
+#[test]
+fn 球は斜面を転がる() {
+    // 動く剛体が、床より前でも後でも、同じように転がる。
+    let angle = 0.3_f64;
+    let slope = turn(2, angle);
+    let (floor, floor_pose) = floor();
+    let start = at(0.0, 0.5, 0.0) * slope;
+    let rolling = RigidBody {
+        group_target: ALL,
+        friction: 1.0,
+        ..ball(0.5)
+    };
+    for number in [0, 1] {
+        let mut bodies = vec![(rolling.clone(), start)];
+        bodies.insert(1 - number, (floor.clone(), floor_pose * slope));
+        let mut scene = Scene::new(bodies, vec![], f(0.0, -G as f32, 0.0));
+        scene.run(60);
+        let moved = (scene.position(number) - position(&start)).size();
+        // 滑らずに転がる球の加速度は、滑るときの7分の5。
+        let expected = 5.0 / 7.0 * G * angle.sin() / 2.0;
+        assert!((moved - expected).abs() <= G * H, "{number} {moved}");
+    }
+}
+
+#[test]
+fn 広い範囲の移動と回転も端で止まる() {
+    let bodies = |x: f64| {
+        let weight = RigidBody {
+            position_damping: 0.5,
+            rotation_damping: 0.5,
+            ..ball(0.1)
+        };
+        vec![(fixed_ball(), MatrixD::IDENTITY), (weight, at(x, 0.0, 0.0))]
+    };
+    let slide = Joint {
+        constrain_position: [f(0.0, -4.0, 0.0), f(0.0, 4.0, 0.0)],
+        ..joint(0, 1, Vector::default())
+    };
+    let mut scene = Scene::new(bodies(0.0), vec![slide], f(0.0, -G as f32, 0.0));
+    scene.run(300);
+    assert_near(scene.position(1), d(0.0, -4.0, 0.0), 2.0 * G * H * H);
+
+    let hinge = Joint {
+        constrain_rotation: [f(0.0, 0.0, -2.0), f(0.0, 0.0, 2.0)],
+        ..joint(0, 1, Vector::default())
+    };
+    for side in [1.0, -1.0] {
+        let mut scene = Scene::new(bodies(1.0), vec![hinge.clone()], Vector::default());
+        for _ in 0..300 {
+            // 腕に垂直な向きに引き続ける。
+            let VectorD { x, y, .. } = scene.position(1);
+            let gravity = single(d(-y, x, 0.0) * (G * side));
+            scene.physics.set_world_gravity(gravity);
+            scene.advance(H);
+        }
+        let VectorD { x, y, .. } = scene.position(1);
+        let angle = y.atan2(x) * side;
+        assert!((angle - 2.0).abs() <= 2.0 * G * H * H, "{angle}");
+    }
+}
+
+#[test]
+fn 半回転に近い姿勢と回転した拡大を正しく分ける() {
+    let mut cases = Vec::new();
+    for index in 0..3 {
+        for angle in [3.0, TAU / 2.0] {
+            cases.push(turn((index + 1) % 3, 0.2) * turn(index, angle) * at(3.0, 4.0, 5.0));
+        }
+    }
+    let stretch = MatrixD::scaling(d(1.0, 2.0, 4.0));
+    cases.push(stretch * turn(2, 0.7) * turn(0, 0.4) * at(1.0, 2.0, 3.0));
+    for frame in cases {
+        let bodies = vec![(ball(0.5), MatrixD::IDENTITY)];
+        let mut scene = Scene::new(bodies, vec![], Vector::default());
+        scene.frames[0] = frame;
+        scene.advance(H);
+        for index in 0..4 {
+            assert_near(row(&scene.poses[0], index), row(&frame, index), 1e-9);
+        }
+    }
+}
+
+#[test]
+fn つぶれた後は速さも残らない() {
+    let physics = Physics {
+        world_gravity: -G as f32,
+        rigid_bodies: vec![RigidBody {
+            target_frame: Some(0),
+            ..ball(0.5)
+        }],
+        joints: vec![],
+    };
+    let same = MatrixD::IDENTITY;
+    let mut physics = ModelPhysics::new(&physics, &[same]).unwrap();
+    physics.calculate(&[same], &same, 1.0);
+    let flat = MatrixD::scaling(d(0.0, 0.0, 0.0));
+    assert_eq!(physics.calculate(&[flat], &flat, H), []);
+    let model = at(1.0, 2.0, 3.0);
+    let matrix = physics.calculate(&[model], &model, H)[0].1;
+    assert_near(position(&matrix), d(1.0, 2.0, 3.0), G * H * H);
+}
+
+/// 根から`link_num`個の剛体を、下へつないだ鎖。`tip`は先の剛体の質量。
+fn chain(link_num: usize, limit: f32, tip: f32) -> (Vec<(RigidBody, MatrixD)>, Vec<Joint>) {
+    let mut bodies = vec![(fixed_ball(), MatrixD::IDENTITY)];
+    let mut joints = Vec::new();
+    for index in 0..link_num {
+        let link = RigidBody {
+            weight: if index + 1 == link_num { tip } else { 1.0 },
+            position_damping: 0.5,
+            rotation_damping: 0.5,
+            ..body(
+                RigidBodyShape::Capsule,
+                f(0.2, 0.5, 0.0),
+                RigidBodyType::Physics,
+            )
+        };
+        bodies.push((link, at(0.0, -(index as f64) - 0.5, 0.0)));
+        joints.push(Joint {
+            constrain_rotation: [f(-limit, -limit, -limit), f(limit, limit, limit)],
+            ..joint(index, index + 1, f(0.0, -(index as f32), 0.0))
+        });
+    }
+    (bodies, joints)
+}
+
+/// 既定の重力。
+const STRONG: f64 = 122.5;
+
+#[test]
+fn 長い鎖や先の重い鎖は揺らしても元の姿勢に戻る() {
+    for link_num in [3, 8, 15] {
+        for limit in [0.0, 0.3] {
+            for tip in [1.0, 10.0] {
+                let (bodies, joints) = chain(link_num, limit, tip);
+                let mut scene = Scene::new(bodies, joints, f(0.0, -STRONG as f32, 0.0));
+                // 半秒の間、根を横に揺らしてから止める。
+                for step in 0..=30 {
+                    let x = 0.3 * (f64::from(step) / 30.0 * TAU).sin();
+                    scene.frames[0] = at(x, 0.0, 0.0);
+                    scene.advance(H);
+                }
+                scene.run(570);
+                for index in 1..=link_num {
+                    // 振り子の揺れは、減衰で、10秒の間に1000分の1になる。
+                    let expected = position(&scene.frames[index]);
+                    let tolerance = 0.3 * 0.001 * link_num as f64 + STRONG * H * H;
+                    assert_near(scene.position(index), expected, tolerance);
+                }
+            }
+        }
+    }
+}
+
+/// 偏りのない、毎回同じ乱数。
+struct Numbers(u64);
+
+impl Numbers {
+    fn next(&mut self, min: f64, max: f64) -> f64 {
+        // xorshift64。
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        min + (max - min) * (self.0 % 10_000) as f64 / 10_000.0
+    }
+
+    fn vector(&mut self, min: f64, max: f64) -> VectorD {
+        let [x, y, z] = [(); 3].map(|()| self.next(min, max));
+        d(x, y, z)
+    }
+
+    fn choose<T: Copy>(&mut self, values: &[T]) -> T {
+        values[self.next(0.0, values.len() as f64) as usize]
+    }
+}
+
+#[test]
+fn 網の形につないだ剛体は揺らしても飛び散らない() {
+    let mut numbers = Numbers(12345);
+    for case in 0..30 {
+        let [width, height] = [(); 2].map(|()| numbers.next(1.0, 5.0) as usize);
+        let limit = numbers.choose(&[0.0, 0.1, 0.5, 4.0]);
+        let slide = numbers.choose(&[0.0, 0.0, 0.05]);
+        let stiffness = numbers.choose(&[0.0, 50.0, 5000.0]);
+        let group_target = numbers.choose(&[0, ALL]);
+        let mut bodies = vec![(fixed_ball(), MatrixD::IDENTITY)];
+        let mut joints = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let shape = numbers.choose(&[
+                    RigidBodyShape::Sphere,
+                    RigidBodyShape::Box,
+                    RigidBodyShape::Capsule,
+                ]);
+                let size = numbers.vector(0.05, 0.5);
+                let part = RigidBody {
+                    group_target,
+                    weight: 10_f64.powf(numbers.next(-1.0, 1.0)) as f32,
+                    position_damping: numbers.next(0.0, 0.9) as f32,
+                    rotation_damping: numbers.next(0.0, 0.9) as f32,
+                    ..body(shape, single(size), RigidBodyType::Physics)
+                };
+                let offset = numbers.vector(-0.2, 0.2);
+                let place = d(x as f64, -(y as f64), 0.0) + offset;
+                let index = bodies.len();
+                bodies.push((part, MatrixD::translation(place)));
+                // 上と、左の剛体につなぐ。
+                let above = if y == 0 { 0 } else { index - width };
+                let left = (x > 0).then_some(index - 1);
+                for other in [Some(above), left].into_iter().flatten() {
+                    let middle = (position(&bodies[other].1) + place) * 0.5;
+                    joints.push(Joint {
+                        constrain_position: [f(-slide, -slide, -slide), f(slide, slide, slide)],
+                        constrain_rotation: [f(-limit, -limit, -limit), f(limit, limit, limit)],
+                        spring_position: f(stiffness, stiffness, stiffness),
+                        spring_rotation: f(stiffness, stiffness, stiffness),
+                        ..joint(other, index, single(middle))
+                    });
+                }
+            }
+        }
+        let count = bodies.len();
+        let mut scene = Scene::new(bodies, joints, f(0.0, -STRONG as f32, 0.0));
+        for step in 0..120 {
+            let time = f64::from(step) * H;
+            scene.frames[0] =
+                turn(2, (3.0 * time).sin() * 0.5) * at(2.0 * (5.0 * time).sin(), 0.0, 0.0);
+            scene.run(1);
+            for index in 1..count {
+                // すべてのつなぎ目をまっすぐに伸ばした長さに、つなぎ目が開く分の余裕を加えた長さ。
+                let reach = (width + height) as f64 * 1.5 + 2.0;
+                let distance = (scene.position(index) - scene.position(0)).size();
+                assert!(
+                    distance <= reach,
+                    "{case} {step} {index} {distance} {reach}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn 輪の形につないだ剛体はどのつなぎ目も離れない() {
+    // 正三角形の頂点に置く。1つの頂点を止め、残りの2つを、止めた頂点と、互いにつないで、振り子のように揺らす。
+    let height = 0.75_f64.sqrt();
+    let points = [d(0.0, 0.0, 0.0), d(1.0, 0.0, 0.0), d(0.5, height, 0.0)];
+    let bodies = points.map(|point| {
+        let is_fixed = point == VectorD::default();
+        let body = if is_fixed { fixed_ball() } else { ball(0.3) };
+        (body, MatrixD::translation(point))
+    });
+    let free = [f(1.0, 1.0, 1.0), f(-1.0, -1.0, -1.0)];
+    let links = [
+        ([0, 1], points[0]),
+        ([1, 2], points[2]),
+        ([2, 0], points[0]),
+    ];
+    let joints = links.map(|([a, b], anchor)| Joint {
+        constrain_rotation: free,
+        ..joint(a, b, single(anchor))
+    });
+    let mut scene = Scene::new(bodies.into(), joints.into(), f(0.0, -G as f32, 0.0));
+    let mut lowest = 0.0_f64;
+    for _ in 0..300 {
+        scene.advance(H);
+        for ([a, b], anchor) in links {
+            let anchor = |index: usize| {
+                let pose = &scene.poses[index];
+                (anchor - points[index]).transform(pose)
+            };
+            // 1回の計算の間に、重力の2倍までの力で動く長さ。
+            assert_near(anchor(a), anchor(b), 2.0 * G * H * H);
+        }
+        lowest = lowest.min(scene.position(1).y);
+    }
+    assert!(lowest < -0.5, "{lowest}");
+}
+
+#[test]
+fn 固いばねで網の形につないだ剛体は揺れが収まる() {
+    let mut numbers = Numbers(1);
+    for _ in 0..5 {
+        let size = 4;
+        let mut bodies = vec![(fixed_ball(), MatrixD::IDENTITY)];
+        let mut joints = Vec::new();
+        for y in 0..size {
+            for x in 0..size {
+                let part = RigidBody {
+                    weight: numbers.choose(&[0.1, 1.0, 10.0]),
+                    position_damping: 0.8,
+                    rotation_damping: 0.8,
+                    ..body(
+                        RigidBodyShape::Box,
+                        single(numbers.vector(0.05, 0.5)),
+                        RigidBodyType::Physics,
+                    )
+                };
+                let place = d(x as f64, -(y as f64), 0.0) + numbers.vector(-0.2, 0.2);
+                let index = bodies.len();
+                bodies.push((part, MatrixD::translation(place)));
+                let above = if y == 0 { 0 } else { index - size };
+                let left = (x > 0).then_some(index - 1);
+                for other in [Some(above), left].into_iter().flatten() {
+                    let middle = (position(&bodies[other].1) + place) * 0.5;
+                    joints.push(Joint {
+                        constrain_rotation: [f(-4.0, -4.0, -4.0), f(4.0, 4.0, 4.0)],
+                        spring_rotation: f(5000.0, 5000.0, 5000.0),
+                        ..joint(other, index, single(middle))
+                    });
+                }
+            }
+        }
+        let mut scene = Scene::new(bodies, joints, f(0.0, -STRONG as f32, 0.0));
+        scene.run(300);
+        for _ in 0..10 {
+            let before = scene.poses.clone();
+            scene.run(1);
+            for (index, before) in before.iter().enumerate() {
+                // 止まっていれば、1回の計算で、重力で動く長さより動かない。
+                let tolerance = STRONG * H * H;
+                assert_near(scene.position(index), position(before), tolerance);
+            }
+        }
     }
 }

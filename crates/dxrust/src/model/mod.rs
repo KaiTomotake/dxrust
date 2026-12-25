@@ -121,6 +121,19 @@ impl ModelResource {
         }
     }
 
+    /// `physics`があれば、それを、フレームの座標をワールド座標に変える行列にする。
+    fn frame_matrix_with(
+        frames: &[FrameState],
+        locals: &[MatrixD],
+        physics: Option<MatrixD>,
+        index: usize,
+    ) -> FrameMatrix {
+        physics.map_or_else(
+            || Self::frame_matrix(frames, locals, index),
+            FrameMatrix::LocalWorld,
+        )
+    }
+
     /// すべてのフレームの、フレームの座標をワールド座標に変える行列。`data`は`self.base.data`の内容。
     fn frame_matrices(&self, data: &ModelData) -> Vec<MatrixD> {
         let physics = &*self.physics.borrow();
@@ -142,27 +155,26 @@ impl ModelResource {
         let locals = &*self.locals(data);
         let model = self.state.get().transform.local_world_matrix();
         data.frame_matrices(
-            |index| {
-                physics(index).map_or_else(
-                    || Self::frame_matrix(frames, locals, index),
-                    FrameMatrix::LocalWorld,
-                )
-            },
+            |index| Self::frame_matrix_with(frames, locals, physics(index), index),
             &model,
         )
     }
 
     /// `index`番目のフレームの、フレームの座標をワールド座標に変える行列。
     fn frame_local_world_matrix(&self, data: &ModelData, index: usize) -> MatrixD {
-        if self.physics.borrow().has_result() {
-            return self.frame_matrices(data)[index];
+        let physics = &*self.physics.borrow();
+        if physics.needs_check() {
+            let matrices = self.frame_matrices_with(data, |_| None);
+            if !physics.is_used(&matrices) {
+                return matrices[index];
+            }
         }
         let frames = &*self.frames.borrow();
         let locals = &*self.locals(data);
         let model = self.state.get().transform.local_world_matrix();
         data.frame_local_world_matrix(
             index,
-            |index| Self::frame_matrix(frames, locals, index),
+            |index| Self::frame_matrix_with(frames, locals, physics.result(index), index),
             &model,
         )
     }

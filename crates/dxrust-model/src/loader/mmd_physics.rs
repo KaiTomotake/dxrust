@@ -28,9 +28,16 @@ use crate::{
 /// ボーンの番号がない剛体が付くボーンと、剛体の動きを反映しないボーンの名前。
 const CENTER_BONE: &str = "センター";
 
-/// 計算の量の上限。[`PhysicsCalcPrecision::Fps60`](crate::PhysicsCalcPrecision::Fps60)のときの値で、
-/// 細かくすれば、その分だけ増やす。動きのファイルごとに数える。
-const MAX_WORK: u64 = 1 << 32;
+/// 計算の量の上限。最も時間のかかる内容で、約1分半に当たる。動きのファイルごとに数える。
+///
+/// 剛体とジョイントが300個ずつのモデルの、5分の動きを計算できる。[`PhysicsCalcPrecision`](crate::PhysicsCalcPrecision)で
+/// 計算を細かくすれば、剛体の計算の上限は、その分だけ増やす。
+const MAX_WORK: u64 = 1 << 33;
+
+/// `pose_work`は、ボーンの姿勢の計算の量、`work`は、`division`倍に細かくした剛体の計算の量。
+fn is_too_much(pose_work: u64, work: u64, division: u64) -> bool {
+    pose_work.saturating_add(work / division) > MAX_WORK
+}
 
 /// 動きの始めの姿勢で、剛体が落ち着くまで待つ時間。単位は秒。
 const SETTLING_TIME: u32 = 3;
@@ -259,12 +266,12 @@ impl Simulation {
         let frame_num = u64::from(end_frame) * u64::from(FRAMES_PER_VMD_FRAME) + 1;
         // 計算に姿勢が要るフレーム。
         let used = ik.with_ancestors((self.rig.frames()).chain(ik.used_frames().iter().copied()));
-        let max_work = MAX_WORK * u64::from(self.division);
         let loop_num = if self.is_loop { LOOP_NUM } else { 1 };
         let calc_num = frame_num * u64::from(loop_num);
-        let pose_work = calc_num.saturating_mul(ik.step_num() + used.len() as u64 * 10);
+        let pose_work = calc_num.saturating_mul(ik.step_num() * 8 + used.len() as u64 * 20);
+        let division = u64::from(self.division);
         let check_work = |work: u64| {
-            if pose_work.saturating_add(work) > max_work {
+            if is_too_much(pose_work, work, division) {
                 return Err(ModelError::TooLarge {
                     reason: "物理演算の計算の量",
                 });
@@ -272,7 +279,8 @@ impl Simulation {
             Ok(())
         };
         // 途中で上限を超えることが分かっていれば、始めない。
-        check_work((self.rig.world).min_work(calc_num.saturating_mul(self.division.into())))?;
+        let step_num = u64::from(SETTLING_TIME * STEPS_PER_SECOND) + calc_num;
+        check_work((self.rig.world).min_work(step_num.saturating_mul(division)))?;
         let mut keys = ik.keys(
             &self.driven,
             u64::from(end_frame) * u64::from(steps) + 1,
@@ -287,12 +295,24 @@ impl Simulation {
         let mut first = Vec::new();
         for loop_number in 0..loop_num {
             for number in 0..frame_num {
-                check_work(self.rig.world.work())?;
                 let time = number as f64 / f64::from(FRAMES_PER_VMD_FRAME);
                 ik.set_motion(&used, time, motion, &mut pose);
                 ik.apply_before_physics(&mut pose);
                 ik.update_world(&used, &pose, &mut world);
-                self.advance(&world, loop_number == 0 && number == 0);
+                let base =
+                    |frame: Option<usize>| frame.map_or(Rigid::IDENTITY, |frame| world[frame]);
+                let step_num = if loop_number == 0 && number == 0 {
+                    // 剛体をフレームの姿勢に合わせてから、落ち着くまで進める。
+                    self.rig.reset(base);
+                    SETTLING_TIME * STEPS_PER_SECOND
+                } else {
+                    1
+                };
+                for _ in 0..step_num {
+                    let time = 1.0 / f64::from(STEPS_PER_SECOND);
+                    self.rig.advance(base, time, self.division);
+                    check_work(self.rig.world.work())?;
+                }
 
                 for (frame, result) in self.rig.driven() {
                     world[frame] = result;
@@ -336,16 +356,20 @@ impl Simulation {
         }
         Ok(keys.finish())
     }
+}
 
-    /// 1コマ進める。`is_first`なら、剛体をフレームの姿勢に合わせてから、落ち着くまで進める。
-    fn advance(&mut self, world: &[Rigid], is_first: bool) {
-        let pose = |frame: Option<usize>| frame.map_or(Rigid::IDENTITY, |frame| world[frame]);
-        let (time, frame_num) = if is_first {
-            self.rig.reset(pose);
-            (f64::from(SETTLING_TIME), SETTLING_TIME * STEPS_PER_SECOND)
-        } else {
-            (1.0 / f64::from(STEPS_PER_SECOND), 1)
-        };
-        self.rig.advance(pose, time, frame_num * self.division);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 細かく計算するときは剛体の計算の量の上限だけが増える() {
+        for division in [1, 32] {
+            let work = (MAX_WORK - 100) * division;
+            assert!(!is_too_much(100, work, division));
+            assert!(is_too_much(101, work, division));
+            assert!(is_too_much(100, work + division, division));
+            assert!(is_too_much(u64::MAX, work, division));
+        }
     }
 }
