@@ -31,11 +31,14 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_DirectSound",
     "Win32_Media_Audio_XAudio2",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Multimedia",
     "Win32_Networking_WinSock",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -73,6 +76,7 @@ windows = { workspace = true, features = [
     "Win32_System_Kernel",
     "Win32_UI_Controls",
     "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }
 # 偽の装置を作る`windows::core::implement`が展開するコードから参照する。
 windows-core = { workspace = true }

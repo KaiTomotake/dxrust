@@ -153,6 +153,7 @@ impl Dx {
     /// - ファイルを読めないときは[`FileError`](crate::FileError)。
     /// - 音のデータを扱えないときは[`SoundDataError`]。
     /// - ループ範囲を書いたテキストが不正なときと、範囲が音の長さに合わないときも[`SoundDataError`]。
+    /// - [`DxBuilder::not_sound`](crate::DxBuilder::not_sound)の設定のときは[`SoundError::Disabled`](crate::SoundError::Disabled)。
     /// - 音を出力するスレッドを作れないときは[`SoundError::CreateThread`](crate::SoundError::CreateThread)。
     pub fn load_sound_mem(&self, path: impl AsRef<Path>) -> Result<Sound, Error> {
         self.load_sound_mem_base(path, DEFAULT_BUFFER_NUM)
@@ -335,6 +336,7 @@ impl Dx {
             }
             SoundInput::Stream(parts) => {
                 let (thread, source) = StreamThread::start(parts)?;
+                inner.sound.add_stream(thread.buffer());
                 let (format, total_samples) = (source.format(), source.total_samples());
                 let id = add_source(&shared, source, Vec::new(), is_3d);
                 (id, format, total_samples, SoundData::Stream(thread))

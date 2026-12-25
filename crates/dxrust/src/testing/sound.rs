@@ -2,7 +2,7 @@
 
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    thread::Thread,
+    thread::{self, Thread},
     time::Duration,
 };
 
@@ -13,7 +13,7 @@ use crate::{
     DxBuilder,
     Sound,
     error::OsError,
-    sound::backend::{BLOCK_FRAMES, Backend, Block, OutputStream, QUEUED_BLOCKS, XAudio2},
+    sound::backend::{Backend, Body, Demand, OutputStream, XAudio2, block_frames},
 };
 
 /// 応答を待つ最長の時間。これを過ぎたら、試験の失敗とする。
@@ -23,13 +23,13 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Default)]
 pub struct ManualSoundOutput(Arc<Manual>);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Manual {
     state: Mutex<State>,
     changed: Condvar,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct State {
     disconnected: bool,
     /// 受け取ると約束したブロックの数。
@@ -42,6 +42,8 @@ struct State {
     thread: Option<Thread>,
     /// 機器を開いた回数。
     opened: usize,
+    /// 機器を開こうとした回数。
+    attempts: usize,
     /// 最後に機器を開くまでに受け取ったブロックの数。
     received_before_open: usize,
     /// 受け取ってから、再生し終えるまでのブロックの数。
@@ -71,8 +73,8 @@ impl ManualSoundOutput {
         builder
     }
 
-    /// `render`が一度に作るフレームの単位。
-    pub const BLOCK_FRAMES: usize = BLOCK_FRAMES;
+    /// `render`が一度に作るフレームの単位。サンプリング周波数が既定値のときの値で、1/100秒に当たる。
+    pub const BLOCK_FRAMES: usize = block_frames(44100);
 
     /// 続きの`blocks`ブロックの音を受け取ります。
     pub fn render(&self, blocks: usize) -> Vec<[f32; 2]> {
@@ -97,6 +99,16 @@ impl ManualSoundOutput {
         }
         drop(state);
         drop(self.0.wait("機器を閉じる", |state| state.thread.is_none()));
+    }
+
+    /// 初めから機器がない状態にします。機器を開く前に呼びます。
+    pub fn disconnect_unopened(&self) {
+        self.0.lock().disconnected = true;
+    }
+
+    /// 機器を開こうとした回数。失敗したものも数えます。
+    pub fn attempts(&self) -> usize {
+        self.0.lock().attempts
     }
 
     /// 機器が再び使える状態にし、開き直されるのを待ちます。
@@ -124,56 +136,60 @@ impl ManualSoundOutput {
 }
 
 impl Backend for Manual {
-    fn run(
-        &self,
-        thread: Thread,
-        body: &mut dyn FnMut(&mut dyn OutputStream) -> Result<(), OsError>,
-    ) -> Result<(), OsError> {
+    fn run(&self, samples_per_sec: u32, body: Body<'_>) -> Result<(), OsError> {
         {
             let mut state = self.lock();
+            state.attempts += 1;
             if state.disconnected {
                 return Err(OsError::new("機器を開く処理", E_FAIL));
             }
-            state.thread = Some(thread);
+            state.thread = Some(thread::current());
             state.opened += 1;
             state.received_before_open = state.received;
         }
         self.changed.notify_all();
-        let result = body(&mut ManualStream(self));
+        let result = body(&mut ManualStream {
+            manual: self,
+            block: block_frames(samples_per_sec),
+        });
         self.lock().thread = None;
         self.changed.notify_all();
         result
     }
 }
 
-struct ManualStream<'a>(&'a Manual);
+struct ManualStream<'a> {
+    manual: &'a Manual,
+    /// 1ブロックのフレームの数。
+    block: usize,
+}
 
 impl OutputStream for ManualStream<'_> {
-    fn queued(&self) -> Result<usize, OsError> {
-        let state = self.0.lock();
+    fn demand(&mut self) -> Result<Demand, OsError> {
+        let state = self.manual.lock();
         if state.disconnected {
             return Err(OsError::new("機器への出力", E_FAIL));
         }
         Ok(if state.received < state.requested {
-            0
+            Demand::Frames(self.block)
         } else {
-            QUEUED_BLOCKS
+            Demand::Wait
         })
     }
 
-    fn submit(&mut self, block: &Block) -> Result<(), OsError> {
-        let mut state = self.0.lock();
-        state.frames.extend_from_slice(block);
+    fn submit(&mut self, frames: &[[f32; 2]]) -> Result<(), OsError> {
+        let mut state = self.manual.lock();
+        state.frames.extend_from_slice(frames);
         state.received += 1;
         drop(state);
-        self.0.changed.notify_all();
+        self.manual.changed.notify_all();
         Ok(())
     }
 
-    fn played(&self) -> u64 {
-        let state = self.0.lock();
+    fn played(&mut self) -> Result<u64, OsError> {
+        let state = self.manual.lock();
         let received = state.received - state.received_before_open;
-        (received.saturating_sub(state.delay) * BLOCK_FRAMES) as u64
+        Ok((received.saturating_sub(state.delay) * self.block) as u64)
     }
 }
 

@@ -121,6 +121,7 @@ impl Dx {
     /// # Errors
     ///
     /// - 形式を扱えないときは[`SoundDataError::UnsupportedFormat`]。
+    /// - [`DxBuilder::not_sound`](crate::DxBuilder::not_sound)の設定のときは[`SoundError::Disabled`](crate::SoundError::Disabled)。
     /// - 音を出力するスレッドを作れないときは[`SoundError::CreateThread`](crate::SoundError::CreateThread)。
     #[doc(alias = "MakeSoftSoundPlayer")]
     pub fn make_soft_sound_player(&self, format: SoundFormat) -> Result<SoftSoundPlayer, Error> {
@@ -252,7 +253,7 @@ impl Dx {
     pub fn start_soft_sound_player(&self, player: &SoftSoundPlayer) -> Result<(), Error> {
         let inner = self.enter();
         player.0.get(inner)?;
-        inner.sound.shared.check_output()?;
+        inner.sound.check_output()?;
         player.with(inner, |player, _| player.start())
     }
 

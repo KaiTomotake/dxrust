@@ -24,6 +24,8 @@ impl Dx {
     ///
     /// # Errors
     ///
+    /// - [`Dx::set_enable_sound_capture_flag`]の設定の間に[`PlayType::Normal`]を渡したときは
+    ///   [`SoundError::Capturing`](crate::SoundError::Capturing)。
     /// - 音を出力できないときは[`SoundError::OutputUnavailable`](crate::SoundError::OutputUnavailable)。
     ///   [`PlayType::Normal`]では、待つ間に出力できなくなったときも返します。
     /// - 再生しながら読む音([`SoundDataType`](crate::SoundDataType)を参照)で、始めの標本を読めないときは、その原因の
@@ -37,7 +39,10 @@ impl Dx {
     ) -> Result<(), Error> {
         let inner = self.enter();
         sound.0.get(inner)?;
-        inner.sound.shared.check_output()?;
+        if play_type == PlayType::Normal {
+            inner.sound.check_waitable()?;
+        }
+        inner.sound.check_output()?;
         let looping = play_type == PlayType::Loop;
         let prepared = sound.prepare(
             inner,
