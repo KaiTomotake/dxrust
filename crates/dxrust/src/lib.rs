@@ -183,6 +183,7 @@ pub use dxrust_model::{
     ReferenceMesh,
     SaveMv1Options,
     SaveMv1Type,
+    SaveXOptions,
     SemiTransDrawMode,
     ShapeRateType,
     UsePhysicsMode,

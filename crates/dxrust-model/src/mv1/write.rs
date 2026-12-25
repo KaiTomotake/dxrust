@@ -36,7 +36,7 @@ use crate::{
 
 type Result<T> = std::result::Result<T, ModelError>;
 
-/// MV1ファイルに保存する内容です。
+/// MV1ファイルやXファイルに保存する内容です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SaveMv1Type {
     /// メッシュとアニメーションの両方です。
@@ -52,11 +52,11 @@ pub enum SaveMv1Type {
 }
 
 impl SaveMv1Type {
-    const fn has_mesh(self) -> bool {
+    pub(crate) const fn has_mesh(self) -> bool {
         matches!(self, Self::MeshAndAnim | Self::Mesh)
     }
 
-    const fn has_anim(self) -> bool {
+    pub(crate) const fn has_anim(self) -> bool {
         matches!(self, Self::MeshAndAnim | Self::Anim)
     }
 }

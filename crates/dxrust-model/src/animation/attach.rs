@@ -249,6 +249,11 @@ impl AnimPlayback {
         Some(value * f64::from(frame.blend_rate))
     }
 
+    /// `frame`番目のフレームを動かす、`AnimSet::anims`の番号。
+    pub(crate) fn anim(&self, frame: usize) -> Option<usize> {
+        self.frames[frame].anim
+    }
+
     fn anim_set<'a>(&self, source: &'a ModelData) -> &'a AnimSet {
         &source.anim_sets[self.anim_index]
     }

@@ -661,6 +661,7 @@ impl FrameBuilder<'_> {
 
     /// ボーンの重みの合計を1にし、ボーンの番号を、このフレームが使うボーンの番号に変える。
     fn prepare_weights(&mut self, source: &mut SourceMesh, triangles: &[Triangle]) -> Result<()> {
+        let mut slots = vec![None; source.bones.len()];
         for position in &mut source.positions {
             if position
                 .weights
@@ -669,7 +670,7 @@ impl FrameBuilder<'_> {
             {
                 return Err(invalid("頂点が使うボーンがありません"));
             }
-            normalize_weights(&mut position.weights);
+            normalize_weights(&mut position.weights, &mut slots);
         }
         // ボーンを使う頂点と使わない頂点が混ざる面では、使わない頂点を、このフレーム自身に付ける。
         let mut self_bone = None;
@@ -1067,16 +1068,22 @@ impl ListPlans {
 }
 
 /// 0以下の重みを除き、同じボーンの重みをまとめ、合計を1にする。
-fn normalize_weights(weights: &mut Vec<BoneWeight>) {
+///
+/// `slots`は、ボーンの番号から、まとめた後の位置を引くための作業用の表。全て`None`で渡し、`None`に戻して返す。
+fn normalize_weights(weights: &mut Vec<BoneWeight>, slots: &mut [Option<usize>]) {
     let mut merged: Vec<BoneWeight> = Vec::with_capacity(weights.len());
     for weight in weights.iter().filter(|weight| weight.weight > 0.0) {
-        match merged.iter_mut().find(|other| other.bone == weight.bone) {
-            Some(other) => other.weight += weight.weight,
-            None => merged.push(*weight),
+        match slots[weight.bone] {
+            Some(slot) => merged[slot].weight += weight.weight,
+            None => {
+                slots[weight.bone] = Some(merged.len());
+                merged.push(*weight);
+            }
         }
     }
     let total: f32 = merged.iter().map(|weight| weight.weight).sum();
     for weight in &mut merged {
+        slots[weight.bone] = None;
         weight.weight /= total;
     }
     *weights = merged;

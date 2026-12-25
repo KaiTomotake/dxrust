@@ -16,6 +16,7 @@ use dxrust_model::{
     load_pmd,
     load_pmx,
     load_vmd,
+    load_x,
 };
 
 use crate::{Dx, Error, Vector};
@@ -114,6 +115,7 @@ pub fn load_model_data(
         Some(ModelFormat::Pmd) => load_pmd(file_image, name, &motions()?, options)?,
         Some(ModelFormat::Pmx) => load_pmx(file_image, name, &motions()?, options)?,
         Some(ModelFormat::Vmd) => load_vmd(file_image, name, options)?,
+        Some(ModelFormat::X) => load_x(file_image, name, options)?,
         _ => return Err(ModelError::UnknownFormat.into()),
     })
 }

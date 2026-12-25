@@ -5,6 +5,7 @@
 //! - [`ModelData`][]: 全ての形式に共通する、読み込んだ後のモデルの構造
 //! - [`load_mv1`]、[`save_mv1`]: MV1ファイルの読み書き
 //! - [`load_pmd`]、[`load_pmx`]、[`load_vmd`]: PMDファイル、PMXファイル、VMDファイルの読み込み
+//! - [`load_x`]、[`save_x`]: Xファイルの読み書き
 //! - [`AnimPlayback`][]: モデルに取り付けたアニメーションの再生
 //! - [`ReferenceMesh`]、[`Collision`][]: 動かした後の頂点と三角形、三角形との当たり判定
 //! - [`ModelPhysics`][]: モデルの物理演算
@@ -20,6 +21,7 @@ mod options;
 mod physics;
 mod reference_mesh;
 mod rigid;
+mod saver;
 
 pub use animation::{
     AnimKey,
@@ -36,7 +38,7 @@ pub use animation::{
 };
 pub use collision::{Collision, ModelCollHit, ModelCollPoly};
 pub use error::ModelError;
-pub use loader::{ModelFormat, VmdGravity, VmdMotion, load_pmd, load_pmx, load_vmd};
+pub use loader::{ModelFormat, VmdGravity, VmdMotion, load_pmd, load_pmx, load_vmd, load_x};
 pub use model::*;
 pub use mv1::{SaveMv1Options, SaveMv1Type, load_mv1, save_mv1};
 pub use options::{
@@ -56,3 +58,4 @@ pub use reference_mesh::{
     ReferencePose,
     blend_bones,
 };
+pub use saver::{SaveXOptions, save_x};

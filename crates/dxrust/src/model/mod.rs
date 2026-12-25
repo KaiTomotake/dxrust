@@ -37,6 +37,7 @@ use dxrust_model::{
     ModelData,
     ModelError,
     SaveMv1Options,
+    SaveXOptions,
     SourceCorner,
     SourceFace,
     SourceFrame,
@@ -44,6 +45,7 @@ use dxrust_model::{
     SourceModel,
     Texture,
     save_mv1,
+    save_x,
 };
 
 pub use self::{
@@ -651,6 +653,63 @@ impl Dx {
         anim_model: Option<&Model>,
         options: &SaveMv1Options,
     ) -> Result<(), Error> {
+        self.save_model(model, path.as_ref(), anim_model, |data, anim_data| {
+            save_mv1(data, anim_data, options)
+        })
+    }
+
+    /// モデルを、テキスト形式のXファイルに保存します。`MV1SaveModelToXFile`に当たります。
+    ///
+    /// 読み込んだ内容に、材質、テクスチャ、頂点のデータを変えた結果を加えて保存します。
+    /// ただし、Xファイルに記録できる、フレーム、メッシュ、材質の色と1枚目のディフューズマップのファイルの名前、ボーンの重み、
+    /// フレームのアニメーションだけを保存します。
+    /// シェイプ、物理演算、ライト、頂点カラー、アンビエントカラーなどは、保存しません。
+    ///
+    /// `anim_model`を渡すと、`model`のアニメーションの代わりに、そのモデルのアニメーションを保存します。
+    /// 動かすフレームは、名前で対応させます。
+    /// [`SaveXOptions::anim_name_check`]を`false`にすると、名前ではなく、同じ親を持つフレームの並び順で対応させます。
+    ///
+    /// ```no_run
+    /// # fn example(dx: &dxrust::Dx) -> Result<(), dxrust::Error> {
+    /// use dxrust::SaveXOptions;
+    ///
+    /// let player = dx.load_model("player.mv1")?;
+    /// dx.save_model_to_x_file(&player, "player.x", None, &SaveXOptions::default())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// どの場合も、書き込みを始める前なら、ファイルは変わりません。
+    ///
+    /// - 終了した[`Dx`]か別の[`Dx`]で作ったモデルのとき: [`Error::HandleOwnerMismatch`]
+    /// - `anim_model`のアニメーションが動かすフレームが、`model`にないとき: [`ModelError::AnimTargetNotFound`]
+    /// - 有限でない値か、Shift_JISで表せないテクスチャのパスがあるとき: [`ModelError::Unsupported`]
+    /// - アニメーションが長すぎるとき: [`ModelError::TooLarge`]
+    /// - ファイルを書き込めないとき: [`ModelError::Save`]
+    #[doc(alias = "MV1SaveModelToXFile")]
+    #[doc(alias = "MV1SaveModelToXFileWithStrLen")]
+    pub fn save_model_to_x_file(
+        &self,
+        model: &Model,
+        path: impl AsRef<Path>,
+        anim_model: Option<&Model>,
+        options: &SaveXOptions,
+    ) -> Result<(), Error> {
+        self.save_model(model, path.as_ref(), anim_model, |data, anim_data| {
+            save_x(data, anim_data, options)
+        })
+    }
+
+    /// 材質とテクスチャの設定を加えた`model`を、`save`でファイルの内容にして、`path`に書き込む。
+    fn save_model(
+        &self,
+        model: &Model,
+        path: &Path,
+        anim_model: Option<&Model>,
+        save: impl FnOnce(&ModelData, Option<&ModelData>) -> Result<Vec<u8>, ModelError>,
+    ) -> Result<(), Error> {
         let inner = self.enter();
         let resource = model.0.get(inner)?;
         let materials = resource.materials.borrow().materials.clone();
@@ -663,8 +722,7 @@ impl Dx {
         let anim_data = anim_model
             .map(|model| Ok::<_, Error>(model.0.get(inner)?.base.data.borrow()))
             .transpose()?;
-        let file_image = save_mv1(&data, anim_data.as_deref(), options)?;
-        let path = path.as_ref();
+        let file_image = save(&data, anim_data.as_deref())?;
         Ok(std::fs::write(path, file_image).map_err(|error| ModelError::save(path, error))?)
     }
 
