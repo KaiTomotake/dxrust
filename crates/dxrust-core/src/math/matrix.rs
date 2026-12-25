@@ -30,6 +30,8 @@ impl<T> Matrix4<T> {
 
 impl<T: Real> Matrix4<T> {
     /// 単位行列です。
+    #[doc(alias = "CreateIdentityMatrix")]
+    #[doc(alias = "MGetIdent")]
     pub const IDENTITY: Self = Self::diagonal(T::ONE, T::ONE, T::ONE);
 
     const fn diagonal(x: T, y: T, z: T) -> Self {
@@ -38,11 +40,15 @@ impl<T: Real> Matrix4<T> {
     }
 
     /// 軸ごとの倍率で拡大する行列を作ります。
+    #[doc(alias = "CreateScalingMatrix")]
+    #[doc(alias = "MGetScale")]
     pub const fn scaling(scale: Vector3<T>) -> Self {
         Self::diagonal(scale.x, scale.y, scale.z)
     }
 
     /// 平行移動する行列を作ります。
+    #[doc(alias = "CreateTranslationMatrix")]
+    #[doc(alias = "MGetTranslate")]
     pub const fn translation(offset: Vector3<T>) -> Self {
         let mut result = Self::IDENTITY;
         result.m[3] = [offset.x, offset.y, offset.z, T::ONE];
@@ -50,6 +56,8 @@ impl<T: Real> Matrix4<T> {
     }
 
     /// X軸を中心に回転する行列を作ります。正の角度は、Y軸からZ軸への向きです。
+    #[doc(alias = "CreateRotationXMatrix")]
+    #[doc(alias = "MGetRotX")]
     pub fn rotation_x(angle: T) -> Self {
         let (sin, cos) = angle.sin_cos();
         let mut result = Self::IDENTITY;
@@ -61,6 +69,8 @@ impl<T: Real> Matrix4<T> {
     }
 
     /// Y軸を中心に回転する行列を作ります。正の角度は、Z軸からX軸への向きです。
+    #[doc(alias = "CreateRotationYMatrix")]
+    #[doc(alias = "MGetRotY")]
     pub fn rotation_y(angle: T) -> Self {
         let (sin, cos) = angle.sin_cos();
         let mut result = Self::IDENTITY;
@@ -72,6 +82,8 @@ impl<T: Real> Matrix4<T> {
     }
 
     /// Z軸を中心に回転する行列を作ります。正の角度は、X軸からY軸への向きです。
+    #[doc(alias = "CreateRotationZMatrix")]
+    #[doc(alias = "MGetRotZ")]
     pub fn rotation_z(angle: T) -> Self {
         let (sin, cos) = angle.sin_cos();
         let mut result = Self::IDENTITY;
@@ -87,6 +99,7 @@ impl<T: Real> Matrix4<T> {
     /// 軸がX軸、Y軸、Z軸の正の向きのとき、[`rotation_x`](Self::rotation_x)、
     /// [`rotation_y`](Self::rotation_y)、[`rotation_z`](Self::rotation_z)と同じ回転になります。
     /// 軸の長さは結果に影響しません。軸を正規化できないときは`None`です。
+    #[doc(alias = "MGetRotAxis")]
     pub fn rotation_axis(axis: Vector3<T>, angle: T) -> Option<Self> {
         let (sin, cos) = angle.sin_cos();
         Some(Self::from_unit_axis(axis.normalize()?, sin, cos))
@@ -96,6 +109,7 @@ impl<T: Real> Matrix4<T> {
     ///
     /// 2つの向きが正反対のときは、`from`に垂直な軸の1つを選んで半回転します。
     /// どちらかを正規化できないときは`None`です。
+    #[doc(alias = "MGetRotVec2")]
     pub fn rotation_between(from: Vector3<T>, to: Vector3<T>) -> Option<Self> {
         let from = from.normalize()?;
         let to = to.normalize()?;
@@ -133,6 +147,8 @@ impl<T: Real> Matrix4<T> {
     /// 3本の軸と原点で表した座標系から、元の座標系へ変換する行列を作ります。
     ///
     /// 変換後の座標は`x_axis * x + y_axis * y + z_axis * z + position`です。
+    #[doc(alias = "MGetAxis1")]
+    #[doc(alias = "MGetAxis2")]
     pub const fn from_axes(
         x_axis: Vector3<T>,
         y_axis: Vector3<T>,
@@ -173,6 +189,8 @@ impl<T: Real> Matrix4<T> {
     }
 
     /// 転置行列を返します。
+    #[doc(alias = "CreateTransposeMatrix")]
+    #[doc(alias = "MTranspose")]
     pub fn transpose(&self) -> Self {
         Self::new(from_fn(|row| from_fn(|column| self.m[column][row])))
     }
@@ -198,6 +216,8 @@ impl<T: Real> Matrix4<T> {
     /// assert_eq!(matrix.inverse(), Some(expected));
     /// assert_eq!(Matrix::scaling(Vector::new(1.0, 0.0, 1.0)).inverse(), None);
     /// ```
+    #[doc(alias = "CreateInverseMatrix")]
+    #[doc(alias = "MInverse")]
     pub fn inverse(&self) -> Option<Self> {
         let m = self.m.map(|row| row.map(T::to_f64));
         let (s, c, determinant) = laplace_expansion(&m, -1.0);
@@ -237,6 +257,7 @@ impl<T: Real> Matrix4<T> {
     ///
     /// 各列の先頭3要素の長さです。回転してから拡大する行列(`回転 * 拡大`)では、拡大の倍率と一致します。
     /// 軸ごとに倍率が違う`拡大 * 回転`の行列では、一致しません。
+    #[doc(alias = "MGetSize")]
     pub fn size(&self) -> Vector3<T> {
         let column = |i: usize| Vector3::new(self.m[0][i], self.m[1][i], self.m[2][i]).size();
         Vector3::new(column(0), column(1), column(2))
@@ -245,6 +266,7 @@ impl<T: Real> Matrix4<T> {
     /// 左上の3行3列だけを残し、ほかを単位行列と同じにした行列を返します。
     ///
     /// 拡大の成分は取り除きません。
+    #[doc(alias = "MGetRotElem")]
     pub const fn rotation_element(&self) -> Self {
         let m = &self.m;
         let o = T::ZERO;
@@ -257,6 +279,7 @@ impl<T: Real> Matrix4<T> {
     }
 
     /// 平行移動の成分を返します。
+    #[doc(alias = "MGetTranslateElem")]
     pub const fn translation_element(&self) -> Vector3<T> {
         let row = &self.m[3];
         Vector3::new(row[0], row[1], row[2])
@@ -356,6 +379,7 @@ impl Matrix4<f64> {
     /// `f32`の行列に変換します。
     ///
     /// 各要素を最も近い`f32`に丸めます。`f32`の範囲を超える値は無限大になります。
+    #[doc(alias = "ConvertMatrixDtoF")]
     pub fn to_f32(self) -> Matrix4<f32> {
         Matrix4::new(self.m.map(|row| row.map(|value| value as f32)))
     }

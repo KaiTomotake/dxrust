@@ -114,6 +114,7 @@
 | `crates/dxrust/src/media_foundation/` | Media Foundationでファイルを読む処理のうち、動画と音で共通の部分。`FileRead`を包んだ`IStream`は`stream.rs` |
 | `crates/dxrust/src/dll.rs` | 使うときに読み込む、OSのDLLの関数を探す処理 |
 | `crates/dxrust/src/network/` | TCPとUDPの通信。接続と受け付けは`tcp.rs`、送受信のバッファーとDxLib独自の形式は`buffer.rs`、待たない接続の開始、名前の解決、UDPの設定は`socket.rs` |
+| `crates/dxrust/examples/` | 利用者向けのサンプル。素材は`assets/`に置く |
 | `crates/dxrust/src/testing.rs` | 試験だけで有効になる、内部に触れる機能 |
 
 `Dx`は`Rc<Inner>`を持ちます。`Inner`は機能ごとの状態(`WindowState`、`GraphicsState`など)を持ち、
@@ -756,14 +757,23 @@ MIDIの試験では、`dxrust::testing::ManualMidiOutput`を音源の代わり�
 ジョイパッドの試験では、`common::joypad::Joypads::install`で、OSの機能を偽の装置に替えてから初期化します。
 DirectInputの装置はCOMの偽の実装で、アクセス権と占有の順序の決まりも調べます。
 
+`tests/samples.rs`は、`examples/`のサンプルの処理を取り込んで、描いた画素と出力した音を調べます。`main`は、サンプルの実行ファイルを
+起動し、ウィンドウを閉じると正常に終わることで確かめます。この試験だけを動かすときは、先に`cargo build -p dxrust --examples`を実行します。
+サンプルを加えたら、この試験と`README.md`の表にも加えます。
+
+`tests/documents.rs`は、`docs/api-inventory.csv`とソースコード、`THIRD_PARTY_NOTICES.md`と`Cargo.lock`が一致することを調べます。
+公開APIの名前を変えたり、依存関係を変えたりしたときは、これらの文書も直します。
+
 `testing`機能は、`dxrust`自身への開発時の依存で有効になります。利用者のビルドには含まれません。
 
 Linuxでは、次のように検査します。
 
 ```sh
 cargo test -p dxrust-core -p dxrust-codec -p dxrust-model
+cargo test -p dxrust --test documents
 cargo clippy --tests --workspace --locked --target x86_64-pc-windows-msvc -- --deny warnings
 cargo clippy --workspace --locked --target x86_64-pc-windows-msvc -- --deny warnings
+cargo clippy --examples -p dxrust --locked --target x86_64-pc-windows-msvc -- --deny warnings
 ```
 
 2つ目のclippyは、`testing`機能なしのビルドを調べます。CIでは実行しません。

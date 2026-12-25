@@ -35,6 +35,7 @@ impl<T: Real> Quat<T> {
     /// 原点を通る軸を中心とする回転を表すクォータニオンを作ります。
     ///
     /// 軸の長さは結果に影響しません。軸を正規化できないときは`None`です。
+    #[doc(alias = "QTRot")]
     pub fn rotation(axis: Vector3<T>, angle: T) -> Option<Self> {
         let (sin, cos) = (angle / T::from_f64(2.0)).sin_cos();
         let axis = axis.normalize()? * sin;
@@ -44,6 +45,7 @@ impl<T: Real> Quat<T> {
     /// 共役クォータニオンを返します。
     ///
     /// 長さが1なら、逆の回転を表します。
+    #[doc(alias = "QTConj")]
     pub fn conjugate(self) -> Self {
         Self::new(-self.x, -self.y, -self.z, self.w)
     }

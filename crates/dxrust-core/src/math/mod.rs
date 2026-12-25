@@ -17,6 +17,19 @@
 //! | クォータニオンとして使う`FLOAT4` | [`Quaternion`] | [`Quat<f32>`] |
 //! | クォータニオンとして使う`DOUBLE4` | [`QuaternionD`] | [`Quat<f64>`] |
 //!
+//! # DxLibの関数との対応
+//!
+//! メソッドは、DxLibの関数名で検索すると見つかります。末尾に`D`が付く[`f64`]版にも、同じメソッドを使います。
+//! 演算子などを使うものは、次のとおりです。
+//!
+//! | DxLib | 使うもの |
+//! |---|---|
+//! | `VGet`、`F2Get`、`F4Get`、`D4Get` | 各型の`new` |
+//! | `VAdd`、`VSub`、`VScale`、`VectorAdd`、`VectorSub`、`VectorScale`と、`F2…`、`F4…`、`D4…` | `+`、`-`、`*` |
+//! | `MMult`、`MAdd`、`MScale`、`CreateMultiplyMatrix`、`QTCross` | `*`、`+`、`*`、`*`、`*` |
+//! | `VConvFtoD`、`VectorConvertFtoD`、`ConvertMatrixFtoD` | [`From`] |
+//! | `VConvDtoF`、`VectorConvertDtoF`、`ConvertMatrixDtoF` | 各型の`to_f32` |
+//!
 //! # 行列の規約
 //!
 //! DxLibと同じく、行ベクトルを行列の左から掛けます。平行移動の成分は`m[3][0]`、`m[3][1]`、`m[3][2]`にあります。

@@ -12,7 +12,12 @@ DxLib(Ver 3.25a)を参考に、dxrustを69の作業単位に分けて実装す�
 
 原典の`DxLib.h`と`DxFunctionWin.h`で宣言された関数は、名前の重複を除いて2792個です。
 このうちHTTP関連の14個は、ヘッダーで「使用不可」としてコメントアウトされています。対象外であることを明示するため、一覧に含めます。
+ほかにコメントアウトされている10個(`AddUserGraphLoadFunction`から`3`、`SubUserGraphLoadFunction`から`3`、`CheckNetWorkSendUDP`、
+`SetProxySetting`、`GetProxySetting`、`SetIEProxySetting`)は、公開されていない古い宣言なので、含めません。
 全関数の割り当ては[api-inventory.csv](api-inventory.csv)にあります。「行」は、原典のヘッダーの行番号です。
+「対応」は、その機能を提供するdxrustの公開APIです。複数あるときは空白で区切ります。`なし`の関数は設けておらず、理由は
+[differences.md](differences.md)にあります。対象外と保留の関数では空にし、理由は「区分」で示します。
+この表とソースコード、文書が一致することは、`crates/dxrust/tests/documents.rs`で確かめています。
 
 | 区分 | 数 | 意味 |
 |---|---:|---|
@@ -71,7 +76,7 @@ OSに依存しない部分を分けることで、解析処理をLinuxでも試�
 `dxrust-codec`は`u10-image-basic`、`dxrust-model`は`u57-model`で作ります。
 
 ロードマップのPRで、`crates/dxrust`と`Cargo.lock`を先に追加しています。CodeQLはRustのコードがないと必ず失敗し、
-文書だけのPRでは「全チェックの成功後にマージする」という条件を満たせないためです。このクレートはまだ機能を持ちません。
+文書だけのPRでは「全チェックの成功後にマージする」という条件を満たせないためです。
 
 ## 共通基盤の設計
 
@@ -836,9 +841,6 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 | `windows` | 0.101 | MIT OR Apache-2.0 | Microsoft | 1.46億 | 2026-11 | Win32、COM、Direct3D 11、Media Foundation |
 | `windows-core` | 0.101 | MIT OR Apache-2.0 | Microsoft | 2.15億 | 2026-11 | COMのインターフェイスの実装。`windows`の一部で、下の個別の判断を参照 |
 | `thiserror` | 2 | MIT OR Apache-2.0 | dtolnay | 6.96億 | 2026-12 | エラー型の導出 |
-| `bitflags` | 2 | MIT OR Apache-2.0 | bitflags | 7.52億 | 2026-09 | 組み合わせられるフラグ |
-| `bytemuck` | 1 | Zlib OR Apache-2.0 OR MIT | Lokathor | 1.93億 | 2026-07 | 頂点や画素とバイト列の安全な変換 |
-| `half` | 2 | MIT OR Apache-2.0 | VoidStarKat | 2.01億 | 2025-10 | 16ビット浮動小数点の画素 |
 | `encoding_rs` | 0.8 | (Apache-2.0 OR MIT) AND BSD-3-Clause | hsivonen | 2.07億 | 2026-10 | Shift_JIS、GBK、Big5、UHCなど |
 | `png` | 0.18 | MIT OR Apache-2.0 | image-rs | 1.60億 | 2026-02 | PNG |
 | `zune-jpeg` | 0.5 | MIT OR Apache-2.0 OR Zlib | etemesi254 | 1.00億 | 2026-12 | JPEGの復号 |
@@ -846,8 +848,9 @@ ASIO SDKは、GPLv3またはSteinberg独自の契約で提供されています(
 | `weezl` | 0.2 | MIT OR Apache-2.0 | image-rs | 9805万 | 2026-05 | TIFFのLZW圧縮の展開 |
 | `flate2` | 1 | MIT OR Apache-2.0 | rust-lang | 3.17億 | 2026-11 | TIFFとMQOZファイルのDeflate圧縮の展開 |
 | `fax` | 0.3 | MIT | pdf-rs | 6116万 | 2026-07 | TIFFのファクス圧縮の展開。G3の展開と、G4の符号表を使う |
-| `proptest` | 1 | MIT OR Apache-2.0 | proptest-rs | 1.07億 | 2026-10 | 試験用。解析処理への不正な入力の生成 |
-| `tempfile` | 3 | MIT OR Apache-2.0 | Stebalien | 3.30億 | 2026-03 | 試験用。一時ファイル |
+
+準備段階では、`bitflags`、`bytemuck`、`half`と、試験用の`proptest`、`tempfile`も選びましたが、標準ライブラリと小さな自作の処理で
+足りたため、直接の依存には加えませんでした。
 
 追加するときの決まりは次のとおりです。
 

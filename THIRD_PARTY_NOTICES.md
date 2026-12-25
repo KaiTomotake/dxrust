@@ -195,3 +195,54 @@ SOFTWARE.
 ```
 
 配布元: <https://github.com/mcountryman/simd-adler32>
+
+## ほかの依存クレート
+
+次のクレートは、`MIT`か`Apache-2.0`を選んで使えます。dxrustは`Apache-2.0`を選びます。条文は[LICENSE-APACHE](LICENSE-APACHE)にあります。
+どのクレートにも、`Apache-2.0`が引き継ぎを求める`NOTICE`ファイルはありません。
+
+| クレート | ライセンス | 配布元 |
+|---|---|---|
+| `adler2` | `0BSD OR MIT OR Apache-2.0` | <https://github.com/oyvindln/adler2> |
+| `bitflags` | `MIT OR Apache-2.0` | <https://github.com/bitflags/bitflags> |
+| `cfg-if` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/cfg-if> |
+| `core_detect` | `MIT OR Apache-2.0` | <https://github.com/thomcc/core_detect> |
+| `crc32fast` | `MIT OR Apache-2.0` | <https://github.com/srijs/rust-crc32fast> |
+| `fdeflate` | `MIT OR Apache-2.0` | <https://github.com/image-rs/fdeflate> |
+| `flate2` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/flate2-rs> |
+| `miniz_oxide` | `MIT OR Zlib OR Apache-2.0` | <https://github.com/Frommi/miniz_oxide> |
+| `png` | `MIT OR Apache-2.0` | <https://github.com/image-rs/image-png> |
+| `scopeguard` | `MIT OR Apache-2.0` | <https://github.com/bluss/scopeguard> |
+| `simdutf8` | `MIT OR Apache-2.0` | <https://github.com/rusticstuff/simdutf8> |
+| `thiserror` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/thiserror> |
+| `weezl` | `MIT OR Apache-2.0` | <https://github.com/image-rs/weezl> |
+| `windows` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-collections` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-core` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-future` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-link` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-numerics` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-reference` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-result` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-strings` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-threading` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-time` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `zune-core` | `MIT OR Apache-2.0 OR Zlib` | <https://github.com/etemesi254/zune-image> |
+| `zune-jpeg` | `MIT OR Apache-2.0 OR Zlib` | <https://github.com/etemesi254/zune-image> |
+
+## ビルドのときだけ使うクレート
+
+次のクレートは、コードの生成に使うか、選択できる依存として`Cargo.lock`に記録されているだけで、作られるプログラムには含まれません。
+
+| クレート | ライセンス | 配布元 |
+|---|---|---|
+| `multiversion_no_op` | `Apache-2.0 OR MIT` | <https://github.com/hsivonen/multiversion_no_op> |
+| `proc-macro2` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/proc-macro2> |
+| `quote` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/quote> |
+| `rustversion` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/rustversion> |
+| `syn` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/syn> |
+| `thiserror-impl` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/thiserror> |
+| `unicode-ident` | `(MIT OR Apache-2.0) AND Unicode-3.0` | <https://github.com/dtolnay/unicode-ident> |
+| `windows-implement` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-interface` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `zlib-rs` | `Zlib` | <https://github.com/trifectatechfoundation/zlib-rs> |
