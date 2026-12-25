@@ -1,5 +1,6 @@
 //! ウィンドウの設定から、様式、大きさ、位置を求める計算。
 
+use dxrust_core::ColorU8;
 use windows::Win32::{
     Foundation::RECT,
     UI::WindowsAndMessaging::{
@@ -15,7 +16,9 @@ use windows::Win32::{
         WMSZ_TOPLEFT,
         WMSZ_TOPRIGHT,
         WS_CAPTION,
+        WS_EX_LAYERED,
         WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT,
         WS_MAXIMIZEBOX,
         WS_MINIMIZEBOX,
         WS_POPUP,
@@ -58,6 +61,14 @@ pub(super) struct Layout {
     pub(super) borderless: bool,
     pub(super) min_size: Option<(u32, u32)>,
     pub(super) max_size: Option<(u32, u32)>,
+    /// 様式によらず、最大化ボタンを付けるか。
+    pub(super) maximize_box: bool,
+    /// 裏画面のうち、透明にして表示する色。
+    pub(super) trans_color: Option<ColorU8>,
+    /// 画像でウィンドウの内容を決める関数を使うか。
+    pub(super) use_layered: bool,
+    /// 透明な部分を持つウィンドウで、マウスの操作を後ろのウィンドウに渡すか。
+    pub(super) mouse_transparent: bool,
 }
 
 impl Layout {
@@ -115,6 +126,11 @@ impl Layout {
         )
     }
 
+    /// 透明な部分を持つウィンドウにするか。
+    pub(super) fn is_layered(&self) -> bool {
+        self.window_mode && (self.trans_color.is_some() || self.use_layered)
+    }
+
     pub(super) fn window_style(&self) -> WINDOW_STYLE {
         if !self.window_mode {
             return WS_POPUP;
@@ -135,18 +151,30 @@ impl Layout {
         } else {
             WINDOW_STYLE(0)
         };
-        WS_POPUP | style | frame
+        let maximize_box = if self.maximize_box {
+            WS_MAXIMIZEBOX
+        } else {
+            WINDOW_STYLE(0)
+        };
+        WS_POPUP | style | frame | maximize_box
     }
 
     pub(super) fn window_ex_style(&self) -> WINDOW_EX_STYLE {
-        match self.style {
+        let mut style = match self.style {
             WindowStyleMode::ToolWindow | WindowStyleMode::ToolWindowNoTitleBar
                 if self.window_mode =>
             {
                 WS_EX_TOOLWINDOW
             }
             _ => WINDOW_EX_STYLE(0),
+        };
+        if self.is_layered() {
+            style |= WS_EX_LAYERED;
+            if self.mouse_transparent {
+                style |= WS_EX_TRANSPARENT;
+            }
         }
+        style
     }
 
     /// クライアント領域を(0, 0)から始まる`client`の大きさにする、枠を含めた矩形を返す。
@@ -468,6 +496,38 @@ mod tests {
             borderless: false,
             min_size: None,
             max_size: None,
+            maximize_box: false,
+            trans_color: None,
+            use_layered: false,
+            mouse_transparent: false,
+        }
+    }
+
+    #[test]
+    fn 透明な部分を持つ様式はウィンドウモードだけにする() {
+        let trans_color = Some(ColorU8::new(1, 2, 3, 4));
+        let (layered, both) = (WS_EX_LAYERED, WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        let none = WINDOW_EX_STYLE(0);
+        for (trans_color, use_layered, mouse_transparent, expected) in [
+            (None, false, false, none),
+            (None, false, true, none),
+            (trans_color, false, false, layered),
+            (None, true, false, layered),
+            (trans_color, false, true, both),
+            (None, true, true, both),
+        ] {
+            let window = Layout {
+                trans_color,
+                use_layered,
+                mouse_transparent,
+                ..layout()
+            };
+            assert_eq!(window.window_ex_style(), expected);
+            let full_screen = Layout {
+                window_mode: false,
+                ..window
+            };
+            assert_eq!(full_screen.window_ex_style(), none);
         }
     }
 

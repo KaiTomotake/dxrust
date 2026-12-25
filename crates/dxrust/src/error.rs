@@ -113,6 +113,21 @@ pub enum WindowError {
     /// ウィンドウはすでに破棄されています。
     #[error("ウィンドウはすでに破棄されています")]
     Destroyed,
+    /// 同じアプリがすでに起動しています。
+    ///
+    /// [`DxBuilder::double_start_valid_flag`](crate::DxBuilder::double_start_valid_flag)で、起動できるように変えられます。
+    #[error("同じアプリがすでに起動しています")]
+    DoubleStart,
+    /// 引数のウィンドウがないか、破棄されています。
+    #[error("ウィンドウのハンドルが無効です")]
+    InvalidHandle,
+    /// 利用者が用意したウィンドウ([`DxBuilder::user_window`](crate::DxBuilder::user_window))では、この操作はできません。
+    #[error("利用者が用意したウィンドウでは、この操作はできません")]
+    UserWindow,
+    /// 透明な部分を持つウィンドウの設定([`Dx::set_use_update_layered_window_flag`](crate::Dx::set_use_update_layered_window_flag))に
+    /// していないか、フルスクリーンです。
+    #[error("透明な部分を持つウィンドウの設定になっていません")]
+    NotLayered,
     /// ディスプレイの画面モードを変えられません。
     #[error("ディスプレイの画面モードを変えられません(ChangeDisplaySettingsExWの戻り値: {code})")]
     ChangeDisplayMode {
@@ -233,6 +248,9 @@ pub enum InputError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SystemError {
+    /// クリップボードの処理の途中で届いたメッセージの処理から、クリップボードを使いました。
+    #[error("クリップボードを使っている途中です")]
+    ClipboardInUse,
     /// 指定した番号のモニターがありません。
     #[error("指定した番号のモニターがありません")]
     MonitorNotFound,

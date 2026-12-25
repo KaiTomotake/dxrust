@@ -45,9 +45,12 @@ impl DxBuilder {
     /// - すでに初期化されているときは[`Error::AlreadyInitialized`]。
     /// - 設定の値が不正なときは[`Error::Core`]。
     /// - 指定したディスプレイがないときは[`Error::System`]。
+    /// - 同じアプリがすでに起動しているときは[`WindowError::DoubleStart`](crate::WindowError::DoubleStart)。
+    ///   [`DxBuilder::double_start_valid_flag`]で、起動できるように変えられます。
     /// - ログファイルを作れないときは[`Error::Log`]。
     /// - ウィンドウ、描画、入力の準備に失敗したときは、その原因。途中まで準備したものは解放します。
-    pub fn init(self) -> Result<Dx, Error> {
+    pub fn init(mut self) -> Result<Dx, Error> {
+        self.window.resolve_user_window()?;
         self.window.validate()?;
         self.graphics.validate()?;
         self.log.validate()?;
@@ -56,6 +59,8 @@ impl DxBuilder {
         let graphics = GraphicsState::new(&self.graphics, self.window.draw_screen_size())?;
 
         let slot = InstanceSlot::acquire()?;
+        // 先に起動したアプリのログを消さないように、ログファイルを作る前に調べる。
+        self.window.check_double_start()?;
         // DPIに関わるWin32の関数を呼ぶ前に設定する。
         enable_dpi_awareness();
         // 動いている`Dx`のログを消さないように、初期化の権利を得た後に作る。

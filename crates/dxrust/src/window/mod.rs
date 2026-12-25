@@ -4,19 +4,26 @@
 //! ウィンドウメッセージを扱う場合は、`message::HANDLERS`に関数を1つ登録する。
 
 mod basic;
+mod capture;
 mod desktop;
+mod double_start;
+mod drag_drop;
 mod full_screen;
+mod hook;
+mod layered;
 mod message;
 mod placement;
+mod region;
 mod sizing;
 mod task_switch;
+mod user_window;
 
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
 
-use dxrust_core::Error as CoreError;
+use dxrust_core::{ColorU8, Error as CoreError};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, POINT, RECT, SetLastError, WIN32_ERROR},
@@ -38,7 +45,6 @@ use windows::{
             GWL_EXSTYLE,
             GWL_STYLE,
             GWLP_USERDATA,
-            GetClientRect,
             GetWindowLongPtrW,
             GetWindowPlacement,
             GetWindowRect,
@@ -72,7 +78,9 @@ use windows::{
             WINDOWPLACEMENT,
             WNDCLASSEXW,
             WPF_RESTORETOMAXIMIZED,
+            WS_EX_LAYERED,
             WS_EX_TOOLWINDOW,
+            WS_EX_TRANSPARENT,
             WS_MAXIMIZE,
             WS_MINIMIZE,
             WS_VISIBLE,
@@ -81,16 +89,23 @@ use windows::{
     core::PCWSTR,
 };
 
-pub(crate) use self::message::Message;
 use self::{
     basic::WindowIcon,
+    drag_drop::DragFiles,
     full_screen::{FullScreen, FullScreenConfig, find_monitor},
+    hook::SpecialState,
     placement::{Layout, Placement, Position},
     task_switch::TaskSwitchBlock,
+    user_window::UserWindowConfig,
 };
 pub use self::{
     basic::{WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder},
     desktop::DefaultState,
+    region::WindowRgn,
+};
+pub(crate) use self::{
+    message::Message,
+    user_window::{check_window, client_size_of},
 };
 use crate::{
     Dx,
@@ -109,6 +124,9 @@ const MAX_SCREEN_SIZE: u32 = 16384;
 /// 終端を除いたウィンドウクラス名の最大の長さ。UTF-16の要素数で数える。
 const MAX_CLASS_NAME: usize = 255;
 
+/// `graph_mode`を設定しないときの、描画画面の大きさ。
+const DEFAULT_SCREEN_SIZE: (u32, u32) = (640, 480);
+
 /// `emulation_320x240`での描画画面の大きさ。
 const EMULATION_SIZE: (u32, u32) = (320, 240);
 
@@ -122,7 +140,8 @@ type ActiveCallback = Rc<dyn Fn(bool)>;
 #[derive(Debug, Clone)]
 pub(crate) struct WindowConfig {
     window_mode: bool,
-    screen_size: (u32, u32),
+    /// 設定しなければ`None`。
+    screen_size: Option<(u32, u32)>,
     text: String,
     class_name: String,
     pub(crate) not_win: bool,
@@ -146,13 +165,19 @@ pub(crate) struct WindowConfig {
     pub(crate) emulation_320x240: bool,
     pub(crate) display_area: Option<Rect>,
     pub(crate) display: Option<UseDisplay>,
+    trans_color: Option<ColorU8>,
+    use_layered: bool,
+    mouse_transparent: bool,
+    drag_file_valid: bool,
+    double_start_valid: bool,
+    user_window: UserWindowConfig,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
             window_mode: false,
-            screen_size: (640, 480),
+            screen_size: None,
             text: "dxrust".to_owned(),
             class_name: "dxrust".to_owned(),
             not_win: false,
@@ -176,13 +201,19 @@ impl Default for WindowConfig {
             emulation_320x240: false,
             display_area: None,
             display: None,
+            trans_color: None,
+            use_layered: false,
+            mouse_transparent: false,
+            drag_file_valid: false,
+            double_start_valid: false,
+            user_window: UserWindowConfig::default(),
         }
     }
 }
 
 impl WindowConfig {
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        let (width, height) = self.screen_size;
+        let (width, height) = self.graph_mode();
         validate_screen_size(width, height)?;
         wide("text", &self.text)?;
         let class_name = wide("class_name", &self.class_name)?;
@@ -216,11 +247,16 @@ impl WindowConfig {
         if self.emulation_320x240 {
             EMULATION_SIZE
         } else {
-            self.screen_size
+            self.graph_mode()
         }
     }
 
+    fn graph_mode(&self) -> (u32, u32) {
+        self.screen_size.unwrap_or(DEFAULT_SCREEN_SIZE)
+    }
+
     fn layout(&self) -> Layout {
+        let is_user_window = self.user_window.hwnd.is_some();
         let mut layout = Layout {
             window_mode: self.window_mode,
             screen_size: self.draw_screen_size(),
@@ -230,10 +266,14 @@ impl WindowConfig {
             resizable: self.resizable,
             fit_screen: self.fit_screen,
             extend_rate: self.extend_rate.unwrap_or((1.0, 1.0)),
-            client_size: self.screen_size,
+            client_size: self.graph_mode(),
             borderless: self.borderless,
             min_size: self.min_size,
             max_size: self.max_size,
+            maximize_box: false,
+            trans_color: self.trans_color.filter(|_| !is_user_window),
+            use_layered: self.use_layered && !is_user_window,
+            mouse_transparent: self.mouse_transparent,
         };
         layout.client_size = layout.image_size();
         if let Some(size) = self.client_size {
@@ -330,6 +370,10 @@ pub(crate) struct WindowState {
     quit: Cell<bool>,
     user_close_enabled: Cell<bool>,
     user_close_requested: Cell<bool>,
+    special: SpecialState,
+    user_window: UserWindowConfig,
+    drag_valid: Cell<bool>,
+    drag_files: RefCell<DragFiles>,
     end_post_quit_message: Cell<bool>,
 }
 
@@ -362,6 +406,10 @@ impl WindowState {
             quit: Cell::new(false),
             user_close_enabled: Cell::new(config.user_close_enabled),
             user_close_requested: Cell::new(false),
+            special: SpecialState::new(),
+            user_window: config.user_window,
+            drag_valid: Cell::new(false),
+            drag_files: RefCell::default(),
             // 初期化に失敗したときは送らないように、初期化の最後に設定する。
             end_post_quit_message: Cell::new(false),
         }
@@ -495,6 +543,41 @@ impl WindowState {
         Ok(())
     }
 
+    /// 隠す設定なのに表示されていれば、隠す。
+    ///
+    /// 最小化や配置の途中で届いたメッセージの処理で、利用者のコールバックがウィンドウを隠すと、続きの処理で
+    /// 表示されることがある。
+    fn keep_hidden(&self) {
+        if let Some(hwnd) = self.hwnd.get()
+            && !self.is_user_window()
+            && (!self.visible.get() || self.is_closed())
+            && !self.revealing.get()
+            && self.is_visible()
+        {
+            show_window(hwnd, SW_HIDE);
+        }
+    }
+
+    /// 閉じる操作で、終了が決まったか。
+    fn is_closed(&self) -> bool {
+        self.quit.get() && self.user_close_requested.get() && self.user_close_enabled.get()
+    }
+
+    /// 裏画面のうち、透明にして表示する色を返す。
+    pub(crate) fn trans_color(&self) -> Option<ColorU8> {
+        self.layout.get().trans_color
+    }
+
+    /// メインウィンドウで表示する大きさに、`scale`を掛けた大きさを返す。
+    pub(crate) fn scaled_image_size(&self, scale: (f64, f64)) -> Result<(u32, u32), WindowError> {
+        let rate = self.extend_rate()?;
+        let layout = Layout {
+            extend_rate: (rate.0 * scale.0, rate.1 * scale.1),
+            ..self.layout.get()
+        };
+        Ok(layout.image_size())
+    }
+
     fn update_layout(&self, change: impl FnOnce(&mut Layout)) {
         let mut layout = self.layout.get();
         change(&mut layout);
@@ -503,11 +586,7 @@ impl WindowState {
 
     /// クライアント領域の大きさを返す。
     pub(crate) fn client_size(&self) -> Result<(u32, u32), WindowError> {
-        let mut rect = RECT::default();
-        // SAFETY: `rect`は書き込み可能で、呼び出しの間だけ使われる。
-        unsafe { GetClientRect(self.hwnd()?, &mut rect) }.os("GetClientRect")?;
-        let rect = to_rect(rect);
-        Ok((rect.width(), rect.height()))
+        Ok(client_size_of(self.display_hwnd()?)?)
     }
 }
 
@@ -529,6 +608,9 @@ impl Inner {
     ) -> Result<(), Error> {
         if config.not_win {
             return Ok(());
+        }
+        if let Some(hwnd) = config.user_window.hwnd() {
+            return Ok(self.attach_user_window(hwnd)?);
         }
         let text = wide("text", &config.text)?;
         let class_name = wide("class_name", &config.class_name)?;
@@ -617,7 +699,14 @@ impl Inner {
 
     /// 描画の準備ができたウィンドウを表示する。
     pub(crate) fn finish_window_init(&self, config: &WindowConfig) -> Result<(), Error> {
+        if config.drag_file_valid && !config.not_win {
+            self.set_drag_file_valid(true)?;
+        }
         let hwnd = self.window.hwnd.get();
+        if self.window.is_user_window() {
+            self.window.active.set(true);
+            return Ok(());
+        }
         if let Some(hwnd) = hwnd.filter(|_| config.visible && config.minimized) {
             // SAFETY: このスレッドが作ったウィンドウである。戻り値は以前の表示状態で、失敗ではない。
             let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
@@ -657,10 +746,14 @@ impl Inner {
         self.window.task_switch.replace(None);
         let callback = self.window.active_callback.replace(None);
         self.panics.catch(|| drop(callback));
+        self.release_special_callbacks();
     }
 
     /// ウィンドウを破棄し、クラスの登録を消す。2回目以降は何もしない。
     pub(crate) fn destroy_window(&self) -> Result<(), Error> {
+        if self.window.is_user_window() {
+            self.detach_user_window();
+        }
         let mut result = Ok(());
         if let Some(hwnd) = self.window.hwnd.get() {
             // SAFETY: `Dx`は`!Send`なので、ウィンドウを作ったスレッドから呼んでいる。
@@ -701,6 +794,10 @@ impl Inner {
         self.window.update_layout(change);
         let revision = self.window.revision.get().wrapping_add(1);
         self.window.revision.set(revision);
+        if self.window.is_user_window() {
+            // ウィンドウの大きさは変えず、描画画面だけを変える。
+            return Ok(());
+        }
         // フルスクリーンの間は、ウィンドウモードに戻すときの位置だけを覚える。
         if old.window_mode || matches!(position, Position::At(..)) {
             self.window.position.set(position);
@@ -734,11 +831,12 @@ impl Inner {
             }
         }
         self.window.placing.update(|depth| depth - 1);
+        self.window.keep_hidden();
         result
     }
 
     fn place_window(&self) -> Result<(), WindowError> {
-        let hwnd = self.window.hwnd()?;
+        let hwnd = self.window.library_hwnd()?;
         let layout = self.window.layout.get();
         let (area, work) = monitor_areas(self.window.target_monitor()?)?;
         let zoomed = self.window.is_zoomed();
@@ -774,7 +872,8 @@ impl Inner {
             self.window.defer_show(|state| state.maximized = false)?;
         }
 
-        let ex_style = place.ex_style.0 | (old_ex_style & !WS_EX_TOOLWINDOW.0);
+        let managed = WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        let ex_style = place.ex_style.0 | (old_ex_style & !managed.0);
         if ex_style != old_ex_style {
             set_window_long(hwnd, GWL_EXSTYLE, ex_style)?;
         }
@@ -829,6 +928,7 @@ impl Inner {
         } else {
             show_window(hwnd, SW_SHOWMAXIMIZED);
         }
+        self.window.keep_hidden();
         Ok(())
     }
 
@@ -849,6 +949,7 @@ impl Inner {
         if old.window_mode == window_mode {
             return Ok(());
         }
+        self.window.library_hwnd()?;
         self.window
             .update_layout(|layout| layout.window_mode = window_mode);
         let revision = self.window.revision.get().wrapping_add(1);
@@ -1039,10 +1140,11 @@ impl DxBuilder {
     }
 
     /// 描画画面の大きさを設定します。`SetGraphMode`に当たります。既定値は640×480です。
+    /// [`DxBuilder::user_window`]を使うときは、既定では、そのクライアント領域と同じ大きさになります。
     ///
     /// 幅と高さが1以上16384以下でないと、[`DxBuilder::init`]が`Error`を返します。
     pub fn graph_mode(mut self, width: u32, height: u32) -> Self {
-        self.window.screen_size = (width, height);
+        self.window.screen_size = Some((width, height));
         self
     }
 
@@ -1114,6 +1216,7 @@ impl Dx {
     ///   その動画の再生は止まり、ほかの動画の再生は続きます。もう一度呼べば、処理を続けられます。
     ///   2つ以上の動画が失敗したときは、最初のエラーだけを返します。
     pub fn process_message(&self) -> Result<bool, Error> {
+        self.process_async_change()?;
         let running = self.enter().process_message();
         // メッセージの処理中に起きたpanicを、次の呼び出しまで待たずに再開する。
         let inner = self.enter();

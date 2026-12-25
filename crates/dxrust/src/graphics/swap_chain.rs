@@ -1,6 +1,6 @@
 //! スワップチェインと垂直同期。
 
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
 use windows::Win32::{
     Foundation::HWND,
@@ -57,11 +57,12 @@ impl SwapEffect {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct SwapChain {
     swap_chain: IDXGISwapChain1,
     hwnd: HWND,
     /// 書き込み先のバッファ。大きさを変える前に手放す必要がある。
-    buffer: RefCell<Option<Screen>>,
+    buffer: Rc<RefCell<Option<Screen>>>,
 }
 
 impl SwapChain {
@@ -103,7 +104,7 @@ impl SwapChain {
         Ok(Self {
             swap_chain,
             hwnd,
-            buffer: RefCell::new(None),
+            buffer: Rc::default(),
         })
     }
 
@@ -157,6 +158,11 @@ impl SwapChain {
         .ok()
         .os("Present")?;
         Ok(())
+    }
+
+    /// 表示するウィンドウ。
+    pub(super) fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 
     #[cfg(feature = "testing")]

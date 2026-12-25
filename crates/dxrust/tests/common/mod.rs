@@ -13,6 +13,7 @@ pub mod scene;
 pub mod shader;
 pub mod sound;
 pub mod sprite;
+pub mod window;
 
 use std::{
     fs,

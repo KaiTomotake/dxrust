@@ -1,6 +1,6 @@
 //! クリップボードの文字列。
 
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use dxrust_core::CharCodeFormat;
 use windows::Win32::{
@@ -27,17 +27,29 @@ const TEXT_FORMAT: u32 = CF_UNICODETEXT.0 as u32;
 const OPEN_ATTEMPTS: u32 = 10;
 const OPEN_INTERVAL: Duration = Duration::from_millis(10);
 
+thread_local! {
+    /// このスレッドがクリップボードを開いているか。
+    static IS_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
 /// 開いているクリップボード。破棄すると閉じる。
 struct Clipboard;
 
 impl Clipboard {
-    fn open(owner: Option<HWND>) -> Result<Self, OsError> {
+    fn open(owner: Option<HWND>) -> Result<Self, SystemError> {
+        // OSは、開いているウィンドウがもう一度開くのを許す。閉じると、外側の処理の途中で閉じてしまう。
+        if IS_OPEN.get() {
+            return Err(SystemError::ClipboardInUse);
+        }
         let mut attempt = 1;
         loop {
             // SAFETY: `owner`は、このスレッドのウィンドウか、なしである。成功したら`Drop`で閉じる。
             match unsafe { OpenClipboard(owner) }.os("OpenClipboard") {
-                Ok(()) => return Ok(Self),
-                Err(error) if attempt == OPEN_ATTEMPTS => return Err(error),
+                Ok(()) => {
+                    IS_OPEN.set(true);
+                    return Ok(Self);
+                }
+                Err(error) if attempt == OPEN_ATTEMPTS => return Err(error.into()),
                 Err(_) => {
                     attempt += 1;
                     std::thread::sleep(OPEN_INTERVAL);
@@ -81,6 +93,7 @@ impl Drop for Clipboard {
         // SAFETY: このスレッドが開いたクリップボードを、1回だけ閉じる。
         // 開いている限り失敗しない。
         let _ = unsafe { CloseClipboard() };
+        IS_OPEN.set(false);
     }
 }
 
@@ -157,7 +170,7 @@ impl Inner {
     fn open_clipboard(&self) -> Result<Clipboard, SystemError> {
         // ウィンドウがなければ、どのウィンドウにも関連付けずに開く。文書では、この場合に
         // `SetClipboardData`が失敗するとされているが、実際には成功し、試験でも確かめている。
-        Ok(Clipboard::open(self.window.hwnd().ok())?)
+        Clipboard::open(self.window.hwnd().ok())
     }
 
     pub(crate) fn clipboard_text(&self) -> Result<Option<String>, Error> {
@@ -186,7 +199,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// - ほかのアプリが使い続けているなどの理由で読めないときは[`Error::System`]。
+    /// - ほかのアプリが使い続けているなどの理由で読めないときと、クリップボードの処理の途中で届いたメッセージの処理
+    ///   ([`Dx::set_hook_win_proc`]の関数など)から呼んだときは[`Error::System`]。
     /// - 対になっていないサロゲートを含むときは[`Error::Core`]。
     pub fn clipboard_text(&self) -> Result<Option<String>, Error> {
         let result = self.enter().clipboard_text();

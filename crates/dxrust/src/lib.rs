@@ -47,6 +47,7 @@ mod dib;
 mod error;
 mod file;
 mod font;
+mod gdi;
 mod graphics;
 mod handle;
 mod image;
@@ -375,6 +376,12 @@ pub use text_input::{
     ObtainsStringPosition,
     StringSelect,
 };
-pub use window::{DefaultState, WindowMaximizeButtonBehavior, WindowStyleMode, WindowZOrder};
+pub use window::{
+    DefaultState,
+    WindowMaximizeButtonBehavior,
+    WindowRgn,
+    WindowStyleMode,
+    WindowZOrder,
+};
 /// [`Dx::main_window_handle`]などが返す型の定義元です。
 pub use windows;

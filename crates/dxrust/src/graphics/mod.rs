@@ -28,6 +28,7 @@ mod lighting;
 mod mask;
 mod material;
 mod model;
+mod output;
 mod paint;
 mod polygon;
 mod presenter;
@@ -71,6 +72,7 @@ use self::{
     lighting::Lighting,
     mask::MaskState,
     model::ShaderConstantBuffers,
+    output::FlipTarget,
     presenter::Presenter,
     render_target::Target,
     screen::{CLEAR_DEPTH, ScreenDesc},
@@ -260,6 +262,11 @@ pub(crate) struct GraphicsState {
     filter_blend_mode: Cell<GraphFilterBltBlendMode>,
     graph_blend_scaling: Cell<GraphBlendScalingFilterMode>,
     frame: Cell<FrameInfo>,
+    swap_effect: SwapEffect,
+    /// 画面を表示している途中か。
+    showing: Cell<bool>,
+    /// 非アクティブか最小化で、メインループが止まっているか。
+    pub(crate) waiting: Cell<bool>,
 }
 
 impl GraphicsState {
@@ -276,6 +283,9 @@ impl GraphicsState {
             filter_blend_mode: Cell::default(),
             graph_blend_scaling: Cell::default(),
             frame: Cell::default(),
+            swap_effect: config.swap_effect,
+            showing: Cell::default(),
+            waiting: Cell::default(),
         })
     }
 
@@ -367,6 +377,20 @@ pub(crate) struct Composition {
     pub(crate) scaling: FullScreenScalingMode,
 }
 
+impl Composition {
+    /// 大きさが`source`の画面のうち転送する範囲と、大きさが`target`の表示先の中での位置を返す。
+    fn rects(&self, source: (u32, u32), target: (u32, u32)) -> (Rect, Rect) {
+        // 画面の大きさを変えている途中でも、`source`からはみ出さないように、`source`の大きさから求める。
+        let area = layout::visible_area(source, self.display_area).unwrap_or(Rect::new(
+            0,
+            0,
+            source.0 as i32,
+            source.1 as i32,
+        ));
+        (area, layout::image_rect(source, target, self.image))
+    }
+}
+
 /// 描画の資源。
 pub(crate) struct Graphics {
     pub(crate) device: Device,
@@ -401,6 +425,14 @@ pub(crate) struct Graphics {
     shape_textures: RefCell<Option<ShapeTextures>>,
     presenter: Presenter,
     swap_chain: SwapChain,
+    /// `screen_flip`で表示する、メインウィンドウ以外のウィンドウ。
+    flip_target: RefCell<Option<Rc<FlipTarget>>>,
+    /// 停止中に、画面の代わりに表示する画像。
+    pause_graph: RefCell<Option<Screen>>,
+    /// 最後に表示したのが利用者の画像なら、そのテクスチャ。
+    shown_image: RefCell<Option<Screen>>,
+    /// 表示する画素をCPUで読むための、作業用のテクスチャ。
+    output_work: RefCell<Option<Screen>>,
 }
 
 impl Graphics {
@@ -417,11 +449,16 @@ impl Graphics {
     /// まだ描いていないものを描いた後の、描画画面(裏画面)を返す。`texture`に最新の内容がある。
     pub(crate) fn main_screen(&self) -> Result<Screen, GraphicsError> {
         self.render_vertex()?;
+        Ok(self.drawn_main_screen())
+    }
+
+    /// すでに描いたものだけが入った、描画画面(裏画面)を返す。`texture`に最新の内容がある。
+    fn drawn_main_screen(&self) -> Screen {
         let screen = self.main.borrow().clone();
         if screen.is_multi_sample() {
             screen.resolve(&self.device);
         }
-        Ok(screen)
+        screen
     }
 
     /// 図形を描画先に描く。同じ状態で続けて呼ぶと、1回にまとめる。
@@ -519,15 +556,7 @@ impl Graphics {
         view: &Composition,
         background: &[f32; 4],
     ) -> Result<(), GraphicsError> {
-        let (width, height) = source.size();
-        // 画面の大きさを変えている途中でも、`source`からはみ出さないように、`source`の大きさから求める。
-        let area = layout::visible_area((width, height), view.display_area).unwrap_or(Rect::new(
-            0,
-            0,
-            width as i32,
-            height as i32,
-        ));
-        let dest = layout::image_rect((width, height), target.size(), view.image);
+        let (area, dest) = view.rects(source.size(), target.size());
         self.presenter.draw(
             &self.device,
             (source, area),
@@ -563,7 +592,7 @@ impl Inner {
         if config.not_draw || window.not_win {
             return Ok(());
         }
-        let hwnd = self.window.hwnd()?;
+        let hwnd = self.window.display_hwnd()?;
         let device = Device::new(&config.device, self.window.window_rect()?)?;
         let (width, height) = self.window.screen_size();
         let main_desc = config.screen_desc();
@@ -592,6 +621,10 @@ impl Inner {
             shape_textures: RefCell::new(None),
             presenter,
             swap_chain,
+            flip_target: RefCell::default(),
+            pause_graph: RefCell::default(),
+            shown_image: RefCell::default(),
+            output_work: RefCell::default(),
         }));
         Ok(())
     }
@@ -601,7 +634,9 @@ impl Inner {
         graphics.check_not_shadow_map()?;
         // ログを描けなくても、描画済みの画面は表示する。
         let log_result = self.draw_log(&graphics);
-        self.present_screen(&graphics.main_screen()?)?;
+        let source = graphics.main_screen()?;
+        graphics.shown_image.replace(None);
+        self.present_screen(&source)?;
         log_result
     }
 
@@ -614,35 +649,14 @@ impl Inner {
         }
     }
 
-    /// 描画画面と同じ大きさの`source`を表示する。
+    /// 描画画面と同じ大きさの`source`を表示し、1フレームの描画を終える。
     fn present_screen(&self, source: &Screen) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
-        // ウィンドウがなくなっていれば、ここで`Error`になる。
-        let client = self.window.client_size()?;
-        let wait_vsync = self.graphics.wait_vsync.get();
-
-        let target = graphics.swap_chain.buffer(&graphics.device, client)?;
-        graphics.compose(
-            source,
-            &target,
-            &self.composition(target.size()),
-            &self.graphics.background_color(),
-        )?;
-        drop(target);
-        graphics.swap_chain.present(wait_vsync)?;
+        self.show_screen(source, self.graphics.wait_vsync.get())?;
         self.graphics.frame.set(self.graphics.frame.get().next(
             graphics.batch.take_draw_call_count(),
             now_sys_performance_count(),
         ));
-
-        // 最小化中は表示が垂直同期を待たないため、メインループが空回りしないように待つ。
-        // 表示はできているので、ディスプレイがないなどの理由で待てなくても失敗にしない。
-        if wait_vsync
-            && self.window.is_minimized()
-            && graphics.swap_chain.wait_vblank(&graphics.device).is_err()
-        {
-            std::thread::sleep(MINIMIZED_WAIT);
-        }
         Ok(())
     }
 }
