@@ -453,7 +453,7 @@ fn 同じ画像は始めた順に置き換える() {
     // 先の読み込みを取り消すと、待たずに終わる。
     let gate = Gate::install(&dx, &[name]);
     let first = load.re_create_div_graph(&graphs, path.as_path(), &division, &options);
-    let second = load.re_create_div_graph(&graphs, &image(4, 2, 0), &division, &options);
+    let second = load.re_create_div_graph(&graphs, image(4, 2, 0), &division, &options);
     gate.wait_opened(1);
     drop(first);
     finish(&dx, second).unwrap();

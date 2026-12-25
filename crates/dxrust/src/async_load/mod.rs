@@ -144,7 +144,12 @@ impl AsyncLoadState {
 
     /// 作業スレッドでの処理が終わり、組み立てられる読み込みを1つ取り出す。
     fn pop_finished(&self) -> Option<LoadId> {
-        (self.pool.borrow()).pop_finished(|id| self.ids_in_order(id).len() == 1)
+        (self.pool.borrow()).pop_finished(|id| self.is_first(id))
+    }
+
+    /// 先に組み立てる必要がある読み込みがないか。
+    fn is_first(&self, id: LoadId) -> bool {
+        self.ids_in_order(id).len() == 1
     }
 
     /// 終わっていない読み込みとして数えるのをやめ、その値を返す。すでに破棄されていれば`None`を返す。
@@ -605,8 +610,9 @@ impl Dx {
                 return Ok(false);
             }
             if self.async_load_num() > 0 {
-                let waiter = self.enter().async_load.pool.borrow().waiter();
-                waiter.wait_any(WAIT_INTERVAL);
+                let state = &self.enter().async_load;
+                let waiter = state.pool.borrow().waiter();
+                waiter.wait_any(WAIT_INTERVAL, |id| state.is_first(id));
             }
         }
         Ok(true)

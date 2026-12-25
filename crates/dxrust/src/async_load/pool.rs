@@ -196,12 +196,13 @@ impl Waiter {
         queue.finished.retain(|&finished| finished != id);
     }
 
-    /// どれかの処理が終わるか、`time_out`が過ぎるまで待つ。
-    pub(super) fn wait_any(&self, time_out: Duration) {
+    /// 終わっていて`is_ready`が`true`を返すものができるか、`time_out`が過ぎるまで待つ。
+    pub(super) fn wait_any(&self, time_out: Duration, is_ready: impl Fn(LoadId) -> bool) {
         let queue = self.0.lock();
         // 時間が過ぎたかは、区別しない。
-        let _ = (self.0.finished)
-            .wait_timeout_while(queue, time_out, |queue| queue.finished.is_empty());
+        let _ = (self.0.finished).wait_timeout_while(queue, time_out, |queue| {
+            !queue.finished.iter().any(|&id| is_ready(id))
+        });
     }
 }
 
@@ -298,6 +299,26 @@ mod tests {
         assert_eq!(pool.pop_finished(|_| true), Some(2));
         assert_eq!(pool.pop_finished(|_| true), Some(9));
         assert_eq!(pool.pop_finished(|_| true), None);
+    }
+
+    #[test]
+    fn 取り出せるものができるまで待つ() {
+        let mut pool = Pool::new(1);
+        pool.push_finished(3);
+        let wait = |pool: &Pool, time_out, ready| {
+            let start = Instant::now();
+            pool.waiter().wait_any(time_out, |id| id == ready);
+            start.elapsed()
+        };
+        // すでにあれば、待たない。
+        assert!(wait(&pool, TIME_OUT, 3) < TIME_OUT);
+        // 取り出せないものだけなら、時間が過ぎるまで待つ。
+        let short = Duration::from_millis(50);
+        assert!(wait(&pool, short, 0) >= short);
+        let job = |_: &ThreadCom| thread::sleep(Duration::from_millis(50));
+        pool.push(0, Box::new(job)).unwrap();
+        assert!(wait(&pool, TIME_OUT, 0) < TIME_OUT);
+        assert_eq!(pool.pop_finished(|id| id == 0), Some(0));
     }
 
     #[test]
