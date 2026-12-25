@@ -581,7 +581,9 @@ fn once(dx: &Rc<Dx>, message: u32, action: impl Fn(&Dx) + 'static) -> Rc<Cell<bo
 #[test]
 fn 操作の途中で隠したウィンドウを隠したままにする() {
     let _lock = common::lock();
-    let operations: [(&str, fn(DxBuilder) -> DxBuilder, fn(&Dx)); 5] = [
+    /// 操作の名前、開始するときの設定、操作。
+    type Operation = (&'static str, fn(DxBuilder) -> DxBuilder, fn(&Dx));
+    let operations: [Operation; 5] = [
         (
             "最小化",
             |builder| builder,

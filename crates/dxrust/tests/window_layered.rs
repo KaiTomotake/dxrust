@@ -180,7 +180,7 @@ fn どの形式の画像でも透過色を判定する() {
         ColorData::R5G6B5,
         ColorData::ARGBF32,
     ] {
-        let image = base_image(color_data.clone(), 2, &pixels);
+        let image = base_image(color_data, 2, &pixels);
         let region = WindowRgn::from_base_image(&image, color(GREEN)).unwrap();
         assert_region(region.handle(), (2, 2), |x, y| x == y);
     }
