@@ -34,12 +34,12 @@ impl Dx {
     ///
     /// # Errors
     ///
+    /// - [`DxBuilder::not_sound`](crate::DxBuilder::not_sound)の設定のときは[`SoundError::Disabled`](crate::SoundError::Disabled)。
     /// - 音を出力するスレッドを作れないときは[`SoundError::CreateThread`](crate::SoundError::CreateThread)。
     /// - 音を出力できないときは[`SoundError::OutputUnavailable`](crate::SoundError::OutputUnavailable)。
     pub fn play_beep(&self) -> Result<(), Error> {
         let sound = &self.enter().sound;
-        sound.start()?;
-        sound.shared.check_output()?;
+        sound.check_output()?;
         sound.shared.mixer().set_beep_playing(true);
         Ok(())
     }

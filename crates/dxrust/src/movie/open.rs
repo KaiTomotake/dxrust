@@ -127,14 +127,17 @@ impl Dx {
 
     /// 描画を使えるかを確かめ、動画の音声を登録するミキサーを返す。
     ///
-    /// 音を出力できないときは、内側の`Err`を返す。
-    fn prepare_movie(&self) -> Result<Result<Arc<Shared>, Error>, Error> {
+    /// 音を使わない設定なら、内側の`None`を返す。音を出力できないときは、内側の`Err`を返す。
+    fn prepare_movie(&self) -> Result<Result<Option<Arc<Shared>>, Error>, Error> {
         let inner = self.enter();
         inner.graphics.get()?;
+        if inner.sound.check_enabled().is_err() {
+            return Ok(Ok(None));
+        }
         Ok(inner
             .sound
             .start()
-            .map(|()| Arc::clone(&inner.sound.shared)))
+            .map(|()| Some(Arc::clone(&inner.sound.shared))))
     }
 
     /// 動画ファイルの映像の幅と高さを返します。`GetMovieImageSize_File`に当たります。
@@ -185,7 +188,7 @@ impl PreparedMovie {
         open: &dyn Fn() -> Result<FileRead, Error>,
         path: Option<&Path>,
         options: OpenMovieOptions,
-        shared: Result<Arc<Shared>, Error>,
+        shared: Result<Option<Arc<Shared>>, Error>,
     ) -> Result<Self, Error> {
         let name = path.map(Path::to_string_lossy);
         let Opened {
@@ -200,6 +203,9 @@ impl PreparedMovie {
             return Err(ImageError::InvalidSize { width: 0, height }.into());
         }
         let sound = shared.and_then(|shared| {
+            let Some(shared) = shared else {
+                return Ok(None);
+            };
             let duration = info.rate.time_of(info.total_frames);
             Ok(MovieSound::open(shared, open()?, sound, duration)?)
         });

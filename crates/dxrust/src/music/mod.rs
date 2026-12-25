@@ -189,11 +189,12 @@ impl Dx {
     ///
     /// # Errors
     ///
+    /// - [`DxBuilder::not_sound`](crate::DxBuilder::not_sound)の設定のときは[`SoundError::Disabled`](crate::SoundError::Disabled)。
     /// - ファイルを読めないときは[`FileError`](crate::FileError)。
     /// - MIDIファイルの内容を扱えないときは[`MidiError`](crate::MidiError)。
     /// - MIDIファイルではないときは、[`Dx::load_sound_mem`]と同じエラー。
     pub fn load_music_mem(&self, path: impl AsRef<Path>) -> Result<Music, Error> {
-        let settings = self.sound_load_settings().for_music();
+        let settings = self.music_load_settings()?;
         self.create_music(PreparedMusic::load_file(
             &self.loader(),
             &settings,
@@ -209,8 +210,7 @@ impl Dx {
     ///
     /// ファイルのエラーを除き、[`Dx::load_music_mem`]と同じです。
     pub fn load_music_mem_by_mem_image(&self, file_image: &[u8]) -> Result<Music, Error> {
-        self.enter();
-        let settings = self.sound_load_settings().for_music();
+        let settings = self.music_load_settings()?;
         self.create_music(PreparedMusic::load_image(&settings, file_image.to_vec())?)
     }
 
@@ -228,6 +228,12 @@ impl Dx {
         kind: impl Into<ResourceId<'a>>,
     ) -> Result<Music, Error> {
         self.load_music_mem_by_mem_image(self.resource_info(name, kind)?)
+    }
+
+    /// 音を使わない設定なら、曲を読む前にエラーを返す。
+    fn music_load_settings(&self) -> Result<SoundLoadSettings, Error> {
+        self.enter().sound.check_enabled()?;
+        Ok(self.sound_load_settings().for_music())
     }
 
     fn create_music(&self, music: PreparedMusic) -> Result<Music, Error> {
@@ -261,6 +267,9 @@ impl Dx {
     pub fn play_music_mem(&self, music: &Music, play_type: PlayType) -> Result<(), Error> {
         let inner = self.enter();
         let resource = music.0.get(inner)?;
+        if play_type == PlayType::Normal && matches!(resource.data, MusicData::Sound(_)) {
+            inner.sound.check_waitable()?;
+        }
         self.stop_playing_music()?;
         inner.music.playing.replace(Some(music.0.downgrade()));
         let looping = play_type == PlayType::Loop;
@@ -425,7 +434,7 @@ enum PreparedMusic {
 }
 
 impl PreparedMusic {
-    /// `settings`は、`SoundLoadSettings::for_music`で作ったもの。
+    /// `settings`は、`Dx::music_load_settings`で得たもの。
     fn load_file(
         loader: &Loader,
         settings: &SoundLoadSettings,
@@ -441,7 +450,7 @@ impl PreparedMusic {
         Ok(Self::Sound(settings.load_file(loader, path, 1)?.into()))
     }
 
-    /// `settings`は、`SoundLoadSettings::for_music`で作ったもの。
+    /// `settings`は、`Dx::music_load_settings`で得たもの。
     fn load_image(settings: &SoundLoadSettings, file_image: Vec<u8>) -> Result<Self, Error> {
         if MidiSong::is_midi(&file_image) {
             return Self::midi(&file_image);
@@ -491,10 +500,10 @@ impl AsyncLoad<'_> {
         source: Result<P, Error>,
         load: fn(&Loader, &SoundLoadSettings, P) -> Result<PreparedMusic, Error>,
     ) -> AsyncLoadTask<Music> {
-        let settings = self.dx.sound_load_settings().for_music();
+        let settings = self.dx.music_load_settings();
         self.start(
-            source,
-            move |loader, source| load(loader, &settings, source),
+            settings.and_then(|settings| Ok((settings, source?))),
+            move |loader, (settings, source)| load(loader, &settings, source),
             |dx, prepared| dx.create_music(prepared),
         )
     }

@@ -974,6 +974,30 @@ fn 範囲を変えた直後に欠けない() {
 }
 
 #[test]
+fn 読み込みが遅くてもキャプチャした音は欠けない() {
+    let _lock = common::lock();
+    let (dx, _output, files) = long();
+    dx.set_enable_sound_capture_flag(true).unwrap();
+    dx.set_create_sound_data_type(SoundDataType::File);
+    let sound = dx.load_sound_mem("long.wav").unwrap();
+    // 後から別の音を読み込んでも、待つ対象に残る。
+    let _other = dx.load_sound_mem("long.wav").unwrap();
+    dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
+    files.set_mode(SLOW);
+    // 先に用意する約2秒より長く受け取る。
+    let len = 4 * 44100;
+    let captured = dx.capture_sound(len as u64).unwrap();
+    let (samples, _) = captured.data_image().as_chunks::<8>();
+    let left = samples
+        .iter()
+        .map(|[a, b, c, d, ..]| f32::from_le_bytes([*a, *b, *c, *d]));
+    assert_left(
+        &left.map(|value| [value; 2]).collect::<Vec<_>>(),
+        values(0..len),
+    );
+}
+
+#[test]
 fn 終わるまで待つ間に読めなくなったら戻る() {
     let _lock = common::lock();
     let (dx, output, files) = long();

@@ -12,6 +12,7 @@ use crate::{CoreError, Dx, DxBuilder, Error};
 
 impl SoundConfig {
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        self.validate_output()?;
         if self.one_metre.is_finite() && self.one_metre > 0.0 {
             Ok(())
         } else {

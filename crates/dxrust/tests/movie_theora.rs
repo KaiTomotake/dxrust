@@ -603,6 +603,41 @@ fn つながれた動画を続けて再生する() {
 }
 
 #[test]
+fn 音を使わない設定では映像だけを再生する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let (dx, output) = manual_with(
+        common::builder()
+            .not_sound(true)
+            .out_application_log_valid_flag(true)
+            .application_log_save_directory(&dir.0),
+    );
+    let movie = open(&dx, &mux(&[&video(0, 3), &sound(4)]));
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    process(&dx, 100);
+    assert_frame(&dx, &movie, 1);
+    assert_eq!(output.attempts(), 0);
+    drop(movie);
+    dx.end().unwrap();
+    // 設定のとおりなので、使えない原因として出力しない。
+    let log = std::fs::read_to_string(dir.0.join("Log.txt")).unwrap();
+    assert!(!log.contains("音声を使えません"), "{log}");
+}
+
+#[test]
+fn キャプチャの間に開いた動画の音声を元に戻した後に鳴らす() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    dx.set_enable_sound_capture_flag(true).unwrap();
+    let sound = sound(SECOND);
+    let samples = samples(&sound);
+    let movie = open(&dx, &mux(&[&video(0, 3), &sound]));
+    dx.set_enable_sound_capture_flag(false).unwrap();
+    dx.play_movie_to_graph(&movie, PlayType::Back).unwrap();
+    assert_sound(&output, &samples[..3 * FRAME], 0);
+}
+
+#[test]
 fn 音声だけを使えなければ原因をログに出力する() {
     let _lock = common::lock();
     let dir = TempDir::new();

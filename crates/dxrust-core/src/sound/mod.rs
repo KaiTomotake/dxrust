@@ -5,6 +5,7 @@
 
 mod beep;
 mod clock;
+mod convert;
 mod error;
 mod fft;
 mod format;
@@ -28,6 +29,7 @@ mod voice;
 mod wav;
 
 pub use clock::OutputClock;
+pub use convert::RateConverter;
 pub use error::SoundDataError;
 pub use format::{SampleFormat, SoundFormat};
 pub use frames::StereoFrames;

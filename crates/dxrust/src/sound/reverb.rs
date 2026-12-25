@@ -2,7 +2,7 @@
 
 use dxrust_core::{MixerSound, ReverbBuffer, SoundReverbParam};
 
-use super::{Sound, backend::SAMPLES_PER_SEC};
+use super::Sound;
 use crate::{Dx, Error};
 
 /// 3D音響の残響の関数です。
@@ -42,9 +42,10 @@ impl Dx {
         let param = param.into();
         param.validate()?;
         // 大きなメモリは、ミキサーのロックを持たずに確保し、解放する。
+        let samples_per_sec = inner.sound.shared.samples_per_sec();
         let buffer = sound
             .with(inner, |sound| sound.needs_reverb_buffer(&param))?
-            .then(|| ReverbBuffer::new(SAMPLES_PER_SEC));
+            .then(|| ReverbBuffer::new(samples_per_sec));
         let unused = sound.with(inner, |sound| sound.set_reverb(param, buffer))??;
         drop(unused);
         Ok(())
@@ -74,7 +75,7 @@ impl Dx {
             .count();
         // この間に対象の音が増えることはないが、鳴り終わって減ることはある。
         let mut buffers: Vec<_> = (0..needed)
-            .map(|_| ReverbBuffer::new(SAMPLES_PER_SEC))
+            .map(|_| ReverbBuffer::new(shared.samples_per_sec()))
             .collect();
         for sound in shared.mixer().sounds_mut().filter(is_target) {
             let buffer = if sound.needs_reverb_buffer(&param) {

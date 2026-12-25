@@ -7,14 +7,14 @@ use std::{
         OnceLock,
         atomic::{AtomicI32, AtomicUsize, Ordering},
     },
-    thread::Thread,
+    thread::{self, Thread},
 };
 
+use dxrust_core::SampleFormat;
 use windows::{
     Win32::{
         Media::Audio::{
             AudioCategory_GameEffects,
-            WAVEFORMATEX,
             XAudio2::{
                 IXAudio2,
                 IXAudio2EngineCallback,
@@ -32,46 +32,40 @@ use windows::{
                 XAUDIO2_VOICE_STATE,
             },
         },
-        System::{
-            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-            Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL},
-        },
+        System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
     },
     core::{HRESULT, HSTRING, PCWSTR, ScopedInterface, s, w},
 };
 
-use super::{BLOCK_FRAMES, Backend, Block, OutputStream, QUEUED_BLOCKS, SAMPLES_PER_SEC};
+use super::{
+    Backend,
+    Body,
+    Demand,
+    OutputStream,
+    QUEUED_BLOCKS,
+    block_frames,
+    format::stereo_format,
+};
 use crate::{
     com::Com,
     error::{OsError, OsResultExt as _, required},
 };
 
-/// 標本が32ビット浮動小数点数であることを表す形式タグ。
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-
 type CreateFn = unsafe extern "system" fn(*mut Option<IXAudio2>, u32, u32) -> HRESULT;
 
 /// Windows 10以降に含まれるXAudio2 2.9で出力する。
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct XAudio2 {
     /// 出力機器の識別子。`None`なら、OSの既定の機器を使い、既定が変われば追従する。
     pub(crate) device_id: Option<HSTRING>,
 }
 
 impl Backend for XAudio2 {
-    fn run(
-        &self,
-        thread: Thread,
-        body: &mut dyn FnMut(&mut dyn OutputStream) -> Result<(), OsError>,
-    ) -> Result<(), OsError> {
+    fn run(&self, samples_per_sec: u32, body: Body<'_>) -> Result<(), OsError> {
         let _com = Com::initialize_multithreaded()?;
-        // SAFETY: 擬似ハンドルを、同じスレッドで使う。
-        // 失敗しても、混んでいるときに途切れやすくなるだけなので、続ける。
-        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-
         // 変数は宣言と逆の順に破棄される。声、エンジン、コールバックの順に片付ける。
         let events = Events {
-            thread,
+            thread: thread::current(),
             finished: AtomicUsize::new(0),
             error: AtomicI32::new(0),
         };
@@ -95,7 +89,7 @@ impl Backend for XAudio2 {
         }
         .os("CreateMasteringVoice")?;
         let _master = OwnedVoice(required(master, "CreateMasteringVoice")?);
-        let mut stream = Stream::new(&engine, &events)?;
+        let mut stream = Stream::new(&engine, &events, samples_per_sec)?;
         body(&mut stream)
     }
 }
@@ -221,23 +215,14 @@ struct Stream<'a> {
     _callback: ScopedInterface<'a, IXAudio2VoiceCallback>,
     events: &'a Events,
     /// 機器に渡したブロックの内容。再生し終えるまで変更しない。
-    blocks: [Box<Block>; QUEUED_BLOCKS],
+    blocks: [Box<[[f32; 2]]>; QUEUED_BLOCKS],
     /// これまでに渡したブロックの数。
     submitted: usize,
 }
 
 impl<'a> Stream<'a> {
-    fn new(engine: &Engine<'_>, events: &'a Events) -> Result<Self, OsError> {
-        let block_align = size_of::<[f32; 2]>() as u16;
-        let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
-            nChannels: 2,
-            nSamplesPerSec: SAMPLES_PER_SEC,
-            nAvgBytesPerSec: SAMPLES_PER_SEC * u32::from(block_align),
-            nBlockAlign: block_align,
-            wBitsPerSample: 32,
-            cbSize: 0,
-        };
+    fn new(engine: &Engine<'_>, events: &'a Events, samples_per_sec: u32) -> Result<Self, OsError> {
+        let format = stereo_format(samples_per_sec, SampleFormat::F32);
         let callback = IXAudio2VoiceCallback::new(events);
         let mut voice = None;
         // SAFETY: `voice`は書き込み可能で、`format`は正しい形式である。
@@ -258,7 +243,9 @@ impl<'a> Stream<'a> {
             voice: OwnedVoice(required(voice, "CreateSourceVoice")?),
             _callback: callback,
             events,
-            blocks: std::array::from_fn(|_| Box::new([[0.0; 2]; BLOCK_FRAMES])),
+            blocks: std::array::from_fn(|_| {
+                vec![[0.0; 2]; block_frames(samples_per_sec)].into_boxed_slice()
+            }),
             submitted: 0,
         };
         // SAFETY: 声は有効である。ブロックを渡すまでは、無音を再生する。
@@ -267,7 +254,8 @@ impl<'a> Stream<'a> {
     }
 }
 
-impl OutputStream for Stream<'_> {
+impl Stream<'_> {
+    /// 渡したブロックのうち、再生し終えていない数を返す。
     fn queued(&self) -> Result<usize, OsError> {
         let error = HRESULT(self.events.error.load(Ordering::Acquire));
         if error.is_err() {
@@ -275,17 +263,28 @@ impl OutputStream for Stream<'_> {
         }
         Ok(self.submitted - self.events.finished.load(Ordering::Acquire))
     }
+}
 
-    fn submit(&mut self, block: &Block) -> Result<(), OsError> {
+impl OutputStream for Stream<'_> {
+    fn demand(&mut self) -> Result<Demand, OsError> {
+        Ok(if self.queued()? < QUEUED_BLOCKS {
+            Demand::Frames(self.blocks[0].len())
+        } else {
+            Demand::Wait
+        })
+    }
+
+    fn submit(&mut self, frames: &[[f32; 2]]) -> Result<(), OsError> {
+        // ブロックは渡した順に再生し終えるため、最も古い1つを使う。
+        let index = self.submitted % QUEUED_BLOCKS;
         // 機器が読んでいるブロックを書き換えないように、空きがあることを必ず確かめる。
-        if self.queued()? >= QUEUED_BLOCKS {
+        if self.queued()? >= QUEUED_BLOCKS || frames.len() != self.blocks[index].len() {
             return Err(OsError::new("SubmitSourceBuffer", XAUDIO2_E_INVALID_CALL));
         }
-        // ブロックは渡した順に再生し終えるため、最も古い1つは空いている。
-        let slot = &mut self.blocks[self.submitted % QUEUED_BLOCKS];
-        **slot = *block;
+        let slot = &mut self.blocks[index];
+        slot.copy_from_slice(frames);
         let buffer = XAUDIO2_BUFFER {
-            AudioBytes: size_of::<Block>() as u32,
+            AudioBytes: size_of_val(&**slot) as u32,
             pAudioData: slot.as_ptr().cast(),
             ..Default::default()
         };
@@ -295,10 +294,10 @@ impl OutputStream for Stream<'_> {
         Ok(())
     }
 
-    fn played(&self) -> u64 {
+    fn played(&mut self) -> Result<u64, OsError> {
         let mut state = XAUDIO2_VOICE_STATE::default();
         // SAFETY: `state`は書き込み可能である。
         unsafe { self.voice.0.GetState(&mut state, 0) };
-        state.SamplesPlayed
+        Ok(state.SamplesPlayed)
     }
 }

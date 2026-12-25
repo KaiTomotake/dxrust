@@ -30,6 +30,7 @@ use dxrust::{
     SoftSound,
     Sound,
     SoundDataType,
+    SoundError,
     SoundFormat,
     testing::{
         ManualMidiOutput,
@@ -675,4 +676,51 @@ fn 描画を使わない設定では動画を読まない() {
     let error = failed(&dx, dx.async_load().open_movie_to_graph("a"));
     assert_eq!(error, expected);
     assert_eq!(gate.opened().len(), opened);
+}
+
+#[test]
+fn 音を使わない設定では動画の映像とソフトウェアで扱う音だけを読む() {
+    let _lock = common::lock();
+    let output = ManualSoundOutput::default();
+    let builder = output.apply(common::builder().not_sound(true));
+    let dx = builder.init().unwrap();
+    let gate = Gate::install(&dx, &[]);
+    let load = dx.async_load();
+    let disabled = Error::Sound(SoundError::Disabled);
+    // 曲は、読む前にエラーにする。
+    assert_eq!(failed(&dx, load.load_music_mem("a")), disabled);
+    assert!(gate.opened().is_empty());
+    let image = mono(&samples(10, 100));
+    assert_eq!(
+        failed(&dx, load.load_music_mem_by_mem_image(&*image)),
+        disabled
+    );
+    assert_eq!(
+        finish(&dx, load.load_sound_mem_by_mem_image(&*image)).map(drop),
+        Err(disabled)
+    );
+    let soft = finish(&dx, load.load_soft_sound_from_mem_image(&*image)).unwrap();
+    assert_eq!(soft.sample_num(), 10);
+    let options = OpenMovieOptions::default();
+    let movie = finish(&dx, load.open_movie_to_graph_from_mem(THEORA, &options)).unwrap();
+    let expected = dx.open_movie_to_graph_from_mem(THEORA, &options).unwrap();
+    assert_eq!(movie_state(&dx, &movie, 1), movie_state(&dx, &expected, 1));
+    assert_eq!(output.attempts(), 0);
+}
+
+#[test]
+fn キャプチャの間に非同期で読み込んだ音を元に戻した後に鳴らす() {
+    let _lock = common::lock();
+    let (dx, output) = manual();
+    dx.set_enable_sound_capture_flag(true).unwrap();
+    let image = mono(&samples(900, 20));
+    let task = dx.async_load().load_sound_mem_by_mem_image(&*image);
+    let sound = finish(&dx, task).unwrap();
+    dx.play_sound_mem(&sound, PlayType::Loop, true).unwrap();
+    let captured = dx.capture_sound(100).unwrap();
+    assert!(captured.data_image().iter().any(|&byte| byte != 0));
+    dx.stop_sound_mem(&sound, true).unwrap();
+    dx.set_enable_sound_capture_flag(false).unwrap();
+    let expected = dx.load_sound_mem_by_mem_image(&image).unwrap();
+    assert_same(&dx, &output, &sound, &expected);
 }
