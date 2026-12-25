@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use dxrust_core::Error;
 
 /// PMDかPMXとともに読み込むVMDのアニメーションの、1秒当たりのコマ数です。
+///
+/// 曲線で変わる動きとIKの結果を、この細かさのキーにします。アニメーションの時間は、どちらでも1秒が30です。
 #[doc(alias = "DX_LOADMODEL_PMD_PMX_ANIMATION_FPSMODE_30")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PmdPmxAnimationFpsMode {
@@ -45,7 +47,10 @@ pub struct LoadModelOptions {
     /// アニメーションの1秒当たりのコマ数。既定は30です。PMDとPMXだけで使います。
     #[doc(alias = "MV1SetLoadModel_PMD_PMX_AnimationFPSMode")]
     pub pmd_pmx_animation_fps_mode: PmdPmxAnimationFpsMode,
-    /// 一緒に読み込むVMDファイルのパス。既定の`None`では、モデルと同じ名前のファイルを探します。PMDとPMXだけで使います。
+    /// 一緒に読み込むVMDファイルのパス。既定は`None`です。PMDとPMXだけで使います。
+    ///
+    /// ファイルからは、モデルのファイルと同じ名前で探すVMDファイルより先に、アニメーションにします。
+    /// `dance.vmd`なら、`dance000.vmd`から番号の順に続くファイルを探し、なければ`dance.vmd`を読みます。
     #[doc(alias = "MV1SetLoadModelAnimFilePath")]
     #[doc(alias = "MV1SetLoadModelAnimFilePathWithStrLen")]
     pub anim_file_path: Option<PathBuf>,

@@ -1489,3 +1489,78 @@ fn 設定の範囲を確かめる() {
         assert_eq!(options.check().is_ok(), is_valid, "{max}");
     }
 }
+
+#[test]
+fn 半透明の材質のメッシュは設定により裏の面も描く() {
+    let culling = |double_sided_translucent, back_culling| {
+        let color = |alpha| material(ColorF::new(1.0, 1.0, 1.0, alpha));
+        let mut mesh = mesh(
+            &[v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(1.0, 0.0, 0.0)],
+            (0..3).map(|material| face(material, &[0, 1, 2])).collect(),
+        );
+        mesh.back_culling = back_culling;
+        let model = SourceModel {
+            double_sided_translucent,
+            ..single(mesh, vec![color(1.0), color(0.999), color(0.0)])
+        };
+        let model = model.build(&options()).unwrap();
+        let culling: Vec<_> = (model.meshes().iter())
+            .map(|mesh| mesh.back_culling)
+            .collect();
+        culling
+    };
+    use MeshCulling::{Left, None};
+    assert_eq!(culling(true, true), [Left, None, None]);
+    assert_eq!(culling(false, true), [Left; 3]);
+    assert_eq!(culling(true, false), [None; 3]);
+}
+
+#[test]
+fn シェイプで動かす頂点の個数を制限する() {
+    // 1つの位置を、画像の座標が違う1024個の頂点で使い、8192個のシェイプで動かす。
+    const VERTEX_NUM: usize = 1 << 10;
+    const SHAPE_NUM: usize = 1 << 13;
+    let build = |extra: bool| {
+        let mut faces = vec![face(0, &[0, 1, 2]); VERTEX_NUM];
+        for (index, face) in faces.iter_mut().enumerate() {
+            for corner in &mut face.corners {
+                corner.uvs = vec![VERTEX_NUM];
+            }
+            face.corners[0].uvs = vec![index];
+        }
+        let shape = |position_index| SourceShape {
+            name: String::new(),
+            vertices: vec![SourceShapeVertex {
+                position_index,
+                position: v(1.0, 0.0, 0.0),
+                normal: v(0.0, 0.0, 0.0),
+            }],
+        };
+        let mut shapes = vec![shape(0); SHAPE_NUM];
+        if extra {
+            // 1番の位置を使う頂点は1つだけ。
+            shapes.push(shape(1));
+        }
+        let mesh = SourceMesh {
+            uv_sets: vec![(0..=VERTEX_NUM).map(|index| [index as f32, 0.0]).collect()],
+            shapes,
+            ..mesh(
+                &[v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(1.0, 0.0, 0.0)],
+                faces,
+            )
+        };
+        single(mesh, vec![white()]).build(&options())
+    };
+    let model = build(false).unwrap();
+    let num: usize = (model.shapes().iter())
+        .flat_map(|shape| &shape.meshes)
+        .map(|mesh| mesh.vertices.len())
+        .sum();
+    assert_eq!(num, 1 << 23);
+    assert_eq!(
+        build(true).unwrap_err(),
+        ModelError::TooLarge {
+            reason: "シェイプで動かす頂点の個数"
+        }
+    );
+}
