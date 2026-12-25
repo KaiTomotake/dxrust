@@ -217,8 +217,9 @@ impl Resource for ModelResource {
     }
 
     fn release_device(&self) {
-        // シェイプで変形した頂点のバッファも、次に描くときに作り直す。
+        // どちらも、次に描くときに作り直す。
         self.base.buffers.clear();
+        self.shapes.borrow_mut().release_buffers();
     }
 }
 

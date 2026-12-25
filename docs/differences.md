@@ -408,16 +408,16 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 |---|---|---|
 | `ScreenFlip`は、`Present`が`DXGI_ERROR_DEVICE_REMOVED`を返したときだけ復旧する。復旧に失敗しても成功を返す | `screen_flip`は、`DXGI_ERROR_DEVICE_RESET`などのほかの理由と、描画や読み取りで失われたことを検出したときも復旧する。失敗すると`Error`を返し、次に呼ぶともう一度復旧する | どの理由で失われても、描画を続けられるようにするため。失敗に気付けるようにするため |
 | 描画の関数の結果からは、デバイスが失われたことが分からない | 失われたために失敗すると、`GraphicsError::DeviceLost`を返す | ほかの失敗と区別し、次の`screen_flip`まで続けられるようにするため |
-| 描画を使わない設定で`RestoreGraphSystem`を呼ぶと、入力の機能だけを作り直し、成功を返す | `restore_graph_system`は`GraphicsError::Disabled`を返す | ほかの描画の関数とそろえるため |
+| 描画を使わない設定で`RestoreGraphSystem`を呼ぶと、何もせずに成功を返す | `restore_graph_system`は`GraphicsError::Disabled`を返す | ほかの描画の関数とそろえるため |
 | `RestoreGraphSystem`は、DirectInputも作り直す | 入力には触れない | 入力の機能は、グラフィックスデバイスと関係がないため |
 | `RestoreGraphSystem`は、シャドウマップに描いている間も呼べる | `GraphicsError::ShadowMapDrawing`を返す | `shadow_map_draw`の途中で、描いている内容がなくなるのを防ぐため |
 | 画像の内容を戻す関数の中で`ScreenFlip`を呼び、デバイスがまた失われると、復旧の中で復旧を始める | `GraphicsError::DeviceLost`を返す。次に`screen_flip`を呼ぶと復旧する | 復旧が際限なく重なるのを防ぐため |
-| `SetRestoreGraphCallback`などの関数は、値を返さない | 画像の内容を戻す関数と、復旧の後に呼ぶ関数は`Result`を返す。`screen_flip`か`restore_graph_system`が、そのエラーを返す | 失敗を呼び出し元に伝えるため |
+| `SetRestoreGraphCallback`などに渡す関数は、値を返さない | 画像の内容を戻す関数と、復旧の後に呼ぶ関数は`Result`を返す。`screen_flip`か`restore_graph_system`が、そのエラーを返す | 失敗を呼び出し元に伝えるため |
 | `SetGraphicsDeviceLostCallbackFunction`などは、関数に渡すポインタも受け取る | クロージャを受け取る。引数で`&Dx`を渡す | 型の合わないポインタを渡せないようにするため。`Dx`を持たせずに使えるようにするため |
 | `GetValidRestoreShredPoint`は、いつも`TRUE`を返す。初期化のときと`NULL`を渡したときに、標準の関数を設定するため | `valid_restore_graph_callback`は、利用者の関数を設定しているときだけ`true`を返す | 設定の有無が分かるようにするため |
 | `SetRestoreShredPoint`は、`SetRestoreGraphCallback`の旧名 | `set_restore_graph_callback`だけを設ける | 同じ機能のため |
 | `ReloadFileGraphAll`は、読み直せない画像があってもログに出力するだけで、成功を返す | 残りの画像を戻してから、最初のエラーを返す | 失敗に気付けるようにするため |
-| `BltBmpOrGraphImageToGraph`などで画像の一部に転送すると、転送した画像だけを覚え、復旧すると転送していない部分が消える | 元の作成元に加えて、転送した画素を覚え、両方を戻す | 復旧の前と同じ内容にするため |
+| 画像の一部に転送した後で復旧すると、`BltBmpOrGraphImageToGraph`では転送していない部分が消え、`BltBmpOrGraphImageToGraph2`では転送した部分が元に戻る | 元の作成元に加えて、転送した画素を覚え、両方を戻す | 復旧の前と同じ内容にするため |
 | `SetRestoreGraphCallback`の関数を設定すると、モデルの画像の内容は戻らない | モデルの画像は、関数の設定によらず、ライブラリが戻す | 利用者が、モデルの画像の作成元を読み直せないため |
 | `SetGraphLostFlag`に`int`のポインタを渡す | `set_graph_lost_flag`に`Rc<Cell<bool>>`を渡す | 解放した変数に書き込むのを防ぐため |
 | `SetDeviceLostDeleteGraphFlag`で画像が削除されると、同じ番号のハンドルが、後で別の画像になることがある | 画像を使うと`GraphicsError::GraphDeleted`を返す | 別の画像を使ってしまうのを防ぐため |
@@ -469,7 +469,7 @@ DxLibと意図的に変えた点を、理由とともに記録します。各作
 | `SetCreateGraphColorBitDepth`の既定値は0で、アルファのない画像は、画面と同じビット数になる | 既定値は32ビット | 描画画面が、常に32ビットのため |
 | `SetUseMaxTextureSize`で、画像を分割する大きさを決める | 設けない | 画像を複数のテクスチャに分割しないため |
 | `SetUseDivGraphFlag` | 設けない | 原典でも効果がないため |
-| `SetUseGraphBaseDataBackup`で、画像ファイルの情報を残すかを決める | 設けない。フルパスを必ず残す | 残すのがフルパスだけで、使うメモリが少ないため |
+| `SetUseGraphBaseDataBackup(FALSE)`で、画像の作成元(ファイルのパスや、データの複製)を残さないようにできる | 設けない。必ず残す。メモリの使用量は、`GraphSource::restore_source`で読み直す値を返すと減らせる | デバイスが失われても、内容を必ず戻せるようにするため |
 | `SetUseLoadDivGraphSizeCheckFlag`で、画像からはみ出す分割を失敗にするかを決める。`GetUseLoadDivGraphSizeCheckFlag`は、設定と逆の値を返す | 設けない。`create_div_graph`などでは、はみ出す指定を必ずエラーにする | 画像の外を指す画像を作らないため |
 | `SetCreateGraphHandle`と`SetCreateDivGraphHandle`で、作る画像のハンドルの値を決める | 設けない | ハンドルが整数ではないため |
 | `SetCreateGraphInitGraphDelete`で、`InitGraph`で削除しない画像を作る | 設けない | `InitGraph`に当たる関数がないため |
@@ -1463,7 +1463,7 @@ dxrustでは、縁の幅はどこも1画素で、線の太さは指定したと�
 | `MV1CreateSimpleModel`は、頂点にない番号を確かめない | `ModelError::InvalidSource`を返す | 範囲外の読み取りを防ぐため |
 | `MV1CreateSimpleModel`に渡した画像を利用者が削除すると、モデルの画像が無効になる | モデルが画像を共有し、`Graph`を破棄しても使える | 使えない画像を参照しないようにするため |
 | `MV1CreateCloneModel`は、`PostRotate`(回転の後に掛ける回転)を`PreRotate`として写し、ディフューズ、スペキュラ、法線以外のテクスチャの層を写さず、その時点の読み込みの設定を適用し直す | 元のモデルと同じ内容にする | 原典の誤りのため |
-| `MV1CreateCloneModel`は、テクスチャの画像をファイルの内容から作り直す | 画像を複製する。`create_simple_model`に渡した画像は共有する | ファイルの内容を持ち続けないため |
+| `MV1CreateCloneModel`は、テクスチャの画像をファイルの内容から作り直す | 画像を複製する。`create_simple_model`に渡した画像は共有する | ファイルの内容を読み直す時間を省くため |
 
 ### テクスチャ
 

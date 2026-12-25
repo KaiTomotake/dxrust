@@ -17,6 +17,7 @@ use std::{
 use common::{
     TempDir,
     assert_pixels,
+    device::{recover, references_after_recovery},
     graph::{Rgba, base_image, clear, color, screen},
     model,
     movie::Source,
@@ -60,6 +61,7 @@ use dxrust::{
     TextureImage,
     Vector,
     Vertex3d,
+    ZBufferBitDepth,
     testing::{
         Image,
         ManualSoundOutput,
@@ -71,6 +73,7 @@ use dxrust::{
         read_back_graph,
         read_back_graph_surface,
         read_back_shadow_map,
+        read_back_z_buffer,
         set_message_hook,
         set_movie_clock,
         z_buffer_settings,
@@ -84,7 +87,7 @@ use dxrust::{
                 DXGI_ERROR_DEVICE_RESET,
                 DXGI_ERROR_DRIVER_INTERNAL_ERROR,
             },
-            UI::WindowsAndMessaging::{WM_ACTIVATE, WM_APP, WM_CLOSE},
+            UI::WindowsAndMessaging::{WM_ACTIVATE, WM_APP, WM_CLOSE, WM_SIZE},
         },
         core::HRESULT,
     },
@@ -100,13 +103,6 @@ const ZERO: Rgba = [0; 4];
 
 fn init() -> Dx {
     common::builder().init().unwrap()
-}
-
-/// デバイスを失わせ、`screen_flip`で作り直す。
-#[track_caller]
-fn recover(dx: &Dx) {
-    lose_device(dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
-    dx.screen_flip().unwrap();
 }
 
 #[track_caller]
@@ -369,6 +365,255 @@ fn ファイルを読み直す() {
     dx.screen_flip().unwrap();
 }
 
+/// 作成元を用意する設定、転送する位置、分割の仕方によらず、同じ内容に戻す。
+#[test]
+fn 作るときの設定と位置で戻す() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let options = GraphOptions {
+        reverse: true,
+        ..Default::default()
+    };
+    let created = dx.create_graph(&image(8, 6, pattern(1)), &options).unwrap();
+    assert_graph(&dx, &created, |x, y| pattern(1)(7 - x, y));
+    let replaced = pattern_graph(&dx, 2);
+    dx.re_create_graph(&replaced, &image(8, 6, pattern(3)), &options)
+        .unwrap();
+    // ブレンド画像では、アルファマスクを使わないので、なくてもよい。
+    let blend = dx
+        .create_graph(
+            &AlphaMasked {
+                image: image(8, 6, pattern(4)),
+                alpha_mask: dir.0.join("none.png"),
+            },
+            &GraphOptions {
+                blend_graph: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 負の座標では、画像の途中から転送する。
+    let options = GraphOptions::default();
+    let moved = |seed, x, y| {
+        let graph = pattern_graph(&dx, seed);
+        dx.blt_to_graph(&image(8, 6, pattern(seed + 1)), x, y, &graph, &options)
+            .unwrap();
+        graph
+    };
+    let (negative, positive) = (moved(10, -2, -1), moved(20, 2, 1));
+    assert_graph(&dx, &negative, |x, y| {
+        if x < 6 && y < 5 {
+            pattern(11)(x + 2, y + 1)
+        } else {
+            pattern(10)(x, y)
+        }
+    });
+
+    // 1枚を分けた画像と、別々に作った画像の、どちらも分けた画像で置き換える。
+    let division = GraphDivision::new(2, 2, 1, 4, 6);
+    let sheet = dx
+        .create_div_graph(&image(8, 6, pattern(30)), &division, &options)
+        .unwrap();
+    let cells = [31, 32].map(|seed| {
+        dx.create_graph(&image(4, 6, pattern(seed)), &options)
+            .unwrap()
+    });
+    let reversed = GraphOptions {
+        reverse: true,
+        ..Default::default()
+    };
+    for graphs in [&sheet[..], &cells] {
+        dx.re_create_div_graph(graphs, &image(8, 6, pattern(33)), &division, &reversed)
+            .unwrap();
+    }
+
+    let graphs = [
+        &created, &replaced, &blend, &negative, &positive, &sheet[0], &cells[0], &cells[1],
+    ];
+    let read = || graphs.map(|graph| read_back_graph(&dx, graph, 0).unwrap());
+    let before = read();
+    recover(&dx);
+    assert_eq!(read(), before);
+}
+
+#[test]
+fn 転送を重ねて全体を置き換えたら作成元を使わない() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let path = dir.0.join("image.png");
+    let dx = init();
+    dx.save_base_image_to_png(&path, &image(8, 6, pattern(1)), 6)
+        .unwrap();
+    let graph = dx.load_graph(&path).unwrap();
+    let options = GraphOptions::default();
+    for (seed, x) in [(2, 0), (3, 2), (4, 4)] {
+        dx.blt_to_graph(&image(4, 6, pattern(seed)), x, 0, &graph, &options)
+            .unwrap();
+    }
+    std::fs::remove_file(&path).unwrap();
+    recover(&dx);
+    assert_graph(&dx, &graph, |x, y| match x {
+        0..2 => pattern(2)(x, y),
+        2..4 => pattern(3)(x - 2, y),
+        _ => pattern(4)(x - 4, y),
+    });
+}
+
+#[test]
+fn ミップマップを作り直しキューブマップの一部を戻す() {
+    let _lock = common::lock();
+    let dx = init();
+    let options = GraphOptions {
+        draw_valid: Some(ScreenOptions {
+            mip_levels: 3,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let graph = dx.create_graph(&image(8, 8, pattern(1)), &options).unwrap();
+    let levels = || [0, 1, 2].map(|mip_map| read_back_graph(&dx, &graph, mip_map).unwrap());
+    let before = levels();
+    assert_ne!(before[2].pixel(0, 0), ZERO);
+
+    let format = TextureFormat::Normal(ColorData::ARGB8);
+    let cube = |size: u32, seed: usize| {
+        let data = (0..(6 * size * size * 4) as usize)
+            .map(|i| ((i + seed) % 251) as u8)
+            .collect();
+        TextureImage::new(format, size, size, 1, true, data).unwrap()
+    };
+    let options = GraphOptions {
+        cube_map: true,
+        ..Default::default()
+    };
+    let cube_map = dx.create_graph(&cube(4, 0), &options).unwrap();
+    dx.blt_to_graph(&cube(2, 100), 1, 1, &cube_map, &GraphOptions::default())
+        .unwrap();
+    let faces = || -> Vec<Vec<u8>> {
+        (0..6)
+            .map(|surface| {
+                let image = read_back_graph_surface(&dx, &cube_map, surface, 0).unwrap();
+                image.data().to_vec()
+            })
+            .collect()
+    };
+    let before_faces = faces();
+    recover(&dx);
+    assert_eq!(levels(), before);
+    assert_eq!(faces(), before_faces);
+}
+
+#[test]
+fn 先に描いたものは読み直す前の画像で描く() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let path = dir.0.join("image.png");
+    let dx = init();
+    let save = |rgba| {
+        dx.save_base_image_to_png(&path, &image(8, 6, |_, _| rgba), 6)
+            .unwrap();
+    };
+    save(RED);
+    let graph = dx.load_graph(&path).unwrap();
+    clear(&dx, BACK);
+    dx.draw_graph(0, 0, &graph, false).unwrap();
+    save(GREEN);
+    dx.reload_file_graph_all().unwrap();
+    dx.draw_graph(8, 0, &graph, false).unwrap();
+    let shown = screen(&dx);
+    assert_eq!([shown.pixel(3, 3), shown.pixel(11, 3)], [RED, GREEN]);
+}
+
+#[test]
+fn 相対パスのファイルを読み直す() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    dx.save_base_image_to_png(dir.0.join("image.png"), &image(8, 6, pattern(1)), 6)
+        .unwrap();
+    let current = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&dir.0).unwrap();
+    let graph = dx.load_graph("image.png").unwrap();
+    std::env::set_current_dir(current).unwrap();
+    recover(&dx);
+    assert_graph(&dx, &graph, pattern(1));
+}
+
+/// 破棄されるときに、`Dx`の関数を呼ぶ作成元。
+struct Reentrant(std::rc::Weak<Dx>, Rc<Cell<u32>>);
+
+impl GraphSource for Reentrant {
+    fn graph_data(&self, _: &Dx, _: &GraphOptions) -> Result<GraphData, Error> {
+        Ok(image(8, 6, pattern(1)).into())
+    }
+
+    fn restore_source(
+        &self,
+        _: &Dx,
+        _: &GraphOptions,
+    ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+        Ok(Some(Rc::new(Self(self.0.clone(), Rc::clone(&self.1)))))
+    }
+}
+
+impl Drop for Reentrant {
+    fn drop(&mut self) {
+        if let Some(dx) = self.0.upgrade() {
+            // 作り直しの途中で破棄されたときだけ、失敗する。
+            match dx.reload_file_graph_all() {
+                Ok(()) | Err(Error::Graphics(GraphicsError::DeviceLost(_))) => {}
+                result => panic!("{result:?}"),
+            }
+            self.1.set(self.1.get() + 1);
+        }
+    }
+}
+
+#[test]
+fn 作成元を破棄するときに関数を呼べる() {
+    let _lock = common::lock();
+    let dx = Rc::new(init());
+    let drops = Rc::new(Cell::new(0));
+    let options = GraphOptions::default();
+    let make = || {
+        let source = Reentrant(Rc::downgrade(&dx), Rc::clone(&drops));
+        let graph = dx.create_graph(&source, &options).unwrap();
+        std::mem::forget(source);
+        graph
+    };
+    let graph = make();
+    let blt = |x| {
+        dx.blt_to_graph(&image(4, 6, pattern(2)), x, 0, &graph, &options)
+            .unwrap();
+    };
+    blt(0);
+    assert_eq!(drops.get(), 0);
+    blt(4);
+    assert_eq!(drops.get(), 1);
+
+    let graph = make();
+    dx.re_create_graph(&graph, &image(8, 6, pattern(3)), &options)
+        .unwrap();
+    assert_eq!(drops.get(), 2);
+
+    // 描画先だけが持つ画像は、作り直しの途中で破棄される。
+    let source = Reentrant(Rc::downgrade(&dx), Rc::clone(&drops));
+    let options = GraphOptions {
+        draw_valid: Some(ScreenOptions::default()),
+        ..Default::default()
+    };
+    let target = dx.create_graph(&source, &options).unwrap();
+    std::mem::forget(source);
+    dx.set_device_lost_delete_graph_flag(&target, true).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    drop(target);
+    recover(&dx);
+    assert_eq!(drops.get(), 3);
+    assert!(matches!(dx.draw_screen(), DrawScreen::Back));
+}
+
 #[test]
 fn 書き込んだ画素は作成元を読めなくても戻す() {
     let _lock = common::lock();
@@ -382,6 +627,15 @@ fn 書き込んだ画素は作成元を読めなくても戻す() {
     dx.blt_to_graph(&image(2, 2, pattern(2)), 1, 1, &part, &options)
         .unwrap();
     std::fs::remove_file(&path).unwrap();
+    // デバイスが失われていなければ、今の内容を変えない。
+    let before = read_back_graph(&dx, &part, 0).unwrap();
+    assert_eq!(before.pixel(0, 0), pattern(1)(0, 0));
+    assert!(matches!(
+        dx.reload_file_graph_all(),
+        Err(Error::Core(CoreError::File(_)))
+    ));
+    assert_eq!(read_back_graph(&dx, &part, 0).unwrap(), before);
+
     lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
     assert!(matches!(
         dx.screen_flip(),
@@ -495,7 +749,7 @@ fn 描画先の設定を残す() {
                 quality: 0,
             },
             mip_levels: 3,
-            z_buffer: Some(dxrust::ZBufferBitDepth::Bit32),
+            z_buffer: Some(ZBufferBitDepth::Bit32),
             ..Default::default()
         }),
         ..Default::default()
@@ -539,10 +793,56 @@ fn 描画先の設定を残す() {
     assert_graph(&dx, &target, |_, _| [0, 0, 0, 255]);
 }
 
+#[test]
+fn zバッファの設定を残す() {
+    let _lock = common::lock();
+    let dx = init();
+    let options = |z_buffer| GraphOptions {
+        draw_valid: Some(ScreenOptions {
+            z_buffer,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // 作った後で変えた、専用のZバッファの設定に従う。
+    let target = dx
+        .make_graph_with_options(64, 32, &options(Some(ZBufferBitDepth::Bit16)))
+        .unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    let bit_depth = || z_buffer_settings(&dx).unwrap().map(|(depth, _)| depth);
+    assert_eq!(bit_depth(), Some(ZBufferBitDepth::Bit16));
+    for setting in [Some(ZBufferBitDepth::Bit32), None] {
+        dx.set_use_graph_z_buffer(&target, setting).unwrap();
+        assert_eq!(bit_depth(), setting);
+        recover(&dx);
+        assert_eq!(bit_depth(), setting);
+    }
+
+    // `set_draw_z_buffer`のZバッファを使い続ける。
+    let z_graph = dx
+        .make_graph_with_options(320, 240, &options(Some(ZBufferBitDepth::Bit32)))
+        .unwrap();
+    dx.set_draw_screen(DrawScreen::Back).unwrap();
+    let screen_depth = bit_depth();
+    assert_ne!(screen_depth, Some(ZBufferBitDepth::Bit32));
+    dx.set_draw_z_buffer(Some(&z_graph)).unwrap();
+    recover(&dx);
+    assert_eq!(bit_depth(), Some(ZBufferBitDepth::Bit32));
+    dx.set_draw_z_buffer(None).unwrap();
+    assert_eq!(bit_depth(), screen_depth);
+    let depths = read_back_z_buffer(&dx).unwrap().unwrap();
+    assert!(depths.iter().all(|&depth| depth == depths[0]));
+}
+
 /// さまざまな機能で描いた画面が、作り直した後も同じになることを確かめる。
 #[test]
 fn ハンドルの内容と設定を残す() {
     let _lock = common::lock();
+    let dx = init();
+    clear(&dx, BACK);
+    let references = references_after_recovery(&dx);
+    dx.end().unwrap();
+
     let dx = init();
     set_ortho_camera(&dx);
     dx.setup_camera_ortho(240.0).unwrap();
@@ -636,6 +936,8 @@ fn ハンドルの内容と設定を残す() {
         let depths = read_back_shadow_map(&dx, &shadow_map).unwrap();
         assert!(depths.iter().all(|&depth| depth == 0.0));
     }
+    // 前のデバイスのものを残さない。
+    assert_eq!(references_after_recovery(&dx), references);
 }
 
 #[test]
@@ -777,9 +1079,9 @@ fn 作り直しに失敗したら次の表示でもう一度作り直す() {
         count.set((count.get().0, count.get().1 + 1));
         Ok(())
     });
-    for with_device in [false, true] {
+    for handle_num in [None, Some(0), Some(1)] {
         calls.set((0, 0));
-        fail_device_rebuilds(&dx, 2, with_device);
+        fail_device_rebuilds(&dx, 2, handle_num);
         lose_device(&dx, DXGI_ERROR_DEVICE_RESET).unwrap();
         assert_lost(dx.screen_flip(), DXGI_ERROR_DEVICE_REMOVED);
         assert_eq!(calls.get(), (1, 0));
@@ -787,6 +1089,8 @@ fn 作り直しに失敗したら次の表示でもう一度作り直す() {
         assert_lost(dx.draw_graph(0, 0, &graph, false), DXGI_ERROR_DEVICE_RESET);
         assert_lost(dx.make_graph(1, 1), DXGI_ERROR_DEVICE_RESET);
         assert_lost(dx.reload_file_graph_all(), DXGI_ERROR_DEVICE_RESET);
+        assert_lost(dx.direct3d11_device(), DXGI_ERROR_DEVICE_RESET);
+        assert_lost(dx.refresh_dxlib_direct3d_setting(), DXGI_ERROR_DEVICE_RESET);
         assert!(!dx.not_draw_flag());
         assert_eq!(dx.graph_size(&graph).unwrap(), (8, 6));
         assert!(dx.process_message().unwrap());
@@ -800,11 +1104,73 @@ fn 作り直しに失敗したら次の表示でもう一度作り直す() {
 }
 
 #[test]
+fn 画像を戻す関数の中で画面を表示する() {
+    let _lock = common::lock();
+    let dx = init();
+    let graph = pattern_graph(&dx, 1);
+    let calls = Rc::new(Cell::new(0));
+    let count = Rc::clone(&calls);
+    dx.set_restore_graph_callback(move |dx| {
+        count.set(count.get() + 1);
+        clear(dx, BLUE);
+        if count.get() == 2 {
+            // 戻している途中で、もう一度失われる。
+            lose_device(dx, DXGI_ERROR_DEVICE_RESET).unwrap();
+        }
+        dx.screen_flip()?;
+        dx.reload_file_graph_all()
+    });
+    recover(&dx);
+    assert_eq!(calls.get(), 1);
+    assert_graph(&dx, &graph, pattern(1));
+    let shown = wait_screen(client_rect(handle(&dx)), |shown| shown.pixel(9, 9) == BLUE);
+    assert_eq!(shown.pixel(9, 9), BLUE);
+
+    lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
+    assert_lost(dx.screen_flip(), DXGI_ERROR_DEVICE_RESET);
+    assert_eq!(calls.get(), 2);
+    dx.screen_flip().unwrap();
+    assert_eq!(calls.get(), 3);
+    assert_graph(&dx, &graph, pattern(1));
+}
+
+/// 画面の大きさを変える途中で呼ばれる利用者の関数が、デバイスを作り直しても、新しいデバイスの画面を使う。
+#[test]
+fn 画面の大きさを変える途中で作り直す() {
+    let _lock = common::lock();
+    let dx = Rc::new(init());
+    let weak = Rc::downgrade(&dx);
+    let calls = Rc::new(Cell::new(0));
+    let count = Rc::clone(&calls);
+    dx.set_hook_win_proc(move |_, message, _, _| {
+        if message == WM_SIZE
+            && let Some(dx) = weak.upgrade()
+        {
+            dx.restore_graph_system().unwrap();
+            count.set(count.get() + 1);
+        }
+        None
+    });
+    dx.set_draw_area(Rect::new(1, 2, 3, 4));
+    dx.set_graph_mode(400, 300).unwrap();
+    assert!(calls.get() > 0);
+    assert_eq!(dx.draw_area(), Rect::new(0, 0, 400, 300));
+    clear(&dx, RED);
+    let shown = screen(&dx);
+    assert_eq!(shown.pixel(399, 299), RED);
+    let back = dx.direct3d11_back_buffer_texture2d().unwrap();
+    // SAFETY: 引数はなく、テクスチャは有効である。
+    let owner = unsafe { back.GetDevice() }.unwrap();
+    assert_eq!(owner, dx.direct3d11_device().unwrap());
+    dx.clear_hook_win_proc();
+}
+
+#[test]
 fn 作り直せないまま終了できる() {
     let _lock = common::lock();
     let dx = init();
     let graph = pattern_graph(&dx, 1);
-    fail_device_rebuilds(&dx, 1, false);
+    fail_device_rebuilds(&dx, 1, None);
     lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
     assert!(dx.screen_flip().is_err());
     dx.end().unwrap();
@@ -952,7 +1318,16 @@ fn 捨てた画像を設定から外す() {
     dx.draw_graph(70, 50, &source, false).unwrap();
     dx.draw_box(Rect::new(100, 100, 110, 110), color(RED), ShapeStyle::Fill)
         .unwrap();
+    let triangle = || {
+        // 既定のカメラで画面に映る、3Dの図形。
+        let [a, b, c] =
+            [(200.0, 60.0), (260.0, 60.0), (200.0, 160.0)].map(|(x, y)| Vector::new(x, y, 0.0_f32));
+        dx.draw_triangle_3d(a, b, c, color(GREEN), true).unwrap();
+    };
+    dx.set_use_lighting(false);
+    triangle();
     let expected = screen(&dx);
+    assert_eq!(expected.pixel(210, 170), GREEN);
 
     let (target, second, blend, mask, z_buffer) = (make(), make(), make(), make(), make());
     dx.set_draw_screen(&target).unwrap();
@@ -968,7 +1343,7 @@ fn 捨てた画像を設定から外す() {
     dx.set_draw_z_buffer(Some(&z_buffer)).unwrap();
     dx.set_draw_area(Rect::new(0, 0, 5, 5));
     // 1回失敗して、作り直す前に、捨てる画像を増やしても、外れる。
-    fail_device_rebuilds(&dx, 1, false);
+    fail_device_rebuilds(&dx, 1, None);
     lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
     assert!(dx.screen_flip().is_err());
     dx.screen_flip().unwrap();
@@ -979,7 +1354,17 @@ fn 捨てた画像を設定から外す() {
     dx.draw_graph(70, 50, &source, false).unwrap();
     dx.draw_box(Rect::new(100, 100, 110, 110), color(RED), ShapeStyle::Fill)
         .unwrap();
+    triangle();
     assert_eq!(screen(&dx), expected);
+
+    // `set_draw_screen`と同じく、描く範囲を戻さない設定に従う。
+    dx.set_use_set_draw_screen_setting_reset(false);
+    let target = make();
+    dx.set_draw_screen(&target).unwrap();
+    dx.set_draw_area(Rect::new(0, 0, 5, 5));
+    recover(&dx);
+    assert!(matches!(dx.draw_screen(), DrawScreen::Back));
+    assert_eq!(dx.draw_area(), Rect::new(0, 0, 5, 5));
 }
 
 #[test]
@@ -988,7 +1373,7 @@ fn 作り直す前に加えた捨てる設定に従う() {
     let dx = init();
     let target = dx.make_screen(50, 40, false).unwrap();
     dx.set_draw_screen(&target).unwrap();
-    fail_device_rebuilds(&dx, 2, false);
+    fail_device_rebuilds(&dx, 2, None);
     lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
     assert!(dx.screen_flip().is_err());
     dx.set_device_lost_delete_graph_flag(&target, true).unwrap();
@@ -1013,7 +1398,7 @@ fn 表画面に描いているときも作り直す() {
     assert_graph(&dx, &target, |_, _| RED);
 
     // `process_message`が画面を表示するときにも作り直す。失敗しても、次の呼び出しで作り直す。
-    fail_device_rebuilds(&dx, 1, false);
+    fail_device_rebuilds(&dx, 1, None);
     lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(40));
     assert_lost(dx.process_message(), DXGI_ERROR_DEVICE_REMOVED);
@@ -1042,6 +1427,24 @@ fn 表示先のウィンドウを残す() {
         )
     };
     assert_eq!(present_counts(), (0, Some(1)));
+
+    // 倍率も残る。
+    dx.set_screen_flip_target_window(window.0, 0.25, 0.5)
+        .unwrap();
+    let shown = || {
+        // 2枚のバッファの両方に表示する。
+        for _ in 0..2 {
+            clear(&dx, GREEN);
+            dx.set_background_color(BACK[0], BACK[1], BACK[2], BACK[3]);
+            dx.screen_flip().unwrap();
+        }
+        flip_target_presentation(&dx).unwrap().unwrap().image
+    };
+    let before = shown();
+    assert_eq!(before.pixel(79, 50), GREEN);
+    assert_eq!(before.pixel(199, 50), BACK);
+    recover(&dx);
+    assert_eq!(shown(), before);
 
     // ウィンドウがなくなっていれば、メインウィンドウに表示する。
     drop(window);
@@ -1086,6 +1489,21 @@ fn モデルの頂点とテクスチャを作り直す() {
     recover(&dx);
     assert_eq!(draw(&model), expected);
     assert_eq!(draw(&duplicate), expected);
+
+    // 複製したモデルの画像に加えた変更も、それぞれ戻す。
+    let write = |model, x, rgba| {
+        let graph = dx.model_texture_graph(model, 0).unwrap().unwrap();
+        dx.blt_to_graph(&image(1, 1, |_, _| rgba), x, 0, &graph, &Default::default())
+            .unwrap();
+    };
+    write(&model, 0, BLUE);
+    let clone = dx.create_clone_model(&model).unwrap();
+    write(&clone, 1, WHITE);
+    let before = [draw(&model), draw(&clone)];
+    assert_ne!(before[0], expected);
+    assert_ne!(before[0], before[1]);
+    recover(&dx);
+    assert_eq!([draw(&model), draw(&clone)], before);
 }
 
 #[test]
@@ -1137,7 +1555,21 @@ fn 動画の今のフレームを戻す() {
     assert_eq!(read_back_graph(&dx, movie.graph(), 0).unwrap(), before);
 
     dx.play_movie_to_graph(&movie, PlayType::Loop).unwrap();
+    // 作り直せない間も再生を続け、作り直した後に、その時刻のフレームを表示する。
+    fail_device_rebuilds(&dx, 1, None);
+    lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
+    assert!(dx.screen_flip().is_err());
+    set_movie_clock(&dx, Some(200_000));
+    assert!(dx.process_message().unwrap());
     assert!(dx.movie_state_to_graph(&movie).unwrap());
+    dx.screen_flip().unwrap();
+    let now = read_back_graph(&dx, movie.graph(), 0).unwrap();
+    assert_eq!(now.pixel(0, 0)[0], 100);
+    set_movie_clock(&dx, Some(300_000));
+    assert!(dx.process_message().unwrap());
+    let now = read_back_graph(&dx, movie.graph(), 0).unwrap();
+    assert_eq!(now.pixel(0, 0)[0], 120);
+
     dx.set_device_lost_delete_graph_flag(movie.graph(), true)
         .unwrap();
     recover(&dx);

@@ -663,7 +663,7 @@ impl GraphTexture {
         Ok(texture)
     }
 
-    /// 同じ内容の、別のテクスチャを作る。描画先にできるテクスチャでは呼べない。
+    /// 同じ内容の、別のテクスチャを作る。描画先にできるテクスチャと、利用者のテクスチャでは呼べない。
     pub(super) fn duplicate(&self, graphics: &Graphics) -> Result<Self, GraphicsError> {
         assert!(!self.is_screen() && !self.cube_map);
         let source = &self.gpu()?.texture;

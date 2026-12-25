@@ -138,7 +138,11 @@ impl<'a> Restoring<'a> {
         let whole = (contents.whole.as_ref())
             .map(|whole| self.whole_surfaces(texture, whole))
             .transpose();
-        // 全体の作成元を使えなくても、一部に書き込んだ画素は戻す。
+        if whole.is_err() && !self.dx.enter().graphics.recovery.is_restoring() {
+            // 今の内容が残っているので、変えない。
+            return whole.map(drop);
+        }
+        // デバイスを作り直した後なら、全体の作成元を使えなくても、一部に書き込んだ画素は戻す。
         let (whole, result) = match whole {
             Ok(whole) => (whole, Ok(())),
             Err(error) => (None, Err(error)),
@@ -252,7 +256,8 @@ impl GraphTexture {
         } else {
             1
         };
-        let contents = &mut *self.contents.borrow_mut();
+        let mut contents_ref = self.contents.borrow_mut();
+        let contents = &mut *contents_ref;
         let part = match &mut contents.part {
             Some(part) => part,
             part => part.insert(Rc::new(PartPixels::new(
@@ -279,10 +284,11 @@ impl GraphTexture {
             part.left -= written.iter().filter(|written| !**written).count();
             written.fill(true);
         }
-        if part.left == 0 {
-            // 残っていない画素のために、ファイルを読み直さない。
-            contents.whole = None;
-        }
+        // 残っていない画素のために、ファイルを読み直さない。
+        let old = (part.left == 0).then(|| contents.whole.take());
+        // 利用者の作成元の破棄が`Dx`の関数を呼ぶことがあるため、先に借用を手放す。
+        drop(contents_ref);
+        drop(old);
         Ok(())
     }
 }

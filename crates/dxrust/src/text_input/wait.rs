@@ -142,9 +142,9 @@ impl Dx {
         value: impl Fn(&Self) -> Result<Option<T>, Error>,
     ) -> Result<KeyInputResult<T>, Error> {
         let graphics = &self.enter().graphics;
-        let background = graphics.get()?.copy_main()?;
+        let mut background = Some(graphics.get()?.copy_main()?);
         let previous = self.active_key_input();
-        let wait = || {
+        let mut wait = || {
             self.set_active_key_input(Some(input))?;
             while self.process_message()? {
                 match self.check_key_input(input)? {
@@ -163,7 +163,7 @@ impl Dx {
                 let setting = graphics.draw_setting();
                 graphics.set_draw_setting(setting.only_area());
                 let result = graphics.get().map_err(Error::from).and_then(|current| {
-                    current.restore_main(&background)?;
+                    current.restore_main(&mut background)?;
                     current.draw_on_main(|| {
                         let area = self.draw_area();
                         self.draw_key_input_mode_string(area.right, area.bottom)?;
@@ -181,7 +181,7 @@ impl Dx {
         // 失敗しても、元の状態に戻す。待つ間のエラーを優先して返す。
         let restored = self
             .set_active_key_input(previous.as_ref())
-            .and_then(|()| Ok(self.enter().graphics.get()?.restore_main(&background)?));
+            .and_then(|()| Ok(self.enter().graphics.get()?.restore_main(&mut background)?));
         let result = result?;
         restored?;
         if !matches!(result, KeyInputResult::Quit) {

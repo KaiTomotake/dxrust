@@ -22,6 +22,7 @@ impl Dx {
     ///
     /// `source`には、画像ファイルの名前や内容、イメージなどを渡します。[`GraphSource`]に一覧があります。
     /// 透過色などの扱いは[`Dx::load_graph`]と同じで、`options`で変えられます。
+    /// デバイスが失われたときに内容を戻すため、メモリのデータやイメージから作った画像は、その複製を持ち続けます。
     /// 左右を反転するには[`GraphOptions::reverse`]を、ブレンド画像にするには[`GraphOptions::blend_graph`]を使います。
     ///
     /// ```no_run
@@ -140,6 +141,9 @@ impl Dx {
     ///
     /// `options`の使い方と、同じテクスチャを使う画像への影響は、[`Dx::re_create_graph`]と同じです。
     /// [`Dx::graph_file_path`]は変わりません。
+    ///
+    /// デバイスが失われたときに内容を戻すため、画像は、転送した画素を覚えます。画像の一部に転送すると、
+    /// テクスチャの全体と同じ大きさのメモリを使います。
     ///
     /// ```no_run
     /// # fn example(dx: &dxrust::Dx, atlas: &dxrust::Graph) -> Result<(), dxrust::Error> {

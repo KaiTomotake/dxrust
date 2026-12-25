@@ -130,10 +130,10 @@ pub fn lose_device(dx: &Dx, code: windows::core::HRESULT) -> Result<(), Error> {
 
 /// グラフィックスデバイスの作り直しを、`count`回失敗させます。
 ///
-/// `with_device`なら、デバイスを作った後の、資源を作る処理で失敗させます。
-pub fn fail_device_rebuilds(dx: &Dx, count: u32, with_device: bool) {
+/// `handle_num`が`None`なら、デバイスを作れないことにします。`Some`なら、デバイスと、その数のハンドルの資源を作った後で失敗させます。
+pub fn fail_device_rebuilds(dx: &Dx, count: u32, handle_num: Option<usize>) {
     let recovery = &dx.enter().graphics.recovery;
-    recovery.failures.set((count, with_device));
+    recovery.failures.set((count, handle_num));
 }
 
 /// 裏画面を読み戻します。画像を描画先にしているときも、裏画面を読みます。

@@ -359,23 +359,45 @@ impl GraphicsState {
 
     /// 描画画面を、`prepare_screen`が作ったものに替える。
     ///
+    /// `prepare_screen`の後でデバイスを作り直していれば、`screen`は使わずに、必要なら今のデバイスで作る。
     /// 描画画面が描画先なら、描く範囲とカメラを既定の状態に戻す。画像が描画先なら、描画先もカメラも変えない。
     pub(crate) fn replace_screen(
         &self,
         screen: Option<Screen>,
         screen_size: (u32, u32),
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), Error> {
         let graphics = self.get().ok();
-        if (graphics.as_ref()).is_none_or(|graphics| graphics.draw_screen().is_main()) {
+        let draws_main = match &graphics {
+            Some(graphics) => graphics.draw_screen().is_main(),
+            None => self.recovery.draws_main(),
+        };
+        if draws_main {
             self.transform.borrow_mut().reset(screen_size)?;
             let mut setting = self.draw_setting.get();
             setting.reset_area();
             self.draw_setting.set(setting);
         }
-        if let (Some(graphics), Some(screen)) = (graphics, screen) {
-            graphics.replace_main(screen);
-        }
+        let Some(graphics) = graphics else {
+            return Ok(());
+        };
+        let screen = screen.filter(|screen| graphics.device.check_owner(&screen.texture).is_ok());
+        let screen = match screen {
+            Some(screen) => screen,
+            // 新しい大きさになってから、デバイスを作り直した。
+            None if graphics.main_size() == screen_size => return Ok(()),
+            None => {
+                let (width, height) = screen_size;
+                Screen::new(&graphics.device, width, height, &graphics.main_desc)?
+            }
+        };
+        graphics.replace_main(screen);
         Ok(())
+    }
+
+    /// 描画画面の大きさが`screen_size`か。描画画面がなければ`true`を返す。
+    pub(crate) fn main_fits(&self, screen_size: (u32, u32)) -> bool {
+        self.get()
+            .map_or(true, |graphics| graphics.main_size() == screen_size)
     }
 
     /// 描画の資源を手放す。

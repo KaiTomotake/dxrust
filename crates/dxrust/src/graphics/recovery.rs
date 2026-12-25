@@ -39,9 +39,9 @@ pub(crate) struct RecoveryState {
     restore_callback: RefCell<Option<RestoreCallback>>,
     /// 画像の内容を戻す関数。`None`なら、作成元から読み直す。
     restore_graph_callback: RefCell<Option<RestoreCallback>>,
-    /// 試験で、作り直しを失敗させる回数と、デバイスを作った後に失敗させるか。
+    /// 試験で、作り直しを失敗させる回数と、失敗させる前に作り直すハンドルの数。`None`なら、デバイスを作れない。
     #[cfg(feature = "testing")]
-    pub(crate) failures: Cell<(u32, bool)>,
+    pub(crate) failures: Cell<(u32, Option<usize>)>,
 }
 
 impl RecoveryState {
@@ -49,8 +49,22 @@ impl RecoveryState {
     pub(super) fn unavailable(&self) -> GraphicsError {
         match &*self.saved.borrow() {
             Some(saved) => GraphicsError::DeviceLost(saved.reason.clone()),
+            // 資源を手放している途中で、利用者の作成元の破棄などから呼ばれた。
+            None if self.restoring.get() => {
+                OsError::new("restore_graph_system", DXGI_ERROR_DEVICE_REMOVED).into()
+            }
             None => GraphicsError::Disabled,
         }
+    }
+
+    /// デバイスを作り直している途中か。
+    pub(super) fn is_restoring(&self) -> bool {
+        self.restoring.get()
+    }
+
+    /// 作り直すまでの間の、描画先の設定が、裏画面か表画面か。描画を使わない設定でも`true`を返す。
+    pub(super) fn draws_main(&self) -> bool {
+        (self.saved.borrow().as_ref()).is_none_or(|saved| saved.draw_screen.is_main())
     }
 
     /// 作り直すまでの間の、描画先の設定が表画面か。
@@ -192,13 +206,23 @@ impl Inner {
         let was_main = saved.draw_screen.is_main();
         saved.remove_deleted_graphs();
         if saved.draw_screen.is_main() && !was_main {
-            // 描画先が裏画面に替わるので、描く範囲とカメラも合わせる。
+            // 描画先が裏画面に替わるので、`set_draw_screen`と同じように、描く範囲とカメラも合わせる。
             let mut setting = self.graphics.draw_setting();
-            setting.reset_area();
-            self.graphics.set_draw_setting(setting);
+            let reset = setting.reset_on_set_draw_screen;
+            if reset {
+                setting.reset_area();
+                self.graphics.set_draw_setting(setting);
+            }
             let size = self.window.screen_size();
             // 画面の大きさは、初期化のときに確かめているので、失敗しない。
-            let _ = (self.graphics).update_transform(|transform| transform.reset(size));
+            let _ = self.graphics.update_transform(|transform| {
+                if reset {
+                    transform.reset(size)
+                } else {
+                    transform.set_screen_size(size);
+                    Ok(())
+                }
+            });
         }
         self.graphics.recovery.saved.replace(Some(saved));
     }
@@ -218,23 +242,26 @@ impl Inner {
     fn rebuild_graphics_once(&self) -> Result<(), Error> {
         let recovery = &self.graphics.recovery;
         #[cfg(feature = "testing")]
-        let fails_later = {
-            let (count, with_device) = recovery.failures.get();
-            recovery
-                .failures
-                .set((count.saturating_sub(1), with_device));
-            if count > 0 && !with_device {
+        let failure = {
+            let (count, handle_num) = recovery.failures.get();
+            recovery.failures.set((count.saturating_sub(1), handle_num));
+            if count > 0 && handle_num.is_none() {
                 let error = OsError::new("D3D11CreateDevice", DXGI_ERROR_DEVICE_REMOVED);
                 return Err(GraphicsError::from(error).into());
             }
-            count > 0
+            handle_num.filter(|_| count > 0)
         };
         let graphics = self.new_graphics()?;
         #[cfg(feature = "testing")]
-        if fails_later {
-            graphics.device.lost.set(Some(DXGI_ERROR_DEVICE_REMOVED));
-        }
+        let mut handles_left = failure;
         for resource in self.handles.resources() {
+            #[cfg(feature = "testing")]
+            if let Some(left) = &mut handles_left {
+                if *left == 0 {
+                    graphics.device.lost.set(Some(DXGI_ERROR_DEVICE_REMOVED));
+                }
+                *left = left.saturating_sub(1);
+            }
             resource.restore_device(&graphics)?;
         }
         {
@@ -416,7 +443,7 @@ impl Dx {
     ///
     /// 頂点バッファ、索引バッファ、定数バッファ、シェーダー、フォント、モデル、マスク画面の内容は残ります。
     /// シャドウマップと、[`Dx::make_graph`]や[`Dx::make_screen`]で作った画像の内容は消えます。
-    /// [`DrawScreen::External`]を描画先にしていれば、裏画面に戻ります。
+    /// [`DrawScreen::External`]を描画先にしていれば、[`Dx::set_draw_screen`]で裏画面を設定したときと同じ状態になります。
     ///
     /// # Errors
     ///

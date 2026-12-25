@@ -596,7 +596,8 @@ fn ビューに描く() {
         },
     )
     .unwrap();
-    assert_eq!(dx.graph_size(&dx.load_graph(&path).unwrap()), Ok((40, 30)));
+    let saved = dx.load_graph(&path).unwrap();
+    assert_pixels(&read_back_graph(&dx, &saved, 0).unwrap(), expected);
 
     // 画像として使っているテクスチャが描画先なら、描けない。
     let same = dx.create_graph_from_id3d11_texture2d(&source).unwrap();
@@ -688,6 +689,75 @@ fn ミップマップと配列の要素に描く() {
         "render_target_view",
     );
     assert!(matches!(dx.draw_screen(), DrawScreen::Back));
+}
+
+/// 画像として使えないテクスチャの、小さいミップマップと、そのZバッファに描く。
+#[test]
+fn 小さいミップマップとzバッファに描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let device = dx.direct3d11_device().unwrap();
+    let desc = D3D11_TEXTURE2D_DESC {
+        MipLevels: 3,
+        ..texture_desc(32, 16, D3D11_BIND_RENDER_TARGET)
+    };
+    let source = texture(&device, &desc, None);
+    let view = target_view(
+        &device,
+        &source,
+        Some(&D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: 1 },
+            },
+        }),
+    );
+    let depth_texture = texture(
+        &device,
+        &D3D11_TEXTURE2D_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
+            ..desc
+        },
+        None,
+    );
+    let depths = [0, 1].map(|mip_map| {
+        let desc = D3D11_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2D,
+            Flags: 0,
+            Anonymous: D3D11_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_DSV { MipSlice: mip_map },
+            },
+        };
+        let mut view = None;
+        // SAFETY: 引数は有効である。
+        unsafe { device.CreateDepthStencilView(&depth_texture, Some(&desc), Some(&mut view)) }
+            .unwrap();
+        view.unwrap()
+    });
+    assert_invalid(
+        dx.set_draw_screen_id3d11_render_target_view(&view, Some(&depths[0])),
+        "depth_stencil_view",
+    );
+    dx.set_draw_screen_id3d11_render_target_view(&view, Some(&depths[1]))
+        .unwrap();
+    assert_eq!(dx.draw_screen_size(), (16, 8));
+    clear(&dx, BACK);
+    dx.set_use_z_buffer_flag(true);
+    dx.set_write_z_buffer_flag(true);
+    for (z, left, rgba) in [(0.3, 8, RED), (0.6, 4, GREEN)] {
+        dx.set_draw_z(z).unwrap();
+        dx.draw_box(Rect::new(left, 0, 16, 8), color(rgba), ShapeStyle::Fill)
+            .unwrap();
+    }
+    assert_pixels(&read(&dx, &source, 1), |x, _| match x {
+        0..4 => BACK,
+        4..8 => GREEN,
+        _ => RED,
+    });
+    assert_pixels(&read(&dx, &source, 0), |_, _| [0; 4]);
 }
 
 #[test]

@@ -122,6 +122,9 @@ pub trait GraphSource {
     /// 既定の実装は`None`を返し、ライブラリが画素の複製を保持します。ファイルから読み直せるときなどは、
     /// 読み直すための値を返すと、メモリの使用量を減らせます。
     ///
+    /// 返した値は、画像を破棄するか、内容をすべて置き換えるまで残ります。`Rc<Dx>`や、作る画像そのものを持たせると、
+    /// 互いに参照し合うため、どちらも解放されません。
+    ///
     /// # Errors
     ///
     /// 値を用意できないとき。そのエラーは、画像を作る関数が返します。
@@ -466,6 +469,11 @@ impl<I: GraphSource, M: GraphSource> GraphSource for AlphaMasked<I, M> {
         let Some(image) = self.image.restore_source(dx, options)? else {
             return Ok(None);
         };
+        if options.blend_graph {
+            // `graph_data`と同じく、アルファマスクは使わない。
+            let alpha_mask = Rc::clone(&image);
+            return Ok(Some(Rc::new(AlphaMasked { image, alpha_mask })));
+        }
         let Some(alpha_mask) = self.alpha_mask.restore_source(dx, options)? else {
             return Ok(None);
         };

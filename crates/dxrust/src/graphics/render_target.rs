@@ -340,6 +340,11 @@ impl Graphics {
         Ok(())
     }
 
+    /// 裏画面の大きさ。
+    pub(super) fn main_size(&self) -> (u32, u32) {
+        self.main.borrow().size()
+    }
+
     /// 裏画面を`screen`に替える。
     pub(super) fn replace_main(&self, screen: Screen) {
         let mut target = self.target.borrow_mut();
@@ -382,15 +387,16 @@ impl Graphics {
 
     /// 裏画面の内容を、`copy_main`で写したものに戻す。裏画面の大きさが変わっていれば、重なる範囲だけを戻す。
     ///
-    /// 写した後にデバイスを作り直していれば、写した内容はなくなっているため、作り直した直後の内容にする。
-    pub(crate) fn restore_main(&self, copy: &Screen) -> Result<(), GraphicsError> {
+    /// 写した後にデバイスを作り直していれば、写した内容はなくなっているため、`copy`を手放し、作り直した直後の内容にする。
+    pub(crate) fn restore_main(&self, copy: &mut Option<Screen>) -> Result<(), GraphicsError> {
         self.render_vertex()?;
         let main = self.main.borrow().clone();
-        if self.device.check_owner(&copy.texture).is_err() {
+        copy.take_if(|copy| self.device.check_owner(&copy.texture).is_err());
+        let Some(copy) = copy else {
             // SAFETY: ビューは、このコンテキストと同じデバイスで作った。
             unsafe { (self.context()).ClearRenderTargetView(&main.target_view, &[0.0; 4]) };
             return Ok(());
-        }
+        };
         self.copy_screen(copy, &main)
     }
 

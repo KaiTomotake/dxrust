@@ -34,7 +34,7 @@ use crate::{
     Graph,
     OsError,
     app::Inner,
-    graphics::Restoring,
+    graphics::{Restoring, ignore_device_lost},
     handle::{Handle, HandleType, Resource, WeakHandle},
     log::Chain,
     system::now_hi_performance_count,
@@ -345,7 +345,8 @@ impl MovieResource {
             player.image = image;
             player.image_updated = true;
         }
-        self.graph.write_whole(inner, &graph_image)?;
+        // デバイスが失われていても、再生を続ける。画像は、デバイスを作り直すときに書き込む。
+        ignore_device_lost(self.graph.write_whole(inner, &graph_image))?;
         self.needs_seek.set(false);
         Ok(true)
     }

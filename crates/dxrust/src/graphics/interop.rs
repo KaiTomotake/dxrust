@@ -85,7 +85,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 描画を使わない設定のときは[`GraphicsError::Disabled`]を返します。
+    /// 描画を使わない設定のときは[`GraphicsError::Disabled`]、デバイスを作り直せていないときは[`GraphicsError::DeviceLost`]を返します。
     #[doc(alias = "GetUseDirect3D11Device")]
     pub fn direct3d11_device(&self) -> Result<ID3D11Device, Error> {
         Ok(self.enter().graphics.get()?.device.device.clone())
@@ -312,7 +312,7 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 描画を使わない設定のときは[`GraphicsError::Disabled`]を返します。
+    /// 描画を使わない設定のときは[`GraphicsError::Disabled`]、デバイスを作り直せていないときは[`GraphicsError::DeviceLost`]を返します。
     #[doc(alias = "RefreshDxLibDirect3DSetting")]
     pub fn refresh_dxlib_direct3d_setting(&self) -> Result<(), Error> {
         let graphics = self.enter().graphics.get()?;
