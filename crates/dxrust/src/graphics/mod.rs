@@ -208,6 +208,7 @@ use crate::{
     GraphicsError,
     Rect,
     app::Inner,
+    callback::PanicStore,
     system::now_sys_performance_count,
     window::WindowConfig,
 };
@@ -333,7 +334,7 @@ impl GraphicsState {
         self.model.set(setting);
     }
 
-    /// 扱えるテクスチャの大きさの上限を返す。描画を使わない設定では、`u32::MAX`を返す。
+    /// 扱えるテクスチャの大きさの上限を返す。描画を使わない設定と、デバイスを作り直せていない間は、`u32::MAX`を返す。
     pub(crate) fn max_texture_size(&self) -> u32 {
         self.get()
             .map_or(u32::MAX, |graphics| graphics.max_texture_size())
@@ -401,12 +402,13 @@ impl GraphicsState {
     }
 
     /// 描画の資源を手放す。
-    pub(crate) fn release(&self) {
-        self.recovery.release();
+    pub(crate) fn release(&self, panics: &PanicStore) {
+        // 設定した画像の破棄は、利用者の作成元を破棄することがある。
+        panics.catch(|| self.recovery.release());
         let graphics = self.graphics.borrow_mut().take();
         if let Some(graphics) = graphics {
             let context = graphics.device.context.clone();
-            drop(graphics);
+            panics.catch(|| drop(graphics));
             // 画像などのハンドルがデバイスを使い続けていても、同じウィンドウをもう一度使えるようにする。
             device::release_unused(&context);
         }

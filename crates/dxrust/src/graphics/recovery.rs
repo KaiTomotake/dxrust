@@ -14,6 +14,7 @@ use windows::Win32::{Foundation::HWND, Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
 use super::{
     BlendGraph,
     Graph,
+    GraphSurface,
     Graphics,
     contents::Restoring,
     device::release_unused,
@@ -73,6 +74,25 @@ impl RecoveryState {
             .is_some_and(|saved| matches!(saved.draw_screen, DrawScreen::Front))
     }
 
+    /// 作り直すまでの間の、描画先の設定。保存した設定がなければ`Back`。
+    pub(super) fn draw_screen(&self) -> DrawScreen {
+        (self.saved.borrow().as_ref())
+            .map(|saved| saved.draw_screen.clone())
+            .unwrap_or_default()
+    }
+
+    /// 作り直すまでの間の、描画先の大きさ。描画先が裏画面か表画面なら`None`。
+    pub(super) fn draw_size(&self) -> Option<(u32, u32)> {
+        (self.saved.borrow().as_ref())
+            .filter(|saved| !saved.draw_screen.is_main())
+            .map(|saved| saved.draw_size)
+    }
+
+    /// 作り直すまでの間の、マスクを使って描く設定か。
+    pub(super) fn uses_mask(&self) -> bool {
+        (self.saved.borrow().as_ref()).is_some_and(|saved| saved.mask.is_enabled())
+    }
+
     /// 保存した設定を捨てる。
     pub(super) fn release(&self) {
         let saved = self.saved.take();
@@ -101,6 +121,8 @@ struct SavedGraphics {
     /// デバイスが失われた理由。
     reason: OsError,
     draw_screen: DrawScreen,
+    /// 前のデバイスを手放したときの、描画先の大きさ。
+    draw_size: (u32, u32),
     shader_targets: TargetSurfaces,
     user_shader: UserShaderSetting,
     z_buffer_graph: Option<Graph>,
@@ -128,9 +150,11 @@ impl SavedGraphics {
             ..
         } = graphics;
         let flip_target = flip_target.into_inner();
+        let target = target.into_inner();
         Self {
             reason,
-            draw_screen: target.into_inner().into_draw_screen(),
+            draw_size: target.screen.size(),
+            draw_screen: target.into_draw_screen(),
             shader_targets: shader_targets.into_inner().into_surfaces(),
             user_shader: user_shader.into_inner(),
             z_buffer_graph: z_buffer_graph.into_inner(),
@@ -142,8 +166,9 @@ impl SavedGraphics {
         }
     }
 
-    /// 捨てた画像を、設定から外す。
-    fn remove_deleted_graphs(&mut self) {
+    /// 捨てた画像を、設定から外して返す。
+    fn remove_deleted_graphs(&mut self) -> Vec<Graph> {
+        let mut graphs = Vec::new();
         let is_deleted = |draw_screen: &DrawScreen| match draw_screen {
             DrawScreen::Graph(graph) => graph.is_deleted(),
             DrawScreen::GraphSurface(surface) => surface.graph.is_deleted(),
@@ -152,15 +177,24 @@ impl SavedGraphics {
             DrawScreen::Back | DrawScreen::Front => false,
         };
         if is_deleted(&self.draw_screen) {
-            self.draw_screen = DrawScreen::Back;
+            match std::mem::take(&mut self.draw_screen) {
+                DrawScreen::Graph(graph) | DrawScreen::GraphSurface(GraphSurface { graph, .. }) => {
+                    graphs.push(graph)
+                }
+                DrawScreen::External(_) | DrawScreen::Back | DrawScreen::Front => {}
+            }
         }
-        for surface in &mut self.shader_targets {
-            surface.take_if(|surface| surface.graph.is_deleted());
-        }
-        self.user_shader.remove_deleted_graphs();
-        self.z_buffer_graph.take_if(|graph| graph.is_deleted());
-        self.blend_graph.take_if(|blend| blend.graph.is_deleted());
-        self.mask.remove_deleted_graph();
+        graphs.extend(
+            (self.shader_targets.iter_mut())
+                .filter_map(|surface| surface.take_if(|surface| surface.graph.is_deleted()))
+                .map(|surface| surface.graph),
+        );
+        graphs.extend(self.user_shader.remove_deleted_graphs());
+        graphs.extend(self.z_buffer_graph.take_if(|graph| graph.is_deleted()));
+        let blend_graph = (self.blend_graph).take_if(|blend| blend.graph.is_deleted());
+        graphs.extend(blend_graph.map(|blend| blend.graph));
+        graphs.extend(self.mask.remove_deleted_graph());
+        graphs
     }
 }
 
@@ -199,12 +233,11 @@ impl Inner {
         for resource in self.handles.resources() {
             resource.release_device();
         }
-        // 捨てた画像の破棄は、借用を終えてから行う。
         let Some(mut saved) = self.graphics.recovery.saved.take() else {
             return;
         };
         let was_main = saved.draw_screen.is_main();
-        saved.remove_deleted_graphs();
+        let deleted = saved.remove_deleted_graphs();
         if saved.draw_screen.is_main() && !was_main {
             // 描画先が裏画面に替わるので、`set_draw_screen`と同じように、描く範囲とカメラも合わせる。
             let mut setting = self.graphics.draw_setting();
@@ -225,6 +258,8 @@ impl Inner {
             });
         }
         self.graphics.recovery.saved.replace(Some(saved));
+        // 画像の破棄は、利用者の作成元を破棄することがあるため、設定を戻してから行う。
+        drop(deleted);
     }
 
     /// 新しいデバイスを作り、保存した設定と、ハンドルの資源を作り直す。画像の内容は戻さない。

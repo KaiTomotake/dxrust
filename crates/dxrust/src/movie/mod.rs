@@ -392,6 +392,11 @@ impl MovieResource {
 
     /// 再生中なら、今の時刻のフレームまで進める。
     fn update(&self, inner: &Inner) -> Result<(), Error> {
+        if self.graph.is_deleted() {
+            // デバイスが失われたときに画像を捨てたので、表示できない。
+            self.stop();
+            return Ok(());
+        }
         if let Some(sound) = &self.sound
             && let Some(error) = sound.take_error()
         {

@@ -267,12 +267,15 @@ impl Dx {
         let mut texture = self.model_texture_mut(model, texture_index)?;
         let is_user = matches!(texture.image, ModelTexture::User(_));
         texture.info = info;
-        match image {
-            Some(image) => texture.image = image,
+        let old = match image {
+            Some(image) => Some(std::mem::replace(&mut texture.image, image)),
             // モデルを作るときに渡した画像は、ファイルに関係なく使い続ける。
-            None if is_user => {}
-            None => texture.image = ModelTexture::None,
-        }
+            None if is_user => None,
+            None => Some(std::mem::replace(&mut texture.image, ModelTexture::None)),
+        };
+        // 画像の破棄は、利用者の作成元を破棄することがあるため、借用を終えてから行う。
+        drop(texture);
+        drop(old);
         Ok(())
     }
 
@@ -417,11 +420,13 @@ impl Dx {
         semi_trans: bool,
     ) -> Result<(), Error> {
         self.graph_size(graph)?;
-        let mut texture = self.model_texture_mut(model, texture_index)?;
-        texture.user = Some(UserGraph {
+        let user = UserGraph {
             graph: graph.clone(),
             semi_trans,
-        });
+        };
+        let old = (self.model_texture_mut(model, texture_index)?.user).replace(user);
+        // 画像の破棄は、利用者の作成元を破棄することがあるため、借用を終えてから行う。
+        drop(old);
         Ok(())
     }
 
@@ -431,7 +436,9 @@ impl Dx {
         model: &Model,
         texture_index: usize,
     ) -> Result<(), Error> {
-        self.model_texture_mut(model, texture_index)?.user = None;
+        let old = self.model_texture_mut(model, texture_index)?.user.take();
+        // 画像の破棄は、利用者の作成元を破棄することがあるため、借用を終えてから行う。
+        drop(old);
         Ok(())
     }
 

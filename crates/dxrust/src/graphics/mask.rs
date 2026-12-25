@@ -314,9 +314,14 @@ impl MaskState {
         self
     }
 
-    /// 捨てた画像を外す。
-    pub(super) fn remove_deleted_graph(&mut self) {
-        self.graph.take_if(|graph| graph.is_deleted());
+    /// 捨てた画像を外して返す。
+    pub(super) fn remove_deleted_graph(&mut self) -> Option<Graph> {
+        self.graph.take_if(|graph| graph.is_deleted())
+    }
+
+    /// マスクを使って描く設定か。
+    pub(super) const fn is_enabled(&self) -> bool {
+        self.enabled
     }
 }
 
@@ -657,8 +662,11 @@ impl Dx {
     /// 描画を使わない設定では、`false`を返します。
     #[doc(alias = "GetMaskUseFlag")]
     pub fn use_mask_screen_flag(&self) -> bool {
-        let graphics = self.enter().graphics.get();
-        graphics.is_ok_and(|graphics| graphics.mask.borrow().enabled)
+        let state = &self.enter().graphics;
+        state.get().map_or_else(
+            |_| state.recovery.uses_mask(),
+            |graphics| graphics.mask.borrow().enabled,
+        )
     }
 
     /// マスクの効果を逆にするかを設定します。`SetMaskReverseEffectFlag`に当たります。既定値は`false`です。
@@ -697,10 +705,11 @@ impl Dx {
             graph.get(inner)?.texture.check_not_cube_map()?;
         }
         let graphics = inner.graphics.get()?;
-        graphics.update_mask(|state| {
-            state.graph = graph.cloned();
-            Ok(())
-        })
+        let old = graphics
+            .update_mask(|state| Ok(std::mem::replace(&mut state.graph, graph.cloned())))?;
+        // 画像の破棄は、利用者の作成元を破棄することがあるため、借用を終えてから行う。
+        drop(old);
+        Ok(())
     }
 
     /// [`Dx::set_mask_screen_graph`]の画像の、どの成分を使うかを設定します。`SetMaskScreenGraphUseChannel`に当たります。

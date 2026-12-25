@@ -324,10 +324,8 @@ pub(super) struct UserShaderSetting {
 
 impl UserShaderSetting {
     /// 捨てた画像を外す。
-    pub(super) fn remove_deleted_graphs(&mut self) {
-        for texture in &mut self.textures {
-            texture.take_if(|graph| graph.is_deleted());
-        }
+    pub(super) fn remove_deleted_graphs(&mut self) -> impl Iterator<Item = Graph> {
+        (self.textures.iter_mut()).filter_map(|texture| texture.take_if(|graph| graph.is_deleted()))
     }
 }
 

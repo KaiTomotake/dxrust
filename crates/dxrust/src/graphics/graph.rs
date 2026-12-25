@@ -548,7 +548,8 @@ impl GraphTexture {
 
     /// デバイスに属する部分を返す。借用を残さないように、共有の値を返す。
     ///
-    /// 使う画像を、デバイスが失われたときにすべて捨てていれば、`Error`を返す。
+    /// 使う画像を、デバイスが失われたときにすべて捨てていれば、`Error`を返す。デバイスを作り直せていない間も
+    /// 同じ`Error`になるので、先に`GraphicsState::get`で確かめる。
     pub(super) fn gpu(&self) -> Result<Rc<GpuTexture>, GraphicsError> {
         let gpu = self.gpu.borrow().clone();
         gpu.ok_or(GraphicsError::GraphDeleted)
@@ -1062,6 +1063,11 @@ impl GraphResource {
     pub(super) fn uses_whole_texture(&self) -> bool {
         self.area == self.texture.area()
     }
+
+    /// 描画先にできる画像か。
+    pub(super) fn is_draw_valid(&self) -> bool {
+        self.uses_whole_texture() && self.texture.is_screen()
+    }
 }
 
 impl Graph {
@@ -1129,8 +1135,12 @@ impl Graph {
     /// 描画先にできる画像なら、描画先としての資源を返す。テクスチャの一部だけを使う画像は、描画先にできない。
     pub(super) fn screen(&self, inner: &Inner) -> Result<Option<Screen>, Error> {
         let resource = self.get(inner)?;
-        if !resource.uses_whole_texture() {
+        if !resource.is_draw_valid() {
             return Ok(None);
+        }
+        if resource.texture.gpu.borrow().is_none() {
+            // デバイスを作り直せていなければ、そのことを伝える。
+            inner.graphics.get()?;
         }
         Ok(resource.texture.screen()?)
     }

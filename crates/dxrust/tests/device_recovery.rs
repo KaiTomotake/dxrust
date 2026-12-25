@@ -10,6 +10,8 @@ mod common;
 
 use std::{
     cell::{Cell, RefCell},
+    mem::ManuallyDrop,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     rc::Rc,
 };
@@ -87,7 +89,7 @@ use dxrust::{
                 DXGI_ERROR_DEVICE_RESET,
                 DXGI_ERROR_DRIVER_INTERNAL_ERROR,
             },
-            UI::WindowsAndMessaging::{WM_ACTIVATE, WM_APP, WM_CLOSE, WM_SIZE},
+            UI::WindowsAndMessaging::{IsWindow, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_SIZE},
         },
         core::HRESULT,
     },
@@ -365,6 +367,23 @@ fn ファイルを読み直す() {
     dx.screen_flip().unwrap();
 }
 
+/// 使うと失敗する作成元。
+struct NoSource;
+
+impl GraphSource for NoSource {
+    fn graph_data(&self, _: &Dx, _: &GraphOptions) -> Result<GraphData, Error> {
+        Err(CoreError::invalid_argument("source", "試験").into())
+    }
+
+    fn restore_source(
+        &self,
+        dx: &Dx,
+        options: &GraphOptions,
+    ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
+        self.graph_data(dx, options).map(|_| None)
+    }
+}
+
 /// 作成元を用意する設定、転送する位置、分割の仕方によらず、同じ内容に戻す。
 #[test]
 fn 作るときの設定と位置で戻す() {
@@ -380,12 +399,15 @@ fn 作るときの設定と位置で戻す() {
     let replaced = pattern_graph(&dx, 2);
     dx.re_create_graph(&replaced, &image(8, 6, pattern(3)), &options)
         .unwrap();
-    // ブレンド画像では、アルファマスクを使わないので、なくてもよい。
+    // ブレンド画像では、アルファマスクの作成元を使わない。
+    let path = dir.0.join("image.png");
+    dx.save_base_image_to_png(&path, &image(8, 6, pattern(4)), 6)
+        .unwrap();
     let blend = dx
         .create_graph(
             &AlphaMasked {
-                image: image(8, 6, pattern(4)),
-                alpha_mask: dir.0.join("none.png"),
+                image: path,
+                alpha_mask: NoSource,
             },
             &GraphOptions {
                 blend_graph: true,
@@ -424,10 +446,12 @@ fn 作るときの設定と位置で戻す() {
         reverse: true,
         ..Default::default()
     };
-    for graphs in [&sheet[..], &cells] {
-        dx.re_create_div_graph(graphs, &image(8, 6, pattern(33)), &division, &reversed)
+    // 作ったときと同じ分け方なら、1枚の全体を置き換える。
+    for (graphs, seed, options) in [(&sheet[..], 33, &options), (&cells, 34, &reversed)] {
+        dx.re_create_div_graph(graphs, &image(8, 6, pattern(seed)), &division, options)
             .unwrap();
     }
+    assert_graph(&dx, &sheet[0], pattern(33));
 
     let graphs = [
         &created, &replaced, &blend, &negative, &positive, &sheet[0], &cells[0], &cells[1],
@@ -541,10 +565,10 @@ fn 相対パスのファイルを読み直す() {
     assert_graph(&dx, &graph, pattern(1));
 }
 
-/// 破棄されるときに、`Dx`の関数を呼ぶ作成元。
-struct Reentrant(std::rc::Weak<Dx>, Rc<Cell<u32>>);
+/// 破棄されるときに、関数を呼ぶ作成元。
+struct OnDrop(Rc<dyn Fn()>);
 
-impl GraphSource for Reentrant {
+impl GraphSource for OnDrop {
     fn graph_data(&self, _: &Dx, _: &GraphOptions) -> Result<GraphData, Error> {
         Ok(image(8, 6, pattern(1)).into())
     }
@@ -554,19 +578,57 @@ impl GraphSource for Reentrant {
         _: &Dx,
         _: &GraphOptions,
     ) -> Result<Option<Rc<dyn GraphSource>>, Error> {
-        Ok(Some(Rc::new(Self(self.0.clone(), Rc::clone(&self.1)))))
+        Ok(Some(Rc::new(Self(Rc::clone(&self.0)))))
     }
 }
 
-impl Drop for Reentrant {
+impl Drop for OnDrop {
     fn drop(&mut self) {
-        if let Some(dx) = self.0.upgrade() {
-            // 作り直しの途中で破棄されたときだけ、失敗する。
-            match dx.reload_file_graph_all() {
-                Ok(()) | Err(Error::Graphics(GraphicsError::DeviceLost(_))) => {}
-                result => panic!("{result:?}"),
+        (self.0)();
+    }
+}
+
+/// 内容の作成元を破棄するときに、`on_drop`を呼ぶ画像。
+fn on_drop_graph(dx: &Dx, on_drop: impl Fn() + 'static) -> Graph {
+    let source = ManuallyDrop::new(OnDrop(Rc::new(on_drop)));
+    dx.create_graph(&*source, &GraphOptions::default()).unwrap()
+}
+
+/// 終了処理の途中で利用者の作成元の破棄がpanicしても、後始末を終えてから伝える。
+#[test]
+fn 終了処理で作成元の破棄がpanicしても後始末を終える() {
+    let _lock = common::lock();
+    let settings: [fn(&Dx, &Graph); 3] = [
+        |dx, graph| dx.set_mask_screen_graph(Some(graph)).unwrap(),
+        |dx, graph| {
+            // 作り直しを待っている設定。
+            dx.set_mask_screen_graph(Some(graph)).unwrap();
+            fail_device_rebuilds(dx, 1, None);
+            lose_device(dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
+            assert!(dx.screen_flip().is_err());
+        },
+        |dx, graph| {
+            let font = dx.default_font_handle().unwrap();
+            dx.add_font_image_to_handle(&font, 'A', graph, 0, 0, 8)
+                .unwrap();
+        },
+    ];
+    for set in settings {
+        for ends in [false, true] {
+            let dx = init();
+            let window = handle(&dx);
+            let graph = on_drop_graph(&dx, || panic!("試験"));
+            set(&dx, &graph);
+            drop(graph);
+            let result = catch_unwind(AssertUnwindSafe(|| if ends { dx.end() } else { Ok(()) }));
+            if ends {
+                assert!(
+                    matches!(result, Ok(Err(Error::CallbackPanicked { .. }))),
+                    "{result:?}"
+                );
             }
-            self.1.set(self.1.get() + 1);
+            // SAFETY: ハンドルが有効かを調べるだけである。
+            assert!(!unsafe { IsWindow(Some(window)) }.as_bool());
         }
     }
 }
@@ -576,14 +638,24 @@ fn 作成元を破棄するときに関数を呼べる() {
     let _lock = common::lock();
     let dx = Rc::new(init());
     let drops = Rc::new(Cell::new(0));
-    let options = GraphOptions::default();
-    let make = || {
-        let source = Reentrant(Rc::downgrade(&dx), Rc::clone(&drops));
-        let graph = dx.create_graph(&source, &options).unwrap();
-        std::mem::forget(source);
-        graph
+    let model = model::load(&dx, model::source(vec![], vec![]));
+    let make = |options: &GraphOptions| {
+        let (weak, drops, model) = (Rc::downgrade(&dx), Rc::clone(&drops), model.clone());
+        let source = ManuallyDrop::new(OnDrop(Rc::new(move || {
+            let Some(dx) = weak.upgrade() else { return };
+            // 作り直しの途中で破棄されたときだけ、失敗する。
+            match dx.reload_file_graph_all() {
+                Ok(()) | Err(Error::Graphics(GraphicsError::DeviceLost(_))) => {}
+                result => panic!("{result:?}"),
+            }
+            assert!(!dx.use_mask_screen_flag());
+            dx.model_texture_num(&model).unwrap();
+            drops.set(drops.get() + 1);
+        })));
+        dx.create_graph(&*source, options).unwrap()
     };
-    let graph = make();
+    let options = GraphOptions::default();
+    let graph = make(&options);
     let blt = |x| {
         dx.blt_to_graph(&image(4, 6, pattern(2)), x, 0, &graph, &options)
             .unwrap();
@@ -593,24 +665,34 @@ fn 作成元を破棄するときに関数を呼べる() {
     blt(4);
     assert_eq!(drops.get(), 1);
 
-    let graph = make();
+    let graph = make(&options);
     dx.re_create_graph(&graph, &image(8, 6, pattern(3)), &options)
         .unwrap();
     assert_eq!(drops.get(), 2);
 
+    // 設定だけが持つ画像は、設定を変えると破棄される。
+    dx.set_mask_screen_graph(Some(&make(&options))).unwrap();
+    dx.set_mask_screen_graph(None).unwrap();
+    assert_eq!(drops.get(), 3);
+    dx.add_model_texture_graph(&model, "texture", &make(&options), false)
+        .unwrap();
+    dx.set_model_texture_graph(&model, 0, &make(&options), false)
+        .unwrap();
+    assert_eq!(drops.get(), 4);
+    dx.reset_model_texture_graph(&model, 0).unwrap();
+    assert_eq!(drops.get(), 5);
+
     // 描画先だけが持つ画像は、作り直しの途中で破棄される。
-    let source = Reentrant(Rc::downgrade(&dx), Rc::clone(&drops));
     let options = GraphOptions {
         draw_valid: Some(ScreenOptions::default()),
         ..Default::default()
     };
-    let target = dx.create_graph(&source, &options).unwrap();
-    std::mem::forget(source);
+    let target = make(&options);
     dx.set_device_lost_delete_graph_flag(&target, true).unwrap();
     dx.set_draw_screen(&target).unwrap();
     drop(target);
     recover(&dx);
-    assert_eq!(drops.get(), 3);
+    assert_eq!(drops.get(), 6);
     assert!(matches!(dx.draw_screen(), DrawScreen::Back));
 }
 
@@ -1069,6 +1151,8 @@ fn 作り直しに失敗したら次の表示でもう一度作り直す() {
     let graph = pattern_graph(&dx, 1);
     let target = dx.make_screen(50, 40, false).unwrap();
     dx.set_draw_screen(&target).unwrap();
+    dx.create_mask_screen().unwrap();
+    dx.set_use_mask_screen_flag(true).unwrap();
     let calls = Rc::new(Cell::new((0, 0)));
     let count = Rc::clone(&calls);
     dx.set_graphics_device_lost_callback_function(move |_| {
@@ -1093,6 +1177,26 @@ fn 作り直しに失敗したら次の表示でもう一度作り直す() {
         assert_lost(dx.refresh_dxlib_direct3d_setting(), DXGI_ERROR_DEVICE_RESET);
         assert!(!dx.not_draw_flag());
         assert_eq!(dx.graph_size(&graph).unwrap(), (8, 6));
+        // 捨てた画像と取り違えない。
+        assert_lost(
+            dx.graph_id3d11_render_target_view(&target),
+            DXGI_ERROR_DEVICE_RESET,
+        );
+        assert_lost(dx.set_draw_z_buffer(Some(&target)), DXGI_ERROR_DEVICE_RESET);
+        assert_lost(
+            dx.set_use_graph_z_buffer(&target, None),
+            DXGI_ERROR_DEVICE_RESET,
+        );
+        assert_lost(
+            dx.copy_graph_z_buffer_image(&target, &target),
+            DXGI_ERROR_DEVICE_RESET,
+        );
+        // 残している設定を返す。
+        assert!(dx.check_draw_valid_graph(&target).unwrap());
+        assert!(!dx.check_draw_valid_graph(&graph).unwrap());
+        assert_draws_to(&dx, &target);
+        assert_eq!(dx.draw_screen_size(), (50, 40));
+        assert!(dx.use_mask_screen_flag());
         assert!(dx.process_message().unwrap());
         assert_lost(dx.restore_graph_system(), DXGI_ERROR_DEVICE_REMOVED);
         dx.screen_flip().unwrap();
@@ -1367,6 +1471,54 @@ fn 捨てた画像を設定から外す() {
     assert_eq!(dx.draw_area(), Rect::new(0, 0, 5, 5));
 }
 
+/// 描く範囲とカメラを戻さない設定では、裏画面を描画先にしたときと同じように、縦横比だけを合わせる。
+#[test]
+fn 捨てた描画先の縦横比を残さない() {
+    let _lock = common::lock();
+    let dx = init();
+    dx.set_use_lighting(false);
+    let [expected, actual] = [false, true].map(|is_lost| {
+        dx.set_use_set_draw_screen_setting_reset(true);
+        dx.set_draw_screen(DrawScreen::Back).unwrap();
+        dx.set_use_set_draw_screen_setting_reset(false);
+        let target = dx.make_screen(64, 16, false).unwrap();
+        dx.set_device_lost_delete_graph_flag(&target, true).unwrap();
+        dx.set_draw_screen(&target).unwrap();
+        if is_lost {
+            recover(&dx);
+        } else {
+            dx.set_draw_screen(DrawScreen::Back).unwrap();
+        }
+        assert!(matches!(dx.draw_screen(), DrawScreen::Back));
+        dx.setup_camera_perspective(1.0).unwrap();
+        clear(&dx, BACK);
+        let [a, b, c] =
+            [(200.0, 60.0), (260.0, 60.0), (200.0, 160.0)].map(|(x, y)| Vector::new(x, y, 0.0_f32));
+        dx.draw_triangle_3d(a, b, c, color(GREEN), true).unwrap();
+        screen(&dx)
+    });
+    assert!(expected.pixels.contains(&GREEN));
+    assert_eq!(actual, expected);
+}
+
+/// 作り直せていない間に画面の大きさを変えても、描画先の画像の設定は変わらない。
+#[test]
+fn 作り直せない間も画像の描く範囲を残す() {
+    let _lock = common::lock();
+    let dx = init();
+    let target = dx.make_screen(50, 40, false).unwrap();
+    dx.set_draw_screen(&target).unwrap();
+    dx.set_draw_area(Rect::new(1, 2, 30, 20));
+    fail_device_rebuilds(&dx, 1, None);
+    lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
+    assert!(dx.screen_flip().is_err());
+    // 新しい画面を作れない。
+    assert_lost(dx.set_graph_mode(200, 100), DXGI_ERROR_DEVICE_REMOVED);
+    dx.screen_flip().unwrap();
+    assert_draws_to(&dx, &target);
+    assert_eq!(dx.draw_area(), Rect::new(1, 2, 30, 20));
+}
+
 #[test]
 fn 作り直す前に加えた捨てる設定に従う() {
     let _lock = common::lock();
@@ -1572,7 +1724,14 @@ fn 動画の今のフレームを戻す() {
 
     dx.set_device_lost_delete_graph_flag(movie.graph(), true)
         .unwrap();
-    recover(&dx);
+    // 作り直せない間も、捨てた画像の動画は、エラーにせずに止まる。
+    fail_device_rebuilds(&dx, 1, None);
+    lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
+    assert!(dx.screen_flip().is_err());
+    set_movie_clock(&dx, Some(400_000));
+    assert!(dx.process_message().unwrap());
+    assert!(!dx.movie_state_to_graph(&movie).unwrap());
+    dx.screen_flip().unwrap();
     assert!(!dx.movie_state_to_graph(&movie).unwrap());
 }
 

@@ -710,8 +710,11 @@ impl Dx {
     /// 描き終えた後の描画先を返します。
     #[doc(alias = "GetActiveGraph")]
     pub fn draw_screen(&self) -> DrawScreen {
-        let graphics = self.enter().graphics.get();
-        graphics.map_or(DrawScreen::Back, |graphics| graphics.draw_screen())
+        let state = &self.enter().graphics;
+        state.get().map_or_else(
+            |_| state.recovery.draw_screen(),
+            |graphics| graphics.draw_screen(),
+        )
     }
 
     /// 現在の描画先の幅と高さを返します。`GetDrawScreenSize`に当たります。
@@ -721,7 +724,9 @@ impl Dx {
         let inner = self.enter();
         match inner.graphics.get() {
             Ok(graphics) => graphics.target.borrow().screen.size(),
-            Err(_) => inner.window.screen_size(),
+            Err(_) => {
+                (inner.graphics.recovery.draw_size()).unwrap_or_else(|| inner.window.screen_size())
+            }
         }
     }
 
@@ -748,7 +753,7 @@ impl Dx {
     ///
     /// 終了した[`Dx`]か別の[`Dx`]で作った画像のとき、[`Error::HandleOwnerMismatch`]を返します。
     pub fn check_draw_valid_graph(&self, graph: &Graph) -> Result<bool, Error> {
-        Ok(graph.screen(self.enter())?.is_some())
+        Ok(graph.get(self.enter())?.is_draw_valid())
     }
 
     /// `source`の`rect`の画素を、`dest`の左上が`(dest_x, dest_y)`の範囲に写します。`BltDrawValidGraph`に当たります。

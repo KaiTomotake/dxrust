@@ -691,6 +691,21 @@ fn ミップマップと配列の要素に描く() {
     assert!(matches!(dx.draw_screen(), DrawScreen::Back));
 }
 
+#[test]
+fn 画像として使えないテクスチャに描く() {
+    let _lock = common::lock();
+    let dx = init();
+    let device = dx.direct3d11_device().unwrap();
+    let desc = texture_desc(16, 8, D3D11_BIND_RENDER_TARGET);
+    let source = texture(&device, &desc, None);
+    let view = target_view(&device, &source, None);
+    dx.set_draw_screen_id3d11_render_target_view(&view, None)
+        .unwrap();
+    clear(&dx, RED);
+    assert_eq!(dx.get_pixel(3, 3).unwrap(), color(RED));
+    assert_pixels(&read(&dx, &source, 0), |_, _| RED);
+}
+
 /// 画像として使えないテクスチャの、小さいミップマップと、そのZバッファに描く。
 #[test]
 fn 小さいミップマップとzバッファに描く() {
