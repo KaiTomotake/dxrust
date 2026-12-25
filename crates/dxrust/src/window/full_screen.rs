@@ -502,7 +502,7 @@ impl Inner {
     }
 
     pub(crate) fn set_use_display(&self, display: UseDisplay) -> Result<(), Error> {
-        self.window.hwnd()?;
+        self.window.library_hwnd()?;
         let device = monitor_info(display.monitor()?)
             .map_err(WindowError::from)?
             .szDevice;

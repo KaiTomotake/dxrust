@@ -36,12 +36,14 @@
 | `crates/dxrust/src/soft_image.rs` | ソフトウェア画像。`BaseImage`の別名`SoftImage`だけを置き、処理は`dxrust-core`に書く |
 | `crates/dxrust/src/dib.rs` | GDIのビットマップと`BITMAPINFO` |
 | `crates/dxrust/src/date.rs` | 日付と時刻の型`DateData` |
-| `crates/dxrust/src/window/` | ウィンドウとメッセージ処理 |
+| `crates/dxrust/src/window/` | ウィンドウとメッセージ処理、画面の取得 |
+| `crates/dxrust/src/gdi.rs` | GDIのデバイスコンテキストと画素の転送 |
 | `crates/dxrust/src/window/full_screen.rs` | フルスクリーンのための、画面モードの変更と復元 |
 | `crates/dxrust/src/input/` | キーボード、マウス、タッチ。状態の取得は`mod.rs`の`Inner::update_input`にまとめる |
 | `crates/dxrust/src/input/joypad/` | ジョイパッド。値の変換は`state.rs`、装置の検出と操作は`device.rs`、振動の強さと時間は`vibration.rs`、OSの関数の呼び出しは`api.rs`に書く |
 | `crates/dxrust/src/text_input/` | 文字列入力とIME。編集は`editor.rs`、描く位置の計算は`wrap.rs`と`ime_layout.rs`、IMEの関数の呼び出しは`ime/`に書く |
 | `crates/dxrust/src/graphics/` | デバイス、描画画面、表示、描画 |
+| `crates/dxrust/src/graphics/output.rs` | 画面の表示先、表示し直し、停止中の画像 |
 | `crates/dxrust/src/graphics/display.rs` | ディスプレイの情報、画面モードの選択、画面を表示する方法の設定 |
 | `crates/dxrust/src/graphics/graph.rs` | 画像ハンドル`Graph`とテクスチャ`GraphTexture`、画像の読み込みと塗りつぶし、変形しない描画 |
 | `crates/dxrust/src/graphics/sprite.rs` | 画像の拡大、回転、自由変形、チップマップ、タイル、円グラフ。四角形と多角形の計算は`sprite/quad.rs` |
@@ -137,6 +139,26 @@ Win32やDXGIの関数を通じてコールバックが呼ばれうる場合は�
 
 利用者のコールバックを保持する状態は、`Inner::shut_down`の中で、`panics.catch`で囲んで手放します。
 `Inner`の最後の解放は、ウィンドウプロシージャの中で起きることがあるためです。
+
+`Dx::set_hook_win_proc`の関数は、`HANDLERS`の中で最初に呼びます。利用者の関数が`Dx`のどの関数も呼べるため、
+Win32の関数を呼んだ後は、設定、ウィンドウの状態、`Graphics`が変わっていることがあります。
+
+利用者が用意したウィンドウ(`DxBuilder::user_window`)では、プロシージャを`user_window_proc`に替え、
+`USER_WINDOW_HANDLERS`の処理だけを行います。利用者のウィンドウでも必要な処理は、両方の一覧に加えます。
+ウィンドウを変える関数は、`WindowState::hwnd`の代わりに`library_hwnd`を使い、`WindowError::UserWindow`を返します。
+描画画面を表示するウィンドウは`display_hwnd`です。
+
+### ウィンドウの表示
+
+`Inner::show_screen`(`graphics/output.rs`)が、設定に合わせて、メインウィンドウ、`set_screen_flip_target_window`のウィンドウ、
+透明な部分を持つウィンドウのどれかに表示します。`WM_PAINT`では`Inner::repaint`が、前に表示した画面を表示し直します。
+`repaint`はメッセージの処理の中で呼ばれるため、溜まっている描画をせず、失敗も伝えません。
+
+表示した画面をCPUで読むときは、`Inner::client_image`を使います。クライアント領域と同じ大きさのイメージを返します。
+GDIのデバイスコンテキストは、`gdi.rs`の`WindowDc`と`MemoryDc`を使います。
+
+配置や最小化の途中で、利用者のコールバックがウィンドウを隠すことがあります。ウィンドウの表示を変えるWin32の関数を
+呼んだら、最後に`WindowState::keep_hidden`を呼びます。
 
 ### ウィンドウの大きさと位置
 
