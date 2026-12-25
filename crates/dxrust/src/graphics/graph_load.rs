@@ -126,6 +126,25 @@ impl LoadSource {
     }
 }
 
+impl LoadSource {
+    /// 読み込んだ後に、内容を戻すために持ち続ける形にする。
+    ///
+    /// 後でカレントディレクトリが変わっても同じファイルを読むように、読み込み方法によらず、フルパスで開く。
+    fn into_kept(self) -> Self {
+        match self {
+            Self::File { full_path, .. } => Self::File {
+                path: full_path.clone(),
+                full_path,
+            },
+            Self::AlphaMasked { image, alpha_mask } => Self::AlphaMasked {
+                image: Box::new(image.into_kept()),
+                alpha_mask: Box::new(alpha_mask.into_kept()),
+            },
+            source => source,
+        }
+    }
+}
+
 impl GraphSource for LoadSource {
     fn graph_data(&self, dx: &Dx, options: &GraphOptions) -> Result<GraphData, Error> {
         self.load(&dx.loader(), options)
@@ -270,7 +289,7 @@ impl PreparedGraph {
         Ok(Self {
             surfaces: support.surfaces(data, &options)?,
             options,
-            kept: Some(source),
+            kept: Some(source.into_kept()),
             file_path,
         })
     }
@@ -436,6 +455,7 @@ impl AsyncLoad<'_> {
     /// [`Dx::re_create_graph`]の、別のスレッドで行う版です。
     ///
     /// 画像の内容は、読み込みが終わるときに変わります。それまでは、前の内容で描けます。
+    /// その間に[`Dx::re_create_graph`]などで変えた内容は、読み込みが終わるときに置き換わります。
     pub fn re_create_graph(
         &self,
         graph: &Graph,
@@ -469,7 +489,11 @@ impl AsyncLoad<'_> {
                 check_same_size(&data, target.size)?;
                 let file_path = data.file_path.take();
                 let surfaces = surfaces_for(target.format, target.cube_map, data, &work_options)?;
-                Ok((surfaces, target.is_whole.then_some(source), file_path))
+                Ok((
+                    surfaces,
+                    target.is_whole.then(|| source.into_kept()),
+                    file_path,
+                ))
             },
             move |dx, (surfaces, kept, file_path)| {
                 let kept = kept.map(|kept| Rc::new(kept) as Rc<dyn GraphSource>);
@@ -518,7 +542,7 @@ impl AsyncLoad<'_> {
                 let sheet = target.sheet(&division, &data, &work_options)?;
                 let file_path = data.file_path.take();
                 let surfaces = target.surfaces(&sheet, data, &work_options)?;
-                Ok((surfaces, sheet, source, file_path))
+                Ok((surfaces, sheet, source.into_kept(), file_path))
             },
             move |dx, (surfaces, sheet, source, file_path)| {
                 let kept = (sheet.is_whole).then(|| Rc::new(source) as Rc<dyn GraphSource>);

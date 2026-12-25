@@ -174,8 +174,14 @@ impl AsyncLoadState {
             panics.catch(|| drop(job));
         }
         let entries = std::mem::take(&mut self.loads.borrow_mut().entries);
-        for entry in entries.into_values() {
-            panics.catch(|| drop(entry));
+        for Entry { load, kept, .. } in entries.into_values() {
+            // `AsyncLoadTask`が残っていても、作業スレッドでの処理の結果は、COMを終了する前に破棄する。
+            // 結果には、`Movie`になる前のMedia Foundationのオブジェクトのように、COMを保持しないものがある。
+            if let Some(load) = load.upgrade() {
+                panics.catch(|| load.discard_finish());
+                panics.catch(|| load.discard_callback());
+            }
+            panics.catch(|| drop(kept));
         }
     }
 }
@@ -184,6 +190,12 @@ impl AsyncLoadState {
 trait AnyLoad {
     /// 作業スレッドでの処理の結果から、`Dx`のスレッドで組み立て、終わったことを伝える。
     fn complete(&self, dx: &Dx);
+
+    /// 組み立てる処理を、作業スレッドでの処理の結果とともに破棄する。
+    fn discard_finish(&self);
+
+    /// 終わったときに呼ぶ関数を破棄する。
+    fn discard_callback(&self);
 }
 
 type FinishFn<T> = Box<dyn FnOnce(&Dx) -> Result<T, Error>>;
@@ -213,6 +225,14 @@ impl<T> AnyLoad for Load<T> {
         if let Some(callback) = callback {
             callback(dx, result);
         }
+    }
+
+    fn discard_finish(&self) {
+        drop(self.finish.take());
+    }
+
+    fn discard_callback(&self) {
+        drop(self.callback.take());
     }
 }
 
@@ -312,8 +332,9 @@ impl Drop for CancelGuard {
 /// 画像などのハンドルを作ります。そのため、[`Dx::process_message`]か、終わるのを待つ関数を呼ばない限り、読み込みは終わりません。
 /// 1回の[`Dx::process_message`]では、約2ミリ秒を過ぎると、残りを次の回に回します。
 ///
-/// 次の関数は、時間のかかる部分がなく、すべての処理を[`Dx::process_message`]の中で行います。
+/// 次の関数は、処理のほとんどがハンドルを作ることなので、すべてを[`Dx::process_message`]の中で行います。
 /// ほかの読み込みと同じ書き方で、1回のフレームに処理が集中しないようにするために使います。
+/// 大きなモデルの完全な複製には時間がかかり、その間は[`Dx::process_message`]が戻りません。
 ///
 /// - [`create_font_to_handle`](Self::create_font_to_handle)
 /// - [`create_shader_constant_buffer`](Self::create_shader_constant_buffer)
@@ -418,9 +439,12 @@ impl AsyncLoad<'_> {
         let finish = move |dx: &Dx| {
             let outcome = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
             // 結果がないのは、捕捉したpanicを保存する前に、もう一度panicしたときだけ。
-            let Outcome { result, logs } = outcome.unwrap_or_else(|| Outcome {
-                result: Err(AsyncLoadError::Busy.into()),
-                logs: Vec::new(),
+            let Outcome { result, logs } = outcome.unwrap_or_else(|| {
+                let message = "panicした後の処理が、もう一度panicしました".to_owned();
+                Outcome {
+                    result: Err(AsyncLoadError::Panicked { message }.into()),
+                    logs: Vec::new(),
+                }
             });
             dx.write_logs(logs);
             finish(dx, result?)
@@ -487,6 +511,7 @@ impl AsyncLoad<'_> {
                 Ok(())
             }
         };
+        // 失敗したときは、`guard`の破棄が、加えた処理を取り除く。
         match pushed {
             Ok(()) => AsyncLoadTask { load, guard },
             Err(error) => self.failed(AsyncLoadError::CreateThread(error).into()),

@@ -7,7 +7,13 @@ use std::{
     fs::File,
     io::{self, Cursor},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc,
+        Condvar,
+        Mutex,
+        MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
@@ -108,6 +114,56 @@ impl StreamFunction for Gate {
 
     fn find(&self, _: &Path) -> io::Result<FindIterator> {
         Ok(Box::new(std::iter::empty()))
+    }
+}
+
+/// 開いたストリームがどれだけ残っているかを数える読み込み方法。OSのファイルを開く。
+#[derive(Default)]
+pub struct CountOpened(Arc<AtomicUsize>);
+
+struct Counted(File, Arc<AtomicUsize>);
+
+impl CountOpened {
+    /// `dx`の読み込み方法にし、残っているストリームの数を返す。
+    pub fn install(dx: &Dx) -> Arc<AtomicUsize> {
+        let function = Self::default();
+        let count = Arc::clone(&function.0);
+        dx.change_stream_function(Some(Arc::new(function)));
+        count
+    }
+}
+
+impl StreamFunction for CountOpened {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn Stream>> {
+        let file = File::open(path)?;
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Counted(file, Arc::clone(&self.0))))
+    }
+
+    fn current_dir(&self) -> io::Result<PathBuf> {
+        std::env::current_dir()
+    }
+
+    fn find(&self, _: &Path) -> io::Result<FindIterator> {
+        Ok(Box::new(std::iter::empty()))
+    }
+}
+
+impl io::Read for Counted {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl io::Seek for Counted {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        self.0.seek(position)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.1.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

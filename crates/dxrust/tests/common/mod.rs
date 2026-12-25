@@ -194,3 +194,21 @@ pub fn resource_module(dir: &Path, kind: PCWSTR, name: PCWSTR, data: &[u8]) -> H
         LoadLibraryExW(&path, None, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE).unwrap()
     }
 }
+
+/// 破棄すると、カレントディレクトリを元に戻す。`lock`を持つ間に使う。
+pub struct RestoreDir(PathBuf);
+
+impl RestoreDir {
+    /// カレントディレクトリを`dir`にする。
+    pub fn change(dir: &Path) -> Self {
+        let current = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        Self(current)
+    }
+}
+
+impl Drop for RestoreDir {
+    fn drop(&mut self) {
+        std::env::set_current_dir(&self.0).unwrap();
+    }
+}

@@ -8,16 +8,21 @@ mod common;
 
 use std::{
     cell::{Cell, RefCell},
-    path::Path,
+    io,
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
 
 use common::{
+    RestoreDir,
     TempDir,
-    async_load::{Gate, process_task, process_until},
+    async_load::{CountOpened, Gate, process_task, process_until},
 };
 use dxrust::{
     AsyncLoadError,
@@ -26,7 +31,10 @@ use dxrust::{
     Dx,
     Error,
     FileError,
+    FindIterator,
     HandleType,
+    Stream,
+    StreamFunction,
     windows::Win32::UI::WindowsAndMessaging::{WM_ACTIVATE, WM_CLOSE},
 };
 
@@ -573,18 +581,11 @@ fn ウィンドウが前面になるのを待つ間も読み込みを終える()
 
 #[test]
 fn 始めたときの設定とフォルダーで読み込む() {
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
-    }
-
     let _lock = common::lock();
     let (dir, other) = (TempDir::new(), TempDir::new());
     dir.write("name", "dir");
     other.write("name", "other");
-    let _restore = RestoreDir(std::env::current_dir().unwrap());
+    let _restore = RestoreDir::change(&dir.0);
     let dx = init(1);
     // 作業スレッドを止めておき、後の読み込みを待たせる。
     let gate = Gate::install(&dx, &["a"]);
@@ -679,6 +680,64 @@ fn 終了するときは進んでいる処理だけを待つ() {
     assert_eq!(gate.opened(), ["a"]);
     assert!(names(&finished).is_empty());
     // 終了した後に破棄しても、何も起きない。
+    drop(tasks);
+}
+
+#[test]
+fn 終了する関数は進んでいる処理が終わるまで戻らない() {
+    #[derive(Default)]
+    struct Slow {
+        is_started: AtomicBool,
+        is_finished: AtomicBool,
+    }
+
+    impl StreamFunction for Slow {
+        fn open(&self, _: &Path) -> io::Result<Box<dyn Stream>> {
+            self.is_started.store(true, Ordering::SeqCst);
+            // ウィンドウなどの終了処理より、十分に長い時間。
+            thread::sleep(Duration::from_millis(1500));
+            self.is_finished.store(true, Ordering::SeqCst);
+            Err(io::ErrorKind::NotFound.into())
+        }
+
+        fn current_dir(&self) -> io::Result<PathBuf> {
+            std::env::current_dir()
+        }
+
+        fn find(&self, _: &Path) -> io::Result<FindIterator> {
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    let _lock = common::lock();
+    let dx = init(1);
+    let function = Arc::new(Slow::default());
+    dx.change_stream_function(Some(function.clone()));
+    let _task = read(&dx, "a");
+    process_until(&dx, || function.is_started.load(Ordering::SeqCst));
+    dx.end().unwrap();
+    assert!(function.is_finished.load(Ordering::SeqCst));
+}
+
+/// 受け取っていない結果は、`AsyncLoadTask`が残っていても、`Dx`が終了するときに破棄する。
+#[test]
+fn 終了すると受け取っていない結果を破棄する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let path = dir.write("a", b"a");
+    let dx = init(1);
+    let count = CountOpened::install(&dx);
+    let tasks = [(); 2].map(|()| dx.async_load().file_read_open(&path));
+    while count.load(Ordering::SeqCst) < 2 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let marker = Rc::new(());
+    let kept = Rc::clone(&marker);
+    dx.set_async_load_finish_callback(&tasks[0], move |_, _| drop(kept))
+        .unwrap();
+    dx.end().unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(Rc::strong_count(&marker), 1);
     drop(tasks);
 }
 

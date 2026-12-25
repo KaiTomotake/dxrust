@@ -1,6 +1,6 @@
 //! Media Foundationによる、動画ファイルの復号。
 
-use std::{ffi::c_void, sync::OnceLock};
+use std::{ffi::c_void, ops::Deref, sync::OnceLock};
 
 use dxrust_core::{BaseImage, ColorData, FileRead, MAX_CHANNELS};
 use windows::{
@@ -179,13 +179,34 @@ impl Drop for Platform {
     }
 }
 
+/// 作ったスレッドと違うスレッドでも使える、Media Foundationのオブジェクト。
+struct FreeThreaded<T>(T);
+
+impl<T> Deref for FreeThreaded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+macro_rules! impl_send {
+    ($($type:ty),*) => {$(
+        // SAFETY: Media Foundationのオブジェクトは、呼び出したスレッドのアパートメントに属さず、直接のポインターで渡される。
+        // 部品はすべてスレッド安全でなければならず、STAのオブジェクトにはできない(Microsoftの文書「Media Foundation and COM」)。
+        // そのため、作ったスレッドと違うスレッドでも、使って解放できる。`Sync`ではないので、同時に使うのは1つのスレッドだけになる。
+        unsafe impl Send for FreeThreaded<$type> {}
+    )*};
+}
+impl_send!(IMFSourceReader, IMFMediaType, IMFSample);
+
 /// 1つのストリームだけを読むリーダー。
 struct Reader {
-    reader: IMFSourceReader,
+    reader: FreeThreaded<IMFSourceReader>,
     /// 失敗した後に開き直すための、ファイルと名前、復号した結果の形式。
     file: SharedFile,
     name: Option<HSTRING>,
-    output: Option<IMFMediaType>,
+    output: Option<FreeThreaded<IMFMediaType>>,
     stream: u32,
     /// `reader`が読むストリームの失敗。
     failure: StreamFailure,
@@ -194,11 +215,6 @@ struct Reader {
     // フィールドは宣言順に破棄される。上のオブジェクトを、Media Foundationの終了より先に解放する。
     platform: Platform,
 }
-
-// SAFETY: Media Foundationのオブジェクトは、呼び出したスレッドのアパートメントに属さず、直接のポインターで渡される。
-// 部品はすべてスレッド安全でなければならず、STAのオブジェクトにはできない(Microsoftの文書「Media Foundation and COM」)。
-// そのため、作ったスレッドと違うスレッドでも、使って解放できる。`Sync`ではないので、同時に使うのは1つのスレッドだけになる。
-unsafe impl Send for Reader {}
 
 /// 読んだ標本。
 struct Sample {
@@ -230,7 +246,7 @@ impl Reader {
         };
         failure.resume_panic();
         let reader = Self {
-            reader,
+            reader: FreeThreaded(reader),
             file,
             name,
             output: None,
@@ -255,7 +271,7 @@ impl Reader {
         // 前のリーダーの処理がOSのスレッドに残っていても、その失敗は、新しい記録に混ざらない。
         self.failure = failure;
         let reader = Self::create(&self.platform, bytes, self.name.as_ref());
-        self.reader = self.failure.check(reader)?;
+        self.reader = FreeThreaded(self.failure.check(reader)?);
         self.failure.check(self.select_stream())?;
         self.apply_output()
     }
@@ -313,7 +329,7 @@ impl Reader {
 
     fn set_video_type(&mut self, subtype: &GUID) -> Result<(), OsError> {
         let media_type = self.platform.media_type(&MFMediaType_Video, subtype)?;
-        self.output = Some(media_type);
+        self.output = Some(FreeThreaded(media_type));
         self.apply_output()
     }
 
@@ -330,7 +346,7 @@ impl Reader {
         let media_type = (self.platform).media_type(&MFMediaType_Audio, &MFAudioFormat_Float)?;
         // SAFETY: 渡す参照は有効である。
         unsafe { media_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bits) }.os("SetUINT32")?;
-        self.output = Some(media_type);
+        self.output = Some(FreeThreaded(media_type));
         self.apply_output()?;
         Ok(bits)
     }
@@ -338,7 +354,7 @@ impl Reader {
     fn apply_output(&self) -> Result<(), OsError> {
         // SAFETY: ストリームの番号と形式は有効である。
         let result =
-            unsafe { (self.reader).SetCurrentMediaType(self.stream, None, self.output.as_ref()) };
+            unsafe { (self.reader).SetCurrentMediaType(self.stream, None, self.output.as_deref()) };
         self.failure.check(result.os("SetCurrentMediaType"))
     }
 
@@ -686,12 +702,9 @@ fn select<T>(
 
 /// 復号した映像の標本。
 struct Picture {
-    sample: IMFSample,
+    sample: FreeThreaded<IMFSample>,
     layout: Layout,
 }
-
-// SAFETY: `Reader`と同じ。
-unsafe impl Send for Picture {}
 
 /// 動画ファイルの映像の復号。
 pub(super) struct VideoDecoder {
@@ -777,7 +790,7 @@ impl VideoDecoder {
         }
         let frame = self.info.rate.frame_of_timestamp(sample.timestamp);
         let picture = Picture {
-            sample: sample.sample,
+            sample: FreeThreaded(sample.sample),
             layout: self.layout,
         };
         Ok(Some((frame, picture)))

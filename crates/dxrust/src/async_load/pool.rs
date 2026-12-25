@@ -108,12 +108,14 @@ impl Pool {
         let _ = self.spawn_threads();
     }
 
-    /// 処理を加える。スレッドを1つも作れなければ、加えずに`Error`を返す。
+    /// 処理を加える。
+    ///
+    /// スレッドを1つも作れなければ`Error`を返す。処理は残るので、`take`で取り出し、`Pool`の借用を手放してから破棄する。
+    /// 処理は利用者の値を持つことがあり、その`Drop`がここを再び使うことがあるため。
     pub(super) fn push(&mut self, id: LoadId, job: Job) -> Result<(), OsError> {
         self.shared.lock().waiting.insert(id, job);
         let result = self.spawn_threads();
         if result.is_err() && self.shared.lock().thread_num == 0 {
-            drop(self.take(id));
             return result;
         }
         self.shared.changed.notify_one();

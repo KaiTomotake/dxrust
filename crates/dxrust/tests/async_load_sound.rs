@@ -6,11 +6,11 @@
 
 mod common;
 
-use std::{path::Path, thread, time::Duration};
+use std::{path::Path, sync::atomic::Ordering, thread, time::Duration};
 
 use common::{
     TempDir,
-    async_load::{Gate, failed, finish, result},
+    async_load::{CountOpened, Gate, failed, finish, result},
     movie::{self, Source},
     sound::{area, manual, mono, wav},
 };
@@ -142,6 +142,85 @@ fn 音を読み込む() {
     let expected = dx.load_sound_mem_by_mem_image2(&bytes, format).unwrap();
     let actual = finish(&dx, load.load_sound_mem_by_mem_image2(bytes, format)).unwrap();
     assert_same(&dx, &output, &actual, &expected);
+}
+
+#[test]
+fn 重ねて再生できる数を指定する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let (dx, output) = manual();
+    let load = dx.async_load();
+    let file = mono(&[1000; 2 * ManualSoundOutput::BLOCK_FRAMES]);
+    let path = dir.write("a.wav", &file);
+    let layers = |sound: Sound| {
+        for _ in 0..12 {
+            dx.play_sound_mem(&sound, PlayType::Loop, true).unwrap();
+        }
+        let frame = output.render(1)[0][0] * 32768.0 / 1000.0;
+        dx.stop_sound_mem(&sound, false).unwrap();
+        frame.round()
+    };
+    // 既定値は、原典と同じ3。
+    assert_eq!(
+        layers(finish(&dx, load.load_sound_mem(&path)).unwrap()),
+        3.0
+    );
+    let task = load.load_sound_mem_by_mem_image(&file[..]);
+    assert_eq!(layers(finish(&dx, task).unwrap()), 3.0);
+    for (buffer_num, expected) in [(1, 1.0), (2, 2.0), (10, 10.0)] {
+        let task = load.load_sound_mem_base(&path, buffer_num);
+        assert_eq!(layers(finish(&dx, task).unwrap()), expected);
+        let task = load.load_sound_mem_by_mem_image_base(&file[..], buffer_num);
+        assert_eq!(layers(finish(&dx, task).unwrap()), expected);
+    }
+    for buffer_num in [0, 11] {
+        let expected = dx.load_sound_mem_base(&path, buffer_num).map(drop);
+        let expected = expected.unwrap_err();
+        let task = load.load_sound_mem_base(&path, buffer_num);
+        assert_eq!(failed(&dx, task), expected);
+        let task = load.load_sound_mem_by_mem_image_base(&file[..], buffer_num);
+        assert_eq!(failed(&dx, task), expected);
+    }
+}
+
+/// ファイルから少しずつ読む音は、複製できないことで区別する。
+#[test]
+fn 始めたときの音の種類を使う() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let (dx, _output) = manual();
+    let load = dx.async_load();
+    let ogg = dir.write("b.ogg", OGG);
+    let wave = dir.write("a.wav", mono(&samples(2000, 7)));
+    let duplicate = |sound: &Sound| dx.duplicate_sound_mem(sound, 1).map(drop);
+    for data_type in TYPES {
+        dx.set_create_sound_data_type(data_type);
+        let expected = [
+            dx.load_sound_mem(&ogg),
+            dx.load_sound_mem_by_mem_image(OGG),
+            dx.load_sound_mem2(&ogg, &ogg),
+            dx.load_bgm(&ogg),
+            dx.load_bgm(&wave),
+        ];
+        let actual = [
+            load.load_sound_mem(&ogg),
+            load.load_sound_mem_by_mem_image(OGG),
+            load.load_sound_mem2(&ogg, &ogg),
+            load.load_bgm(&ogg),
+            load.load_bgm(&wave),
+        ];
+        dx.set_create_sound_data_type(SoundDataType::MemNoPress);
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            let actual = duplicate(&result(&dx, actual).unwrap());
+            assert_eq!(actual, duplicate(&expected.unwrap()));
+        }
+    }
+    dx.set_create_sound_data_type(SoundDataType::File);
+    let stream = load.load_sound_mem(&ogg);
+    dx.set_create_sound_data_type(SoundDataType::MemNoPress);
+    let memory = load.load_sound_mem(&ogg);
+    assert!(duplicate(&result(&dx, stream).unwrap()).is_err());
+    assert_eq!(duplicate(&result(&dx, memory).unwrap()), Ok(()));
 }
 
 #[test]
@@ -430,6 +509,25 @@ fn 動画を開く() {
         load.open_movie_to_graph_from_mem(&b"broken"[..], &options),
         dx.open_movie_to_graph_from_mem(&b"broken"[..], &options),
     );
+}
+
+/// 復号の処理は、`Movie`になるまでCOMを保持しないので、`Dx`の終了で破棄する。
+#[test]
+fn 終了すると受け取っていない動画を閉じる() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let path = dir.write("a.avi", MOVIE.avi(32));
+    let dx = common::builder().init().unwrap();
+    let count = CountOpened::install(&dx);
+    let first = dx.async_load().open_movie_to_graph(&path);
+    while count.load(Ordering::SeqCst) == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(count.load(Ordering::SeqCst) > 0);
+    dx.end().unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    drop(first);
 }
 
 #[test]

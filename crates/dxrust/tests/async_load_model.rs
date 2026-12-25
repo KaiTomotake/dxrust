@@ -217,6 +217,53 @@ fn 読めないモデルはエラーになる() {
     assert_eq!(dx.handle_num(HandleType::Graph), 0);
 }
 
+/// 画像がないことは、呼んだスレッドで読むときと同じように、ログに1回だけ記録する。
+#[test]
+fn 画像がないことをログに記録する() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = builder()
+        .out_application_log_valid_flag(true)
+        .application_log_save_directory(&dir.0)
+        .init()
+        .unwrap();
+    let path = dir.write("m.mv1", file(textured()));
+    let log = || {
+        let text = std::fs::read(dir.0.join("Log.txt")).unwrap();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        text.matches("画像`a.png`がないため").count()
+    };
+    dx.load_model(&path).unwrap();
+    let count = log();
+    assert!(count > 0);
+    let load = dx.async_load();
+    finish(&dx, load.load_model(&path)).unwrap();
+    assert_eq!(log(), count * 2);
+}
+
+#[test]
+fn デバイスを失ってもテクスチャを戻す() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = builder().init().unwrap();
+    let load = dx.async_load();
+    save_image(&dx, &dir, "a.png");
+    let path = dir.write("m.mv1", file(textured()));
+    let model = finish(&dx, load.load_model(&path)).unwrap();
+    let texture = finish(&dx, load.load_model_texture(dir.0.join("a.png"))).unwrap();
+    let expected = state(&dx, &model);
+    let image = || {
+        format!(
+            "{:?}",
+            read_back_graph_surface(&dx, &texture, 0, 1).unwrap()
+        )
+    };
+    let expected_image = image();
+    common::device::recover(&dx);
+    assert!(state(&dx, &model) == expected);
+    assert_eq!(image(), expected_image);
+}
+
 #[test]
 fn モデルを複製する() {
     let _lock = common::lock();

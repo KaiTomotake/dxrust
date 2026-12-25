@@ -6,17 +6,23 @@
 
 mod common;
 
-use std::{fmt::Debug, path::PathBuf, thread};
+use std::{
+    fmt::Debug,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+};
 
 use common::{
     TempDir,
-    async_load::{Gate, failed, finish, result},
+    async_load::{CountOpened, Gate, failed, finish, result},
     font_data::{DataChar, DataFont},
     graph::{Rgba, base_image, clear, color, screen},
     shader::{FULL_SCREEN, compile},
 };
 use dxrust::{
     AlphaMasked,
+    AsyncLoadError,
     BaseImage,
     BmpImage,
     BmpInfo,
@@ -35,14 +41,23 @@ use dxrust::{
     LoadImageOptions,
     Mask,
     PixelShader,
+    ResourceGraph,
     ShaderType,
+    TextureImage,
     TransColor,
+    UserGraphLoadFunction,
     VertexShader,
     get_color,
     testing::{fail_device_rebuilds, lose_device, read_back_graph, read_back_shadow_map},
-    windows::Win32::Graphics::{
-        Dxgi::DXGI_ERROR_DEVICE_REMOVED,
-        Gdi::{BITMAPINFOHEADER, RGBQUAD},
+    windows::{
+        Win32::{
+            Foundation::FreeLibrary,
+            Graphics::{
+                Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+                Gdi::{BITMAPINFOHEADER, RGBQUAD},
+            },
+        },
+        core::{PCWSTR, w},
     },
 };
 
@@ -615,12 +630,23 @@ fn デバイスを失っても読み込んだ画像を戻す() {
     let divided = finish(&dx, load.create_div_graph(&image, &division, &options)).unwrap();
     let replaced = dx.make_graph(4, 2).unwrap();
     finish(&dx, load.re_create_graph(&replaced, &image, &options)).unwrap();
+    let blank = common::graph::base_image(ColorData::ARGB8, 4, &[RED; 8]);
+    let replaced_div = dx.create_div_graph(&blank, &division, &options).unwrap();
+    let task = load.re_create_div_graph(&replaced_div, &image, &division, &options);
+    finish(&dx, task).unwrap();
     // 失う前に始めた読み込みも、作り直した後のデバイスで終わる。
     let loading = load.create_graph(&image, &options);
     lose_device(&dx, DXGI_ERROR_DEVICE_REMOVED).unwrap();
     dx.screen_flip().unwrap();
     let loading = dx.wait_handle_async_load(loading).unwrap();
-    for graph in [&whole, &file, &divided[1], &replaced, &loading] {
+    for graph in [
+        &whole,
+        &file,
+        &divided[1],
+        &replaced,
+        &replaced_div[0],
+        &loading,
+    ] {
         assert_eq!(pixels(&dx, graph), expected);
     }
 
@@ -633,6 +659,175 @@ fn デバイスを失っても読み込んだ画像を戻す() {
         dx.wait_handle_async_load(task),
         Err(Error::Graphics(GraphicsError::DeviceLost { .. }))
     ));
+}
+
+/// 利用者の読み込み方法が相対パスを受け取っても、復旧するときは、始めたときのフォルダーのファイルを読む。
+#[test]
+fn フォルダーを変えた後に復旧しても同じファイルを読む() {
+    let _lock = common::lock();
+    let (dir, other) = (TempDir::new(), TempDir::new());
+    let dx = init();
+    let load = dx.async_load();
+    let (options, division) = (GraphOptions::default(), GraphDivision::new(2, 2, 1, 2, 2));
+    let image = image(4, 2, 5);
+    let white = base_image(ColorData::ARGB8, 4, &[[255; 4]; 8]);
+    for (dir, image) in [(&dir, &image), (&other, &white)] {
+        dir.write("i.png", png(&dx, image));
+        dir.write("mask.png", png(&dx, image));
+    }
+    let _restore = common::RestoreDir::change(&dir.0);
+    let _count = CountOpened::install(&dx);
+    let expected = dx.create_graph(&image, &options).unwrap();
+    let expected = pixels(&dx, &expected);
+    let whole = finish(&dx, load.load_graph("i.png")).unwrap();
+    let divided = finish(&dx, load.load_div_graph("i.png", &division)).unwrap();
+    let replaced = dx.make_graph(4, 2).unwrap();
+    finish(&dx, load.re_create_graph(&replaced, "i.png", &options)).unwrap();
+    let replaced_div = dx.create_div_graph(&white, &division, &options).unwrap();
+    let task = load.re_create_div_graph(&replaced_div, "i.png", &division, &options);
+    finish(&dx, task).unwrap();
+    let source = AlphaMasked {
+        image: "i.png",
+        alpha_mask: "mask.png",
+    };
+    let masked = finish(&dx, load.create_graph(source, &options)).unwrap();
+    let expected_mask = pixels(&dx, &masked);
+    std::env::set_current_dir(&other.0).unwrap();
+    common::device::recover(&dx);
+    for graph in [&whole, &divided[0], &replaced, &replaced_div[0]] {
+        assert_eq!(pixels(&dx, graph), expected);
+    }
+    assert_eq!(pixels(&dx, &masked), expected_mask);
+    assert_ne!(expected_mask, [[255; 4]; 8]);
+}
+
+/// 値で渡す作成元と、リソース、ミップマップのある画像、ブレンド画像。
+#[test]
+fn いろいろな作成元から同じ画像を作る() {
+    let _lock = common::lock();
+    let dir = TempDir::new();
+    let dx = init();
+    let load = dx.async_load();
+    let options = GraphOptions::default();
+    let image = image(2, 2, 40);
+    let data: Vec<u8> = (0..20).collect();
+    let mip_mapped =
+        TextureImage::new(ColorData::ARGB8.into(), 2, 2, 2, false, data[..].into()).unwrap();
+    let mip_maps = |graph: &Graph| {
+        assert_eq!(dx.graph_mipmap_count(graph), Ok(2));
+        [0, 1].map(|mip_map| read_back_graph(&dx, graph, mip_map).unwrap())
+    };
+    let expected = mip_maps(&dx.create_graph(&mip_mapped, &options).unwrap());
+    let actual = finish(&dx, load.create_graph(&mip_mapped, &options)).unwrap();
+    assert_eq!(mip_maps(&actual), expected);
+    let actual = finish(&dx, load.create_graph(mip_mapped, &options)).unwrap();
+    assert_eq!(mip_maps(&actual), expected);
+    let expected = dx.create_graph(&image, &options).unwrap();
+    let actual = finish(&dx, load.create_graph(image.clone(), &options)).unwrap();
+    assert_same(&dx, &actual, &expected);
+
+    // 24ビットの、下から上へ並ぶ、1×2画素のビットマップのリソース。
+    let mut bitmap = vec![0_u8; 40];
+    bitmap[..16].copy_from_slice(&[40, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0]);
+    bitmap.extend([1, 2, 3, 0, 4, 5, 6, 0]);
+    let bitmap_type = PCWSTR(std::ptr::without_provenance(2));
+    let bitmap_module = common::resource_module(&dir.0, bitmap_type, w!("TITLE"), &bitmap);
+    let other = TempDir::new();
+    let file_module = common::resource_module(&other.0, w!("PNG"), w!("PLAYER"), &png(&dx, &image));
+    let bitmap = ResourceGraph::Bitmap("TITLE".into());
+    let file = ResourceGraph::File {
+        name: "PLAYER".into(),
+        kind: "PNG".into(),
+    };
+    for (module, source, missing) in [(bitmap_module, bitmap, file), (file_module, file, bitmap)] {
+        // SAFETY: 設定を戻すまで、モジュールを解放しない。
+        unsafe { dx.set_resource_module(Some(module)) };
+        let expected = dx.create_graph(&source, &options).unwrap();
+        let error = dx.create_graph(&missing, &options).map(drop).unwrap_err();
+        assert_eq!(failed(&dx, load.create_graph(missing, &options)), error);
+        let actual = load.create_graph(source, &options);
+        let by_reference: &ResourceGraph<'_> = &source;
+        let by_reference = load.create_graph(by_reference, &options);
+        // SAFETY: 設定を戻した後で解放し、以後は使わない。
+        unsafe {
+            dx.set_resource_module(None);
+            FreeLibrary(module).unwrap();
+        }
+        assert_same(&dx, &finish(&dx, actual).unwrap(), &expected);
+        assert_same(&dx, &result(&dx, by_reference).unwrap(), &expected);
+    }
+
+    // ブレンド画像では、アルファマスクを使わない。
+    let options = GraphOptions {
+        blend_graph: true,
+        ..Default::default()
+    };
+    let masked = AlphaMasked {
+        image: &image,
+        alpha_mask: &b"broken"[..],
+    };
+    let expected = dx.create_graph(&masked, &options).unwrap();
+    let actual = finish(&dx, load.create_graph(masked, &options)).unwrap();
+    assert_same(&dx, &actual, &expected);
+}
+
+#[test]
+fn 分割の指定を読む前に確かめる() {
+    let _lock = common::lock();
+    let dx = init();
+    let load = dx.async_load();
+    let image = image(4, 4, 0);
+    let options = GraphOptions::default();
+    for division in [
+        GraphDivision::new(0, 1, 1, 1, 1),
+        GraphDivision::new(1, 0, 1, 1, 1),
+        GraphDivision::new(5, 2, 2, 1, 1),
+        GraphDivision::new(1, 1, 1, 0, 1),
+    ] {
+        let expected = dx
+            .create_div_graph(&image, &division, &options)
+            .map(drop)
+            .unwrap_err();
+        let task = load.create_div_graph(&image, &division, &options);
+        assert_eq!(failed(&dx, task), expected);
+    }
+}
+
+/// 利用者の画像の読み込み関数も、始めたときのものを、別のスレッドで使う。
+#[test]
+fn 利用者の画像の読み込み関数を使う() {
+    let _lock = common::lock();
+    let dx = init();
+    let load = dx.async_load();
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let function: Arc<dyn UserGraphLoadFunction> = {
+        let threads = Arc::clone(&threads);
+        Arc::new(move |data: &[u8]| {
+            threads.lock().unwrap().push(thread::current().id());
+            assert_ne!(data, b"panic", "読み込み関数");
+            Ok((data == b"mine").then(|| image(2, 1, 7).into()))
+        })
+    };
+    dx.add_user_graph_load_function(function.clone()).unwrap();
+    let options = GraphOptions::default();
+    let graph = load.create_graph(b"mine", &options);
+    let base_image = load.create_base_image_to_mem(b"mine", &LoadImageOptions::default());
+    let panics = load.create_graph(b"panic", &options);
+    dx.sub_user_graph_load_function(&function).unwrap();
+    let graph = finish(&dx, graph).unwrap();
+    let expected = dx.create_graph(&image(2, 1, 7), &options).unwrap();
+    assert_same(&dx, &graph, &expected);
+    assert_eq!(result(&dx, base_image).unwrap().width(), 2);
+    let Err(Error::AsyncLoad(AsyncLoadError::Panicked { message })) = result(&dx, panics) else {
+        panic!("panicが結果にならない");
+    };
+    assert!(message.contains("読み込み関数"), "{message}");
+    let task = load.create_graph(b"mine", &options);
+    let expected = dx.create_graph(b"mine", &options).map(drop).unwrap_err();
+    assert_eq!(finish(&dx, task).map(drop), Err(expected));
+    let threads = threads.lock().unwrap();
+    assert_eq!(threads.len(), 3);
+    assert!(!threads.contains(&thread::current().id()));
 }
 
 #[test]
