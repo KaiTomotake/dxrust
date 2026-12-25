@@ -1,5 +1,7 @@
 //! テキスト形式とバイナリ形式のXファイルを、同じ手順で読むための処理。
 
+use std::str::FromStr;
+
 use super::Result;
 use crate::ModelError;
 
@@ -26,6 +28,8 @@ pub trait Tokens<'a> {
     /// 次のオブジェクト、参照、終わりのどれかを読む。その前に残っている値は読み飛ばす。
     fn item(&mut self) -> Result<Item<'a>>;
     fn integer(&mut self) -> Result<u32>;
+    /// 負の数もある整数を読む。
+    fn signed(&mut self) -> Result<i32>;
     fn float(&mut self) -> Result<f32>;
     fn string(&mut self) -> Result<&'a [u8]>;
     /// `{`の後から、対応する`}`までを読み飛ばす。
@@ -149,10 +153,18 @@ impl<'a> Text<'a> {
     }
 }
 
-/// 先頭の、10進数の整数として読める部分を返す。
+/// 先頭の、10進数の数字が続く部分を返す。
 fn digits(text: &[u8]) -> &[u8] {
     let length = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
     &text[..length]
+}
+
+/// 先頭の、整数として読める部分を読む。後に文字が続いてもよい。
+fn parse_integer<T: FromStr>(text: &[u8]) -> Result<T> {
+    let sign = usize::from(matches!(text.first(), Some(b'+' | b'-')));
+    let length = sign + digits(&text[sign..]).len();
+    let text = str::from_utf8(&text[..length]).map_err(|_| UNEXPECTED)?;
+    text.parse().map_err(|_| UNEXPECTED)
 }
 
 /// 先頭の、小数として読める部分を読む。`1.0f`のように、後に文字が続いてもよい。
@@ -204,8 +216,11 @@ impl<'a> Tokens<'a> for Text<'a> {
     }
 
     fn integer(&mut self) -> Result<u32> {
-        let digits = str::from_utf8(digits(self.word())).map_err(|_| UNEXPECTED)?;
-        digits.parse().map_err(|_| UNEXPECTED)
+        parse_integer(self.word())
+    }
+
+    fn signed(&mut self) -> Result<i32> {
+        parse_integer(self.word())
     }
 
     fn float(&mut self) -> Result<f32> {
@@ -302,12 +317,12 @@ impl<'a> Binary<'a> {
         self.take(count.checked_mul(size).ok_or(TRUNCATED)?)
     }
 
-    /// 次のトークンを読む。区切りとGUIDは読み飛ばす。データの終わりなら`None`を返す。
+    /// 次のトークンを読む。区切り、GUID、空の並びは読み飛ばす。データの終わりなら`None`を返す。
     fn token(&mut self) -> Result<Option<Token<'a>>> {
         while !self.rest.is_empty() {
             let (kind, rest) = self.rest.split_first_chunk().ok_or(TRUNCATED)?;
             self.rest = rest;
-            return Ok(Some(match u16::from_le_bytes(*kind) {
+            let token = match u16::from_le_bytes(*kind) {
                 kind::NAME => Token::Name(self.list(1)?),
                 kind::STRING => Token::String(self.list(1)?),
                 kind::INTEGER => Token::Integers(self.take(4)?.as_chunks().0),
@@ -324,7 +339,11 @@ impl<'a> Binary<'a> {
                     continue;
                 }
                 _ => return Err(ModelError::corrupted("知らない種類のトークンがあります")),
-            }));
+            };
+            // 個数が0の配列は、値の種類によらず、空の並びとして書かれることがある。
+            if !matches!(token, Token::Integers([]) | Token::Floats([])) {
+                return Ok(Some(token));
+            }
         }
         Ok(None)
     }
@@ -381,6 +400,10 @@ impl<'a> Tokens<'a> for Binary<'a> {
             };
             self.integers = values;
         }
+    }
+
+    fn signed(&mut self) -> Result<i32> {
+        self.integer().map(u32::cast_signed)
     }
 
     fn float(&mut self) -> Result<f32> {

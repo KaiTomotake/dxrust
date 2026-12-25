@@ -22,8 +22,18 @@ use crate::{
 
 type Result<T> = std::result::Result<T, ModelError>;
 
-/// 保存するアニメーションの行列の個数の上限。1つの行列は、約150バイトになる。
-const MATRIX_MAX_NUM: usize = 1 << 23;
+/// 保存するアニメーションの量の上限。
+struct Limits {
+    /// 行列の個数。1つの行列は、約150バイトになる。
+    matrix_num: usize,
+    /// アニメーションとフレームの対応を調べる回数。フレームの数と、アニメーションの数の積になる。
+    match_num: usize,
+}
+
+const LIMITS: Limits = Limits {
+    matrix_num: 1 << 23,
+    match_num: 1 << 25,
+};
 
 /// Xファイルへの保存の設定です。[`Default`]は、DxLibの既定値と同じです。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -31,7 +41,7 @@ const MATRIX_MAX_NUM: usize = 1 << 23;
 pub struct SaveXOptions {
     /// 保存する内容です。
     pub save_type: SaveMv1Type,
-    /// 別のモデルのアニメーションを保存するとき、フレームを名前で対応させるかどうかです。
+    /// 別のモデルのアニメーションを保存するとき、フレームを、最上位から順に名前で対応させるかどうかです。
     ///
     /// `false`なら、名前を見ずに、同じ親を持つフレームの並び順で対応させます。
     pub anim_name_check: bool,
@@ -55,6 +65,7 @@ impl Default for SaveXOptions {
 ///
 /// アニメーションは、キーのある時刻の行列にして保存します。Xファイルの時刻は整数なので、
 /// 整数でない時刻のキーは、その前後の整数の時刻の行列にします。
+/// 時刻の間は行列を線形に補間するので、キーの間で大きく回る動きは、元の動きとずれます。
 ///
 /// 名前は、Shift_JISで保存します。Xファイルの名前に使えない文字は`_`に変えます。
 /// 名前のないフレームと材質、名前が重複するフレームと材質には、番号を付けた名前を付けます。
@@ -68,6 +79,15 @@ pub fn save_x(
     model: &ModelData,
     anim_model: Option<&ModelData>,
     options: &SaveXOptions,
+) -> Result<Vec<u8>> {
+    save_x_with(model, anim_model, options, &LIMITS)
+}
+
+fn save_x_with(
+    model: &ModelData,
+    anim_model: Option<&ModelData>,
+    options: &SaveXOptions,
+    limits: &Limits,
 ) -> Result<Vec<u8>> {
     let mut writer = Writer::new();
     let frame_names = unique_names("Frame", model.frames.iter().map(|frame| &*frame.name));
@@ -83,7 +103,7 @@ pub fn save_x(
     }
     saver.write_frames(has_mesh);
     if options.save_type.has_anim() {
-        saver.write_anim_sets(anim_model, options.anim_name_check)?;
+        saver.write_anim_sets(anim_model, options.anim_name_check, limits)?;
     }
     writer.finish()
 }
@@ -350,11 +370,21 @@ impl Saver<'_> {
         }
     }
 
-    fn write_anim_sets(&mut self, anim_model: Option<&ModelData>, name_check: bool) -> Result<()> {
+    fn write_anim_sets(
+        &mut self,
+        anim_model: Option<&ModelData>,
+        name_check: bool,
+        limits: &Limits,
+    ) -> Result<()> {
         let source = anim_model.unwrap_or(self.model);
         // 同じモデルでは、並び順で、全てのフレームが自身に対応する。
         let name_check = name_check && anim_model.is_some();
-        let mut remaining = MATRIX_MAX_NUM;
+        let too_large = |reason| ModelError::TooLarge { reason };
+        (source.anim_sets.len())
+            .checked_mul(self.model.frames.len() + source.frames.len())
+            .filter(|&num| num <= limits.match_num)
+            .ok_or(too_large("保存するアニメーションとフレームの個数"))?;
+        let mut remaining = limits.matrix_num;
         for (index, set) in source.anim_sets.iter().enumerate() {
             let mut playback = AnimPlayback::new(self.model, source, index, name_check);
             // フレームを動かすキーがあるかと、保存するモデルに対応するフレームがあるか。
@@ -385,9 +415,7 @@ impl Saver<'_> {
                 .collect();
             remaining = (times.len().checked_mul(frames.len()))
                 .and_then(|num| remaining.checked_sub(num))
-                .ok_or(ModelError::TooLarge {
-                    reason: "保存するアニメーションの行列の個数",
-                })?;
+                .ok_or(too_large("保存するアニメーションの行列の個数"))?;
 
             self.writer.open("AnimationSet", &to_x_name(&set.name));
             for index in frames {
@@ -419,4 +447,80 @@ impl Saver<'_> {
 /// フレームを動かす、空でないキーか。
 fn is_frame_key_set(key_set: &AnimKeySet) -> bool {
     !matches!(key_set.target, AnimTarget::Shape(_)) && !key_set.keys.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use dxrust_core::math::{RotationOrder, Vector};
+
+    use super::{Limits, SaveXOptions, save_x_with};
+    use crate::{
+        Anim,
+        AnimKeySet,
+        AnimKeys,
+        AnimSet,
+        AnimTarget,
+        AnimTimes,
+        ModelData,
+        ModelError,
+        SourceFrame,
+        SourceModel,
+    };
+
+    /// 2つのフレームを、`key_num`個のキーで動かすアニメーションが`set_num`個あるモデル。フレームは3つ。
+    fn model(set_num: usize, key_num: usize) -> ModelData {
+        let anim = |frame| Anim {
+            frame,
+            max_time: 0.0,
+            rotate_order: RotationOrder::Xyz,
+            key_sets: vec![AnimKeySet {
+                target: AnimTarget::Translate,
+                times: AnimTimes::Unit {
+                    start: 0.0,
+                    unit: 1.0,
+                },
+                keys: AnimKeys::Vector(vec![Vector::default(); key_num]),
+            }],
+        };
+        let set = AnimSet {
+            anims: vec![anim(0), anim(1)],
+            ..Default::default()
+        };
+        SourceModel {
+            frames: ["a", "b", "c"]
+                .map(|name| SourceFrame {
+                    name: name.to_owned(),
+                    ..Default::default()
+                })
+                .to_vec(),
+            anim_sets: vec![set; set_num],
+            ..Default::default()
+        }
+        .build(&Default::default())
+        .unwrap()
+    }
+
+    #[test]
+    fn アニメーションの量の上限() {
+        let save = |matrix_num, match_num| {
+            let limits = Limits {
+                matrix_num,
+                match_num,
+            };
+            let options = SaveXOptions::default();
+            save_x_with(&model(4, 5), Some(&model(4, 5)), &options, &limits).map(|_| ())
+        };
+        let too_large = |reason| Err(ModelError::TooLarge { reason });
+        // 行列は、アニメーションの数 × 動かすフレームの数 × 時刻の数。
+        // 対応を調べる回数は、アニメーションの数 × 両方のモデルのフレームの数。
+        assert_eq!(save(4 * 2 * 5, 4 * 6), Ok(()));
+        assert_eq!(
+            save(4 * 2 * 5 - 1, 4 * 6),
+            too_large("保存するアニメーションの行列の個数")
+        );
+        assert_eq!(
+            save(4 * 2 * 5, 4 * 6 - 1),
+            too_large("保存するアニメーションとフレームの個数")
+        );
+    }
 }

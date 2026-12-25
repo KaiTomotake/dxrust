@@ -35,10 +35,15 @@ use crate::{
 
 pub const MAGIC: &[u8] = b"xof ";
 
-/// 名前で参照して複製する、頂点やキーなどの個数の、ファイルの大きさを超えてよい分。
+/// 頂点やキーなどの個数の合計の、ファイルの大きさを超えてよい分。
 ///
-/// 複製しなければ、個数の合計は、ファイルの大きさを超えない。
+/// 同じものを名前で何度も参照しなければ、合計は、ファイルの大きさをほとんど超えない。
 const COPY_MAX_NUM: usize = 1 << 22;
+
+/// メッシュ1つを、頂点などの何個分と数えるか。
+///
+/// 内容が空でも、メッシュごとに材質などのメモリを使う。三角形が1つだけのメッシュも、ファイルでは100バイト程度になる。
+const MESH_COST: usize = 100;
 
 /// 頂点カラーの成分を、0から255までの値とみなす境目。
 const BYTE_COLOR_MIN: f32 = 2.0;
@@ -150,7 +155,7 @@ impl<'a> Builder<'a> {
             .remaining
             .checked_sub(num)
             .ok_or(ModelError::TooLarge {
-                reason: "同じものを参照して複製する、頂点やキーなどの個数",
+                reason: "メッシュの頂点や、アニメーションのキーなどの個数",
             })?;
         Ok(())
     }
@@ -233,7 +238,7 @@ impl<'a> Builder<'a> {
 
     /// `object`番目のオブジェクトのメッシュを作る。フレームの番号は、全て決まっていること。
     fn mesh(&mut self, object: usize, source: &Mesh) -> Result<SourceMesh> {
-        self.charge(self.document.link_num(object))?;
+        self.charge(MESH_COST + self.document.link_num(object))?;
         self.charge(source.positions.len() + source.faces.corner_num() + source.faces.len())?;
         let mut mesh = SourceMesh {
             positions: source.positions.iter().map(|&p| p.into()).collect(),
@@ -399,9 +404,6 @@ impl<'a> Builder<'a> {
             let bone = mesh.bones.len();
             for &(vertex, weight) in &source.weights {
                 let vertex = check_vertex(vertex, mesh)?;
-                if weight.is_nan() || weight <= 0.0 {
-                    continue;
-                }
                 let weights = &mut mesh.positions[vertex].weights;
                 match weights.last_mut() {
                     // 同じ頂点が2回あれば、後の重みを使う。

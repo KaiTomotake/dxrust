@@ -376,7 +376,8 @@ fn keys<'a, T, const N: usize>(
     convert: impl Fn([f32; N]) -> T,
 ) -> Result<Vec<T>> {
     read_array(num, || {
-        times.push(tokens.integer()? as f32);
+        // DxLibで保存したファイルには、負の時刻のキーがある。
+        times.push(tokens.signed()? as f32);
         let value_num = tokens.integer()? as usize;
         let rest = value_num.checked_sub(N).ok_or(ModelError::corrupted(
             "アニメーションのキーの値が足りません",
