@@ -286,6 +286,17 @@ fn コーデックがなければエラーを返す() {
             "{result:?}"
         );
         // 0で割って異常終了するコーデックがあるので、渡さない。
+        let gsm = || {
+            let mut coded = g711(G711_MU, 1, 650);
+            coded.format = [GSM610, 1].map(u16::to_le_bytes).concat();
+            coded
+                .format
+                .extend([8000, 1625].map(u32::to_le_bytes).concat());
+            coded
+                .format
+                .extend([65, 0, 2, 320].map(u16::to_le_bytes).concat());
+            coded
+        };
         let edit = |mut coded: Coded, range: std::ops::Range<usize>, value: u16| {
             coded.format[range.clone()].fill(0);
             coded.format[range.start..range.start + 2].copy_from_slice(&value.to_le_bytes());
@@ -297,21 +308,38 @@ fn コーデックがなければエラーを返す() {
                 SoundDataError::UnsupportedFormat { .. }
             ));
         }
-        let mut mp3 = g711(G711_MU, 1, 1000);
-        mp3.format[..2].copy_from_slice(&MP3.to_le_bytes());
         for image in [
-            // nAvgBytesPerSec、nBlockAlign、wSamplesPerBlock
+            // nAvgBytesPerSec、nBlockAlign
             edit(ima_adpcm(1, 1), 8..12, 0),
             edit(ima_adpcm(1, 1), 12..14, 0),
+            // wSamplesPerBlock。nBlockAlignに合わない値を渡すと、範囲外を読み書きするコーデックがある。
             edit(ima_adpcm(1, 1), 18..20, 0),
+            edit(ima_adpcm(2, 1), 18..20, 1701),
+            edit(ima_adpcm(2, 1), 18..20, 51781),
             edit(ms_adpcm(2, 1), 18..20, 0),
-            edit(mp3, 8..12, 999),
+            edit(ms_adpcm(2, 1), 18..20, u16::MAX),
+            // ブロックの先頭の情報より小さい、nBlockAlign。
+            edit(ms_adpcm(2, 1), 12..14, 1),
+            edit(gsm(), 18..20, 0),
+            edit(gsm(), 18..20, 321),
         ] {
             let result = error(&image);
             assert!(
                 matches!(result, SoundDataError::InvalidWav { .. }),
                 "{result:?}"
             );
+        }
+        // MPEG音声では、値を直して渡すので、異常終了しない。中身はMPEG音声ではないので、復号の結果は決まらない。
+        let mpeg = |tag: u16, byte_rate: u32| {
+            let mut coded = g711(G711_MU, 1, 1000);
+            coded.format[..2].copy_from_slice(&tag.to_le_bytes());
+            coded.format[8..12].copy_from_slice(&byte_rate.to_le_bytes());
+            coded.wav(None, None)
+        };
+        let mpegs = [0x0050, MP3]
+            .map(|tag| [0, 1, 999, 0x0400_1F40, 0x8000_0000].map(|rate| mpeg(tag, rate)));
+        for image in mpegs.as_flattened() {
+            let _ = dx.load_sound_mem_by_mem_image(image);
         }
         // `cbSize`が0で、wSamplesPerBlockがない。
         let mut short = ms_adpcm(1, 1);
@@ -325,6 +353,14 @@ fn コーデックがなければエラーを返す() {
         no_data[at..at + 4].copy_from_slice(b"none");
         assert!(matches!(error(&no_data), SoundDataError::InvalidWav { .. }));
         dx.set_disable_read_sound_function_mask(&[Pcm, Acm]);
+        // Media Foundationには、直した値を渡せない。
+        for image in mpegs.as_flattened() {
+            let result = error(image);
+            assert!(
+                matches!(result, SoundDataError::InvalidWav { .. }),
+                "{result:?}"
+            );
+        }
         assert!(matches!(
             error(&unknown),
             SoundDataError::UnknownFileFormat
@@ -576,10 +612,12 @@ fn acmの符号化器で作ったファイルを復号する() {
             // 出力と同じ周波数にして、標本がそのまま出るようにする。
             dx.set_frequency_sound_mem(44100, &sound).unwrap();
             dx.play_sound_mem(&sound, PlayType::Back, true).unwrap();
-            for position in [50_001, 30_001, 0] {
+            // 前のブロックの状態を引き継ぐ形式では、復号し直した直後の標本だけが、誤りの影響を受ける。先読みの1ブロックは
+            // 4096標本なので、その間隔で戻れば、どこから復号し直しても、直後の標本を確かめられる。
+            for position in (0..60_001).step_by(4096).rev() {
                 dx.set_current_position_sound_mem(position as u64, &sound)
                     .unwrap();
-                let actual = render(&dx, &output, &sound, 2000);
+                let actual = render(&dx, &output, &sound, 2000.min(60_001 - position));
                 for (index, [left, right]) in actual.into_iter().enumerate() {
                     let at = (position + index) * usize::from(channels);
                     let expected = [expected[at], expected[at + usize::from(channels) - 1]];
@@ -650,6 +688,15 @@ fn 動画ファイルの音声を読む() {
         len: None,
         sample: |position, _| (position % 20_000) as i16 - 10_000,
     };
+    // 背面の2つのスピーカー。
+    let back = movie::Sound {
+        channels: 2,
+        channel_mask: Some(0x30),
+        ..sound
+    };
+    let path = dir.write("back.avi", source(Some(back)).avi(24));
+    let loaded = dx.load_soft_sound(path).unwrap();
+    assert_eq!(loaded.format().channel_mask, 0x30);
     let path = dir.write("a.avi", source(Some(sound)).avi(24));
     let loaded = dx.load_soft_sound(path).unwrap();
     assert_eq!(loaded.format().samples_per_sec, 22050);
@@ -887,8 +934,32 @@ fn タグの付いたmp3も再生できる() {
     // wID、fdwFlags(MPEGLAYER3_FLAG_PADDING_ISO)、nBlockSize、nFramesPerBlock、nCodecDelay
     let frame = (byte_rate * 1152 / 44100) as u16;
     format.extend([1, 0, 0, frame, 1, 1393].map(u16::to_le_bytes).concat());
-    let sound = dx
-        .load_soft_sound_from_mem_image(&wav_file(&format, bare, &[], None))
-        .unwrap();
+    let load = |format: &[u8], data: &[u8]| {
+        dx.load_soft_sound_from_mem_image(&wav_file(format, data, &[], None))
+            .unwrap()
+    };
+    let sound = load(&format, bare);
     assert_similar(&wave, &sound, MP3_LIMIT);
+
+    // nBlockAlignを、1フレームの標本の数にする符号化器がある。その大きさに満たない終わりの部分も復号する。
+    let mut large_block = format.clone();
+    large_block[12..14].copy_from_slice(&1152_u16.to_le_bytes());
+    let remainder = bare.len() % 1152;
+    for cut in [0, remainder, remainder + 1] {
+        let data = &bare[..bare.len() - cut];
+        assert!(load(&large_block, data) == load(&format, data), "{cut}");
+    }
+    // 全体が、その大きさに満たない。
+    let mut huge_block = format.clone();
+    huge_block[12..14].copy_from_slice(&u16::MAX.to_le_bytes());
+    let short = load(&huge_block, &bare[..30_000]);
+    assert!(short.sample_num() > 1152 * 20);
+    assert!(short == load(&format, &bare[..30_000]));
+
+    // 可変ビットレートのファイルでは、nAvgBytesPerSecに0を書く符号化器がある。壊れた大きな値も直す。
+    for byte_rate in [0, 0x8000_0000_u32] {
+        let mut format = format.clone();
+        format[8..12].copy_from_slice(&byte_rate.to_le_bytes());
+        assert!(load(&format, bare) == sound, "{byte_rate}");
+    }
 }

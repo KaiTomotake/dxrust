@@ -18,7 +18,7 @@ use dxrust_core::{
 
 use super::{
     ReadSoundFunction,
-    acm::{self, AcmCodec, AcmSound, Layout},
+    acm::{AcmCodec, AcmSound, Layout},
     media_foundation::MediaFoundationSound,
 };
 
@@ -51,10 +51,12 @@ impl CodecFile {
             Err(error) => return Err(error),
         };
         let loop_area = info.as_ref().and_then(WavInfo::loop_area);
+        let mut has_valid_byte_rate = true;
         if let Some(info) = info {
             if let Err(error) = check_wave_format(info.wave_format()) {
                 return Err(unsupported.unwrap_or(error));
             }
+            has_valid_byte_rate = Layout::new(info.wave_format()).has_valid_byte_rate();
             if uses_acm {
                 match AcmCodec::open(&info) {
                     Ok(codec) => {
@@ -66,6 +68,12 @@ impl CodecFile {
                     Err(error) => last_error = error,
                 }
             }
+        }
+        if !has_valid_byte_rate {
+            // ACMには直した値を渡せるが、Media Foundationはファイルの値をそのまま使う。
+            return Err(unsupported.unwrap_or(SoundDataError::InvalidWav {
+                reason: "nAvgBytesPerSecが正しくありません",
+            }));
         }
         if uses_media_foundation {
             match MediaFoundationSound::open(file) {
@@ -97,11 +105,8 @@ impl CodecFile {
 
 /// OSのコーデックに渡しても安全な、形式の情報かを確かめる。`format`は18バイト以上の`WAVEFORMATEX`。
 ///
-/// 0で割って、プロセスごと異常終了するコーデックがある。そうなる値の書かれたファイルは、復号もできない。
+/// 書かれた値を信じて、0で割ったり、バッファーの範囲外を読み書きしたりするコーデックがある。
 fn check_wave_format(format: &[u8]) -> Result<(), SoundDataError> {
-    /// 最も低いビットレート(毎秒8キロビット)での、1秒のバイト数。
-    const MP3_MIN_BYTE_RATE: u32 = 1000;
-
     let layout = Layout::new(format);
     let invalid = |reason| Err(SoundDataError::InvalidWav { reason });
     if layout.channels == 0 || layout.samples_per_sec == 0 {
@@ -113,18 +118,11 @@ fn check_wave_format(format: &[u8]) -> Result<(), SoundDataError> {
     if layout.block_align == 0 {
         return invalid("nBlockAlignが0です");
     }
-    let min_byte_rate = if layout.tag == acm::MP3 {
-        MP3_MIN_BYTE_RATE
-    } else {
-        1
-    };
-    if layout.byte_rate < min_byte_rate {
-        return invalid("nAvgBytesPerSecが小さすぎます");
+    if layout.byte_rate == 0 && !layout.is_mpeg() {
+        return invalid("nAvgBytesPerSecが0です");
     }
-    if matches!(layout.tag, acm::MS_ADPCM | acm::IMA_ADPCM | acm::GSM610)
-        && layout.written_samples == 0
-    {
-        return invalid("wSamplesPerBlockがないか、0です");
+    if layout.has_written_samples() && layout.samples_per_block().is_none() {
+        return invalid("wSamplesPerBlockがないか、nBlockAlignに合いません");
     }
     Ok(())
 }

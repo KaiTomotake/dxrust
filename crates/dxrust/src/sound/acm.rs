@@ -37,6 +37,9 @@ const CHUNK_BYTES: usize = 4096;
 /// 形式の情報が短い壊れたファイルで、大きさを確かめずに読むコーデックがあっても、ここから渡した範囲を越えにくくする。
 const FORMAT_PADDING: usize = 256;
 
+/// 使えない値の代わりに渡す、MPEG音声の1秒のバイト数。どのサンプリング周波数でも使える、毎秒64キロビットとする。
+const MPEG_BYTE_RATE: u32 = 8000;
+
 type FormatSuggestFn =
     unsafe extern "system" fn(HACMDRIVER, *mut WAVEFORMATEX, *mut WAVEFORMATEX, u32, u32) -> u32;
 type StreamOpenFn = unsafe extern "system" fn(
@@ -192,38 +195,42 @@ impl AcmStream {
             .map_err(|_| SoundDataError::OutOfMemory)?;
         converted.resize(output_len as usize, 0_u8);
 
-        let mut prepared = Prepared {
-            stream: self,
-            header: ACMSTREAMHEADER {
-                cbStruct: size_of::<ACMSTREAMHEADER>() as u32,
-                pbSrc: source.as_mut_ptr(),
-                cbSrcLength: source_len,
-                pbDst: converted.as_mut_ptr(),
-                cbDstLength: output_len,
-                ..Default::default()
-            },
-        };
-        // SAFETY: 2つのバッファーは、ヘッダーに書いた大きさまで有効で、`prepared`より長く生存する。
-        let code = unsafe { (self.functions.prepare_header)(self.handle, &mut prepared.header, 0) };
-        if let Err(error) = check("acmStreamPrepareHeader", code) {
-            // 準備できなかったヘッダーは、終了処理をしない。
-            std::mem::forget(prepared);
-            return Err(error);
-        }
-        // SAFETY: 準備したヘッダーを使う。ACM_STREAMOPENF_ASYNCを使わないので、戻るまでに変換が終わる。
-        let code = unsafe {
-            (self.functions.convert)(
-                self.handle,
-                &mut prepared.header,
-                ACM_STREAMCONVERTF_BLOCKALIGN,
+        // 準備から解除まで、ヘッダーの場所を変えない。
+        let (used, written) = {
+            let mut prepared = Prepared {
+                stream: self,
+                header: ACMSTREAMHEADER {
+                    cbStruct: size_of::<ACMSTREAMHEADER>() as u32,
+                    pbSrc: source.as_mut_ptr(),
+                    cbSrcLength: source_len,
+                    pbDst: converted.as_mut_ptr(),
+                    cbDstLength: output_len,
+                    ..Default::default()
+                },
+            };
+            // SAFETY: 2つのバッファーは、ヘッダーに書いた大きさまで有効で、`prepared`より長く生存する。
+            let code =
+                unsafe { (self.functions.prepare_header)(self.handle, &mut prepared.header, 0) };
+            if let Err(error) = check("acmStreamPrepareHeader", code) {
+                // 準備できなかったヘッダーは、終了処理をしない。
+                std::mem::forget(prepared);
+                return Err(error);
+            }
+            // SAFETY: 準備したヘッダーを使う。形式の情報は`check_wave_format`で確かめてあるので、コーデックは、書かれた大きさの
+            // 範囲を越えない。ACM_STREAMOPENF_ASYNCを使わないので、戻るまでに変換が終わる。
+            let code = unsafe {
+                (self.functions.convert)(
+                    self.handle,
+                    &mut prepared.header,
+                    ACM_STREAMCONVERTF_BLOCKALIGN,
+                )
+            };
+            check("acmStreamConvert", code)?;
+            (
+                prepared.header.cbSrcLengthUsed as usize,
+                prepared.header.cbDstLengthUsed as usize,
             )
         };
-        let (used, written) = (
-            prepared.header.cbSrcLengthUsed as usize,
-            prepared.header.cbDstLengthUsed as usize,
-        );
-        drop(prepared);
-        check("acmStreamConvert", code)?;
         converted.truncate(written);
         output
             .try_reserve(converted.len())
@@ -242,12 +249,15 @@ impl Drop for AcmStream {
 }
 
 /// 形式タグ(`mmreg.h`の`WAVE_FORMAT_…`)。
-pub(super) const MS_ADPCM: u16 = 0x0002;
+const MS_ADPCM: u16 = 0x0002;
 const A_LAW: u16 = 0x0006;
 const MU_LAW: u16 = 0x0007;
-pub(super) const IMA_ADPCM: u16 = 0x0011;
-pub(super) const GSM610: u16 = 0x0031;
-pub(super) const MP3: u16 = 0x0055;
+const IMA_ADPCM: u16 = 0x0011;
+const GSM610: u16 = 0x0031;
+/// MPEG音声の、レイヤー1と2。
+const MPEG: u16 = 0x0050;
+/// MPEG音声の、レイヤー3。
+const MP3: u16 = 0x0055;
 
 /// 形式の情報(`WAVEFORMATEX`)の内容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,20 +289,41 @@ impl Layout {
         }
     }
 
+    /// MPEG音声か。フレームの大きさは一定でなく、フレーム自身に書かれている。
+    pub(super) fn is_mpeg(&self) -> bool {
+        matches!(self.tag, MPEG | MP3)
+    }
+
+    /// `nAvgBytesPerSec`を、MPEG音声のコーデックに渡してもよいか。ほかの形式では、常に`true`になる。
+    ///
+    /// この値を使った割り算で、0で割って、プロセスごと異常終了するコーデックがある。範囲は、最も低いビットレート
+    /// (毎秒8キロビット)から、最も高いもの(毎秒448キロビット)まで。
+    pub(super) fn has_valid_byte_rate(&self) -> bool {
+        !self.is_mpeg() || (1000..=56_000).contains(&self.byte_rate)
+    }
+
+    /// `written_samples`が、1ブロックのサンプル数を表すか。
+    pub(super) fn has_written_samples(&self) -> bool {
+        matches!(self.tag, MS_ADPCM | IMA_ADPCM | GSM610)
+    }
+
     /// 1ブロックのサンプル数。ブロックごとに一定だと分かっている形式だけで`Some`になる。
-    fn samples_per_block(&self) -> Option<u16> {
+    pub(super) fn samples_per_block(&self) -> Option<u16> {
         // ブロックの先頭にある、チャンネルごとの情報の後に、4ビットの標本が続く。
         let adpcm = |header: u16, header_samples: u16| {
             let bytes = (self.block_align.checked_div(self.channels)?).checked_sub(header)?;
             let samples = bytes.checked_mul(2)?.checked_add(header_samples)?;
-            // 計算と異なる値が書かれていれば、1ブロックの標本の数は、コーデック次第になる。
             (samples == self.written_samples).then_some(samples)
         };
         match self.tag {
             MS_ADPCM => adpcm(7, 2),
             IMA_ADPCM => adpcm(4, 1),
             A_LAW | MU_LAW if self.block_align == self.channels => Some(1),
-            GSM610 => Some(self.written_samples).filter(|samples| *samples != 0),
+            // 65バイトに、320標本が入る。
+            GSM610 if self.block_align.is_multiple_of(65) => {
+                let samples = (self.block_align / 65).checked_mul(320)?;
+                (samples == self.written_samples).then_some(samples)
+            }
             _ => None,
         }
     }
@@ -340,6 +371,11 @@ impl AcmCodec {
     pub(super) fn open(info: &WavInfo) -> Result<Self, SoundDataError> {
         let functions = Functions::get()?;
         let mut source = info.wave_format().to_vec();
+        if !Layout::new(&source).has_valid_byte_rate() {
+            // 可変ビットレートのMP3では、0と書く符号化器がある。ビットレートは各フレームにも書かれているので、
+            // 出力の大きさの見積もりだけに使われる。
+            source[8..12].copy_from_slice(&MPEG_BYTE_RATE.to_le_bytes());
+        }
         source.resize(source.len() + FORMAT_PADDING, 0);
         let mut output = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -454,10 +490,11 @@ impl<R: Read + Seek + Send> PacketDecoder for AcmSound<R> {
         let block_align = usize::from(self.layout.block_align);
         let rest = self.data.end.saturating_sub(self.offset);
         let len = (CHUNK_BYTES / block_align).max(1) * block_align;
-        // 最後の、ブロックに満たない部分は、コーデックが使わない。
         let len = usize::try_from(rest).map_or(len, |rest| len.min(rest));
         let is_end = self.end.is_some_and(|end| self.position >= end);
-        if len < block_align || is_end {
+        // 最後の、ブロックに満たない部分は使えない。ただし、MPEG音声では、`nBlockAlign`がフレームより大きいことがある。
+        let is_short = len < block_align && !self.layout.is_mpeg();
+        if len == 0 || is_short || is_end {
             return Ok(false);
         }
         let Some(stream) = self.stream.as_mut().and_then(ThreadBound::get_mut) else {
@@ -529,11 +566,39 @@ mod tests {
             (layout(MU_LAW, 1, 2, 0), None, false),
             // 前のブロックの状態を引き継ぐ。
             (layout(GSM610, 1, 65, 320), Some(320), false),
+            (layout(GSM610, 1, 130, 640), Some(640), false),
             (layout(GSM610, 1, 65, 0), None, false),
+            (layout(GSM610, 1, 65, 321), None, false),
+            (layout(GSM610, 1, 64, 320), None, false),
+            // チャンネルごとの情報より小さい。
+            (layout(MS_ADPCM, 2, 1, 0), None, false),
             (layout(MP3, 2, 1, 1), None, false),
         ] {
             assert_eq!(layout.samples_per_block(), samples, "{layout:?}");
             assert_eq!(layout.is_independent(), is_independent, "{layout:?}");
         }
+    }
+    #[test]
+    fn mpeg音声の1秒のバイト数を確かめる() {
+        let is_valid = |tag, byte_rate| {
+            let layout = Layout {
+                tag,
+                channels: 2,
+                samples_per_sec: 44100,
+                byte_rate,
+                block_align: 1,
+                written_samples: 0,
+            };
+            layout.has_valid_byte_rate()
+        };
+        for tag in [MPEG, MP3] {
+            for byte_rate in [1000, 16_000, 56_000] {
+                assert!(is_valid(tag, byte_rate), "{tag}、{byte_rate}");
+            }
+            for byte_rate in [0, 999, 56_001, 0x8000_0000, u32::MAX] {
+                assert!(!is_valid(tag, byte_rate), "{tag}、{byte_rate}");
+            }
+        }
+        assert!(is_valid(MU_LAW, 176_400));
     }
 }
