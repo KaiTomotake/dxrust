@@ -419,3 +419,29 @@ fn build(nodes: &mut Vec<Node>, order: &mut [usize], bounds: &[Bounds], polygons
     build(nodes, order, bounds, middle..polygons.end);
     nodes[index].end = nodes.len();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 節の終わりは最後の子孫の次を指す() {
+        for num in [1, 4, 5, 9, 100] {
+            let bounds: Vec<_> = (0..num)
+                .map(|index| Bounds::new(&[Vector::new(index as f32, 0.0, 0.0)]))
+                .collect();
+            let mut nodes = Vec::new();
+            build(&mut nodes, &mut Vec::from_iter(0..num), &bounds, 0..num);
+            assert_eq!(nodes[0].end, nodes.len());
+            for (index, node) in nodes.iter().enumerate() {
+                match node.second {
+                    None => assert_eq!(node.end, index + 1),
+                    Some(second) => {
+                        assert_eq!(nodes[index + 1].end, second);
+                        assert_eq!(nodes[second].end, node.end);
+                    }
+                }
+            }
+        }
+    }
+}
