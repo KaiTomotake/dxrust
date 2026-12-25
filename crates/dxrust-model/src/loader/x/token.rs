@@ -1,12 +1,10 @@
 //! テキスト形式とバイナリ形式のXファイルを、同じ手順で読むための処理。
 
-use std::str::FromStr;
-
 use super::Result;
-use crate::ModelError;
-
-const TRUNCATED: ModelError = ModelError::corrupted("データの途中で終わっています");
-const UNEXPECTED: ModelError = ModelError::corrupted("数値か文字列があるはずの所に、ありません");
+use crate::{
+    ModelError,
+    loader::number::{TRUNCATED, UNEXPECTED, parse_float, parse_integer},
+};
 
 /// オブジェクトの中に並ぶもの。
 #[derive(Debug, PartialEq, Eq)]
@@ -153,37 +151,6 @@ impl<'a> Text<'a> {
     }
 }
 
-/// 先頭の、10進数の数字が続く部分を返す。
-fn digits(text: &[u8]) -> &[u8] {
-    let length = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
-    &text[..length]
-}
-
-/// 先頭の、整数として読める部分を読む。後に文字が続いてもよい。
-fn parse_integer<T: FromStr>(text: &[u8]) -> Result<T> {
-    let sign = usize::from(matches!(text.first(), Some(b'+' | b'-')));
-    let length = sign + digits(&text[sign..]).len();
-    let text = str::from_utf8(&text[..length]).map_err(|_| UNEXPECTED)?;
-    text.parse().map_err(|_| UNEXPECTED)
-}
-
-/// 先頭の、小数として読める部分を読む。`1.0f`のように、後に文字が続いてもよい。
-fn parse_float(text: &[u8]) -> Option<f32> {
-    let mut length = usize::from(matches!(text.first(), Some(b'+' | b'-')));
-    length += digits(&text[length..]).len();
-    if text.get(length) == Some(&b'.') {
-        length += 1 + digits(&text[length + 1..]).len();
-    }
-    if let Some(b'e' | b'E') = text.get(length) {
-        let sign = usize::from(matches!(text.get(length + 1), Some(b'+' | b'-')));
-        let exponent = digits(&text[length + 1 + sign..]).len();
-        if exponent > 0 {
-            length += 1 + sign + exponent;
-        }
-    }
-    str::from_utf8(&text[..length]).ok()?.parse().ok()
-}
-
 impl<'a> Tokens<'a> for Text<'a> {
     fn item(&mut self) -> Result<Item<'a>> {
         loop {
@@ -224,7 +191,7 @@ impl<'a> Tokens<'a> for Text<'a> {
     }
 
     fn float(&mut self) -> Result<f32> {
-        parse_float(self.word()).ok_or(UNEXPECTED)
+        parse_float(self.word())
     }
 
     fn string(&mut self) -> Result<&'a [u8]> {

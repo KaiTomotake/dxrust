@@ -9,7 +9,6 @@ use super::{
         Bone,
         Geometry,
         Skeleton,
-        Textures,
         Vertex,
         VmdMotion,
         add_missing_material,
@@ -20,6 +19,7 @@ use super::{
     },
     mmd_ik::{Ik, Limit, PoseStep, PoseSteps},
     mmd_physics::{BodyRecord, physics, read_joint},
+    textures::Textures,
     trim_name,
     vmd::NameTable,
 };

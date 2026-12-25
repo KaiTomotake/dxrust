@@ -12,6 +12,7 @@ use dxrust_model::{
     ModelFormat,
     VmdGravity,
     VmdMotion,
+    load_mqo,
     load_mv1,
     load_pmd,
     load_pmx,
@@ -112,6 +113,7 @@ pub fn load_model_data(
 ) -> Result<ModelData, Error> {
     Ok(match ModelFormat::detect(file_image) {
         Some(ModelFormat::Mv1) => load_mv1(file_image, name, options)?,
+        Some(ModelFormat::Mqo) => load_mqo(file_image, name, options)?,
         Some(ModelFormat::Pmd) => load_pmd(file_image, name, &motions()?, options)?,
         Some(ModelFormat::Pmx) => load_pmx(file_image, name, &motions()?, options)?,
         Some(ModelFormat::Vmd) => load_vmd(file_image, name, options)?,
