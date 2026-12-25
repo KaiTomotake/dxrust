@@ -237,6 +237,7 @@ pub use graphics::{
     DownScaleDiv,
     DrawMode,
     DrawScreen,
+    ExternalScreen,
     FeatureLevel,
     FogMode,
     FullScreenResolutionMode,

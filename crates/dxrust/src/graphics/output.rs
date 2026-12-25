@@ -35,8 +35,16 @@ const VIEWPORT: Rect = Rect::new(-32768, -32768, 32767, 32767);
 
 /// `screen_flip`で画面を表示する、メインウィンドウ以外のウィンドウ。
 pub(super) struct FlipTarget {
-    swap_chain: SwapChain,
-    scale: (f64, f64),
+    pub(super) swap_chain: SwapChain,
+    pub(super) scale: (f64, f64),
+}
+
+/// 停止中に、画面の代わりに表示する画像。
+#[derive(Clone)]
+pub(super) struct PauseGraph {
+    /// デバイスを作り直したときに、`screen`を作り直すための画素。
+    pub(super) image: Rc<BaseImage>,
+    screen: Screen,
 }
 
 /// 不透明な`color`。
@@ -98,7 +106,7 @@ impl Graphics {
 
     /// 停止中に表示する画像を、描画画面と同じ大きさにして返す。設定していなければ`None`を返す。
     fn pause_screen(&self) -> Result<Option<Screen>, GraphicsError> {
-        let Some(image) = self.pause_graph.borrow().clone() else {
+        let Some(PauseGraph { screen: image, .. }) = self.pause_graph.borrow().clone() else {
             return Ok(None);
         };
         let size = self.main.borrow().size();
@@ -117,17 +125,17 @@ impl Graphics {
     }
 
     /// `image`の画素を入れたテクスチャを作る。
-    fn create_pause_graph(&self, image: &BaseImage) -> Result<Screen, Error> {
+    pub(super) fn create_pause_graph(&self, image: Rc<BaseImage>) -> Result<PauseGraph, Error> {
         let limit = self.max_texture_size();
         let (width, height) = (image.width(), image.height());
         if width > limit || height > limit {
             let reason = "画像が、扱えるテクスチャの大きさを超えています";
             return Err(CoreError::invalid_argument("source", reason).into());
         }
-        let pixels = to_screen_pixels(image)?;
+        let pixels = to_screen_pixels(&image)?;
         let screen = Screen::plain(&self.device, width, height)?;
         self.write_screen(&screen, &pixels);
-        Ok(screen)
+        Ok(PauseGraph { image, screen })
     }
 }
 
@@ -172,7 +180,7 @@ impl Inner {
             &self.graphics.background_color(),
         )?;
         drop(target);
-        graphics.swap_chain.present(wait_vsync)?;
+        graphics.swap_chain.present(&graphics.device, wait_vsync)?;
         self.window.forget_layered_image();
         // 最小化中は、表示が垂直同期を待たない。
         self.wait_vsync_if(&graphics, wait_vsync && self.window.is_minimized());
@@ -214,7 +222,7 @@ impl Inner {
             &self.graphics.background_color(),
         )?;
         drop(buffer);
-        target.swap_chain.present(wait_vsync)?;
+        target.swap_chain.present(&graphics.device, wait_vsync)?;
         // 最小化中は、表示が垂直同期を待たない。
         // SAFETY: 状態を調べるだけである。
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
@@ -464,8 +472,8 @@ impl Dx {
             .into_base_image()
             .map_err(crate::ImageFileError::from)?;
         let graphics = self.enter().graphics.get()?;
-        let screen = graphics.create_pause_graph(&image)?;
-        graphics.pause_graph.replace(Some(screen));
+        let pause_graph = graphics.create_pause_graph(Rc::new(image))?;
+        graphics.pause_graph.replace(Some(pause_graph));
         Ok(())
     }
 
@@ -481,6 +489,31 @@ impl Dx {
 }
 
 impl Inner {
+    /// メインウィンドウ以外の`hwnd`に表示するスワップチェインを作る。
+    fn create_flip_swap_chain(&self, graphics: &Graphics, hwnd: HWND) -> Result<SwapChain, Error> {
+        let client = client_size_of(hwnd).map_err(WindowError::from)?;
+        let effect = self.graphics.config.swap_effect;
+        let swap_chain = SwapChain::new(&graphics.device, hwnd, client, effect)?;
+        // 関連付けが1つのウィンドウに限られても、メインウィンドウでAlt+Enterを止めたままにする。
+        graphics.swap_chain.associate(&graphics.device)?;
+        Ok(swap_chain)
+    }
+
+    /// 作り直した`graphics`の表示先を`hwnd`にする。ウィンドウがなくなっていれば、メインウィンドウのままにする。
+    pub(super) fn restore_flip_target(
+        &self,
+        graphics: &Graphics,
+        hwnd: HWND,
+        scale: (f64, f64),
+    ) -> Result<(), Error> {
+        if check_window(hwnd).is_ok() {
+            let swap_chain = self.create_flip_swap_chain(graphics, hwnd)?;
+            let target = Rc::new(FlipTarget { swap_chain, scale });
+            graphics.flip_target.replace(Some(target));
+        }
+        Ok(())
+    }
+
     fn set_flip_target(&self, target: Option<(HWND, (f64, f64))>) -> Result<(), Error> {
         let graphics = self.graphics.get()?;
         let Some((hwnd, scale)) = target else {
@@ -509,11 +542,7 @@ impl Inner {
         let swap_chain = match reused {
             Some(swap_chain) => swap_chain,
             None => {
-                let client = client_size_of(hwnd).map_err(WindowError::from)?;
-                let effect = self.graphics.swap_effect;
-                let swap_chain = SwapChain::new(&graphics.device, hwnd, client, effect)?;
-                // 関連付けが1つのウィンドウに限られても、メインウィンドウでAlt+Enterを止めたままにする。
-                graphics.swap_chain.associate(&graphics.device)?;
+                let swap_chain = self.create_flip_swap_chain(&graphics, hwnd)?;
                 graphics.release_flip_target();
                 swap_chain
             }

@@ -223,9 +223,9 @@ impl Inner {
         self.music.shut_down();
         self.sound.shut_down();
         self.network.shut_down();
-        self.log_draw.release();
-        self.font.release();
-        self.graphics.release();
+        self.log_draw.release(&self.panics);
+        self.font.release(&self.panics);
+        self.graphics.release(&self.panics);
         let result = self.destroy_window();
         // `Inner`の解放はFFI境界の中で起きることがあるため、利用者のコールバックはここで手放す。
         self.release_stream_function();

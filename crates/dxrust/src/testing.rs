@@ -120,6 +120,22 @@ impl Image {
     }
 }
 
+/// グラフィックスデバイスが失われたことにします。作り直すまで、描画と表示が`code`で失敗します。
+///
+/// Direct3D 11には、デバイスを失わせる公開された関数がないためのものです。
+pub fn lose_device(dx: &Dx, code: windows::core::HRESULT) -> Result<(), Error> {
+    dx.enter().graphics.get()?.device.lost.set(Some(code));
+    Ok(())
+}
+
+/// グラフィックスデバイスの作り直しを、`count`回失敗させます。
+///
+/// `handle_num`が`None`なら、デバイスを作れないことにします。`Some`なら、デバイスと、その数のハンドルの資源を作った後で失敗させます。
+pub fn fail_device_rebuilds(dx: &Dx, count: u32, handle_num: Option<usize>) {
+    let recovery = &dx.enter().graphics.recovery;
+    recovery.failures.set((count, handle_num));
+}
+
 /// 裏画面を読み戻します。画像を描画先にしているときも、裏画面を読みます。
 pub fn read_back_screen(dx: &Dx) -> Result<Image, Error> {
     let graphics = dx.enter().graphics.get()?;
@@ -200,7 +216,7 @@ pub fn read_back_graph(dx: &Dx, graph: &Graph, mip_map: u32) -> Result<Image, Er
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
     graphics.resolve_target()?;
-    Ok(read_back(&graphics, graph.texture(inner)?.0, mip_map)?)
+    Ok(read_back(&graphics, &graph.texture(inner)?.0, mip_map)?)
 }
 
 /// シャドウマップの深度を、左上から右へ、上から下へ並べて返します。
@@ -208,7 +224,7 @@ pub fn read_back_shadow_map(dx: &Dx, shadow_map: &ShadowMap) -> Result<Vec<f32>,
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
     graphics.resolve_target()?;
-    let texture = shadow_map.texture(inner)?;
+    let texture = &shadow_map.texture(inner)?;
     let desc = texture_desc(texture);
     assert_eq!(desc.Format, DXGI_FORMAT_R16_FLOAT);
     let (width, height) = (desc.Width as usize, desc.Height as usize);
@@ -236,7 +252,7 @@ pub fn read_back_graph_surface(
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
     graphics.resolve_target()?;
-    let (texture, format) = graph.texture(inner)?;
+    let (texture, format) = &graph.texture(inner)?;
     let TextureFormat::Normal(color_data) = format else {
         panic!("{format:?}は読み戻せない");
     };
@@ -250,7 +266,11 @@ pub fn read_back_graph_surface(
     let subresource = surface * desc.MipLevels + mip_map;
     let data = read_back_rows(&graphics, texture, subresource, row_byte, height as usize)?;
     Ok(BaseImage::from_raw(
-        width, height, color_data, row_byte, data,
+        width,
+        height,
+        *color_data,
+        row_byte,
+        data,
     )?)
 }
 
@@ -263,7 +283,7 @@ pub fn read_back_compressed_graph(
 ) -> Result<Vec<u8>, Error> {
     let inner = dx.enter();
     let graphics = inner.graphics.get()?;
-    let (texture, _) = graph.texture(inner)?;
+    let (texture, _) = &graph.texture(inner)?;
     let desc = texture_desc(texture);
     let block_byte = match desc.Format {
         DXGI_FORMAT_BC1_UNORM => 8,

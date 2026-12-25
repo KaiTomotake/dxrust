@@ -1,7 +1,7 @@
 //! 画像ハンドルと、変形しない描画。
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     path::{Path, PathBuf},
     rc::Rc,
@@ -9,6 +9,7 @@ use std::{
 
 use dxrust_core::{
     BaseImage,
+    ChannelFormat,
     ChannelType,
     ColorData,
     ColorU8,
@@ -19,7 +20,7 @@ use dxrust_core::{
     TextureImage,
 };
 use windows::Win32::Graphics::{
-    Direct3D::D3D_SRV_DIMENSION_TEXTURECUBE,
+    Direct3D::{D3D_SRV_DIMENSION_TEXTURE2D, D3D_SRV_DIMENSION_TEXTURECUBE},
     Direct3D11::{
         D3D11_BIND_RENDER_TARGET,
         D3D11_BIND_SHADER_RESOURCE,
@@ -37,6 +38,7 @@ use windows::Win32::Graphics::{
         D3D11_SHADER_RESOURCE_VIEW_DESC,
         D3D11_SHADER_RESOURCE_VIEW_DESC_0,
         D3D11_SUBRESOURCE_DATA,
+        D3D11_TEX2D_SRV,
         D3D11_TEXCUBE_SRV,
         D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT,
@@ -74,9 +76,11 @@ use windows::Win32::Graphics::{
 
 use super::{
     Graphics,
+    contents::{Contents, Restoring},
     device::FeatureLevel,
     graph_options::GraphOptions,
     graph_source::GraphData,
+    render_target::{MultiSample, ZBufferBitDepth},
     screen::{Screen, ScreenDesc},
     state::Transparency,
     surfaces::{self, CUBE_MAP_SURFACE_NUM, Surfaces},
@@ -114,6 +118,12 @@ impl fmt::Debug for Graph {
 
 /// 画像の資源。
 pub(super) struct GraphResource {
+    /// 利用者が、画像がなくなったかを調べるための値。
+    lost_flag: RefCell<Option<Rc<Cell<bool>>>>,
+    /// デバイスが失われたときに、作り直さずに捨てるか。
+    deletes_on_device_lost: Cell<bool>,
+    /// デバイスが失われて、捨てたか。
+    deleted: Cell<bool>,
     pub(super) texture: Rc<GraphTexture>,
     /// テクスチャのうち、この画像が使う範囲。
     pub(super) area: GraphArea,
@@ -123,8 +133,8 @@ pub(super) struct GraphResource {
 
 /// 1つ以上の画像が使うテクスチャ。
 pub(super) struct GraphTexture {
-    pub(super) texture: ID3D11Texture2D,
-    pub(super) view: ID3D11ShaderResourceView,
+    /// デバイスを作り直している間と、使う画像をすべて捨てた後は`None`。
+    gpu: RefCell<Option<Rc<GpuTexture>>>,
     pub(super) format: TextureFormat,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -132,8 +142,26 @@ pub(super) struct GraphTexture {
     /// アルファを使わない画像では`None`。
     pub(super) transparency: Option<Transparency>,
     pub(super) cube_map: bool,
+    /// 描画先にできる画像では、`gpu`の描画先を作る設定。
+    screen_setting: Cell<Option<ScreenSetting>>,
+    /// 内容の作成元。デバイスを作り直したときに、内容を戻すために使う。
+    pub(super) contents: RefCell<Contents>,
+}
+
+/// テクスチャの、デバイスに属する部分。
+pub(super) struct GpuTexture {
+    pub(super) texture: ID3D11Texture2D,
+    pub(super) view: ID3D11ShaderResourceView,
     /// 描画先にできる画像では、描画先としての資源。
     pub(super) screen: Option<Screen>,
+}
+
+/// 描画先を作り直すための設定。
+#[derive(Debug, Clone, Copy)]
+struct ScreenSetting {
+    multi_sample: MultiSample,
+    z_buffer: Option<ZBufferBitDepth>,
+    keeps_mip_maps: bool,
 }
 
 /// テクスチャの一部。小数の範囲は、計算の誤差の分だけ、テクスチャの端を超えることがある。
@@ -158,6 +186,58 @@ impl Resource for GraphResource {
             Some(path) => write!(f, "、ファイル {}", path.display()),
             None => f.write_str("、ファイルなし"),
         }
+    }
+
+    fn is_deleted(&self) -> bool {
+        self.deleted.get()
+    }
+
+    fn release_device(&self) {
+        if self.deletes_on_device_lost.get() && !self.deleted.replace(true) {
+            self.notify_lost();
+        }
+        self.texture.release_device();
+    }
+
+    fn restore_device(&self, graphics: &Graphics) -> Result<(), Error> {
+        if self.deleted.get() {
+            return Ok(());
+        }
+        self.texture.restore_device(graphics)
+    }
+
+    fn restore_contents(&self, restoring: &Restoring<'_>) -> Result<(), Error> {
+        if self.deleted.get() {
+            return Ok(());
+        }
+        restoring.restore(&self.texture)
+    }
+}
+
+impl Drop for GraphResource {
+    fn drop(&mut self) {
+        self.notify_lost();
+    }
+}
+
+impl GraphResource {
+    /// 画像がなくなったことを、利用者の値に知らせる。
+    fn notify_lost(&self) {
+        if let Some(flag) = self.lost_flag.take() {
+            flag.set(true);
+        }
+    }
+
+    /// 画像がなくなったときに`true`にする値を設定する。
+    pub(super) fn set_lost_flag(&self, flag: Option<Rc<Cell<bool>>>) {
+        if let Some(flag) = &flag {
+            flag.set(false);
+        }
+        self.lost_flag.replace(flag);
+    }
+
+    pub(super) fn set_deletes_on_device_lost(&self, deletes: bool) {
+        self.deletes_on_device_lost.set(deletes);
     }
 }
 
@@ -195,6 +275,42 @@ fn dxgi_format(format: TextureFormat) -> Option<DXGI_FORMAT> {
             CompressedFormat::Bc7UnormSrgb => DXGI_FORMAT_BC7_UNORM_SRGB,
         },
     })
+}
+
+/// 画像のテクスチャとして使える、`format`に当たる形式。
+pub(super) fn texture_format(format: DXGI_FORMAT) -> Option<TextureFormat> {
+    let channels = [1, 2, 4].into_iter().flat_map(|num| {
+        [
+            ChannelType::U8,
+            ChannelType::U16,
+            ChannelType::F16,
+            ChannelType::F32,
+        ]
+        .into_iter()
+        .filter_map(move |channel_type| ChannelFormat::new(num, channel_type).ok())
+        .map(ColorData::from)
+    });
+    let normal = [
+        ColorData::ARGB8,
+        ColorData::XRGB8,
+        ColorData::ARGB4,
+        ColorData::A1R5G5B5,
+        ColorData::R5G6B5,
+    ]
+    .into_iter()
+    .chain(channels)
+    .map(TextureFormat::Normal);
+    let compressed = [
+        CompressedFormat::Dxt1,
+        CompressedFormat::Dxt3,
+        CompressedFormat::Dxt5,
+        CompressedFormat::Bc7Unorm,
+        CompressedFormat::Bc7UnormSrgb,
+    ]
+    .map(TextureFormat::Compressed);
+    normal
+        .chain(compressed)
+        .find(|&candidate| dxgi_format(candidate) == Some(format))
 }
 
 /// 画像の幅と高さの上限。
@@ -292,11 +408,12 @@ impl Graphics {
     }
 }
 
-impl GraphTexture {
+impl GpuTexture {
+    /// `surfaces`の画素を入れたテクスチャを作る。`setting`があれば、描画先にできるものにする。
     fn new(
         graphics: &Graphics,
         surfaces: &Surfaces,
-        options: &GraphOptions,
+        setting: Option<ScreenSetting>,
     ) -> Result<Self, Error> {
         let format =
             dxgi_format(surfaces.format).ok_or(image_error(ImageError::UnsupportedFormat))?;
@@ -330,7 +447,7 @@ impl GraphTexture {
             CPUAccessFlags: 0,
             MiscFlags: misc as u32,
         };
-        let (texture, view, screen) = if let Some(screen) = &options.draw_valid {
+        let (texture, view, screen) = if let Some(screen) = setting {
             let desc = ScreenDesc {
                 format,
                 mip_map_count,
@@ -338,7 +455,11 @@ impl GraphTexture {
                 multi_sample: screen.multi_sample,
                 z_buffer: screen.z_buffer,
             };
+            let keeps_mip_maps = screen.keeps_mip_maps;
             let screen = create_screen(graphics, &desc, surfaces)?;
+            if keeps_mip_maps {
+                screen.keep_mip_maps();
+            }
             let view = required(screen.shader_view.clone(), "CreateShaderResourceView")
                 .map_err(GraphicsError::from)?;
             (screen.texture.clone(), view, Some(screen))
@@ -350,14 +471,127 @@ impl GraphTexture {
         Ok(Self {
             texture,
             view,
+            screen,
+        })
+    }
+}
+
+impl GraphTexture {
+    fn new(
+        graphics: &Graphics,
+        surfaces: &Surfaces,
+        options: &GraphOptions,
+    ) -> Result<Self, Error> {
+        let setting = options.draw_valid.as_ref().map(|screen| ScreenSetting {
+            multi_sample: screen.multi_sample,
+            z_buffer: screen.z_buffer,
+            keeps_mip_maps: false,
+        });
+        let gpu = GpuTexture::new(graphics, surfaces, setting)?;
+        Ok(Self {
+            gpu: RefCell::new(Some(Rc::new(gpu))),
             format: surfaces.format,
             width: surfaces.width,
             height: surfaces.height,
-            mip_map_count,
+            mip_map_count: surfaces.mip_map_count,
             transparency: surfaces.transparency,
             cube_map: surfaces.cube_map,
-            screen,
+            screen_setting: Cell::new(setting),
+            contents: RefCell::default(),
         })
+    }
+
+    /// 利用者が作った`texture`の、最も大きいミップマップを使う。`texture`は、`graphics`のデバイスで作った、`format`の形式の、
+    /// 面とサンプルが1つのものでなければならない。
+    pub(super) fn from_d3d11(
+        graphics: &Graphics,
+        texture: &ID3D11Texture2D,
+        format: TextureFormat,
+        (width, height): (u32, u32),
+        transparency: Option<Transparency>,
+    ) -> Result<Self, GraphicsError> {
+        let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: dxgi_format(format).unwrap_or_default(),
+            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut view = None;
+        // SAFETY: `desc`は、必ずある最も大きいミップマップを指し、`view`は書き込み可能である。
+        // シェーダーから参照できないテクスチャでは、`Error`になる。
+        unsafe {
+            (graphics.device.device)
+                .CreateShaderResourceView(texture, Some(&desc), Some(&mut view))
+                .os("CreateShaderResourceView")?;
+        }
+        let gpu = GpuTexture {
+            texture: texture.clone(),
+            view: required(view, "CreateShaderResourceView")?,
+            screen: None,
+        };
+        Ok(Self {
+            gpu: RefCell::new(Some(Rc::new(gpu))),
+            format,
+            width,
+            height,
+            mip_map_count: 1,
+            transparency,
+            cube_map: false,
+            screen_setting: Cell::new(None),
+            contents: RefCell::default(),
+        })
+    }
+
+    /// デバイスに属する部分を返す。借用を残さないように、共有の値を返す。
+    ///
+    /// 使う画像を、デバイスが失われたときにすべて捨てていれば、`Error`を返す。デバイスを作り直せていない間も
+    /// 同じ`Error`になるので、先に`GraphicsState::get`で確かめる。
+    pub(super) fn gpu(&self) -> Result<Rc<GpuTexture>, GraphicsError> {
+        let gpu = self.gpu.borrow().clone();
+        gpu.ok_or(GraphicsError::GraphDeleted)
+    }
+
+    /// 描画先にできるテクスチャか。
+    fn is_screen(&self) -> bool {
+        self.screen_setting.get().is_some()
+    }
+
+    /// 描画先にできるテクスチャなら、描画先としての資源を返す。
+    pub(super) fn screen(&self) -> Result<Option<Screen>, GraphicsError> {
+        Ok(self.gpu()?.screen.clone())
+    }
+
+    /// デバイスに属する部分を手放す。作り直すときのために、描画先の今の設定を覚えておく。
+    pub(super) fn release_device(&self) {
+        let Some(gpu) = self.gpu.take() else { return };
+        if let (Some(setting), Some(screen)) = (self.screen_setting.get(), &gpu.screen) {
+            self.screen_setting.set(Some(ScreenSetting {
+                z_buffer: screen.z_buffer_bit_depth(),
+                keeps_mip_maps: screen.keeps_mip_maps(),
+                ..setting
+            }));
+        }
+    }
+
+    /// 手放した部分があれば、`graphics`のデバイスで作り直す。内容は、すべての成分が0になる。
+    pub(super) fn restore_device(&self, graphics: &Graphics) -> Result<(), Error> {
+        if self.gpu.borrow().is_some() {
+            return Ok(());
+        }
+        let surfaces = Surfaces::zero(
+            self.format,
+            (self.width, self.height),
+            self.mip_map_count,
+            self.cube_map,
+        )
+        .map_err(image_error)?;
+        let gpu = GpuTexture::new(graphics, &surfaces, self.screen_setting.get())?;
+        self.gpu.replace(Some(Rc::new(gpu)));
+        Ok(())
     }
 
     /// `data`の画素を、テクスチャに送る形にする。
@@ -425,35 +659,42 @@ impl GraphTexture {
         }
         let texture = Self::new(graphics, &surfaces, options)?;
         if generates {
-            texture.finish(graphics);
+            texture.finish(graphics)?;
         }
         Ok(texture)
     }
 
-    /// 同じ内容の、別のテクスチャを作る。描画先にできるテクスチャでは呼べない。
-    pub(super) fn duplicate(&self, graphics: &Graphics) -> Result<Self, OsError> {
-        assert!(self.screen.is_none() && !self.cube_map);
+    /// 同じ内容の、別のテクスチャを作る。描画先にできるテクスチャと、利用者のテクスチャでは呼べない。
+    pub(super) fn duplicate(&self, graphics: &Graphics) -> Result<Self, GraphicsError> {
+        assert!(!self.is_screen() && !self.cube_map);
+        let source = &self.gpu()?.texture;
         let device = &graphics.device.device;
+        let contents = self.contents.borrow().clone();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         let mut texture = None;
         let mut view = None;
         // SAFETY: `desc`、`texture`、`view`は書き込み可能である。
-        // 作るテクスチャは、`self.texture`と同じデバイスにあり、大きさ、形式、ミップマップの数が等しい。
-        // `self.texture`は、シェーダーから参照できる設定で作ったため、同じ設定のテクスチャにビューを作れる。
+        // 作るテクスチャは、`source`と同じデバイスにあり、大きさ、形式、ミップマップの数が等しい。
+        // `source`は、シェーダーから参照できる設定で作ったため、同じ設定のテクスチャにビューを作れる。
         unsafe {
-            self.texture.GetDesc(&mut desc);
+            source.GetDesc(&mut desc);
             device
                 .CreateTexture2D(&desc, None, Some(&mut texture))
                 .os("CreateTexture2D")?;
             let texture = required(texture, "CreateTexture2D")?;
-            graphics.context().CopyResource(&texture, &self.texture);
+            graphics.context().CopyResource(&texture, source);
             device
                 .CreateShaderResourceView(&texture, None, Some(&mut view))
                 .os("CreateShaderResourceView")?;
-            Ok(Self {
+            let gpu = GpuTexture {
                 texture,
                 view: required(view, "CreateShaderResourceView")?,
                 screen: None,
+            };
+            Ok(Self {
+                gpu: RefCell::new(Some(Rc::new(gpu))),
+                screen_setting: Cell::new(None),
+                contents: RefCell::new(contents),
                 ..*self
             })
         }
@@ -512,7 +753,7 @@ impl GraphTexture {
         let whole = src == (0, 0) && rect == self.rect() && rect == src_rect;
         // 描画先にできる画像の小さいミップマップは、渡された画素を使わず、`Screen::resolve`に任せる。
         let has_mip_maps = self.mip_map_count == 1
-            || self.screen.is_none() && surfaces.mip_map_count >= self.mip_map_count;
+            || !self.is_screen() && surfaces.mip_map_count >= self.mip_map_count;
         let level = |surface: u32, mip_map: u32| {
             let (data, pitch) =
                 &surfaces.levels[(surface * surfaces.mip_map_count + mip_map) as usize];
@@ -521,11 +762,11 @@ impl GraphTexture {
         if whole && has_mip_maps {
             for surface in 0..self.surface_num() {
                 for mip_map in 0..self.mip_map_count {
-                    self.update(graphics, (surface, mip_map), None, level(surface, mip_map));
+                    self.update(graphics, (surface, mip_map), None, level(surface, mip_map))?;
                 }
             }
             self.copy_to_screen(graphics, rect)?;
-            return Ok(self.screen.is_some());
+            return Ok(self.is_screen());
         }
         // 圧縮形式では、残りのミップマップを作り直せない。
         let TextureFormat::Normal(color_data) = self.format else {
@@ -534,50 +775,54 @@ impl GraphTexture {
         for surface in 0..self.surface_num() {
             let (data, pitch) = level(surface, 0);
             let start = src.1 as usize * pitch + src.0 as usize * color_data.pixel_byte();
-            self.update(graphics, (surface, 0), Some(rect), (&data[start..], pitch));
+            self.update(graphics, (surface, 0), Some(rect), (&data[start..], pitch))?;
         }
         self.copy_to_screen(graphics, rect)?;
-        Ok(self.screen.is_some() || self.mip_map_count > 1)
+        Ok(self.is_screen() || self.mip_map_count > 1)
     }
 
     /// 読むためのテクスチャの`rect`の内容を、マルチサンプルで描くテクスチャに写す。
     fn copy_to_screen(&self, graphics: &Graphics, rect: Rect) -> Result<(), GraphicsError> {
-        let Some(screen) = self
-            .screen
-            .as_ref()
-            .filter(|screen| screen.is_multi_sample())
-        else {
+        let gpu = self.gpu()?;
+        let Some(screen) = (gpu.screen.as_ref()).filter(|screen| screen.is_multi_sample()) else {
             return Ok(());
         };
         let size = (self.width, self.height);
         let position = (rect.left, rect.top);
         graphics
             .batch
-            .copy(&graphics.device, screen, position, &self.view, size, rect)
+            .copy(&graphics.device, screen, position, &gpu.view, size, rect)
     }
 
     /// 最も大きい画像への書き込みを、残りのミップマップに反映する。圧縮形式では、ミップマップを持たないテクスチャで呼ぶ。
-    pub(super) fn finish(&self, graphics: &Graphics) {
-        if let Some(screen) = &self.screen {
+    pub(super) fn finish(&self, graphics: &Graphics) -> Result<(), GraphicsError> {
+        let gpu = self.gpu()?;
+        if let Some(screen) = &gpu.screen {
             screen.resolve(&graphics.device);
         } else if self.mip_map_count > 1 {
             // SAFETY: ミップマップを持つ圧縮していないテクスチャは、`GenerateMips`を使える設定で作った。
-            unsafe { graphics.context().GenerateMips(&self.view) };
+            unsafe { graphics.context().GenerateMips(&gpu.view) };
         }
+        Ok(())
     }
 
     /// `rect`の範囲に、テクスチャと同じ形式で同じ大きさの`image`を書き込む。
     ///
     /// 先に呼ばれた描画を待たないため、`rect`は、まだ描いていない描画に使われていない範囲でなければならない。
     /// ミップマップと、描画先としての画面には反映しない。
-    pub(super) fn write_unused(&self, graphics: &Graphics, rect: Rect, image: &BaseImage) {
+    pub(super) fn write_unused(
+        &self,
+        graphics: &Graphics,
+        rect: Rect,
+        image: &BaseImage,
+    ) -> Result<(), GraphicsError> {
         assert_eq!(self.format, TextureFormat::Normal(image.color_data()));
         assert_eq!(
             (rect.width(), rect.height()),
             (image.width(), image.height())
         );
         let data = (image.data(), image.pitch());
-        self.update(graphics, (0, 0), Some(rect), data);
+        self.update(graphics, (0, 0), Some(rect), data)
     }
 
     /// 1つの面の1つのミップマップに、`data`を書き込む。`rect`が`None`なら、全体に書き込む。
@@ -588,7 +833,8 @@ impl GraphTexture {
         (surface, mip_map): (u32, u32),
         rect: Option<Rect>,
         (data, pitch): (&[u8], usize),
-    ) {
+    ) -> Result<(), GraphicsError> {
+        let gpu = self.gpu()?;
         let (width, height) = match rect {
             Some(rect) => (rect.width(), rect.height()),
             None => (
@@ -611,10 +857,10 @@ impl GraphTexture {
         let region = rect.map(d3d11_box);
         // SAFETY: 面とミップマップはテクスチャにあり、書き込む領域はその内側にある。
         // `data`は、`pitch`バイトごとに、領域のすべての行を持つ。
-        // `self.texture`は、必ずマルチサンプルでない`USAGE_DEFAULT`のテクスチャである。
+        // `gpu.texture`は、必ずマルチサンプルでない`USAGE_DEFAULT`のテクスチャである。
         unsafe {
             graphics.context().UpdateSubresource(
-                &self.texture,
+                &gpu.texture,
                 surface * self.mip_map_count + mip_map,
                 region.as_ref().map(std::ptr::from_ref),
                 data.as_ptr().cast(),
@@ -622,6 +868,7 @@ impl GraphTexture {
                 0,
             );
         }
+        Ok(())
     }
 
     /// 先に呼ばれた描画を済ませ、最初の面の`rect`の画素を読み込む。
@@ -631,7 +878,7 @@ impl GraphTexture {
             return Err(image_error(ImageError::UnsupportedFormat));
         };
         self.prepare_read(graphics)?;
-        read_texture(graphics, &self.texture, 0, rect, color_data)
+        read_texture(graphics, &self.gpu()?.texture, 0, rect, color_data)
     }
 
     /// 先に呼ばれた描画を済ませ、すべての面とミップマップの画素を読み込む。
@@ -640,6 +887,7 @@ impl GraphTexture {
             return Err(image_error(ImageError::UnsupportedFormat));
         };
         self.prepare_read(graphics)?;
+        let gpu = self.gpu()?;
         let (width, height, mip_map_count) = (self.width, self.height, self.mip_map_count);
         let bytes =
             TextureImage::data_size(self.format, width, height, mip_map_count, self.cube_map)
@@ -651,7 +899,7 @@ impl GraphTexture {
             let mip_map = subresource % mip_map_count;
             let (width, height) = ((width >> mip_map).max(1), (height >> mip_map).max(1));
             let rect = Rect::new(0, 0, width as i32, height as i32);
-            let image = read_texture(graphics, &self.texture, subresource, rect, color_data)?;
+            let image = read_texture(graphics, &gpu.texture, subresource, rect, color_data)?;
             for row in image.rows() {
                 data.extend_from_slice(row);
             }
@@ -670,7 +918,7 @@ impl GraphTexture {
     /// 先に呼ばれた描画を済ませ、描いた内容を`texture`に反映する。
     fn prepare_read(&self, graphics: &Graphics) -> Result<(), GraphicsError> {
         graphics.render_vertex()?;
-        if let Some(screen) = &self.screen {
+        if let Some(screen) = &self.gpu()?.screen {
             // 現在の描画先なら、まだ反映していない内容がある。
             screen.resolve(&graphics.device);
         }
@@ -707,11 +955,10 @@ impl GraphTexture {
         graphics.render_vertex()?;
         for surface in 0..surface_num {
             let data = (image.data(), image.pitch());
-            self.update(graphics, (surface, 0), Some(rect), data);
+            self.update(graphics, (surface, 0), Some(rect), data)?;
         }
         self.copy_to_screen(graphics, rect)?;
-        self.finish(graphics);
-        Ok(())
+        Ok(self.finish(graphics)?)
     }
 }
 
@@ -767,6 +1014,7 @@ fn copy_texture(
     };
     let context = graphics.context();
     let region = d3d11_box(rect);
+    graphics.device.check("Map")?;
     let mut staging = None;
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: `desc`は有効で、`staging`と`mapped`は書き込み可能である。
@@ -815,6 +1063,11 @@ impl GraphResource {
     pub(super) fn uses_whole_texture(&self) -> bool {
         self.area == self.texture.area()
     }
+
+    /// 描画先にできる画像か。
+    pub(super) fn is_draw_valid(&self) -> bool {
+        self.uses_whole_texture() && self.texture.is_screen()
+    }
 }
 
 impl Graph {
@@ -838,6 +1091,9 @@ impl Graph {
                 texture,
                 area,
                 file_path: RefCell::new(file_path),
+                lost_flag: RefCell::default(),
+                deletes_on_device_lost: Cell::default(),
+                deleted: Cell::default(),
             },
         ))
     }
@@ -852,8 +1108,18 @@ impl Graph {
         Self::new(inner, Rc::new(texture), area, file_path)
     }
 
+    /// 資源を返す。デバイスが失われたときに捨てた画像なら`Error`を返す。
     pub(super) fn get(&self, inner: &Inner) -> Result<&GraphResource, Error> {
-        self.0.get(inner)
+        let resource = self.0.get(inner)?;
+        if resource.deleted.get() {
+            return Err(GraphicsError::GraphDeleted.into());
+        }
+        Ok(resource)
+    }
+
+    /// デバイスが失われたときに捨てたか。
+    pub(crate) fn is_deleted(&self) -> bool {
+        self.resource().deleted.get()
     }
 
     /// アルファを不透明度として使う画像か。
@@ -867,10 +1133,16 @@ impl Graph {
     }
 
     /// 描画先にできる画像なら、描画先としての資源を返す。テクスチャの一部だけを使う画像は、描画先にできない。
-    pub(super) fn screen(&self, inner: &Inner) -> Result<Option<&Screen>, Error> {
+    pub(super) fn screen(&self, inner: &Inner) -> Result<Option<Screen>, Error> {
         let resource = self.get(inner)?;
-        let whole = resource.uses_whole_texture();
-        Ok(resource.texture.screen.as_ref().filter(|_| whole))
+        if !resource.is_draw_valid() {
+            return Ok(None);
+        }
+        if resource.texture.gpu.borrow().is_none() {
+            // デバイスを作り直せていなければ、そのことを伝える。
+            inner.graphics.get()?;
+        }
+        Ok(resource.texture.screen()?)
     }
 
     /// 画像の全体を`image`に書き換える。`image`は、画像と同じ大きさでなければならない。
@@ -891,12 +1163,9 @@ impl Graph {
     }
 
     #[cfg(feature = "testing")]
-    pub(crate) fn texture(
-        &self,
-        inner: &Inner,
-    ) -> Result<(&ID3D11Texture2D, TextureFormat), Error> {
+    pub(crate) fn texture(&self, inner: &Inner) -> Result<(ID3D11Texture2D, TextureFormat), Error> {
         let texture = &self.get(inner)?.texture;
-        Ok((&texture.texture, texture.format))
+        Ok((texture.gpu()?.texture.clone(), texture.format))
     }
 }
 
@@ -928,6 +1197,7 @@ fn create_texture(
                 },
             },
         });
+    graphics.device.check("CreateTexture2D")?;
     let device = &graphics.device.device;
     let mut texture = None;
     let mut view = None;

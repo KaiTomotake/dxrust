@@ -180,7 +180,7 @@ impl MapSource<'_> {
             .filter_mode
             .unwrap_or_else(|| filter_draw_mode(info.filter_mode));
         Ok(Some(MapImage {
-            view: texture.view.clone(),
+            view: texture.gpu()?.view.clone(),
             sampler: SamplerKey {
                 draw_mode,
                 max_anisotropy: match draw_mode {

@@ -40,7 +40,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// 前の復号の失敗の後で、今のフレームを復号し直せないときは[`MovieError::Decode`](crate::MovieError::Decode)。
+    /// - 前の復号の失敗の後で、今のフレームを復号し直せないときは[`MovieError::Decode`](crate::MovieError::Decode)。
+    /// - 動画の画像を、デバイスが失われたときに捨てていれば[`GraphicsError::GraphDeleted`](crate::GraphicsError::GraphDeleted)。
     pub fn play_movie_to_graph(&self, movie: &Movie, play_type: PlayType) -> Result<(), Error> {
         let inner = self.enter();
         let looping = play_type == PlayType::Loop;

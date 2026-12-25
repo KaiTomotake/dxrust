@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::{CharSet, Font, FontDrawType, FontOptions, FontResource, FontType};
-use crate::{CoreError, Dx, DxBuilder, Error, app::Inner};
+use crate::{CoreError, Dx, DxBuilder, Error, app::Inner, callback::PanicStore};
 
 /// 初期化前の、フォントの設定。
 #[derive(Debug, Clone, Default)]
@@ -53,9 +53,10 @@ impl FontState {
     }
 
     /// 持っているフォントを手放す。
-    pub(crate) fn release(&self) {
-        self.default_font.take();
-        self.user_font.take();
+    pub(crate) fn release(&self, panics: &PanicStore) {
+        // フォントの画像の破棄は、利用者の作成元を破棄することがある。
+        panics.catch(|| drop(self.default_font.take()));
+        panics.catch(|| drop(self.user_font.take()));
     }
 
     /// 既定のフォントの設定を変える。変わらなければ、作ったフォントを残す。

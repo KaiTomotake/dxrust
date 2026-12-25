@@ -492,6 +492,10 @@ impl FilterDest {
                 let reason = "最初の面の、最も大きいミップマップのほかは指定できません";
                 Err(CoreError::invalid_argument("dest", reason).into())
             }
+            DrawScreen::External(_) => {
+                let reason = "Direct3D 11のビューは指定できません";
+                Err(CoreError::invalid_argument("dest", reason).into())
+            }
             DrawScreen::Graph(dest) => {
                 let dest = dest.get(inner)?;
                 check_not_cube_map("dest", dest)?;
@@ -613,7 +617,7 @@ impl Graphics {
         // Direct3D 11は、同じテクスチャの読み取りと描画を同時にできない。
         let reads_dest = Rc::ptr_eq(source, dest)
             || matches!(&pass.sub_texture, Some(SubTexture::Graph(graph)) if Rc::ptr_eq(graph, dest));
-        if let Some(screen) = dest.screen.as_ref().filter(|_| !reads_dest) {
+        if let Some(screen) = &dest.screen()?.filter(|_| !reads_dest) {
             self.draw_pass(source, region, screen, pass, blend_mode)?;
             return Ok(());
         }
@@ -621,10 +625,7 @@ impl Graphics {
         let area = region.dest;
         let channel_type = work_channel_type(dest.format).map_err(image_error)?;
         let work = self.filter_work(Work::Dest, area.width(), area.height(), channel_type)?;
-        let screen = work
-            .screen
-            .as_ref()
-            .ok_or(image_error(ImageError::UnsupportedFormat))?;
+        let screen = &(work.screen()?).ok_or(image_error(ImageError::UnsupportedFormat))?;
         if pass.discards || blend_mode == GraphFilterBltBlendMode::Alpha {
             // 書き込まない画素と、混ぜる画素のために、先に元の内容を写す。
             self.blt(dest, area, &work, (0, 0))?;
@@ -650,22 +651,22 @@ impl Graphics {
             GraphFilterBltBlendMode::NoBlend => BlendMode::NoBlend,
             GraphFilterBltBlendMode::Alpha => BlendMode::Alpha,
         };
+        let source_view = &source.gpu()?.view;
+        let sub_view = match &pass.sub_texture {
+            Some(SubTexture::Graph(graph)) => Some(graph.gpu()?.view.clone()),
+            Some(SubTexture::Depth(view)) => Some(view.clone()),
+            None => None,
+        };
         let effect = Effect {
             shader: pass.shader,
             constants: pass.constants,
-            sub_textures: [
-                pass.sub_texture.as_ref().map(|texture| match texture {
-                    SubTexture::Graph(graph) => &graph.view,
-                    SubTexture::Depth(view) => view,
-                }),
-                None,
-            ],
+            sub_textures: [sub_view.as_ref(), None],
             sub_sampler: pass.sub_sampler,
             draw_mode: pass.draw_mode,
             blend: blend_mode.preset().blend,
         };
         let blit = Blit {
-            texture: &source.view,
+            texture: source_view,
             size: (source.width, source.height),
             source: region.source,
             dest: region.dest,

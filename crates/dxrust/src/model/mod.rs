@@ -219,6 +219,12 @@ impl Resource for ModelResource {
         }
         Ok(())
     }
+
+    fn release_device(&self) {
+        // どちらも、次に描くときに作り直す。
+        self.base.buffers.clear();
+        self.shapes.borrow_mut().release_buffers();
+    }
 }
 
 impl Model {

@@ -184,6 +184,17 @@ pub enum GraphicsError {
     /// ドライバーの更新や取り外しなどで、グラフィックスデバイスが失われました。
     #[error("グラフィックスデバイスが失われました")]
     DeviceLost(#[source] OsError),
+    /// 描画の処理の途中に呼ばれたコールバックの中では、グラフィックスデバイスを作り直せません。
+    #[error("描画の処理の途中では、グラフィックスデバイスを作り直せません")]
+    DeviceInUse,
+    /// グラフィックスデバイスを作り直したときに、画像を捨てました。
+    ///
+    /// [`Dx::set_device_lost_delete_graph_flag`](crate::Dx::set_device_lost_delete_graph_flag)を参照してください。
+    #[error("グラフィックスデバイスを作り直したときに捨てた画像です")]
+    GraphDeleted,
+    /// 別のグラフィックスデバイスで作ったDirect3D 11のオブジェクトを渡しました。
+    #[error("別のグラフィックスデバイスで作ったオブジェクトです")]
+    DeviceMismatch,
     /// シェーダーをコンパイルできません。
     #[error("シェーダーをコンパイルできません: {message}")]
     ShaderCompile {

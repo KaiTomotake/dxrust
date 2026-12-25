@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D11::D3D11_FLOAT32_TO_INTEGER_TOLERANCE_IN_
 use super::{
     Graphics,
     batch::rectangle,
-    graph::{Graph, image_error, read_texture},
+    graph::{Graph, image_error, read_texture, texture_format},
     graph_options::GraphOptions,
     paint::{Span, connected_spans},
     render_target::{DrawScreen, check_rect, moved_rect},
@@ -61,16 +61,17 @@ pub enum ImageSaveType {
 }
 
 impl DrawScreen {
-    /// 画素の形式。
-    fn color_data(&self) -> Result<ColorData, ImageError> {
-        let graph = match self {
+    /// 画素の形式。`screen`は、描画先の資源。
+    fn color_data(&self, screen: &Screen) -> Result<ColorData, ImageError> {
+        let format = match self {
             Self::Back | Self::Front => return Ok(ChannelFormat::new(4, ChannelType::U8)?.into()),
-            Self::Graph(graph) => graph,
-            Self::GraphSurface(surface) => &surface.graph,
+            Self::Graph(graph) => Some(graph.resource().texture.format),
+            Self::GraphSurface(surface) => Some(surface.graph.resource().texture.format),
+            Self::External(_) => texture_format(screen.format()),
         };
-        match graph.resource().texture.format {
-            TextureFormat::Normal(color_data) => Ok(color_data),
-            TextureFormat::Compressed(_) => Err(ImageError::UnsupportedFormat),
+        match format {
+            Some(TextureFormat::Normal(color_data)) => Ok(color_data),
+            _ => Err(ImageError::UnsupportedFormat),
         }
     }
 }
@@ -91,7 +92,10 @@ impl Graphics {
     pub(super) fn read_draw_screen(&self, rect: Rect) -> Result<BaseImage, Error> {
         let screen = self.read_screen()?;
         check_rect(screen.size(), rect)?;
-        let color_data = self.draw_screen().color_data().map_err(image_error)?;
+        let color_data = self
+            .draw_screen()
+            .color_data(&screen)
+            .map_err(image_error)?;
         read_texture(
             self,
             &screen.texture,
@@ -336,7 +340,7 @@ impl Dx {
         if dest.cube_map {
             return invalid("キューブマップは使えません");
         }
-        if dest.texture == screen.texture {
+        if dest.gpu()?.texture == screen.texture {
             return invalid("現在の描画先と同じテクスチャの画像には写せません");
         }
         if resource.size() != (rect.width(), rect.height()) {
@@ -344,7 +348,7 @@ impl Dx {
         }
         let area = resource.area.pixels;
         let position = (area.left, area.top);
-        let Some(dest_screen) = &dest.screen else {
+        let Some(dest_screen) = &dest.screen()? else {
             let image = graphics.read_draw_screen(rect)?;
             return graphics.write_converted(image, dest, position);
         };
@@ -404,7 +408,7 @@ impl Dx {
     ) -> Result<(), Error> {
         let graphics = self.enter().graphics.get()?;
         let mut image = graphics.read_draw_screen(rect)?;
-        if !graphics.draw_screen().is_graph() {
+        if graphics.draw_screen().is_main() {
             image
                 .convert_color_data(ColorData::XRGB8)
                 .map_err(image_error)?;

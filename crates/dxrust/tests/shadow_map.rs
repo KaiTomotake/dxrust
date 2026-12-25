@@ -11,6 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use common::{
     assert_pixels,
+    device::recover,
     graph::{Rgba, alpha_graph, clear, color, opaque_graph, screen},
     scene::{FACING, HEIGHT, WIDTH, builder, ortho, set_ortho_camera, set_perspective_camera, v},
     shader,
@@ -2101,4 +2102,25 @@ fn 記録した範囲から極端に遠いカメラでは影が付かない() {
     draw_quad_with(&dx, corners, FLOOR_COLOR, None, false).unwrap();
     assert_color(screen(&dx).pixel(9, 9), flat_color(1.0), (9, 9));
     dx.end().unwrap();
+}
+
+#[test]
+fn デバイスを作り直しても使うシャドウマップの設定が残る() {
+    let _lock = common::lock();
+    let dx = init();
+    let _sun = add_sun(&dx, DIRECTION, 1.0);
+    let map = make_map(&dx);
+    dx.set_use_shadow_map(1, Some(&map)).unwrap();
+    let record = || {
+        dx.shadow_map_draw(&map, || draw_occluder(&dx, ZERO))
+            .unwrap();
+        draw(&dx, || draw_floor(&dx, ZERO))
+    };
+    let lit = draw(&dx, || draw_floor(&dx, ZERO));
+    let shadowed = record();
+    assert_ne!(shadowed, lit);
+    recover(&dx);
+    // シャドウマップの内容は消える。
+    assert_eq!(draw(&dx, || draw_floor(&dx, ZERO)), lit);
+    assert_eq!(record(), shadowed);
 }

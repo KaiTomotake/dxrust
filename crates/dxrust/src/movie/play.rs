@@ -5,7 +5,7 @@ use std::path::Path;
 use dxrust_core::{PlayType, Rect};
 
 use super::Movie;
-use crate::{CheckInput, CoreError, DrawScreen, Dx, Error};
+use crate::{CheckInput, CoreError, DrawScreen, Dx, Error, graphics::ignore_device_lost};
 
 /// [`Dx::play_movie`]の再生を、利用者が中断できるかを表します。DxLibの`DX_MOVIEPLAYTYPE_…`に当たります。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,8 +88,10 @@ impl Dx {
         let mut released = !hit()?;
         self.play_movie_to_graph(movie, PlayType::Back)?;
         while self.movie_state_to_graph(movie)? {
-            self.clear_draw_screen()?;
-            self.draw_extend_graph(rect, movie.graph(), false)?;
+            let drawn = self
+                .clear_draw_screen()
+                .and_then(|()| self.draw_extend_graph(rect, movie.graph(), false));
+            ignore_device_lost(drawn)?;
             self.screen_flip()?;
             if !self.process_message()? {
                 break;

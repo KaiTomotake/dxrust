@@ -1,5 +1,7 @@
 //! グラフィックスアダプターの選択と、Direct3D 11デバイスの作成。
 
+use std::cell::RefCell;
+
 use dxrust_core::Error as CoreError;
 use windows::{
     Win32::{
@@ -24,10 +26,12 @@ use windows::{
                 D3D11_SDK_VERSION,
                 D3D11CreateDevice,
                 ID3D11Device,
+                ID3D11DeviceChild,
                 ID3D11DeviceContext1,
             },
             Dxgi::{
                 CreateDXGIFactory1,
+                DXGI_ERROR_DEVICE_REMOVED,
                 DXGI_ERROR_NOT_FOUND,
                 DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
                 IDXGIAdapter,
@@ -193,6 +197,33 @@ impl DeviceConfig {
     }
 }
 
+/// デバイスを作り直すときに入れ替える、デバイスに属するもの。
+pub(super) struct DeviceCell<T>(RefCell<Option<T>>);
+
+impl<T> From<T> for DeviceCell<T> {
+    fn from(value: T) -> Self {
+        Self(RefCell::new(Some(value)))
+    }
+}
+
+impl<T: Clone> DeviceCell<T> {
+    /// 借用を残さないように、複製を返す。手放している間は、`Error`を返す。
+    pub(super) fn get(&self) -> Result<T, GraphicsError> {
+        (self.0.borrow().clone()).ok_or(GraphicsError::DeviceLost(OsError::new(
+            "デバイスの作り直し",
+            DXGI_ERROR_DEVICE_REMOVED,
+        )))
+    }
+
+    pub(super) fn set(&self, value: T) {
+        self.0.replace(Some(value));
+    }
+
+    pub(super) fn clear(&self) {
+        self.0.replace(None);
+    }
+}
+
 /// Direct3D 11のデバイスと、その作成に使ったもの。
 pub(crate) struct Device {
     pub(crate) device: ID3D11Device,
@@ -205,9 +236,45 @@ pub(crate) struct Device {
     pub(super) bgra: bool,
     /// Zバッファに、手前が1、奥が0の値を書き込むか。
     pub(super) reversed_z: bool,
+    /// 試験で、失われたことにしたときのエラーコード。
+    #[cfg(feature = "testing")]
+    pub(crate) lost: std::cell::Cell<Option<windows::core::HRESULT>>,
 }
 
 impl Device {
+    /// 失われたデバイスで失敗する関数を呼ぶ前に呼ぶ。試験で失われたことにしていれば、その関数の代わりに失敗させる。
+    ///
+    /// デバイスを本当に失わせる公開APIがないため、復旧の試験に使う。
+    #[inline]
+    pub(super) fn check(&self, operation: &'static str) -> Result<(), OsError> {
+        #[cfg(feature = "testing")]
+        if let Some(code) = self.lost.get() {
+            return Err(OsError::new(operation, code));
+        }
+        let _ = operation;
+        Ok(())
+    }
+
+    /// デバイスが失われていれば`Error`を返す。描画も表示もしていない間に失われたことを調べるために使う。
+    pub(super) fn check_removed(&self) -> Result<(), GraphicsError> {
+        const OPERATION: &str = "ID3D11Device::GetDeviceRemovedReason";
+        self.check(OPERATION)?;
+        // SAFETY: 引数はなく、デバイスは有効である。
+        unsafe { self.device.GetDeviceRemovedReason() }
+            .map_err(|error| GraphicsError::DeviceLost(OsError::new(OPERATION, error.code())))
+    }
+
+    /// `child`が、別のデバイスで作られていれば`Error`を返す。
+    pub(super) fn check_owner(&self, child: &ID3D11DeviceChild) -> Result<(), GraphicsError> {
+        // SAFETY: 引数はなく、`child`は有効である。
+        let device = unsafe { child.GetDevice() }.os("ID3D11DeviceChild::GetDevice")?;
+        if device == self.device {
+            Ok(())
+        } else {
+            Err(GraphicsError::DeviceMismatch)
+        }
+    }
+
     /// 手前が0、奥が1のZ値を、Zバッファの値にする。
     pub(super) fn depth(&self, z: f32) -> f32 {
         if self.reversed_z { 1.0 - z } else { z }
@@ -306,6 +373,8 @@ impl Device {
             warp,
             bgra: config.bgra,
             reversed_z: config.reversed_z,
+            #[cfg(feature = "testing")]
+            lost: std::cell::Cell::default(),
         })
     }
 

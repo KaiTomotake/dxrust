@@ -9,7 +9,14 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use crate::{Dx, Error, app::Inner, com::Com, instance::InstanceId};
+use crate::{
+    Dx,
+    Error,
+    app::Inner,
+    com::Com,
+    graphics::{Graphics, Restoring},
+    instance::InstanceId,
+};
 
 /// ハンドルの種類です。[`Dx::handle_num`]と[`Dx::dump_handle_info`]に渡します。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,6 +91,24 @@ pub(crate) trait Resource: 'static {
 
     /// ログに出す情報を書く。
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+
+    /// デバイスが失われたときに、捨てたか。捨てたハンドルは、数えない。
+    fn is_deleted(&self) -> bool {
+        false
+    }
+
+    /// グラフィックスデバイスを作り直す前に、デバイスに属するものを手放す。2回以上続けて呼ばれることがある。
+    fn release_device(&self) {}
+
+    /// 手放したものを、`graphics`のデバイスで作り直す。内容は、すぐに戻せるものだけを戻す。
+    fn restore_device(&self, _graphics: &Graphics) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// すべてのハンドルに`restore_device`を呼んだ後で、残りの内容を戻す。利用者のコードを呼ぶことがある。
+    fn restore_contents(&self, _restoring: &Restoring<'_>) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// 作られているハンドルの一覧。ハンドルは`Dx`より後に破棄されることがあるため、共有する。
@@ -96,7 +121,7 @@ pub(crate) struct HandleList {
 
 struct HandleInfo {
     handle_type: HandleType,
-    resource: Weak<dyn DumpInfo>,
+    resource: Weak<dyn AnyResource>,
 }
 
 /// `HandleList`の1つの項目。破棄すると、一覧から取り除く。
@@ -123,18 +148,49 @@ impl Drop for HandleEntry {
     }
 }
 
-/// 資源の型によらずに、ログに出す情報を得る。
-trait DumpInfo {
+/// 型によらずに扱う資源。関数は、[`Resource`]と同じ。
+pub(crate) trait AnyResource {
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+    fn is_deleted(&self) -> bool;
+    fn release_device(&self);
+    fn restore_device(&self, graphics: &Graphics) -> Result<(), Error>;
+    fn restore_contents(&self, restoring: &Restoring<'_>) -> Result<(), Error>;
 }
 
-impl<T: Resource> DumpInfo for Shared<T> {
+impl<T: Resource> AnyResource for Shared<T> {
     fn dump_info(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.resource.dump_info(f)
     }
+
+    fn is_deleted(&self) -> bool {
+        self.resource.is_deleted()
+    }
+
+    fn release_device(&self) {
+        self.resource.release_device();
+    }
+
+    fn restore_device(&self, graphics: &Graphics) -> Result<(), Error> {
+        self.resource.restore_device(graphics)
+    }
+
+    fn restore_contents(&self, restoring: &Restoring<'_>) -> Result<(), Error> {
+        self.resource.restore_contents(restoring)
+    }
 }
 
-struct Dump<'a>(&'a dyn DumpInfo);
+impl HandleList {
+    /// すべてのハンドルの資源を、作った順に返す。処理の間は、一覧の借用を残さない。
+    pub(crate) fn resources(&self) -> Vec<Rc<dyn AnyResource>> {
+        let entries = self.entries.borrow();
+        entries
+            .values()
+            .filter_map(|info| info.resource.upgrade())
+            .collect()
+    }
+}
+
+struct Dump<'a>(&'a dyn AnyResource);
 
 impl fmt::Display for Dump<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -251,6 +307,10 @@ impl Dx {
         entries
             .values()
             .filter(|info| info.handle_type == handle_type)
+            .filter(|info| {
+                let resource = info.resource.upgrade();
+                resource.is_some_and(|resource| !resource.is_deleted())
+            })
             .count()
     }
 
@@ -273,6 +333,7 @@ impl Dx {
             .iter()
             .filter(|(_, info)| info.handle_type == handle_type)
             .filter_map(|(id, info)| Some((*id, info.resource.upgrade()?)))
+            .filter(|(_, resource)| !resource.is_deleted())
             .collect();
         for (id, resource) in &resources {
             inner

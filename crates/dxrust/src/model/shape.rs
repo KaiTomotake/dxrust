@@ -40,6 +40,11 @@ impl ModelShapes {
             deformed: Rc::default(),
         }
     }
+
+    /// 変形した頂点と、そのバッファを手放す。
+    pub(super) fn release_buffers(&mut self) {
+        self.deformed = Rc::default();
+    }
 }
 
 impl ModelResource {
