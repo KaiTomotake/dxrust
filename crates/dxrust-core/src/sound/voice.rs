@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 
 use super::{
-    level::gains,
+    level::{amplitude, gains, pan_gains},
     loop_area::LoopArea,
     route::{PlayPlan, Route},
     source::{MAX_CHANNELS, SampleSource},
+    spatial::{Emitter, LowPass, SoundListener, doppler, hear},
 };
 
 /// 供給元から一度に読むサンプル数。
@@ -37,7 +38,7 @@ pub enum SoundCurrentTimeType {
 }
 
 /// 音量などの設定。再生ごとに変えられる。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Params {
     /// チャンネルごとの音量(100分の1デシベル)。
     pub(super) volumes: Vec<i32>,
@@ -45,7 +46,66 @@ pub(super) struct Params {
     pub(super) pan: i32,
     /// 再生する周波数(Hz)。
     pub(super) frequency: u32,
+    /// 3D音響の音源。3D音響で鳴らす音だけで使う。
+    pub(super) emitter: Emitter,
 }
+
+/// 混ぜる処理に渡す、すべての音に共通の値。
+#[derive(Clone, Copy)]
+pub(super) struct MixContext<'a> {
+    /// 混ぜる範囲の先頭のフレームの番号。
+    pub(super) frame: u64,
+    pub(super) out_rate: u32,
+    /// `true`なら、位置を進めない。
+    pub(super) paused: bool,
+    pub(super) listener: &'a SoundListener,
+}
+
+/// 3D音響で鳴らすための状態。
+#[derive(Default)]
+struct Spatial {
+    /// 直前に混ぜた範囲の終わりでの聞こえ方。次の範囲では、ここから滑らかに変える。
+    last: Option<Heard>,
+    low_pass: LowPass,
+    reverb_low_pass: LowPass,
+}
+
+/// 標本に掛ける値。
+#[derive(Debug, Clone, Copy)]
+struct Heard {
+    gains: [f32; 2],
+    reverb: f32,
+    /// 低域通過フィルターに渡す値。
+    low_pass: f32,
+    reverb_low_pass: f32,
+}
+
+impl Heard {
+    fn new(listener: &SoundListener, params: &Params) -> Self {
+        let hearing = hear(listener, &params.emitter);
+        let pan = pan_gains(params.pan);
+        Self {
+            gains: [0, 1].map(|side| hearing.gains[side] as f32 * pan[side]),
+            reverb: hearing.reverb as f32,
+            low_pass: LowPass::frequency(hearing.low_pass),
+            reverb_low_pass: LowPass::frequency(hearing.reverb_low_pass),
+        }
+    }
+
+    /// `self`から`to`までを`ratio`で補間する。
+    fn lerp(&self, to: &Self, ratio: f32) -> Self {
+        let lerp = |from: f32, to: f32| from + (to - from) * ratio;
+        Self {
+            gains: [0, 1].map(|side| lerp(self.gains[side], to.gains[side])),
+            reverb: lerp(self.reverb, to.reverb),
+            low_pass: lerp(self.low_pass, to.low_pass),
+            reverb_low_pass: lerp(self.reverb_low_pass, to.reverb_low_pass),
+        }
+    }
+}
+
+/// これより大きい標本は、フィルターの計算があふれないように、この大きさに収める。
+const MAX_SPATIAL_INPUT: f32 = 1e9;
 
 /// 位置の記録。`frame`番目の出力の時点の状態を表す。
 #[derive(Debug, Clone)]
@@ -77,10 +137,12 @@ pub(super) struct Voice {
     /// 次にループの終わりに達したときに、再生を終える。
     stop_at_loop_end: bool,
     snapshots: VecDeque<Snapshot>,
+    /// 3D音響で鳴らさない音では`None`。
+    spatial: Option<Spatial>,
 }
 
 impl Voice {
-    pub(super) fn new(source: Box<dyn SampleSource>, params: Params) -> Self {
+    pub(super) fn new(source: Box<dyn SampleSource>, params: Params, is_3d: bool) -> Self {
         Self {
             reader: Reader::new(source),
             params,
@@ -90,7 +152,17 @@ impl Voice {
             looping: false,
             stop_at_loop_end: false,
             snapshots: VecDeque::new(),
+            spatial: is_3d.then(Spatial::default),
         }
+    }
+
+    /// ドップラー効果を含めて、実際に再生する周波数。
+    pub(super) fn heard_frequency(&self, params: &Params, listener: &SoundListener) -> u32 {
+        if self.spatial.is_none() {
+            return params.frequency;
+        }
+        let frequency = f64::from(params.frequency) * doppler(listener, &params.emitter);
+        (frequency.round() as u32).max(params.frequency.min(1))
     }
 
     pub(super) fn is_playing(&self) -> bool {
@@ -144,6 +216,9 @@ impl Voice {
         self.state = State::Playing;
         self.looping = looping;
         self.stop_at_loop_end = false;
+        if let Some(spatial) = &mut self.spatial {
+            *spatial = Spatial::default();
+        }
         self.move_to(position, frame);
     }
 
@@ -185,24 +260,30 @@ impl Voice {
     }
 
     /// `position`から再生するときの予定。`looping`は、全体を繰り返すか。
-    pub(super) fn plan_from(&self, position: u64, area: LoopArea, looping: bool) -> PlayPlan {
+    pub(super) fn plan_from(
+        &self,
+        position: u64,
+        area: LoopArea,
+        looping: bool,
+        listener: &SoundListener,
+    ) -> PlayPlan {
         PlayPlan {
             position,
             route: self.reader.route(area, looping, false),
-            frequency: self.params.frequency,
+            frequency: self.heard_frequency(&self.params, listener),
         }
     }
 
     /// 今の状態からの予定。止まっていれば、続きから再生するときのもの。
-    pub(super) fn plan(&self, area: LoopArea) -> PlayPlan {
-        let mut plan = self.plan_from(self.resume_position(), area, self.looping);
+    pub(super) fn plan(&self, area: LoopArea, listener: &SoundListener) -> PlayPlan {
+        let mut plan = self.plan_from(self.resume_position(), area, self.looping, listener);
         plan.route.leaving = self.stop_at_loop_end && self.is_playing();
         plan
     }
 
     /// 今の状態からの予定を、供給元に伝える。
-    pub(super) fn announce(&mut self, area: LoopArea) {
-        let plan = self.plan(area);
+    pub(super) fn announce(&mut self, area: LoopArea, listener: &SoundListener) {
+        let plan = self.plan(area, listener);
         self.reader.announce(plan);
     }
 
@@ -221,15 +302,20 @@ impl Voice {
 
     /// `output`に音を加え、位置を進める。`output`は、左右の標本の組が並ぶ。
     ///
-    /// `frame`は`output`の先頭のフレームの番号。`paused`なら、位置を進めない。
+    /// 3D音響で鳴らす音は、残響に送る音を`reverb`に加える。`reverb`の長さは、`output`と同じとする。
     pub(super) fn mix(
         &mut self,
         output: &mut [[f32; 2]],
+        mut reverb: Option<&mut [f32]>,
         area: LoopArea,
-        frame: u64,
-        out_rate: u32,
-        paused: bool,
+        context: MixContext<'_>,
     ) {
+        let MixContext {
+            frame,
+            out_rate,
+            paused,
+            listener,
+        } = context;
         if self.state != State::Playing {
             return;
         }
@@ -254,14 +340,20 @@ impl Voice {
                 });
             }
         }
-        let frequency = self.params.frequency;
+        let frequency = self.heard_frequency(&self.params, listener);
         self.record(frame, frequency, route.clone());
 
-        let gains = gains(
-            &self.params.volumes,
-            self.reader.channel_mask,
-            self.params.pan,
-        );
+        let gains = if self.spatial.is_some() {
+            sum_gains(&self.params.volumes)
+        } else {
+            gains(
+                &self.params.volumes,
+                self.reader.channel_mask,
+                self.params.pan,
+            )
+        };
+        let heard = Heard::new(listener, &self.params);
+        let count = output.len() as f32;
         let mut current = None;
         if finished.is_none() {
             for (index, output) in output.iter_mut().enumerate() {
@@ -272,12 +364,24 @@ impl Voice {
                     })
                 });
                 let ratio = (f64::from(self.phase) / f64::from(out_rate)) as f32;
-                for channel in 0..2 {
-                    output[channel] += if self.phase == 0 {
+                let sample = [0, 1].map(|channel| {
+                    if self.phase == 0 {
                         now[channel]
                     } else {
                         now[channel] + (next[channel] - now[channel]) * ratio
-                    };
+                    }
+                });
+                let sample = match &mut self.spatial {
+                    None => sample,
+                    Some(spatial) => {
+                        let from = spatial.last.unwrap_or(heard);
+                        let heard = from.lerp(&heard, (index + 1) as f32 / count);
+                        let reverb = reverb.as_deref_mut().map(|reverb| &mut reverb[index]);
+                        spatial.process(sample[0], &heard, reverb)
+                    }
+                };
+                for channel in 0..2 {
+                    output[channel] += sample[channel];
                 }
 
                 let phase = u64::from(self.phase) + u64::from(frequency);
@@ -297,12 +401,42 @@ impl Voice {
                 }
             }
         }
+        if let Some(spatial) = &mut self.spatial {
+            spatial.last = Some(heard);
+        }
         if let Some(count) = finished {
             let frame = frame + count;
             self.state = State::Finished(frame);
             self.record(frame, 0, route);
         }
-        self.announce(area);
+        self.announce(area, listener);
+    }
+}
+
+/// すべてのチャンネルの音を足し合わせて、1つ目の値にする倍率を求める。
+fn sum_gains(volumes: &[i32]) -> [[f32; 2]; MAX_CHANNELS] {
+    let mut gains = [[0.0; 2]; MAX_CHANNELS];
+    for (gain, &volume) in gains.iter_mut().zip(volumes) {
+        gain[0] = amplitude(volume);
+    }
+    gains
+}
+
+impl Spatial {
+    /// 1つの標本を左右に振り分け、残響に送る。
+    fn process(&mut self, sample: f32, heard: &Heard, reverb: Option<&mut f32>) -> [f32; 2] {
+        // フィルターに入れた非数や無限大は、その後のすべての音に残る。
+        let sample = if sample.is_finite() {
+            sample.clamp(-MAX_SPATIAL_INPUT, MAX_SPATIAL_INPUT)
+        } else {
+            0.0
+        };
+        if let Some(reverb) = reverb {
+            let sample = self.reverb_low_pass.process(sample, heard.reverb_low_pass);
+            *reverb += sample * heard.reverb;
+        }
+        let sample = self.low_pass.process(sample, heard.low_pass);
+        heard.gains.map(|gain| sample * gain)
     }
 }
 

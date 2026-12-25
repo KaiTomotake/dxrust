@@ -198,7 +198,7 @@ impl Dx {
             MusicData::midi(&file.fully_load()?)?
         } else {
             drop(file);
-            MusicData::Sound(self.load_sound_file(path, 1, SoundDataType::MemPress)?)
+            MusicData::Sound(self.load_sound_file(path, 1, SoundDataType::MemPress, false)?)
         };
         Ok(self.create_music(data))
     }
@@ -215,7 +215,12 @@ impl Dx {
         let data = if MidiSong::is_midi(file_image) {
             MusicData::midi(file_image)?
         } else {
-            MusicData::Sound(self.load_sound_image(file_image, 1, SoundDataType::MemPress)?)
+            MusicData::Sound(self.load_sound_image(
+                file_image,
+                1,
+                SoundDataType::MemPress,
+                false,
+            )?)
         };
         Ok(self.create_music(data))
     }

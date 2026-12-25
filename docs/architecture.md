@@ -481,6 +481,12 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 - 新しい供給元: 標本を自分で用意する音は、`SampleSource`を実装した型を`Mixer::add`に渡します。
   `SampleSource`は、音を出力するスレッドから、`Mixer`のロックを持ったまま呼ばれます。時間のかかる処理は
   別のスレッドで済ませておきます。
+- 3D音響: `Mixer::add_3d`で登録した音は、`Voice`が、`SoundListener`と音源の位置から求めた値(`spatial.rs`)で左右に
+  振り分けます。値は混ぜるたびに求め、前の値から滑らかに変えます。長さはメートルで、座標の単位からの変換は`dxrust`が行います。
+- 残響: 音ごとに1つの`Reverb`(`reverb.rs`)が、重ねて鳴らすすべての再生から送られた音を受け取ります。計算に使う`ReverbBuffer`は
+  大きいので、ロックを持たずに作り、`MixerSound::set_reverb`に渡します。鳴り終わった後も、残響が消えるまで計算を続けます。
+  `ReverbBuffer`は、聞こえる残響を設定するまで作りません。
+- 音程と長さの変更: 読み込むときに、`Dx::create_sound`が`change_pitch`を呼び、計算した標本に置き換えます。
 - 標本を追加しながら鳴らす音: `Mixer::add_player`で作る`SamplePlayer`を使います。位置の移動やループがある音には、
   `SampleSource`を使います。
 - 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundConfig::backend`に設定します。

@@ -92,6 +92,7 @@ impl Dx {
     ) -> Result<Sound, Error> {
         self.enter();
         check_buffer_num(buffer_num)?;
-        self.create_sound(soft_sound.to_pcm()?, buffer_num, None)
+        let is_3d = self.create_3d_sound();
+        self.create_sound(soft_sound.to_pcm()?, buffer_num, None, is_3d)
     }
 }
