@@ -1,7 +1,7 @@
 mod key16;
-mod layout;
+pub(crate) mod layout;
 mod read;
-mod reader;
+pub(crate) mod reader;
 mod write;
 
 pub use read::load_mv1;

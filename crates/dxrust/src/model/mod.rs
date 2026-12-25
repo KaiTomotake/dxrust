@@ -8,6 +8,7 @@ mod control;
 mod draw;
 mod frame;
 mod material;
+mod motion;
 mod shape;
 mod texture;
 
@@ -37,7 +38,6 @@ use dxrust_model::{
     SourceMesh,
     SourceModel,
     Texture,
-    load_mv1,
     save_mv1,
 };
 
@@ -52,6 +52,7 @@ use self::{
     control::ModelState,
     frame::FrameState,
     material::MaterialStates,
+    motion::{load_model_data, read_motions},
     shape::ModelShapes,
     texture::{ImageFiles, ModelTexture, ReadFile, TextureLoader, TextureState, new_texture},
 };
@@ -278,8 +279,16 @@ pub struct ModelVertex {
 impl Dx {
     /// 3Dモデルのファイルを読み込みます。`MV1LoadModel`に当たります。
     ///
-    /// 読める形式はMV1です。形式は、拡張子ではなく内容で決めます。
+    /// 読める形式はMV1、PMD、VMDです。形式は、拡張子ではなく内容で決めます。
     /// モデルの名前は、ファイルの名前から拡張子を除いたものになります。
+    ///
+    /// PMDでは、同じフォルダーから、モデルの名前に3桁の番号を付けたVMDファイルを探し、アニメーションとして読みます。
+    /// `player.pmd`なら、`player000.vmd`、`player001.vmd`のように、000番から順に、番号が途切れるまで読みます。
+    /// `player000L.vmd`のように、番号の後に`L`があれば、繰り返すアニメーションにします。
+    /// 別の名前のVMDファイルは、[`LoadModelOptions::anim_file_path`]で指定します。
+    /// PMDの物理演算の情報は読みません。
+    ///
+    /// VMDだけを読むと、カメラの動きを表すフレームとアニメーションだけを持つモデルになります。
     ///
     /// テクスチャの画像は、モデルのファイルがあるフォルダーを基準に探します。名前が`.bmp`で終わる画像がなければ、
     /// `.bin`に変えた名前も探します。画像のファイルを開けなければ、白い画像を使い、ログに記録します。
@@ -299,6 +308,7 @@ impl Dx {
     /// - ファイルを読めないとき: [`FileError`]
     /// - 対応する形式でないとき: [`ModelError::UnknownFormat`]
     /// - 内容が壊れているか、対応していない内容があるとき: [`ModelError::Corrupted`]、[`ModelError::Unsupported`]
+    /// - PMDの表情で動く頂点か、VMDの動きの長さや、IKの計算が多すぎるとき: [`ModelError::TooLarge`]
     /// - テクスチャの画像のファイルを開いた後で読めないとき: [`FileError`]
     /// - テクスチャの画像の内容が不正なときと、大きすぎるとき: [`Dx::load_graph`]と同じエラー
     /// - BC7の画像を、アルファの画像、反転、高さから法線への変換と組み合わせたとき:
@@ -338,7 +348,11 @@ impl Dx {
         self.check_create_model(options)?;
         let file_image = self.file_read_fully_load(path)?;
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        let data = load_mv1(&file_image, &name, options)?;
+        let data = load_model_data(&file_image, &name, options, || {
+            let mut motions = self.load_option_motions(options)?;
+            motions.extend(self.load_motions(path)?);
+            Ok(motions)
+        })?;
         // 独自の読み込み関数だけが扱える、フルパスにできない名前は、そのまま使う。
         let full_path = self
             .convert_full_path(path, None)
@@ -354,6 +368,9 @@ impl Dx {
     /// `read_file`は、テクスチャの画像のファイルの内容を返す関数です。モデルに記録された名前をそのまま渡します。
     /// `None`を返すと、[`Dx::load_model`]でファイルを開けないときと同じように扱います。
     /// アルファの画像を探すために、記録されていない名前でも呼びます。
+    ///
+    /// PMDでは、一緒に使うVMDファイルを読むために、`000L.vmd`、なければ`000.vmd`という名前で呼びます。
+    /// 内容を返せば、`001L.vmd`のように、次の番号でも呼びます。
     ///
     /// モデルの名前は空になります。
     ///
@@ -382,7 +399,11 @@ impl Dx {
         options: &LoadModelOptions,
     ) -> Result<Model, Error> {
         self.check_create_model(options)?;
-        let data = load_mv1(file_image, "", options)?;
+        let data = load_model_data(file_image, "", options, || {
+            let mut motions = self.load_option_motions(options)?;
+            motions.extend(read_motions(&mut read_file));
+            Ok(motions)
+        })?;
         let read_file: &mut ReadFile<'_> = &mut |name| {
             let not_found = || FileError::open(name, std::io::ErrorKind::NotFound.into());
             Ok(read_file(name).ok_or_else(not_found))
