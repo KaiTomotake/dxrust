@@ -43,6 +43,9 @@ type Result<T> = std::result::Result<T, ModelError>;
 /// 1つのトライアングルリストの、頂点の番号の最大数。
 const TRIANGLE_MAX_INDEX: usize = 65500;
 
+/// 1つのモデルの、すべてのシェイプで動かす頂点の個数の上限。
+const SHAPE_VERTEX_MAX_NUM: usize = 1 << 23;
+
 /// MV1以外の形式と頂点データから、[`ModelData`]を作るための入力です。DxLibの`MV1_MODEL_R`に当たります。
 ///
 /// 形式ごとの処理でこの構造を組み立て、[`SourceModel::build`]で変換します。
@@ -54,6 +57,8 @@ pub struct SourceModel {
     pub right_hand: bool,
     /// 材質の番号が小さいメッシュから描くか。
     pub material_number_order_draw: bool,
+    /// ディフューズカラーが不透明でない材質のメッシュは、裏の面も描くか。
+    pub double_sided_translucent: bool,
     /// フレーム。親の直後に子孫が続く順に並べます。
     pub frames: Vec<SourceFrame>,
     /// 材質。
@@ -246,7 +251,7 @@ impl SourceModel {
     /// # Errors
     ///
     /// - 番号の表す要素がないときや、フレームの順序が違うとき: [`ModelError::InvalidSource`]
-    /// - 頂点か面が多すぎるとき: [`ModelError::TooLarge`]
+    /// - 頂点か面か、シェイプで動かす頂点が多すぎるとき: [`ModelError::TooLarge`]
     pub fn build(self, options: &LoadModelOptions) -> Result<ModelData> {
         let mut model = ModelData {
             name: self.name,
@@ -260,6 +265,7 @@ impl SourceModel {
             ..Default::default()
         };
         let mut bone_numbers = Numbers::new();
+        let mut shape_vertex_num = 0;
         for (index, source) in self.frames.into_iter().enumerate() {
             let mut builder = FrameBuilder {
                 index,
@@ -291,6 +297,8 @@ impl SourceModel {
                 used_bone_numbers: Numbers::new(),
                 options,
                 right_hand: self.right_hand,
+                double_sided_translucent: self.double_sided_translucent,
+                shape_vertex_num: &mut shape_vertex_num,
             };
             for mesh in source.meshes {
                 builder.add_mesh(mesh)?;
@@ -461,6 +469,9 @@ struct FrameBuilder<'a> {
     used_bone_numbers: Numbers<u32>,
     options: &'a LoadModelOptions,
     right_hand: bool,
+    double_sided_translucent: bool,
+    /// モデルのすべてのシェイプの、頂点の個数の合計。
+    shape_vertex_num: &'a mut usize,
 }
 
 impl FrameBuilder<'_> {
@@ -541,8 +552,8 @@ impl FrameBuilder<'_> {
                 &weight_nums,
             )?;
         }
-        for shape in source.shapes {
-            self.push_shape(shape, mesh_start, position_start);
+        if !source.shapes.is_empty() {
+            self.push_shapes(source.shapes, mesh_start, position_start)?;
         }
         Ok(())
     }
@@ -780,6 +791,7 @@ impl FrameBuilder<'_> {
 
         let material = &self.model.materials[material_index];
         let uv_set_num = material.diffuse_layers.len().max(1);
+        let double_sided = self.double_sided_translucent && material.diffuse.a < 1.0;
         let material_diffuse = to_color_u8(material.diffuse);
         let specular = to_color_u8(material.specular);
         let mut numbers = Numbers::new();
@@ -851,7 +863,7 @@ impl FrameBuilder<'_> {
             frame: self.index,
             material: material_index,
             visible: true,
-            back_culling: if source.back_culling {
+            back_culling: if source.back_culling && !double_sided {
                 MeshCulling::Left
             } else {
                 MeshCulling::None
@@ -872,39 +884,71 @@ impl FrameBuilder<'_> {
     }
 
     /// `mesh_start`から後のメッシュを動かすシェイプを加える。
-    fn push_shape(&mut self, source: SourceShape, mesh_start: usize, position_start: u32) {
-        let positions: HashMap<_, _> = source
-            .vertices
-            .iter()
-            .map(|vertex| (vertex.position_index, vertex))
-            .collect();
-        let mut meshes = Vec::new();
-        for (index, mesh) in self.model.meshes.iter_mut().enumerate().skip(mesh_start) {
-            let vertices: Vec<_> = (0_u32..)
-                .zip(&mesh.vertices)
-                .filter_map(|(number, vertex)| {
-                    let position = (vertex.position - position_start) as usize;
-                    let source = positions.get(&position)?;
-                    Some(ShapeVertex {
-                        vertex: number,
-                        position: source.position,
-                        normal: source.normal,
-                    })
-                })
-                .collect();
-            if !vertices.is_empty() {
-                mesh.shape = true;
-                meshes.push(ShapeMesh {
-                    mesh: index,
-                    vertices,
-                });
+    fn push_shapes(
+        &mut self,
+        sources: Vec<SourceShape>,
+        mesh_start: usize,
+        position_start: u32,
+    ) -> Result<()> {
+        // 位置の番号から、その位置を使う、メッシュと頂点の番号を引く表。
+        let mut table: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
+        for (index, mesh) in self.model.meshes.iter().enumerate().skip(mesh_start) {
+            for (number, vertex) in (0_u32..).zip(&mesh.vertices) {
+                let position = (vertex.position - position_start) as usize;
+                table.entry(position).or_default().push((index, number));
             }
         }
-        self.model.shapes.push(Shape {
-            name: source.name,
-            frame: self.index,
-            meshes,
-        });
+        for source in sources {
+            // 同じ頂点が複数あれば、最後のものを使う。
+            let positions: HashMap<_, _> = source
+                .vertices
+                .iter()
+                .map(|vertex| (vertex.position_index, vertex))
+                .collect();
+            let targets = |position| table.get(position).map_or(&[][..], Vec::as_slice);
+            let num: usize = positions
+                .keys()
+                .map(|position| targets(position).len())
+                .sum();
+            // 1つの位置を多くの材質で使うと、頂点は、材質とシェイプの個数の積まで増える。
+            *self.shape_vertex_num += num;
+            if *self.shape_vertex_num > SHAPE_VERTEX_MAX_NUM {
+                return Err(too_large("シェイプで動かす頂点の個数"));
+            }
+            let mut vertices: Vec<_> = positions
+                .iter()
+                .flat_map(|(position, &source)| {
+                    targets(position)
+                        .iter()
+                        .map(move |&target| (target, source))
+                })
+                .collect();
+            vertices.sort_unstable_by_key(|&(target, _)| target);
+            let meshes = vertices
+                .chunk_by(|((left, _), _), ((right, _), _)| left == right)
+                .map(|vertices| {
+                    let ((mesh, _), _) = vertices[0];
+                    self.model.meshes[mesh].shape = true;
+                    ShapeMesh {
+                        mesh,
+                        vertices: vertices
+                            .iter()
+                            .map(|&((_, vertex), source)| ShapeVertex {
+                                vertex,
+                                position: source.position,
+                                normal: source.normal,
+                            })
+                            .collect(),
+                    }
+                })
+                .collect();
+            self.model.shapes.push(Shape {
+                name: source.name,
+                frame: self.index,
+                meshes,
+            });
+        }
+        Ok(())
     }
 }
 
