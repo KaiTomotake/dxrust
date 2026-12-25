@@ -194,12 +194,12 @@ impl BoneTrack {
     /// `time`の、初期状態からの移動と回転。
     fn motion(&self, time: f64) -> (VectorD, QuaternionD) {
         let next = (self.keys).partition_point(|key| f64::from(key.frame) <= time);
+        // 最初のキーより前では、`now`も`next`も最初のキーになる。
         let now = &self.keys[next.saturating_sub(1)];
         let next = self.keys.get(next).unwrap_or(now);
         let length = f64::from(next.frame) - f64::from(now.frame);
         let rate = if length > 0.0 {
-            // 最初のキーより前では、最初のキーの値になる。
-            ((time - f64::from(now.frame)) / length).max(0.0)
+            (time - f64::from(now.frame)) / length
         } else {
             0.0
         };
