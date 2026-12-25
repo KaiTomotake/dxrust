@@ -441,6 +441,7 @@ mod tests {
     fn crowd(
         body_num: usize,
         division: u32,
+        is_loop: bool,
         max_work: u64,
     ) -> (Result<HashMap<usize, BakedPose>>, u64) {
         let frames = vec![SourceFrame::default(); body_num];
@@ -468,13 +469,15 @@ mod tests {
             joints: Vec::new(),
         };
         let rig = PhysicsRig::new(&physics, |_| Rigid::IDENTITY, |_| true).expect("作れること");
-        // 落ち着くまでの180回と、始めの次のコマからの60回。
-        let min_work = rig.world.min_work(240);
+        // 落ち着くまでの180回と、始めの次のコマからの60回。繰り返す動きは、61コマを3回計算する。
+        let min_work = rig
+            .world
+            .min_work(if is_loop { 180 + 61 * 3 - 1 } else { 240 });
         let simulation = Simulation {
             rig,
             driven: (0..body_num).collect(),
             division,
-            is_loop: false,
+            is_loop,
             max_work,
         };
         let motion = |_, _| (VectorD::new(0.0, 0.0, 0.0), QuaternionD::IDENTITY);
@@ -485,12 +488,12 @@ mod tests {
 
     #[test]
     fn 始めてから増えた計算の量も調べる() {
-        let (result, min_work) = crowd(10, 1, u64::MAX);
+        let (result, min_work) = crowd(10, 1, false, u64::MAX);
         assert_eq!(result.expect("上限がなければ計算できること").len(), 10);
         // 接触のない場合の量は、上限の半分より少ない。
         let max_work = min_work * 2;
         assert!(matches!(
-            crowd(10, 1, max_work).0,
+            crowd(10, 1, false, max_work).0,
             Err(ModelError::TooLarge {
                 reason: "物理演算の計算の量"
             })
@@ -499,13 +502,14 @@ mod tests {
 
     #[test]
     fn 上限ちょうどの計算の量なら終わりまで計算する() {
-        for division in [1, 32] {
-            // 1個だけなら接触しないので、始めに分かる量だけになる。姿勢の計算は、61コマで、1コマに1つのフレーム。
-            let (result, min_work) = crowd(1, division, u64::MAX);
+        for (division, is_loop, calc_num) in [(1, false, 61), (32, false, 61), (1, true, 61 * 3)] {
+            // 1個だけなら接触しないので、始めに分かる量だけになる。姿勢の計算は、
+            // 1回が61コマで、1コマに1つのフレーム。
+            let (result, min_work) = crowd(1, division, is_loop, u64::MAX);
             assert!(result.is_ok());
-            let work = min_work + 61 * 20;
-            assert!(crowd(1, division, work).0.is_ok());
-            assert!(crowd(1, division, work - 1).0.is_err());
+            let work = min_work + calc_num * 20;
+            assert!(crowd(1, division, is_loop, work).0.is_ok());
+            assert!(crowd(1, division, is_loop, work - 1).0.is_err());
         }
     }
 
