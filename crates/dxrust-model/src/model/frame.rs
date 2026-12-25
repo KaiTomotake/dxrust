@@ -1,8 +1,10 @@
-//! フレームの検索と、フレームが持つメッシュの情報。
+//! フレームの検索と、フレームとメッシュの大きさと初期状態。
+
+use std::ops::Range;
 
 use dxrust_core::math::Vector;
 
-use super::{ModelData, TriangleList};
+use super::{MeshCulling, ModelData, TriangleList};
 
 impl ModelData {
     /// 名前が`name`のフレームのうち、最初のものの番号を返します。
@@ -28,11 +30,42 @@ impl ModelData {
         }
     }
 
-    /// `frame`番目のフレームのメッシュの、トライアングルリスト。
-    fn frame_triangle_lists(&self, frame: usize) -> impl Iterator<Item = &TriangleList> {
-        self.meshes[self.frames[frame].meshes.clone()]
+    /// `meshes`の範囲のメッシュの、トライアングルリスト。
+    fn triangle_lists_of(&self, meshes: Range<usize>) -> impl Iterator<Item = &TriangleList> {
+        self.meshes[meshes]
             .iter()
             .flat_map(|mesh| &self.triangle_lists[mesh.triangle_lists.clone()])
+    }
+
+    fn vertex_num(&self, meshes: Range<usize>) -> usize {
+        self.triangle_lists_of(meshes)
+            .map(|list| list.mesh_vertices.len())
+            .sum()
+    }
+
+    fn triangle_num(&self, meshes: Range<usize>) -> usize {
+        self.triangle_lists_of(meshes)
+            .map(|list| list.indices.len() / 3)
+            .sum()
+    }
+
+    fn bounds(&self, meshes: Range<usize>) -> Option<(Vector, Vector)> {
+        self.triangle_lists_of(meshes)
+            .flat_map(|list| {
+                let mesh = &self.meshes[list.mesh];
+                let positions = &self.frames[mesh.frame].positions;
+                (list.mesh_vertices.iter()).map(|&vertex| {
+                    let vertex = &mesh.vertices[vertex as usize];
+                    positions[vertex.position as usize].position
+                })
+            })
+            .map(|position| (position, position))
+            .reduce(|(min, max), (position, _)| {
+                (
+                    map_components(min, position, f32::min),
+                    map_components(max, position, f32::max),
+                )
+            })
     }
 
     /// `frame`番目のフレームのメッシュを描くときの、頂点の数を返します。
@@ -43,9 +76,16 @@ impl ModelData {
     ///
     /// `frame`番目のフレームがないとき。
     pub fn frame_vertex_num(&self, frame: usize) -> usize {
-        self.frame_triangle_lists(frame)
-            .map(|list| list.mesh_vertices.len())
-            .sum()
+        self.vertex_num(self.frames[frame].meshes.clone())
+    }
+
+    /// `mesh`番目のメッシュだけの、[`Self::frame_vertex_num`]と同じ数を返します。
+    ///
+    /// # Panics
+    ///
+    /// `mesh`番目のメッシュがないとき。
+    pub fn mesh_vertex_num(&self, mesh: usize) -> usize {
+        self.vertex_num(mesh..mesh + 1)
     }
 
     /// `frame`番目のフレームのメッシュの、三角形の数を返します。
@@ -54,9 +94,16 @@ impl ModelData {
     ///
     /// `frame`番目のフレームがないとき。
     pub fn frame_triangle_num(&self, frame: usize) -> usize {
-        self.frame_triangle_lists(frame)
-            .map(|list| list.indices.len() / 3)
-            .sum()
+        self.triangle_num(self.frames[frame].meshes.clone())
+    }
+
+    /// `mesh`番目のメッシュの、三角形の数を返します。
+    ///
+    /// # Panics
+    ///
+    /// `mesh`番目のメッシュがないとき。
+    pub fn mesh_triangle_num(&self, mesh: usize) -> usize {
+        self.triangle_num(mesh..mesh + 1)
     }
 
     /// `frame`番目のフレームのメッシュの頂点の、フレームの座標での各成分の最小値と最大値を、順に返します。
@@ -67,20 +114,16 @@ impl ModelData {
     ///
     /// `frame`番目のフレームがないとき。
     pub fn frame_bounds(&self, frame: usize) -> Option<(Vector, Vector)> {
-        let positions = &self.frames[frame].positions;
-        self.frame_triangle_lists(frame)
-            .flat_map(|list| {
-                let vertices = &self.meshes[list.mesh].vertices;
-                (list.mesh_vertices.iter()).map(|&vertex| &vertices[vertex as usize])
-            })
-            .map(|vertex| positions[vertex.position as usize].position)
-            .map(|position| (position, position))
-            .reduce(|(min, max), (position, _)| {
-                (
-                    map_components(min, position, f32::min),
-                    map_components(max, position, f32::max),
-                )
-            })
+        self.bounds(self.frames[frame].meshes.clone())
+    }
+
+    /// `mesh`番目のメッシュだけの、[`Self::frame_bounds`]と同じ値を返します。
+    ///
+    /// # Panics
+    ///
+    /// `mesh`番目のメッシュがないとき。
+    pub fn mesh_bounds(&self, mesh: usize) -> Option<(Vector, Vector)> {
+        self.bounds(mesh..mesh + 1)
     }
 
     /// `frame`番目のフレームを、初期状態で表示するかを設定します。
@@ -90,6 +133,42 @@ impl ModelData {
     /// `frame`番目のフレームがないとき。
     pub fn set_frame_visible(&mut self, frame: usize, visible: bool) {
         self.frames[frame].visible = visible;
+    }
+
+    /// `mesh`番目のメッシュを、初期状態で表示するかを設定します。
+    ///
+    /// # Panics
+    ///
+    /// `mesh`番目のメッシュがないとき。
+    pub fn set_mesh_visible(&mut self, mesh: usize, visible: bool) {
+        self.meshes[mesh].visible = visible;
+    }
+
+    /// `mesh`番目のメッシュの、描かない面の向きを設定します。
+    ///
+    /// # Panics
+    ///
+    /// `mesh`番目のメッシュがないとき。
+    pub fn set_mesh_back_culling(&mut self, mesh: usize, back_culling: MeshCulling) {
+        self.meshes[mesh].back_culling = back_culling;
+    }
+
+    /// `mesh`番目のメッシュで、材質の代わりに頂点のディフューズカラーを使うかを設定します。
+    ///
+    /// # Panics
+    ///
+    /// `mesh`番目のメッシュがないとき。
+    pub fn set_mesh_use_vertex_diffuse_color(&mut self, mesh: usize, use_vertex_color: bool) {
+        self.meshes[mesh].use_vertex_diffuse_color = use_vertex_color;
+    }
+
+    /// `mesh`番目のメッシュで、材質の代わりに頂点のスペキュラカラーを使うかを設定します。
+    ///
+    /// # Panics
+    ///
+    /// `mesh`番目のメッシュがないとき。
+    pub fn set_mesh_use_vertex_specular_color(&mut self, mesh: usize, use_vertex_color: bool) {
+        self.meshes[mesh].use_vertex_specular_color = use_vertex_color;
     }
 }
 

@@ -144,6 +144,20 @@ fn フレームのメッシュの頂点と面を数える() {
         Some((f(-9.0, 0.0, 0.0), f(-8.0, 1.0, 0.0)))
     );
     assert_eq!(model.frame_bounds(2), None);
+
+    let counts = |mesh| (model.mesh_vertex_num(mesh), model.mesh_triangle_num(mesh));
+    assert_eq!(counts(0), (vertices[0], 2));
+    assert_eq!(counts(1), (vertices[1], 1));
+    assert_eq!(counts(2), (3, 1));
+    // 0番と1番のメッシュが共有する、使わない方だけの頂点は含まない。
+    assert_eq!(
+        [0, 1, 2].map(|mesh| model.mesh_bounds(mesh)),
+        [
+            Some((f(1.0, -4.0, -7.0), f(3.0, 5.0, -2.0))),
+            Some((f(1.0, -4.0, -7.0), f(8.0, 5.0, -2.0))),
+            Some((f(-9.0, 0.0, 0.0), f(-8.0, 1.0, 0.0))),
+        ]
+    );
 }
 
 #[test]
@@ -199,6 +213,9 @@ fn 三角形のリストが共有する頂点はそれぞれで数える() {
     assert_eq!(model.meshes()[0].vertices.len(), bone_num);
     assert_eq!(model.frame_vertex_num(0), bone_num + 2);
     assert_eq!(model.frame_triangle_num(0), bone_num - 2);
+    assert_eq!(model.mesh_vertex_num(0), bone_num + 2);
+    assert_eq!(model.mesh_triangle_num(0), bone_num - 2);
+    assert_eq!(model.mesh_bounds(0), model.frame_bounds(0));
     let last = (bone_num - 1) as f32;
     assert_eq!(
         model.frame_bounds(0),
@@ -220,4 +237,42 @@ fn フレームを初めに表示するかを変える() {
     assert_eq!(visible(&model), [true, true]);
     model.set_frame_visible(0, false);
     assert_eq!(visible(&model), [false, true]);
+}
+
+#[test]
+fn 番号の表すメッシュの設定だけを変える() {
+    let triangle = || {
+        let positions = [f(0.0, 0.0, 0.0), f(1.0, 0.0, 0.0), f(0.0, 1.0, 0.0)];
+        mesh(&positions, &[(0, [0, 1, 2]), (1, [0, 1, 2])])
+    };
+    let mut root = frame("root", None);
+    root.meshes = vec![triangle()];
+    let mut model = build(vec![root], &LoadModelOptions::default());
+    let values = |model: &ModelData| {
+        [0, 1].map(|mesh| {
+            let mesh = &model.meshes()[mesh];
+            (
+                mesh.visible,
+                mesh.back_culling,
+                mesh.use_vertex_diffuse_color,
+                mesh.use_vertex_specular_color,
+            )
+        })
+    };
+    let default = (true, MeshCulling::Left, false, false);
+    assert_eq!(values(&model), [default; 2]);
+    model.set_mesh_visible(1, false);
+    assert_eq!(values(&model)[1], (false, MeshCulling::Left, false, false));
+    model.set_mesh_back_culling(1, MeshCulling::Right);
+    assert_eq!(values(&model)[1], (false, MeshCulling::Right, false, false));
+    model.set_mesh_use_vertex_diffuse_color(1, true);
+    assert_eq!(values(&model)[1], (false, MeshCulling::Right, true, false));
+    model.set_mesh_use_vertex_specular_color(1, true);
+    assert_eq!(values(&model)[1], (false, MeshCulling::Right, true, true));
+    assert_eq!(values(&model)[0], default);
+    model.set_mesh_visible(1, true);
+    model.set_mesh_back_culling(1, MeshCulling::Left);
+    model.set_mesh_use_vertex_diffuse_color(1, false);
+    model.set_mesh_use_vertex_specular_color(1, false);
+    assert_eq!(values(&model), [default; 2]);
 }

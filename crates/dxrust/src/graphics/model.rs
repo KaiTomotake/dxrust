@@ -18,11 +18,10 @@ use dxrust_core::{
 use dxrust_model::{
     AlphaTest,
     CompareFunction,
-    DrawMaterial,
     Material,
     MaterialType,
     Mesh,
-    MeshCulling,
+    MeshDrawMaterial,
     ModelData,
     SemiTransDrawMode,
     ShapeOffset,
@@ -39,11 +38,13 @@ pub(crate) use self::{
     convert::{
         blend_mode,
         cmp_type,
+        culling,
         filter_draw_mode,
         to_address_mode,
         to_compare_function,
         to_draw_blend_mode,
         to_filter_mode,
+        to_mesh_culling,
         to_texture_address_mode,
     },
     material::{MaterialExtra, ModelTextureSource},
@@ -330,14 +331,14 @@ impl<'a> ModelPainter<'a> {
         &mut self,
         mesh: usize,
         list: Option<usize>,
-        draw_material: &DrawMaterial,
+        draw_material: &MeshDrawMaterial,
     ) -> Result<(), Error> {
         let data = self.source.data;
         let mesh = &data.meshes()[mesh];
         let material = &self.source.materials[mesh.material];
         // 非数も描かない。
-        let is_drawn = material.diffuse.a * draw_material.diffuse_scale.a > MIN_ALPHA;
-        if !draw_material.visible || !is_drawn {
+        let is_drawn = material.diffuse.a * draw_material.scale.diffuse_scale.a > MIN_ALPHA;
+        if !draw_material.scale.visible || !is_drawn {
             return Ok(());
         }
         let lists = list.map_or(mesh.triangle_lists.clone(), |list| list..list + 1);
@@ -376,13 +377,14 @@ impl<'a> ModelPainter<'a> {
         &self,
         mesh: &Mesh,
         material: &Material,
-        draw_material: &DrawMaterial,
+        draw_material: &MeshDrawMaterial,
     ) -> Result<MeshDraw, Error> {
+        let scale = &draw_material.scale;
         let scaled = MaterialParam {
-            diffuse: multiply_color(material.diffuse, draw_material.diffuse_scale),
-            ambient: multiply_color(material.ambient, draw_material.ambient_scale),
-            specular: multiply_color(material.specular, draw_material.specular_scale),
-            emissive: multiply_color(material.emissive, draw_material.emissive_scale),
+            diffuse: multiply_color(material.diffuse, scale.diffuse_scale),
+            ambient: multiply_color(material.ambient, scale.ambient_scale),
+            specular: multiply_color(material.specular, scale.specular_scale),
+            emissive: multiply_color(material.emissive, scale.emissive_scale),
             power: material.power,
         };
         let maps = self.map_source();
@@ -440,7 +442,7 @@ impl<'a> ModelPainter<'a> {
             ..Default::default()
         };
 
-        let mut state = self.mesh_state(material, extra, surface);
+        let mut state = self.mesh_state(material, draw_material, extra, surface);
         if let Some(texture) = &texture {
             state.sampler = texture.sampler;
         }
@@ -449,12 +451,11 @@ impl<'a> ModelPainter<'a> {
         // アルファを持たない画像では、画像のアルファの値が決まらない。`material_maps`があれば、シェーダーが直す。
         state.ignore_graph_alpha =
             material_maps.is_none() && texture.as_ref().is_some_and(MapImage::is_opaque);
-        state.rasterizer.culling = match mesh.back_culling {
+        state.rasterizer.culling = if self.graphics.draws_shadow_map() {
             // 薄い面の裏も、影を落とす。
-            _ if self.graphics.draws_shadow_map() => Culling::None,
-            MeshCulling::None => Culling::None,
-            MeshCulling::Left => Culling::Left,
-            MeshCulling::Right => Culling::Right,
+            Culling::None
+        } else {
+            culling(mesh.back_culling)
         };
         if let Some(three_d) = &mut state.three_d {
             three_d.texture_transform = texture_transform;
@@ -544,10 +545,10 @@ impl<'a> ModelPainter<'a> {
         &self,
         mesh: &Mesh,
         material: &Material,
-        draw_material: &DrawMaterial,
+        draw_material: &MeshDrawMaterial,
     ) -> MeshDraw {
         let extra = self.source.material_extras[mesh.material];
-        let mut state = self.mesh_state(material, extra, Surface::default());
+        let mut state = self.mesh_state(material, draw_material, extra, Surface::default());
         state.shader.inverse = false;
         // 裏側の面だけを広げて描き、表の面からはみ出した部分を輪郭線にする。
         state.rasterizer.culling = Culling::Right;
@@ -622,13 +623,19 @@ impl<'a> ModelPainter<'a> {
         }
     }
 
-    /// メッシュを描く状態のうち、材質とモデルの設定で決まるもの。輝度、ブレンドモードなどの描画の設定は使わない。
-    fn mesh_state(&self, material: &Material, extra: MaterialExtra, surface: Surface) -> DrawState {
+    /// メッシュを描く状態のうち、材質、モデル、メッシュの設定で決まるもの。輝度、ブレンドモードなどの描画の設定は使わない。
+    fn mesh_state(
+        &self,
+        material: &Material,
+        draw_material: &MeshDrawMaterial,
+        extra: MaterialExtra,
+        surface: Surface,
+    ) -> DrawState {
         let setting = &self.setting;
         let (blend_mode, mul_alpha) = if self.draws_normal_depth() {
             (BlendMode::NoBlend, false)
         } else {
-            match blend_mode(material.draw_blend_mode) {
+            match blend_mode(draw_material.blend_mode(material)) {
                 BlendMode::Alpha if self.model.use_mul_alpha => (BlendMode::PmaAlpha, true),
                 BlendMode::Add if self.model.use_mul_alpha => (BlendMode::PmaAdd, true),
                 mode => (mode, false),
@@ -1115,8 +1122,8 @@ fn moved_points(
 }
 
 /// 不透明度に掛ける値。
-fn factor_alpha(material: &Material, draw_material: &DrawMaterial) -> f32 {
-    draw_material.opacity_rate * (material.draw_blend_param as f32 / 255.0)
+fn factor_alpha(material: &Material, draw_material: &MeshDrawMaterial) -> f32 {
+    draw_material.scale.opacity_rate * (draw_material.blend_param(material) as f32 / 255.0)
 }
 
 /// アルファが、`reference`より小さい、等しい、大きいときに描くかと、`reference`を返す。

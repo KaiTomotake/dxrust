@@ -1,7 +1,7 @@
 //! モデルの描画。
 
 use dxrust_core::{ColorU8, Error as CoreError};
-use dxrust_model::{DrawMaterial, Material, ModelData};
+use dxrust_model::{Material, MeshDrawMaterial, ModelData};
 
 use super::{Model, texture::TextureState};
 use crate::{
@@ -17,7 +17,7 @@ struct Drawing<'a> {
     materials: &'a [Material],
     textures: &'a [TextureState],
     /// メッシュごとの、色の倍率など。
-    draw_materials: Vec<DrawMaterial>,
+    draw_materials: Vec<MeshDrawMaterial>,
 }
 
 impl Drawing<'_> {

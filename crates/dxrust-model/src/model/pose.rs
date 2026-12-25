@@ -1,7 +1,5 @@
 //! モデルを描くときの、行列、色の倍率、メッシュの順序の計算。
 
-use std::cmp::Reverse;
-
 use dxrust_core::{
     ColorF,
     math::{MatrixD, Vector, VectorD},
@@ -161,6 +159,30 @@ impl DrawMaterial {
     }
 }
 
+/// メッシュに設定する、表示、色の倍率、描画先との合成の方法です。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MeshDrawMaterial {
+    /// 描くかと、色と不透明度に掛ける値。
+    pub scale: DrawMaterial,
+    /// 描画先との合成方法。`None`なら、材質のものを使う。
+    pub draw_blend_mode: Option<DrawBlendMode>,
+    /// 合成の強さ。`None`なら、材質のものを使う。
+    pub draw_blend_param: Option<u8>,
+}
+
+impl MeshDrawMaterial {
+    /// `material`を使うメッシュの、描画先との合成方法を返します。
+    pub fn blend_mode(&self, material: &Material) -> DrawBlendMode {
+        self.draw_blend_mode.unwrap_or(material.draw_blend_mode)
+    }
+
+    /// `material`を使うメッシュの、合成の強さを返します。
+    pub fn blend_param(&self, material: &Material) -> i32 {
+        self.draw_blend_param
+            .map_or(material.draw_blend_param, i32::from)
+    }
+}
+
 /// フレームの行列の決め方です。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FrameMatrix {
@@ -279,14 +301,19 @@ impl ModelData {
         (locals.into_iter().rev()).fold(top, |parent, local| local * parent)
     }
 
-    /// 全てのメッシュの、モデルとフレームの影響を受けた色の倍率などを返します。
+    /// 全てのメッシュの、モデルとフレームの影響を受けた設定を返します。
     ///
-    /// `frame_material`は、番号の表すフレームに設定した値を返す関数です。
+    /// `frame_material`は、番号の表すフレームに設定した値を返す関数です。`meshes`は、メッシュごとに設定した値です。
+    ///
+    /// # Panics
+    ///
+    /// `meshes`が全てのメッシュの数より少ないとき。
     pub fn mesh_draw_materials(
         &self,
         model: &DrawMaterial,
         frame_material: impl Fn(usize) -> DrawMaterial,
-    ) -> Vec<DrawMaterial> {
+        meshes: &[MeshDrawMaterial],
+    ) -> Vec<MeshDrawMaterial> {
         let mut frames: Vec<DrawMaterial> = Vec::with_capacity(self.frames.len());
         for (index, frame) in self.frames.iter().enumerate() {
             let parent = frame.parent.map_or(model, |parent| &frames[parent]);
@@ -294,7 +321,11 @@ impl ModelData {
         }
         self.meshes
             .iter()
-            .map(|mesh| frames[mesh.frame].combine(&DrawMaterial::with_visible(mesh.visible)))
+            .enumerate()
+            .map(|(index, mesh)| MeshDrawMaterial {
+                scale: frames[mesh.frame].combine(&meshes[index].scale),
+                ..meshes[index]
+            })
             .collect()
     }
 
@@ -309,7 +340,7 @@ impl ModelData {
         &self,
         mesh: usize,
         materials: &[Material],
-        draw_material: &DrawMaterial,
+        draw_material: &MeshDrawMaterial,
         texture_semi_trans: impl Fn(usize) -> bool,
     ) -> bool {
         let mesh = &self.meshes[mesh];
@@ -317,13 +348,13 @@ impl ModelData {
         let is_opaque_color = if mesh.use_vertex_diffuse_color {
             !mesh.not_one_diffuse_alpha
         } else {
-            material.diffuse.a == 1.0 && draw_material.diffuse_scale.a == 1.0
+            material.diffuse.a == 1.0 && draw_material.scale.diffuse_scale.a == 1.0
         };
         let texture = material.diffuse_layers.first();
-        material.draw_blend_mode != DrawBlendMode::Alpha
-            || material.draw_blend_param != 255
+        draw_material.blend_mode(material) != DrawBlendMode::Alpha
+            || draw_material.blend_param(material) != 255
             || !is_opaque_color
-            || draw_material.opacity_rate != 1.0
+            || draw_material.scale.opacity_rate != 1.0
             || (texture.and_then(|layer| layer.texture)).is_some_and(texture_semi_trans)
     }
 
@@ -331,7 +362,7 @@ impl ModelData {
     ///
     /// `materials`は、モデルの材質の現在の値です。
     ///
-    /// 不透明なもの、色の倍率などを変えたために半透明になったもの、元から半透明のものの順に並べます。
+    /// 不透明なもの、色の倍率や合成の方法などの設定のために半透明になったもの、元から半透明のものの順に並べます。
     /// ただし、モデルの全体を、材質の番号の順に描く設定で描くときは、材質の番号の順に並べ、全て不透明とみなします。
     ///
     /// # Panics
@@ -342,14 +373,14 @@ impl ModelData {
         &self,
         frame: Option<usize>,
         materials: &[Material],
-        draw_materials: &[DrawMaterial],
+        draw_materials: &[MeshDrawMaterial],
         mode: SemiTransDrawMode,
         texture_semi_trans: impl Fn(usize) -> bool,
     ) -> Vec<usize> {
         let range = frame.map_or(0..self.meshes.len(), |frame| {
             self.frames[frame].meshes.clone()
         });
-        let visible = range.filter(|&mesh| draw_materials[mesh].visible);
+        let visible = range.filter(|&mesh| draw_materials[mesh].scale.visible);
         if frame.is_none() && self.material_number_order_draw {
             if mode == SemiTransDrawMode::SemiTransOnly {
                 return Vec::new();
@@ -359,13 +390,13 @@ impl ModelData {
             meshes.sort_by_key(|&mesh| self.meshes[mesh].material);
             return meshes;
         }
-        let state = |mesh, draw_material: &DrawMaterial| {
+        let state = |mesh, draw_material: &MeshDrawMaterial| {
             self.mesh_semi_trans_state(mesh, materials, draw_material, &texture_semi_trans)
         };
         let mut meshes: Vec<_> = visible
             .map(|mesh| {
                 let is_semi_trans = state(mesh, &draw_materials[mesh]);
-                let is_base_opaque = !state(mesh, &DrawMaterial::default());
+                let is_base_opaque = !state(mesh, &MeshDrawMaterial::default());
                 (mesh, is_semi_trans, is_base_opaque)
             })
             .filter(|&(_, is_semi_trans, _)| match mode {
@@ -375,7 +406,7 @@ impl ModelData {
             })
             .collect();
         meshes.sort_by_key(|&(_, is_semi_trans, is_base_opaque)| {
-            (is_semi_trans, Reverse(is_base_opaque))
+            (is_semi_trans, is_semi_trans && !is_base_opaque)
         });
         meshes.into_iter().map(|(mesh, ..)| mesh).collect()
     }
