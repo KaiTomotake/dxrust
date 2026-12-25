@@ -21,8 +21,11 @@
 | `crates/dxrust-codec/src/theora/` | Theoraのデコーダー。`decoder.rs`が1つのパケットの復号、`reader.rs`がファイル全体の構造と位置の移動を扱う。画像は、仕様と同じく下の行から並べて持ち、`frame.rs`で上の行から返す。RGBへの変換は`rgb.rs`、映像の時刻に合わせた音声の読み取りは`sound.rs` |
 | `crates/dxrust-model/src/model/` | 3Dモデルの構造`ModelData`。頂点などから作る処理は`source.rs`、法線の計算は`normal.rs`、頂点の統合は`optimize.rs`、フレームの検索と、フレームとメッシュの範囲などは`frame.rs`、動かした後の行列、色の倍率、描く順序は`pose.rs` |
 | `crates/dxrust-model/src/animation/` | アニメーションとシェイプの計算。取り付けたアニメーションの状態は`attach.rs`、キーの補間は`key.rs`、フレームの姿勢と合成は`pose.rs`、シェイプの強さと頂点の変化は`shape.rs` |
+| `crates/dxrust-model/src/reference_mesh.rs` | モデルの三角形と頂点を取り出し、動かした後の値を求める参照用メッシュ |
+| `crates/dxrust-model/src/collision.rs` | 参照用メッシュの三角形と、線分、球、カプセル、三角形の当たり判定 |
+| `crates/dxrust-model/src/physics/` | 物理演算。剛体とフレームの対応と、実行中に計算する`ModelPhysics`は`mod.rs`、時間を進める処理は`world.rs`、木の形につながる関節の計算は`forest.rs`、1つの関節は`joint.rs`、形は`shape.rs`、接触の検出は`contact.rs` |
 | `crates/dxrust-model/src/mv1/` | MV1ファイルの読み書き |
-| `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、PMXは`pmx.rs`、両方に共通する処理は`mmd.rs`、VMDは`vmd.rs`、MMDの形式のIKと付与は`mmd_ik.rs` |
+| `crates/dxrust-model/src/loader/` | MV1以外の形式の読み込みと、形式の判定。PMDは`pmd.rs`、PMXは`pmx.rs`、両方に共通する処理は`mmd.rs`、VMDは`vmd.rs`、MMDの形式のIKと付与は`mmd_ik.rs`、剛体の読み込みと、読み込むときの物理演算は`mmd_physics.rs` |
 | `crates/dxrust/src/app.rs` | `DxBuilder`、`Dx`、内部の状態をまとめる`Inner`。初期化と終了の順序 |
 | `crates/dxrust/src/instance.rs` | 1プロセスに1つという制限と、`Dx`ごとの識別子 |
 | `crates/dxrust/src/com.rs` | COMの寿命 |
@@ -100,7 +103,7 @@
 | `crates/dxrust/src/font/mask.rs` | マスク画面への文字列の描画 |
 | `crates/dxrust/src/font/measure.rs` | 文字列の大きさと、文字ごとの位置を調べる関数 |
 | `crates/dxrust/src/log_draw.rs` | 画面へのログ出力 |
-| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、メッシュの情報と設定は`mesh.rs`、アニメーションは`animation.rs`、シェイプは`shape.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、形式ごとの読み込みとVMDファイルの検索は`motion.rs`、描画する関数は`draw.rs` |
+| `crates/dxrust/src/model/` | モデルハンドル`Model`と、モデルの読み込み、作成、複製、保存。位置や色などの設定は`control.rs`、フレームの情報と設定は`frame.rs`、メッシュの情報と設定は`mesh.rs`、アニメーションは`animation.rs`、シェイプは`shape.rs`、実行中の物理演算は`physics.rs`、材質は`material.rs`、テクスチャは`texture.rs`、画像の読み込みは`texture/loader.rs`、形式ごとの読み込みとVMDファイルの検索は`motion.rs`、描画する関数は`draw.rs`、当たり判定は`collision.rs`、参照用メッシュは`reference_mesh.rs`、三角形のリストの情報は`triangle_list.rs` |
 | `crates/dxrust/src/system/` | 時刻、乱数、クリップボード、リソース、OSとPCの情報 |
 | `crates/dxrust/src/sound/` | 音の読み込みと再生の関数。ストリーム再生のスレッドと、音をつなぐ関数は`stream.rs`、OSのコーデックは`codec.rs`、`acm.rs`、`media_foundation.rs`、機器への出力は`backend/` |
 | `crates/dxrust/src/music/` | 曲のハンドル`Music`と、MIDIの演奏。演奏するスレッドは`player.rs`、OSの音源への出力は`midi_out.rs` |
@@ -295,6 +298,14 @@ VMDは、MMDの形式のモデルと一緒に読みます。ファイルを探�
 1つのアニメーションだけの姿勢を調べる関数は、`locals`ではなく、取り付けたものごとの`AnimPoseCache`を使います。
 キーセットの番号は、`ModelBase`に1回だけ作る`AnimKeySetTable`で引きます。
 
+物理演算は、`World`が60分の1秒を`SUBSTEP_NUM`回に分けて進めます。1つの関節の6つの軸は、可動範囲を含めて同時に解きます(`JointRows`)。
+輪を作らずに木の形につながる関節も、葉から根へ順に消去して、まとめて解きます(`Forest`)。1つずつ解くと、長い鎖や先の重い鎖で
+誤差が積み重なり、発散するためです。輪を作る関節と接触は、木と交互に反復して合わせます。
+剛体の姿勢は、回転と平行移動だけの`Rigid`で表します。拡大や反転したモデルは、元の形で計算し、結果を変換します(`Space`)。
+読み込むときの計算は、`IkRig`がコマごとの姿勢を決める間に進め、結果をアニメーションのキーにします。
+実行中の計算では、`PhysicsState`が結果の行列を持ち、`ModelResource::frame_matrices`が、ほかの行列の代わりに使います。
+計算した後にフレームの行列が変わったら、優先する設定でなければ、結果を使いません。
+
 シェイプで変形するメッシュは、`ModelData::shape_offsets`の変化を加えた頂点バッファ(`DeformedMeshes`)を、モデルごとに持ちます。
 強さか共有する頂点を変えると、次に描くときに作り直します。変形しないメッシュは、`ModelBuffers`の共有の頂点バッファで描きます。CPUで動かす頂点には、ボーンで動かす前に変化を加えます。
 
@@ -315,6 +326,16 @@ CPUでは`moved_points`がします。
 `MaterialMaps`にまとめます。何も要らなければ`None`を返し、ほかの3D描画と同じシェーダーを使います。接線、従法線、2組目の画像の
 座標は、`MapVertex`の並びで、別の頂点バッファに入れます。トゥーンレンダリングで使う、ライブラリの画像は`toon.rs`が作ります。
 材質の値を描く種類(`MatSpec…`)では、`MeshDraw::show_value`が、値をCPUで計算し、ライトを使わない単色の面にします。
+
+参照用メッシュ(`ReferenceMesh`)は、`ModelData::reference_mesh`が、描画と同じフレームの行列、ボーンの影響、シェイプの変化から作ります。
+ボーンの影響の扱いは、描画と共通の`TriangleList::skinning`、`Frame::blend_weights`、`blend_bones`で決めます。
+当たり判定は、座標だけの参照用メッシュの三角形を、囲む直方体の木(`Collision`)で探し、`dxrust_core::geometry`の関数で判定します。
+木は、判定が要らない三角形を除くためだけに使います。直方体は、`geometry`の許容誤差より広い余裕を持たせて調べるので、結果は総当たりと変わりません。
+三角形の数が変わらない間は、木の形を保ったまま直方体だけを計算し直します(`Collision::refresh`)。
+
+作った参照用メッシュと当たり判定の情報は、範囲(`ModelPart`)ごとに、`ModelResource`の`references`が持ちます。利用者が更新の関数を
+呼ぶまで変えません。更新では、`MeshSource`に記録した、頂点の世代、フレームの行列、シェイプの変化を比べて、変わったときだけ計算します。
+`ModelData`の頂点を変える処理は、`ModelBuffers::clear`で世代を進めれば、参照用メッシュにも反映されます。
 
 利用者のシェーダーで描くときは、頂点を`ModelVertexLayout`の並びで、定数を`ShaderConstants`の並びで渡します。どちらも、
 DxLibのシェーダー用のヘッダーと同じ並びです。

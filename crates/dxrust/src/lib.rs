@@ -170,15 +170,25 @@ pub use dxrust_model::{
     AnimKeyTimeType,
     AnimKeyType,
     AnimTarget,
+    DisablePhysicsNameWordMode,
     GradTexture,
     LoadModelOptions,
     MaterialBlendType,
+    ModelCollHit,
+    ModelCollPoly,
     ModelError,
+    ModelPart,
+    PhysicsCalcPrecision,
     PmdPmxAnimationFpsMode,
+    RefPolygon,
+    RefVertex,
+    RefVertexAttribute,
+    ReferenceMesh,
     SaveMv1Options,
     SaveMv1Type,
     SemiTransDrawMode,
     ShapeRateType,
+    UsePhysicsMode,
 };
 pub use error::{
     Error,
@@ -340,8 +350,11 @@ pub use model::{
     MeshCategory,
     Model,
     ModelMaterialType,
+    ModelReferenceMeshOptions,
     ModelTextureOptions,
+    ModelTriangleListVertex,
     ModelVertex,
+    ModelVertexType,
 };
 pub use movie::{Movie, MovieDecodeError, MovieError, MoviePlayType, OpenMovieOptions};
 pub use music::{MidiMode, Music};

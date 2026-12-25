@@ -129,6 +129,55 @@ pub enum PmdEnd {
     Physics,
 }
 
+#[derive(Debug, Clone)]
+pub struct PmdBody {
+    pub name: &'static str,
+    /// ボーンの番号。`NO_PARENT`なら、ない。
+    pub bone: u16,
+    pub group_index: u8,
+    pub group_target: u16,
+    pub shape: u8,
+    pub size: Vector,
+    /// ボーンからの位置。
+    pub position: Vector,
+    pub rotation: Vector,
+    pub weight: f32,
+    /// 移動の減衰、回転の減衰、反発力、摩擦力。
+    pub rates: [f32; 4],
+    pub body_type: u8,
+}
+
+impl Default for PmdBody {
+    /// 半径が0.5で、質量が1の、物理演算で動く球。
+    fn default() -> Self {
+        Self {
+            name: "剛体",
+            bone: 0,
+            group_index: 0,
+            group_target: 0,
+            shape: 0,
+            size: Vector::new(0.5, 0.0, 0.0),
+            position: Vector::default(),
+            rotation: Vector::default(),
+            weight: 1.0,
+            rates: [0.0; 4],
+            body_type: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PmdJoint {
+    pub name: &'static str,
+    pub bodies: [u32; 2],
+    pub position: Vector,
+    pub rotation: Vector,
+    /// 移動の下限と上限、回転の下限と上限。
+    pub limits: [Vector; 4],
+    /// 移動と回転のばねの強さ。
+    pub springs: [Vector; 2],
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Pmd {
     pub vertices: Vec<PmdVertex>,
@@ -140,6 +189,8 @@ pub struct Pmd {
     pub end: PmdEnd,
     pub has_english: bool,
     pub toons: [&'static str; 10],
+    pub bodies: Vec<PmdBody>,
+    pub joints: Vec<PmdJoint>,
 }
 
 impl Pmd {
@@ -241,10 +292,29 @@ impl Pmd {
             }
         }
         if self.end >= PmdEnd::Physics {
-            put_count(data, 1);
-            data.extend([0; 83]);
-            put_count(data, 1);
-            data.extend([0; 124]);
+            put_count(data, self.bodies.len());
+            for body in &self.bodies {
+                put_name(data, body.name, 20);
+                data.extend(body.bone.to_le_bytes());
+                data.push(body.group_index);
+                data.extend(body.group_target.to_le_bytes());
+                data.push(body.shape);
+                for vector in [body.size, body.position, body.rotation] {
+                    put_vector(data, vector);
+                }
+                put_floats(data, &[body.weight]);
+                put_floats(data, &body.rates);
+                data.push(body.body_type);
+            }
+            put_count(data, self.joints.len());
+            for joint in &self.joints {
+                put_name(data, joint.name, 20);
+                data.extend(joint.bodies.map(u32::to_le_bytes).as_flattened());
+                let vectors = [joint.position, joint.rotation].into_iter();
+                for vector in vectors.chain(joint.limits).chain(joint.springs) {
+                    put_vector(data, vector);
+                }
+            }
         }
     }
 }
@@ -262,6 +332,8 @@ pub struct VmdBone {
     pub rotation: [f32; 4],
     /// X、Y、Z座標と、回転の曲線。
     pub curves: [Curve; 4],
+    /// 物理演算を使わない印を付けるか。
+    pub disables_physics: bool,
 }
 
 impl Default for VmdBone {
@@ -272,6 +344,7 @@ impl Default for VmdBone {
             position: Vector::default(),
             rotation: [0.0, 0.0, 0.0, 1.0],
             curves: [LINEAR; 4],
+            disables_physics: false,
         }
     }
 }
@@ -354,7 +427,12 @@ impl Vmd {
             data.extend(bone.frame.to_le_bytes());
             put_vector(&mut data, bone.position);
             put_floats(&mut data, &bone.rotation);
-            data.extend(interpolation(&bone.curves));
+            let mut curves = interpolation(&bone.curves);
+            if bone.disables_physics {
+                // 曲線の値を1バイトずらして繰り返す部分に、MMDが上書きする印。
+                curves[2..4].copy_from_slice(&[0x63, 0x0f]);
+            }
+            data.extend(curves);
         }
         data
     }

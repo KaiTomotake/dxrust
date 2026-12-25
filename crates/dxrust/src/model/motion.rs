@@ -10,6 +10,7 @@ use dxrust_model::{
     ModelData,
     ModelError,
     ModelFormat,
+    VmdGravity,
     VmdMotion,
     load_mv1,
     load_pmd,
@@ -17,10 +18,87 @@ use dxrust_model::{
     load_vmd,
 };
 
-use crate::{Dx, Error};
+use crate::{Dx, Error, Vector};
 
 /// 1つの名前で探すVMDファイルの個数の上限。ファイルの名前に付ける番号は3桁。
 const MOTION_MAX_NUM: usize = 1000;
+
+/// ファイルの名前で指定できる、重力の番号の個数。原典と同じ。
+const GRAVITY_MAX_NUM: usize = 256;
+
+/// VMDファイルの名前の、番号の後の指定。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct MotionFlags {
+    is_loop: bool,
+    disable_physics: bool,
+    gravity: Option<VmdGravity>,
+}
+
+impl MotionFlags {
+    /// `flags`は、番号の後から`.`までの文字。大文字だけを指定とみなす。
+    ///
+    /// - `L`: 繰り返す
+    /// - `NP`: 物理演算を使わない。`N`の次の文字は、`P`でなくても、`N`と合わせて1つの指定になる
+    /// - `G`と番号: 番号で選ぶ重力
+    /// - `G`と、`X`、`Y`、`Z`と`P`(正)、`M`(負)の組の並び: 重力の向き。組がなければ、重力がなくなる
+    fn new(flags: &str) -> Self {
+        let mut motion = Self::default();
+        let mut flags = flags.chars().peekable();
+        while let Some(flag) = flags.next() {
+            match flag {
+                'L' => motion.is_loop = true,
+                'N' => motion.disable_physics |= flags.next() == Some('P'),
+                'G' if flags.peek().is_some_and(char::is_ascii_digit) => {
+                    let mut number = 0_usize;
+                    while let Some(digit) = flags.peek().and_then(|digit| digit.to_digit(10)) {
+                        number = number.saturating_mul(10).saturating_add(digit as usize);
+                        flags.next();
+                    }
+                    // 原典は、番号より向きを優先する。
+                    if !matches!(motion.gravity, Some(VmdGravity::Direction(_))) {
+                        motion.gravity =
+                            (number < GRAVITY_MAX_NUM).then_some(VmdGravity::Number(number));
+                    }
+                }
+                'G' => {
+                    let mut direction = match motion.gravity {
+                        Some(VmdGravity::Direction(direction)) => direction,
+                        _ => Vector::default(),
+                    };
+                    while let Some(axis) = flags.next_if(|axis| matches!(axis, 'X' | 'Y' | 'Z')) {
+                        let sign = match flags.next_if(|sign| matches!(sign, 'M' | 'P')) {
+                            Some('M') => -1.0,
+                            Some(_) => 1.0,
+                            None => continue,
+                        };
+                        match axis {
+                            'X' => direction.x = sign,
+                            'Y' => direction.y = sign,
+                            _ => direction.z = sign,
+                        }
+                    }
+                    motion.gravity = Some(VmdGravity::Direction(direction));
+                }
+                _ => {}
+            }
+        }
+        motion
+    }
+
+    fn motion(self, file_image: Vec<u8>) -> VmdMotion {
+        let Self {
+            is_loop,
+            disable_physics,
+            gravity,
+        } = self;
+        VmdMotion {
+            file_image,
+            is_loop,
+            disable_physics,
+            gravity,
+        }
+    }
+}
 
 /// 内容から形式を判定して、モデルのデータを作る。
 ///
@@ -44,15 +122,10 @@ pub fn load_model_data(
 pub fn read_motions(read_file: &mut dyn FnMut(&Path) -> Option<Vec<u8>>) -> Vec<VmdMotion> {
     (0..MOTION_MAX_NUM)
         .map_while(|number| {
-            [("L", true), ("", false)]
-                .into_iter()
-                .find_map(|(flag, is_loop)| {
-                    let file_image = read_file(Path::new(&format!("{number:03}{flag}.vmd")))?;
-                    Some(VmdMotion {
-                        file_image,
-                        is_loop,
-                    })
-                })
+            ["L", ""].into_iter().find_map(|flags| {
+                let file_image = read_file(Path::new(&format!("{number:03}{flags}.vmd")))?;
+                Some(MotionFlags::new(flags).motion(file_image))
+            })
         })
         .collect()
 }
@@ -72,29 +145,24 @@ impl Dx {
         if !motions.is_empty() {
             return Ok(motions);
         }
-        Ok(vec![VmdMotion {
-            file_image: self.file_read_fully_load(path)?,
-            is_loop: false,
-        }])
+        let file_image = self.file_read_fully_load(path)?;
+        Ok(vec![MotionFlags::default().motion(file_image)])
     }
 
     /// `path`から拡張子を除いた名前に、番号を付けたVMDファイルを、000番から順に読む。
     pub(super) fn load_motions(&self, path: &Path) -> Result<Vec<VmdMotion>, Error> {
         let mut motions = Vec::new();
         for number in 0..MOTION_MAX_NUM {
-            let Some((path, is_loop)) = self.find_motion(path, number) else {
+            let Some((path, flags)) = self.find_motion(path, number) else {
                 break;
             };
-            motions.push(VmdMotion {
-                file_image: self.file_read_fully_load(path)?,
-                is_loop,
-            });
+            motions.push(flags.motion(self.file_read_fully_load(path)?));
         }
         Ok(motions)
     }
 
-    /// `number`番のVMDファイルのパスと、繰り返すかを返す。
-    fn find_motion(&self, path: &Path, number: usize) -> Option<(PathBuf, bool)> {
+    /// `number`番のVMDファイルのパスと、名前の指定を返す。
+    fn find_motion(&self, path: &Path, number: usize) -> Option<(PathBuf, MotionFlags)> {
         let mut prefix = path.file_stem()?.to_owned();
         prefix.push(format!("{number:03}"));
         let mut pattern = prefix.clone();
@@ -116,29 +184,26 @@ impl Dx {
             }
         };
         let names = files.into_iter().filter(|file| !file.is_dir);
-        let (name, is_loop) = select_motion(names.map(|file| file.name), &prefix)?;
-        Some((path.with_file_name(name), is_loop))
+        let (name, flags) = select_motion(names.map(|file| file.name), &prefix)?;
+        Some((path.with_file_name(name), flags))
     }
 }
 
-/// `names`から、`prefix`で始まるVMDファイルの名前と、繰り返すかを返す。複数あれば、名前の順で最初のもの。
+/// `names`から、`prefix`で始まるVMDファイルの名前と、その指定を返す。複数あれば、名前の順で最初のもの。
 fn select_motion(
     names: impl Iterator<Item = OsString>,
     prefix: &OsStr,
-) -> Option<(OsString, bool)> {
+) -> Option<(OsString, MotionFlags)> {
     names
         .filter_map(|name| {
-            let is_loop = is_loop_motion(&name.to_string_lossy(), &prefix.to_string_lossy())?;
-            Some((name, is_loop))
+            let flags = motion_flags(&name.to_string_lossy(), &prefix.to_string_lossy())?;
+            Some((name, flags))
         })
-        .min()
+        .min_by(|(a, _), (b, _)| a.cmp(b))
 }
 
-/// `prefix`で始まるVMDファイルの名前なら、繰り返すかを返す。大文字と小文字は区別しない。
-///
-/// `prefix`の後から`.`までの文字は、読み込み方の指定で、`L`は繰り返しを表す。
-/// `N`の次の文字は、`N`と合わせて1つの指定になる。
-fn is_loop_motion(name: &str, prefix: &str) -> Option<bool> {
+/// `prefix`で始まるVMDファイルの名前なら、`prefix`の後の指定を返す。大文字と小文字は区別しない。
+fn motion_flags(name: &str, prefix: &str) -> Option<MotionFlags> {
     // Windowsの検索は、大文字と小文字を区別しない。
     let mut chars = name.chars();
     for expected in prefix.chars() {
@@ -152,17 +217,7 @@ fn is_loop_motion(name: &str, prefix: &str) -> Option<bool> {
         return None;
     }
     let (flags, _) = rest.split_once('.')?;
-    let mut flags = flags.chars();
-    while let Some(flag) = flags.next() {
-        match flag {
-            'N' => {
-                flags.next();
-            }
-            'L' => return Some(true),
-            _ => {}
-        }
-    }
-    Some(false)
+    Some(MotionFlags::new(flags))
 }
 
 #[cfg(test)]
@@ -173,6 +228,7 @@ mod tests {
 
     #[test]
     fn 名前の指定から繰り返すかを決める() {
+        let is_loop = |name, prefix| Some(motion_flags(name, prefix)?.is_loop);
         for (name, expected) in [
             ("踊り000.vmd", Some(false)),
             ("踊り000L.vmd", Some(true)),
@@ -194,16 +250,83 @@ mod tests {
             ("踊000.vmd", None),
             ("踊り", None),
         ] {
-            assert_eq!(is_loop_motion(name, "踊り000"), expected, "{name}");
+            assert_eq!(is_loop(name, "踊り000"), expected, "{name}");
         }
-        assert_eq!(is_loop_motion("DANCE.a000L.vmd", "Dance.A000"), Some(true));
+        assert_eq!(is_loop("DANCE.a000L.vmd", "Dance.A000"), Some(true));
+    }
+
+    #[test]
+    fn 名前の指定から物理演算を使わないかを決める() {
+        for (name, expected) in [
+            ("a000.vmd", false),
+            ("a000L.vmd", false),
+            ("a000NP.vmd", true),
+            ("a000LNP.vmd", true),
+            ("a000GYMNP.vmd", true),
+            ("a000G12NP.vmd", true),
+            ("a000NPNX.vmd", true),
+            ("a000N.vmd", false),
+            ("a000P.vmd", false),
+            ("a000NNP.vmd", false),
+            ("a000np.vmd", false),
+            ("a000.NP.vmd", false),
+        ] {
+            let flags = motion_flags(name, "a000").unwrap();
+            assert_eq!(flags.disable_physics, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn 名前の指定から重力を決める() {
+        let direction = |x, y, z| Some(VmdGravity::Direction(Vector::new(x, y, z)));
+        let number = |number| Some(VmdGravity::Number(number));
+        for (flags, expected) in [
+            ("", None),
+            ("LNP", None),
+            ("G0", number(0)),
+            ("G7L", number(7)),
+            ("G012", number(12)),
+            ("G255", number(255)),
+            ("G256", None),
+            ("G99999999999999999999999", None),
+            ("G1G2", number(2)),
+            // 向きがなければ、重力がなくなる。
+            ("G", direction(0.0, 0.0, 0.0)),
+            ("GL", direction(0.0, 0.0, 0.0)),
+            ("GX", direction(0.0, 0.0, 0.0)),
+            ("GXP", direction(1.0, 0.0, 0.0)),
+            ("GXM", direction(-1.0, 0.0, 0.0)),
+            ("GYP", direction(0.0, 1.0, 0.0)),
+            ("GYM", direction(0.0, -1.0, 0.0)),
+            ("GZP", direction(0.0, 0.0, 1.0)),
+            ("GZM", direction(0.0, 0.0, -1.0)),
+            ("GXPYMZP", direction(1.0, -1.0, 1.0)),
+            ("GXPXM", direction(-1.0, 0.0, 0.0)),
+            ("GXYM", direction(0.0, -1.0, 0.0)),
+            // 並びが途切れた後は、重力の指定ではない。
+            ("GXPLYM", direction(1.0, 0.0, 0.0)),
+            ("GP", direction(0.0, 0.0, 0.0)),
+            ("XPYM", None),
+            ("GXPGYM", direction(1.0, -1.0, 0.0)),
+            // 番号より向きを優先する。
+            ("G1GYM", direction(0.0, -1.0, 0.0)),
+            ("GYMG1", direction(0.0, -1.0, 0.0)),
+            // `N`の次の文字は、別の指定にならない。
+            ("NG1", None),
+            ("Gｘ", direction(0.0, 0.0, 0.0)),
+        ] {
+            assert_eq!(MotionFlags::new(flags).gravity, expected, "{flags}");
+        }
+        // 重力の後の指定も読む。
+        assert!(MotionFlags::new("GYML").is_loop);
+        assert!(MotionFlags::new("G1L").is_loop);
     }
 
     #[test]
     fn 複数のファイルから名前の順で最初のものを選ぶ() {
         let select = |names: &[&str]| {
             select_motion(names.iter().map(OsString::from), OsStr::new("a000"))
-                .map(|(name, is_loop)| (name.into_string().unwrap(), is_loop))
+                .map(|(name, flags)| (name.into_string().unwrap(), flags.is_loop))
         };
         assert_eq!(
             select(&["a000NP.vmd", "a000L.vmd", "a000.vmdx"]),

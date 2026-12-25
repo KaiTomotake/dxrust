@@ -170,6 +170,7 @@ fn full(sizes: Sizes, is_utf8: bool, extra_uv_num: u8) -> Pmx {
             skipped(MorphData::Material(vec![-1, 0])),
             morph("怒り", &[(3, f(0.25, 0.0, 0.0))]),
         ],
+        ..Default::default()
     }
 }
 
@@ -401,7 +402,7 @@ fn 途中で終わるファイルをエラーにする() {
             let error = Err(ModelError::UnknownFormat);
             assert_eq!(load_bytes(&bytes[..size]), error, "{size}");
         }
-        // モーフより後の内容は使わない。
+        // モーフより後の部分がないファイルも読む。
         assert_eq!(load_bytes(&bytes), Ok(load(&pmx)));
     }
 }
@@ -549,8 +550,14 @@ fn 文字として読めない部分とヌル文字の後を除く() {
         // ボーンの、日本語の名前の長さの位置。後ろに、英語の名前、位置、親、階層、フラグ、接続先、モーフの個数、
         // 表示枠が続く。
         let english = if is_utf8 { 4 } else { 8 };
-        let frame = (4 + if is_utf8 { 4 } else { 8 }) * 2 + 4 + 1 + 4;
-        let name = data.len() - (8 + frame + 4 + 12 + 2 + 4 + 1 + 12 + 4 + english + 4);
+        let frames = (4 + if is_utf8 { 4 } else { 8 }) * 2
+            + 1
+            + 4
+            + (4 + if is_utf8 { 6 } else { 4 })
+            + 4
+            + 1
+            + 4;
+        let name = data.len() - (8 + 4 + frames + 4 + 12 + 2 + 4 + 1 + 12 + 4 + english + 4);
         assert_eq!(data[name..][..5], [0, 0, 0, 0, english as u8]);
         data[name] = bytes.len() as u8;
         data.splice(name + 4..name + 4, bytes.iter().copied());

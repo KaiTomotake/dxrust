@@ -4,14 +4,18 @@
 //! テクスチャの作成、ハンドルを扱う。モデルの機能を追加する作業単位は、このディレクトリに独立したファイルを作る。
 
 mod animation;
+mod collision;
 mod control;
 mod draw;
 mod frame;
 mod material;
 mod mesh;
 mod motion;
+mod physics;
+mod reference_mesh;
 mod shape;
 mod texture;
+mod triangle_list;
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -46,7 +50,9 @@ pub use self::{
     animation::AttachedAnim,
     control::MeshCategory,
     material::ModelMaterialType,
+    reference_mesh::ModelReferenceMeshOptions,
     texture::ModelTextureOptions,
+    triangle_list::{ModelTriangleListVertex, ModelVertexType},
 };
 use self::{
     animation::ModelAnimation,
@@ -54,6 +60,8 @@ use self::{
     frame::FrameState,
     material::MaterialStates,
     motion::{load_model_data, read_motions},
+    physics::PhysicsState,
+    reference_mesh::ModelReferences,
     shape::ModelShapes,
     texture::{ImageFiles, ModelTexture, ReadFile, TextureLoader, TextureState, new_texture},
 };
@@ -102,10 +110,13 @@ struct ModelResource {
     materials: RefCell<MaterialStates>,
     /// テクスチャの現在の値。`base`のテクスチャの後に、このモデルに加えたテクスチャが並ぶ。
     textures: RefCell<Vec<TextureState>>,
+    /// 参照用メッシュと、当たり判定の情報。
+    references: RefCell<ModelReferences>,
+    physics: RefCell<PhysicsState>,
 }
 
 impl ModelResource {
-    /// `index`番目のフレームの、描画に使う行列の決め方。
+    /// `index`番目のフレームの、描画に使う行列の決め方。物理演算の結果は含まない。
     ///
     /// `frames`は`self.frames`の内容、`locals`は`self.locals`の結果。
     fn frame_matrix(frames: &[FrameState], locals: &[MatrixD], index: usize) -> FrameMatrix {
@@ -121,12 +132,62 @@ impl ModelResource {
         }
     }
 
+    /// `physics`があれば、それを、フレームの座標をワールド座標に変える行列にする。
+    fn frame_matrix_with(
+        frames: &[FrameState],
+        locals: &[MatrixD],
+        physics: Option<MatrixD>,
+        index: usize,
+    ) -> FrameMatrix {
+        physics.map_or_else(
+            || Self::frame_matrix(frames, locals, index),
+            FrameMatrix::LocalWorld,
+        )
+    }
+
     /// すべてのフレームの、フレームの座標をワールド座標に変える行列。`data`は`self.base.data`の内容。
     fn frame_matrices(&self, data: &ModelData) -> Vec<MatrixD> {
+        let physics = &*self.physics.borrow();
+        let matrices = self.frame_matrices_with(data, |_| None);
+        if physics.is_used(&matrices) {
+            self.frame_matrices_with(data, |index| physics.result(index))
+        } else {
+            matrices
+        }
+    }
+
+    /// `physics`が値を返すフレームでは、その行列を、フレームの座標をワールド座標に変える行列にする。
+    fn frame_matrices_with(
+        &self,
+        data: &ModelData,
+        physics: impl Fn(usize) -> Option<MatrixD>,
+    ) -> Vec<MatrixD> {
         let frames = &*self.frames.borrow();
         let locals = &*self.locals(data);
         let model = self.state.get().transform.local_world_matrix();
-        data.frame_matrices(|index| Self::frame_matrix(frames, locals, index), &model)
+        data.frame_matrices(
+            |index| Self::frame_matrix_with(frames, locals, physics(index), index),
+            &model,
+        )
+    }
+
+    /// `index`番目のフレームの、フレームの座標をワールド座標に変える行列。
+    fn frame_local_world_matrix(&self, data: &ModelData, index: usize) -> MatrixD {
+        let physics = &*self.physics.borrow();
+        if physics.needs_check() {
+            let matrices = self.frame_matrices_with(data, |_| None);
+            if !physics.is_used(&matrices) {
+                return matrices[index];
+            }
+        }
+        let frames = &*self.frames.borrow();
+        let locals = &*self.locals(data);
+        let model = self.state.get().transform.local_world_matrix();
+        data.frame_local_world_matrix(
+            index,
+            |index| Self::frame_matrix_with(frames, locals, physics.result(index), index),
+            &model,
+        )
     }
 
     /// すべてのメッシュの、モデル、フレーム、メッシュに設定した値を合わせたもの。`data`は`self.base.data`の内容。
@@ -254,6 +315,8 @@ impl Model {
                 shapes: RefCell::new(shapes),
                 materials: RefCell::new(materials),
                 textures: RefCell::new(textures),
+                references: RefCell::default(),
+                physics: RefCell::default(),
             },
         ))
     }
@@ -303,7 +366,13 @@ impl Dx {
     /// `player.pmd`なら、`player000.vmd`、`player001.vmd`のように、000番から順に、番号が途切れるまで読みます。
     /// `player000L.vmd`のように、番号の後に`L`があれば、繰り返すアニメーションにします。
     /// 別の名前のVMDファイルは、[`LoadModelOptions::anim_file_path`]で指定します。
-    /// PMDとPMXの物理演算の情報は読みません。
+    /// VMDファイルを一緒に読むと、PMDとPMXの物理演算の情報で、髪や服の動きを計算して、アニメーションに加えます。
+    /// 計算には時間がかかります。[`LoadModelOptions::use_physics_mode`]で、省くか、実行中に計算するようにできます。
+    /// 番号の後には、`L`のほかに、物理演算の指定も付けられます。
+    ///
+    /// - `NP`: 物理演算を使わない
+    /// - `G`と番号: [`LoadModelOptions::load_calc_physics_world_gravity`]の、その番号の重力を使う
+    /// - `G`と軸の向き: 重力の向きを決める。`GXPYM`なら、X軸の正とY軸の負の向き
     ///
     /// PMXで、どのモデルでも共通のトゥーンの画像を使う材質は、`toon01.bmp`から`toon10.bmp`までの名前の画像を使います。
     /// モデルと同じフォルダーに置いてください。
@@ -328,7 +397,7 @@ impl Dx {
     /// - ファイルを読めないとき: [`FileError`]
     /// - 対応する形式でないとき: [`ModelError::UnknownFormat`]
     /// - 内容が壊れているか、対応していない内容があるとき: [`ModelError::Corrupted`]、[`ModelError::Unsupported`]
-    /// - PMDやPMXの表情で動く頂点、VMDの動きの長さ、IKと付与の計算のどれかが多すぎるとき: [`ModelError::TooLarge`]
+    /// - PMDやPMXの表情で動く頂点、VMDの動きの長さ、IKと付与の計算、剛体、物理演算の計算のどれかが多すぎるとき: [`ModelError::TooLarge`]
     /// - テクスチャの画像のファイルを開いた後で読めないとき: [`FileError`]
     /// - テクスチャの画像の内容が不正なときと、大きすぎるとき: [`Dx::load_graph`]と同じエラー
     /// - BC7の画像を、アルファの画像、反転、高さから法線への変換と組み合わせたとき:

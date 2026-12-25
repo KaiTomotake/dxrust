@@ -708,6 +708,7 @@ fn 動きのファイルの問題はエラーにする() {
         let motion = VmdMotion {
             file_image: file_image.to_vec(),
             is_loop: false,
+            ..Default::default()
         };
         load_pmd(&pmd, "", &[motion], &LoadModelOptions::default()).unwrap_err()
     };
