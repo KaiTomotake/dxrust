@@ -221,6 +221,26 @@ impl Frame {
         &self.bone_weights[position.weights.clone()]
     }
 
+    /// 位置に影響するボーンの、[`Self::use_skin_bones`]での番号と、合計が1になる影響の強さを返します。
+    ///
+    /// 最初の`max_num`個の影響のうち、強さが正の有限の値のものだけを使います。1つもなければ、`default`のボーンだけの影響にします。
+    pub fn blend_weights(
+        &self,
+        position: &Position,
+        max_num: usize,
+        default: usize,
+    ) -> impl Iterator<Item = (usize, f64)> + Clone {
+        let weights = (self.weights(position).iter())
+            .take(max_num)
+            .filter(|weight| weight.weight.is_finite() && weight.weight > 0.0)
+            .map(|weight| (weight.bone, f64::from(weight.weight)));
+        let total: f64 = weights.clone().map(|(_, weight)| weight).sum();
+        let default = (total == 0.0).then_some((default, 1.0));
+        weights
+            .map(move |(bone, weight)| (bone, weight / total))
+            .chain(default)
+    }
+
     /// 1つの位置が使うボーンの数の最大値を返します。
     pub fn max_bone_blend_num(&self) -> usize {
         self.positions

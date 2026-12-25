@@ -167,10 +167,14 @@ impl Dx {
         })
     }
 
-    /// 確認のために、モデルの法線と、三角形の辺を、線で描きます。`MV1DrawModelDebug`に当たります。
+    /// 確認のために、モデルの法線と、三角形の辺と、当たり判定の直方体を、線で描きます。
+    /// `MV1DrawModelDebug`に当たります。
     ///
     /// `normal_line_length`を渡すと、すべての頂点から、法線の向きに、その長さの線を描きます。長さは、モデルの拡大率に影響されません。
     /// `is_polygon_line`が`true`なら、三角形の辺を描きます。
+    ///
+    /// `is_collision_box`が`true`なら、[`Dx::setup_model_coll_info`]などで作った、すべての範囲の当たり判定の情報について、
+    /// 三角形をまとめた直方体の辺を描きます。情報を作ったときか、最後に更新したときの位置に描きます。
     ///
     /// 表示しない設定のメッシュも描きます。描き方は、[`Dx::draw_line_3d`]と同じです。`color`のアルファは使いません。
     ///
@@ -184,13 +188,18 @@ impl Dx {
         color: ColorU8,
         normal_line_length: Option<f32>,
         is_polygon_line: bool,
+        is_collision_box: bool,
     ) -> Result<(), Error> {
         if let Some(length) = normal_line_length {
             check_finite("normal_line_length", [length])?;
         }
-        let positions = self.with_model_painter(model, |_, mut painter| {
+        let mut positions = self.with_model_painter(model, |_, mut painter| {
             Ok(painter.debug_lines(normal_line_length.map(f64::from), is_polygon_line))
         })?;
+        if is_collision_box {
+            let references = model.0.get(self.enter())?.references.borrow();
+            positions.extend(references.collision_box_lines());
+        }
         self.draw_world_lines_3d("model", &positions, ColorU8 { a: 255, ..color })
     }
 
