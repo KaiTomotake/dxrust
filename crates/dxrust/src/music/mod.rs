@@ -156,6 +156,10 @@ fn milli_seconds(time: Duration) -> u64 {
 /// 標準MIDIファイル(形式0と1)と、それを包んだRIFFファイル(RMID)を、OSの既定の音源で演奏します。
 /// それ以外のファイルは、[`Dx::load_sound_mem`]と同じ形式の音声として再生します。
 ///
+/// 標準MIDIファイル1.0の仕様に合わないファイルは、読める部分があっても[`MidiError`](crate::MidiError)にします。
+/// 任意のバイト列を送るイベント(0xF7で始まるもの)は、分割したシステムエクスクルーシブメッセージの続きを除き、
+/// 送りません。
+///
 /// 同時に再生できる曲は1つです。再生を始めると、[`Dx::play_music`]の曲も含めて、前の曲を止めます。
 /// [`Dx::play_sound_mem`]などで再生した音には影響しません。
 ///
@@ -470,13 +474,15 @@ impl Dx {
         load: impl FnOnce() -> Result<Music, Error>,
     ) -> Result<(), Error> {
         let state = &self.enter().music;
-        state.default_music.take();
+        self.stop_music()?;
         let music = load()?;
         self.set_volume_music_mem(state.default_volume.get(), &music)?;
         state.default_music.replace(Some(music.clone()));
         let result = self.play_music_mem(&music, play_type);
+        // 待つ間に呼ばれた関数が、次の曲の再生を始めていることがある。その曲は止めない。
+        let is_current = |current: &mut Music| current.0.same_resource(&music.0);
         if result.is_err() || play_type == PlayType::Normal {
-            state.default_music.take();
+            state.default_music.borrow_mut().take_if(is_current);
         }
         result
     }
@@ -484,8 +490,16 @@ impl Dx {
     /// [`Dx::play_music`]などの曲を止めて解放します。`StopMusic`に当たります。
     ///
     /// 再生した曲がなければ、何もしません。
-    pub fn stop_music(&self) {
-        self.enter().music.default_music.take();
+    ///
+    /// # Errors
+    ///
+    /// [`Dx::stop_music_mem`]と同じです。
+    pub fn stop_music(&self) -> Result<(), Error> {
+        // `play_music`が終わるのを待つ間は、そこでも曲を持っているため、破棄するだけでは止まらない。
+        match self.enter().music.default_music.take() {
+            Some(music) => self.stop_music_mem(&music),
+            None => Ok(()),
+        }
     }
 
     /// [`Dx::play_music`]などの曲が再生中かを返します。`CheckMusic`に当たります。

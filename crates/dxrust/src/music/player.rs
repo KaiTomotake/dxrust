@@ -11,7 +11,7 @@ use windows::Win32::Foundation::E_UNEXPECTED;
 
 use crate::{MusicError, error::OsError};
 
-/// 音量の変更や停止に応じるまでの、最長の時間。
+/// 送るメッセージがないときに、音量の変更や停止を調べる間隔。
 const POLL: Duration = Duration::from_millis(2);
 
 /// 1回に進める最長の時間。PCの休止などで長く止まっていても、その間のメッセージをまとめて送らない。
@@ -107,7 +107,8 @@ impl MidiPlayback {
         let mut state = lock(&self.state);
         match state.error.take() {
             Some(error) => Err(error),
-            None => Ok(state.playing),
+            // スレッドは`playing`を戻してから終わる。戻さずに終わるのは、panicしたときだけである。
+            None => Ok(state.playing && !self.thread.as_ref().is_none_or(JoinHandle::is_finished)),
         }
     }
 
@@ -132,6 +133,12 @@ impl Drop for MidiPlayback {
     }
 }
 
+/// 送るのを途中でやめた理由。
+enum Interrupted {
+    Stopped,
+    Failed(MusicError),
+}
+
 fn run(
     state: &Mutex<State>,
     sequencer: &mut MidiSequencer,
@@ -149,12 +156,103 @@ fn run(
         let now = output.now();
         let elapsed = now.saturating_sub(last).min(MAX_STEP);
         last = now;
-        sequencer.set_volume(volume, |message| output.send(message))?;
-        sequencer.advance(elapsed, |message| output.send(message))?;
+        // 送るメッセージが多いと時間がかかるので、1つごとに停止を調べる。
+        let mut send = |message: &[u8]| {
+            if lock(state).stop {
+                return Err(Interrupted::Stopped);
+            }
+            output.send(message).map_err(Interrupted::Failed)
+        };
+        let result = sequencer
+            .set_volume(volume, &mut send)
+            .and_then(|()| sequencer.advance(elapsed, &mut send));
+        match result {
+            Ok(()) => {}
+            Err(Interrupted::Stopped) => return Ok(()),
+            Err(Interrupted::Failed(error)) => return Err(error),
+        }
         if sequencer.is_finished() {
             return Ok(());
         }
         lock(state).position = sequencer.position();
         output.wait(sequencer.next_event_in().min(POLL));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
+    };
+
+    use dxrust_core::MidiSong;
+
+    use super::*;
+
+    /// メッセージを送るたびに、送った数を渡して関数を呼ぶ音源。
+    #[derive(Clone)]
+    struct Fake {
+        sent: Arc<AtomicUsize>,
+        on_send: fn(usize),
+    }
+
+    impl MidiBackend for Fake {
+        fn open(&self) -> Result<Box<dyn MidiOutput>, MusicError> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl MidiOutput for Fake {
+        fn send(&mut self, _: &[u8]) -> Result<(), MusicError> {
+            (self.on_send)(self.sent.fetch_add(1, Ordering::SeqCst));
+            Ok(())
+        }
+
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn wait(&self, duration: Duration) {
+            thread::sleep(duration);
+        }
+    }
+
+    /// 始めに`count`個のメッセージを送る曲を演奏する。
+    fn play(count: usize, on_send: fn(usize)) -> (MidiPlayback, Arc<AtomicUsize>) {
+        let mut track = [0, 0x90, 60, 1].repeat(count);
+        track.extend([0x7F, 0xFF, 0x2F, 0]);
+        let len = (track.len() as u32).to_be_bytes();
+        let header = b"MThd\0\0\0\x06\0\0\0\x01\x01\xF4MTrk";
+        let song = MidiSong::parse(&[&header[..], &len, &track].concat()).unwrap();
+        let sequencer = MidiSequencer::new(Arc::new(song), false, true, 0);
+        let sent = Arc::default();
+        let backend = Arc::new(Fake {
+            sent: Arc::clone(&sent),
+            on_send,
+        });
+        (MidiPlayback::start(backend, sequencer).unwrap(), sent)
+    }
+
+    #[test]
+    fn まとめて送る途中でも止まる() {
+        const COUNT: usize = 20000;
+        let (playback, sent) = play(COUNT, |_| thread::sleep(Duration::from_millis(1)));
+        while sent.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        drop(playback);
+        // 全部を送るには、20秒以上かかる。
+        assert!(sent.load(Ordering::SeqCst) < COUNT);
+    }
+
+    #[test]
+    fn 演奏するスレッドがpanicしても終わったとみなす() {
+        let (playback, _) = play(1, |index| assert_eq!(index, 0, "試験のためのpanic"));
+        let start = Instant::now();
+        while playback.check().unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }

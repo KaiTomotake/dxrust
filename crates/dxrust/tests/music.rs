@@ -8,6 +8,12 @@ mod common;
 
 use std::{
     path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -26,6 +32,8 @@ use dxrust::{
     PlayType,
     SoundCurrentTimeType,
     SoundDataError,
+    SoundDataType,
+    SoundError,
     testing::{
         ManualMidiOutput,
         ManualSoundOutput,
@@ -38,7 +46,7 @@ use dxrust::{
         Win32::{
             Foundation::FreeLibrary,
             Media::Audio::{CALLBACK_NULL, HMIDIOUT, midiOutClose, midiOutOpen},
-            UI::WindowsAndMessaging::WM_CLOSE,
+            UI::WindowsAndMessaging::{WM_ACTIVATE, WM_CLOSE},
         },
         core::w,
     },
@@ -194,6 +202,8 @@ fn 終わるまで待つ() {
             while !output.is_open() {
                 thread::sleep(ms(1));
             }
+            // 演奏するスレッドが、時刻の基準を読んでから進める。
+            output.advance(ms(0));
             // 呼び出しが、終わる前に戻らないことを確かめる。
             output.advance(ms(49));
             thread::sleep(ms(100));
@@ -219,6 +229,88 @@ fn 待つ間に終了を求められると止めて戻る() {
     dx.play_music_mem(&music, PlayType::Normal).unwrap();
     assert_eq!(output.opened(), 1);
     assert!(!output.is_open());
+}
+
+/// ウィンドウが非アクティブになったときに、`callback`を呼ぶ`Dx`。
+fn with_callback(callback: impl Fn(&Dx) + 'static) -> (Rc<Dx>, ManualMidiOutput) {
+    let output = ManualMidiOutput::default();
+    let dx = Rc::new(output.apply(common::builder()).init().unwrap());
+    let weak = Rc::downgrade(&dx);
+    dx.set_active_state_change_callback(move |active| {
+        if !active {
+            callback(&weak.upgrade().unwrap());
+        }
+    });
+    common::post(&dx, WM_ACTIVATE, 0);
+    (dx, output)
+}
+
+#[test]
+fn 待つ間に止めると戻る() {
+    let _lock = common::lock();
+    // 時刻を進めないので、止めない限り戻らない。
+    for stop in [(|dx| dx.stop_music().unwrap()) as fn(&Dx), |dx| {
+        dx.init_music_mem().unwrap()
+    }] {
+        let (dx, output) = with_callback(move |dx| {
+            assert_eq!(dx.check_music(), Ok(true));
+            stop(dx);
+            assert_eq!(dx.check_music(), Ok(false));
+        });
+        dx.play_music_by_mem_image(&song(60), PlayType::Normal)
+            .unwrap();
+        assert_eq!(output.opened(), 1);
+        assert!(!output.is_open());
+        assert_eq!(dx.handle_num(HandleType::Music), 0);
+    }
+}
+
+#[test]
+fn 待つ間に始めた次の曲を止めない() {
+    let _lock = common::lock();
+    let (dx, output) = with_callback(|dx| {
+        dx.play_music_by_mem_image(&song(61), PlayType::Loop)
+            .unwrap();
+    });
+    dx.play_music_by_mem_image(&song(60), PlayType::Normal)
+        .unwrap();
+    assert_eq!(output.opened(), 2);
+    assert!(output.is_open());
+    assert_eq!(dx.check_music(), Ok(true));
+    assert_eq!(dx.handle_num(HandleType::Music), 1);
+
+    drop(dx);
+    // 次の曲を読み込めなくても、前の曲は止まる。
+    let (dx, output) = with_callback(|dx| {
+        dx.play_music_by_mem_image(b"abc", PlayType::Loop)
+            .unwrap_err();
+    });
+    dx.play_music_by_mem_image(&song(60), PlayType::Normal)
+        .unwrap();
+    assert!(!output.is_open());
+}
+
+#[test]
+fn ウィンドウが非アクティブの間も演奏する() {
+    let _lock = common::lock();
+    let (paused, wait_paused) = mpsc::channel();
+    let (dx, output) = with_callback(move |_| paused.send(()).unwrap());
+    dx.set_always_run_flag(false);
+    let activate = common::poster(&dx, WM_ACTIVATE, 1);
+    let music = load(&dx, 60);
+    dx.play_music_mem(&music, PlayType::Back).unwrap();
+    assert_eq!(output.advance(ms(0)), start(60));
+    let player = thread::spawn(move || {
+        wait_paused.recv().unwrap();
+        thread::sleep(ms(50));
+        // 進まなければpanicするので、`process_message`を戻すために、別のスレッドで調べる。
+        let messages = thread::spawn(move || output.advance(ms(20))).join();
+        activate();
+        messages
+    });
+    assert_eq!(dx.process_message(), Ok(true));
+    assert!(dx.no_active_state(true));
+    assert_eq!(player.join().unwrap().unwrap(), [[0x90, 60, 50]]);
 }
 
 #[test]
@@ -345,7 +437,7 @@ fn ハンドルなしで再生する() {
     let dir = TempDir::new("default");
     assert_eq!(dx.check_music(), Ok(false));
     assert_eq!(dx.music_position(), Ok(None));
-    dx.stop_music();
+    dx.stop_music().unwrap();
 
     let path = dir.write("曲.mid", &song(60));
     dx.play_music(&path, PlayType::Loop).unwrap();
@@ -360,7 +452,7 @@ fn ハンドルなしで再生する() {
     dx.play_music(&path, PlayType::Loop).unwrap();
     assert_eq!(output.advance(ms(0))[1..17], volumes(42));
     assert_eq!(dx.handle_num(HandleType::Music), 1);
-    dx.stop_music();
+    dx.stop_music().unwrap();
     assert!(!output.is_open());
     assert_eq!(dx.handle_num(HandleType::Music), 0);
     assert_eq!(dx.check_music(), Ok(false));
@@ -393,8 +485,22 @@ fn 音声ファイルを曲として再生する() {
     let _lock = common::lock();
     let (dx, midi, sound) = manual();
     let dir = TempDir::new("sound");
-    // 読み込みの設定によらず、圧縮したままメモリに置いて再生する。
     let path = dir.write("曲.wav", &sound_file(1000));
+    // 読み込みの設定によらず、圧縮したままメモリに置いて再生する。
+    for data_type in [SoundDataType::MemNoPress, SoundDataType::File] {
+        dx.set_create_sound_data_type(data_type);
+        for music in [
+            dx.load_music_mem(&path).unwrap(),
+            dx.load_music_mem_by_mem_image(&sound_file(1000)).unwrap(),
+        ] {
+            // 再生しながら読む音は、複製できない。
+            let sound = music_sound(&dx, &music).unwrap().unwrap();
+            assert!(matches!(
+                dx.duplicate_sound_mem(&sound, 1),
+                Err(Error::Sound(SoundError::StreamDuplication))
+            ));
+        }
+    }
     let first = dx.load_music_mem(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     let second = dx.load_music_mem_by_mem_image(&sound_file(2000)).unwrap();
@@ -452,15 +558,21 @@ fn 音声ファイルが終わるまで待つ() {
     let music = dx
         .load_music_mem_by_mem_image(&mono(&[1000; BLOCK * 3]))
         .unwrap();
+    let returned = Arc::new(AtomicBool::new(false));
     let player = thread::spawn({
-        let sound = sound.clone();
+        let (sound, returned) = (sound.clone(), Arc::clone(&returned));
         move || {
-            // 音を出力するスレッドが始まる前の分も含めて、長さより多く受け取る。
-            thread::sleep(ms(100));
-            (0..10).map(|_| next(&sound)).filter(|&v| v != 0.0).count()
+            // 戻るまで受け取り続け、鳴ったブロックを数える。
+            let mut count = 0;
+            while !returned.load(Ordering::SeqCst) {
+                count += usize::from(next(&sound) != 0.0);
+                thread::sleep(ms(1));
+            }
+            count
         }
     });
     dx.play_music_mem(&music, PlayType::Normal).unwrap();
+    returned.store(true, Ordering::SeqCst);
     assert_eq!(player.join().unwrap(), 3);
     assert_eq!(dx.check_music_mem(&music), Ok(false));
 }
@@ -478,7 +590,7 @@ fn 音声ファイルをハンドルなしで再生する() {
     assert_eq!(next(&sound), 1000.0);
     assert_eq!(dx.music_position(), Ok(Some(20)));
     assert_eq!(dx.check_music(), Ok(true));
-    dx.stop_music();
+    dx.stop_music().unwrap();
     assert_eq!(sound_count(&dx), 0);
 }
 
@@ -592,8 +704,9 @@ fn 音源を使えなければ原因を返す() {
             dx.play_music_by_mem_image(&song(61), play_type),
             Err(output_error("open", 6))
         );
+        // `play_music`の曲は残らない。
+        assert_eq!(dx.handle_num(HandleType::Music), 1, "{play_type:?}");
     }
-    assert_eq!(dx.handle_num(HandleType::Music), 1);
     // 音源が戻れば、演奏できる。
     output.set_open_error(None);
     dx.play_music_mem(&music, PlayType::Loop).unwrap();

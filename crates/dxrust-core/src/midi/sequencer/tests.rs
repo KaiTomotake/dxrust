@@ -104,7 +104,7 @@ fn 長さが0の曲は繰り返さない() {
 fn 音量をチャンネルの音量に掛ける() {
     // GMの推奨は40 * log10(v / 127)デシベル。-12dBで10^(-0.3)倍、約0.501倍になる。
     let track = [
-        0, 0xB2, 7, 80, 0, 0xB2, 39, 5, 0, 0xB2, 10, 7, 5, 0xB3, 7, 60, 5, 0x90, 7, 1, 5, 0xB2, 91,
+        0, 0xB2, 7, 80, 0, 0xB2, 39, 5, 0, 0xB2, 10, 7, 5, 0xB3, 7, 59, 5, 0x90, 7, 1, 5, 0xB2, 91,
         9,
     ];
     let mut sequencer = MidiSequencer::new(song(&track), true, true, -1200);
@@ -114,13 +114,14 @@ fn 音量をチャンネルの音量に掛ける() {
     // 音量の下位の桁は送らない。ほかのコントロールチェンジは変えない。
     expected.extend([vec![0xB2, 7, 40], vec![0xB2, 10, 7]]);
     assert_eq!(advance(&mut sequencer, 0), expected);
+    // 59 × 0.501 = 29.57を、30に丸める。
     assert_eq!(advance(&mut sequencer, 5), [[0xB3, 7, 30]]);
 
     // 同じ値なら、何も送らない。
     assert!(set_volume(&mut sequencer, -1200).is_empty());
     let volumes = |channel| match channel {
         2 => 80,
-        3 => 60,
+        3 => 59,
         _ => 100,
     };
     assert_eq!(set_volume(&mut sequencer, 0), all_channels(7, volumes));

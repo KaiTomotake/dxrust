@@ -21,6 +21,9 @@ use crate::{
 /// 応答を待つ最長の時間。これを過ぎたら、試験の失敗とする。
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 演奏するスレッドが1回に待ってよい、最長の時間。
+const MAX_WAIT: Duration = Duration::from_millis(10);
+
 /// 音源の代わりに、送られたメッセージを記録する出力先。複製した値は、同じ出力先を指します。
 ///
 /// 時刻は、[`Self::advance`]を呼んだときだけ進みます。
@@ -39,6 +42,8 @@ struct State {
     messages: Vec<Vec<u8>>,
     /// 演奏するスレッドが、送り終えて待った回数。
     waits: u64,
+    /// 演奏するスレッドが待とうとした、短すぎるか長すぎる時間。
+    bad_wait: Option<Duration>,
     is_open: bool,
     /// 音源を開いた回数。
     opened: usize,
@@ -77,6 +82,8 @@ impl ManualMidiOutput {
             })
             .unwrap_or_else(PoisonError::into_inner);
         assert!(!result.timed_out(), "演奏が進むのを待てませんでした");
+        // 長く待つと、停止や音量の変更にすぐに応じられない。待たないと、CPUを使い続ける。
+        assert_eq!(state.bad_wait, None, "待つ時間が不正です");
         std::mem::take(&mut state.messages)
     }
 
@@ -130,8 +137,14 @@ impl MidiOutput for Output {
         self.0.lock().now
     }
 
-    fn wait(&self, _: Duration) {
-        self.0.lock().waits += 1;
+    fn wait(&self, duration: Duration) {
+        {
+            let mut state = self.0.lock();
+            state.waits += 1;
+            if duration.is_zero() || duration > MAX_WAIT {
+                state.bad_wait = Some(duration);
+            }
+        }
         self.0.changed.notify_all();
         std::thread::sleep(Duration::from_millis(1));
     }

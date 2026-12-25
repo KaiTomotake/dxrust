@@ -1,6 +1,7 @@
 //! Windowsの`midiOut…`関数による演奏。
 
 use std::{
+    mem::offset_of,
     ptr::NonNull,
     thread,
     time::{Duration, Instant},
@@ -87,6 +88,15 @@ fn retry(operation: &'static str, send: impl Fn() -> u32) -> Result<(), MusicErr
     check(operation, MIDIERR_NOTREADY)
 }
 
+/// 3バイトまでのメッセージを、最初のバイトを最下位にして、1つの値にまとめる。
+fn pack(message: &[u8]) -> u32 {
+    let mut bytes = [0; 4];
+    for (byte, value) in bytes.iter_mut().zip(message) {
+        *byte = *value;
+    }
+    u32::from_le_bytes(bytes)
+}
+
 struct Output {
     device: HMIDIOUT,
     /// 音源が送り終えていない、システムエクスクルーシブメッセージ。
@@ -98,7 +108,7 @@ impl Output {
     fn send_long(&mut self, message: &[u8]) -> Result<(), MusicError> {
         self.pending.retain(|pending| !pending.is_done());
         let message = LongMessage::new(self.device, message)?;
-        let header = message.header.as_ptr();
+        let header = message.as_ptr();
         // SAFETY: `device`は開いていて、`header`は準備済みである。`LongMessage`は、送り終えるまで解放しない。
         retry("midiOutLongMsg", || unsafe {
             midiOutLongMsg(self.device, header, HEADER_SIZE)
@@ -113,13 +123,10 @@ impl MidiOutput for Output {
         if message.first() == Some(&0xF0) {
             return self.send_long(message);
         }
-        let mut bytes = [0; 4];
-        for (byte, value) in bytes.iter_mut().zip(message) {
-            *byte = *value;
-        }
+        let message = pack(message);
         // SAFETY: `device`は開いている。
         retry("midiOutShortMsg", || unsafe {
-            midiOutShortMsg(self.device, u32::from_le_bytes(bytes))
+            midiOutShortMsg(self.device, message)
         })
     }
 
@@ -144,12 +151,16 @@ impl Drop for Output {
     }
 }
 
+/// 整列した[`MIDIHDR`]。`MIDIHDR`は整列が1の型なので、そのままでは、メンバーの番地の整列が保証されない。
+#[repr(C, align(16))]
+struct Header(MIDIHDR);
+
 /// 音源に渡すシステムエクスクルーシブメッセージ。
 ///
 /// 音源が別のスレッドで読み書きするため、参照を作らずにポインターで持つ。
 struct LongMessage {
     device: HMIDIOUT,
-    header: NonNull<MIDIHDR>,
+    header: NonNull<Header>,
     data: NonNull<[u8]>,
 }
 
@@ -164,20 +175,28 @@ impl LongMessage {
         };
         let message = Self {
             device,
-            header: NonNull::from(Box::leak(Box::new(header))),
+            header: NonNull::from(Box::leak(Box::new(Header(header)))),
             data,
         };
         // SAFETY: `device`は開いていて、`header`と`data`は`message`を破棄するまで有効である。
         // 準備に失敗しても、`Drop`の`midiOutUnprepareHeader`は、準備していないデータには何もせず成功する。
-        let result = unsafe { midiOutPrepareHeader(device, message.header.as_ptr(), HEADER_SIZE) };
+        let result = unsafe { midiOutPrepareHeader(device, message.as_ptr(), HEADER_SIZE) };
         check("midiOutPrepareHeader", result)?;
         Ok(message)
     }
 
+    /// `midiOut…`関数に渡すポインターを返す。
+    fn as_ptr(&self) -> *mut MIDIHDR {
+        // `Header`の先頭にある。
+        self.header.as_ptr().cast()
+    }
+
     /// 音源が送り終えたか。
     fn is_done(&self) -> bool {
-        // SAFETY: `header`は有効である。音源が別のスレッドで書き換えるため、読み取りを省かせない。
-        let flags = unsafe { (&raw const (*self.header.as_ptr()).dwFlags).read_volatile() };
+        const { assert!(offset_of!(MIDIHDR, dwFlags).is_multiple_of(align_of::<u32>())) };
+        // SAFETY: `header`は有効である。`Header`の整列は16で、`dwFlags`の位置は4の倍数なので、整列している。
+        // 音源が別のスレッドで書き換えるため、読み取りを省かせない。
+        let flags = unsafe { (&raw const (*self.as_ptr()).dwFlags).read_volatile() };
         flags & MHDR_DONE != 0
     }
 }
@@ -185,15 +204,61 @@ impl LongMessage {
 impl Drop for LongMessage {
     fn drop(&mut self) {
         // SAFETY: `device`は、`Output`がすべての`LongMessage`を破棄するまで開いている。`header`は有効である。
-        let result =
-            unsafe { midiOutUnprepareHeader(self.device, self.header.as_ptr(), HEADER_SIZE) };
+        let result = unsafe { midiOutUnprepareHeader(self.device, self.as_ptr(), HEADER_SIZE) };
         // 音源がまだ使っているかもしれないときは、解放せずに残す。
         if result == 0 {
-            // SAFETY: `new`で`Box`から作り、ここで1回だけ戻す。音源はもう使わない。
+            // SAFETY: `new`で`Box`から作り、ここで1回だけ戻す。`midiOutUnprepareHeader`が成功したので、
+            // 音源はもう使わない(使っている間は`MIDIERR_STILLPLAYING`を返す)。
             unsafe {
                 drop(Box::from_raw(self.header.as_ptr()));
                 drop(Box::from_raw(self.data.as_ptr()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn 短いメッセージを1つの値にまとめる() {
+        // `midiOutShortMsg`は、状態のバイトを最下位に、続くデータをその上に置く。
+        assert_eq!(pack(&[0x93, 0x3C, 0x64]), 0x0064_3C93);
+        assert_eq!(pack(&[0xC1, 0x05]), 0x05C1);
+    }
+
+    #[test]
+    fn 音源が処理している間だけ送り直す() {
+        let calls = Cell::new(0);
+        // 初めの`busy`回は、処理している途中と返す。
+        let send = |busy: usize, code: u32| {
+            calls.set(0);
+            retry("send", || {
+                calls.set(calls.get() + 1);
+                if calls.get() <= busy {
+                    MIDIERR_NOTREADY
+                } else {
+                    code
+                }
+            })
+        };
+        let error = |code| {
+            Err(MusicError::OutputUnavailable {
+                operation: "send",
+                code,
+            })
+        };
+        assert_eq!(send(0, 0), Ok(()));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(send(RETRIES - 1, 0), Ok(()));
+        assert_eq!(calls.get(), RETRIES);
+        // MMSYSERR_INVALHANDLEは、送り直さない。
+        assert_eq!(send(1, 5), error(5));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(send(usize::MAX, 0), error(MIDIERR_NOTREADY));
+        assert_eq!(calls.get(), RETRIES);
     }
 }
