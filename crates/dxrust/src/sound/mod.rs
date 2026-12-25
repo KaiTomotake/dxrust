@@ -5,12 +5,14 @@
 mod acm;
 pub(crate) mod backend;
 mod beep;
+mod capture;
 mod codec;
 mod level;
 mod load;
 mod media_foundation;
 mod mp3;
 mod ogg;
+mod output;
 mod pitch;
 mod play;
 mod position;
@@ -24,7 +26,7 @@ use std::{
     cell::{Cell, RefCell},
     fmt,
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use dxrust_core::{
@@ -36,21 +38,24 @@ use dxrust_core::{
     SoundCurrentTimeType,
     SoundFormat,
     SoundId,
+    StreamBuffer,
     VolumeCurve,
 };
 
 use self::{
-    backend::{Backend, OutputThread, Shared, XAudio2},
+    backend::{Backend, DirectSoundSlot, OutputThread, Shared},
     pitch::PitchSettings,
     stream::StreamThread,
 };
 pub use self::{
     load::ReadSoundFunction,
+    output::SoundOutput,
     soft_player::SoftSoundPlayer,
     stream::{SoundDataType, StreamSound},
 };
 use crate::{
     Error,
+    SoundError,
     app::Inner,
     handle::{Handle, HandleType, Resource},
 };
@@ -58,8 +63,14 @@ use crate::{
 /// 初期化前の設定。
 #[derive(Clone)]
 pub(crate) struct SoundConfig {
-    /// 音の出力方式。`None`ならXAudio2を使う。
+    /// 試験のために、`Silent`のほかの出力方式の代わりに使うもの。
     pub(crate) backend: Option<Arc<dyn Backend>>,
+    /// 試す順に並んだ出力方式。
+    outputs: Vec<SoundOutput>,
+    /// 音を混ぜるサンプリング周波数。
+    samples_per_sec: u32,
+    /// 音の機能を使わないか。
+    not_sound: bool,
     /// 3D音響で、1メートルとする座標の長さ。
     one_metre: f32,
 }
@@ -68,6 +79,9 @@ impl Default for SoundConfig {
     fn default() -> Self {
         Self {
             backend: None,
+            outputs: vec![SoundOutput::default()],
+            samples_per_sec: output::DEFAULT_SAMPLES_PER_SEC,
+            not_sound: false,
             one_metre: 1.0,
         }
     }
@@ -77,6 +91,9 @@ impl fmt::Debug for SoundConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SoundConfig")
             .field("is_backend_default", &self.backend.is_none())
+            .field("outputs", &self.outputs)
+            .field("samples_per_sec", &self.samples_per_sec)
+            .field("not_sound", &self.not_sound)
             .field("one_metre", &self.one_metre)
             .finish()
     }
@@ -87,6 +104,16 @@ pub(crate) struct SoundState {
     backend: Arc<dyn Backend>,
     /// 最初に音を読み込むときに始める。
     thread: RefCell<Option<OutputThread>>,
+    /// 音を出力するスレッドを始めたことがあるか。キャプチャの間に始めようとしたときも含む。
+    is_started: Cell<bool>,
+    /// 音の機能を使わないか。
+    not_sound: bool,
+    /// 使っているDirectSoundのオブジェクト。
+    direct_sound: DirectSoundSlot,
+    /// 音を機器に出さず、キャプチャするか。
+    is_capturing: Cell<bool>,
+    /// ストリーム再生の音の標本。
+    streams: RefCell<Vec<Weak<StreamBuffer>>>,
     /// `play_sound_file`で再生している音。
     file_sound: RefCell<Option<Sound>>,
     volume_curve: Cell<VolumeCurve>,
@@ -117,13 +144,16 @@ enum CreateLoopArea {
 
 impl SoundState {
     pub(crate) fn new(config: &SoundConfig) -> Self {
+        let direct_sound = DirectSoundSlot::default();
         Self {
-            shared: Arc::new(Shared::new()),
-            backend: config
-                .backend
-                .clone()
-                .unwrap_or_else(|| Arc::new(XAudio2::default())),
+            shared: Arc::new(Shared::new(config.samples_per_sec)),
+            backend: config.create_backend(&direct_sound),
             thread: RefCell::new(None),
+            is_started: Cell::new(false),
+            not_sound: config.not_sound,
+            direct_sound,
+            is_capturing: Cell::new(false),
+            streams: RefCell::default(),
             file_sound: RefCell::new(None),
             volume_curve: Cell::default(),
             current_time_type: Cell::default(),
@@ -132,14 +162,34 @@ impl SoundState {
         }
     }
 
-    /// 音を出力するスレッドを始める。2回目以降は何もしない。
+    /// 音の機能を使う設定かを調べる。
+    pub(crate) fn check_enabled(&self) -> Result<(), SoundError> {
+        if self.not_sound {
+            Err(SoundError::Disabled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 音を出力するスレッドを始める。始めた後と、キャプチャの間は何もしない。
     pub(crate) fn start(&self) -> Result<(), Error> {
+        self.check_enabled()?;
+        self.is_started.set(true);
+        if self.is_capturing.get() {
+            return Ok(());
+        }
         let mut thread = self.thread.borrow_mut();
         if thread.is_none() {
             let backend = Arc::clone(&self.backend);
             *thread = Some(OutputThread::start(Arc::clone(&self.shared), backend)?);
         }
         Ok(())
+    }
+
+    /// 音を出力するスレッドを始め、音を出力できるかを調べる。
+    pub(crate) fn check_output(&self) -> Result<(), Error> {
+        self.start()?;
+        Ok(self.shared.check_output()?)
     }
 
     /// ウィンドウが非アクティブで待っている間、再生を止める。

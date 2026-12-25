@@ -334,8 +334,18 @@ pub enum FontError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SoundError {
-    /// 音を出力できません。出力機器がないときや、取り外されたときに起きます。
+    /// [`DxBuilder::not_sound`](crate::DxBuilder::not_sound)により、音を使わない設定です。
+    #[error("音を使わない設定です")]
+    Disabled,
+    /// [`Dx::set_enable_sound_capture_flag`](crate::Dx::set_enable_sound_capture_flag)の設定の間は、終わるまで待つ再生ができません。
+    #[error("音をキャプチャする間は、終わるまで待つ再生ができません")]
+    Capturing,
+    /// [`Dx::set_enable_sound_capture_flag`](crate::Dx::set_enable_sound_capture_flag)で、音をキャプチャする設定にしていません。
+    #[error("音をキャプチャする設定にしていません")]
+    NotCapturing,
+    /// 音を出力できません。[`DxBuilder::sound_output`](crate::DxBuilder::sound_output)で設定した方式が、すべて使えません。
     ///
+    /// 出力機器がないときや、取り外されたときに起きます。初めに試した方式の原因を持ちます。
     /// 機器は約1秒ごとに探し直します。使えるようになった後は、再び再生できます。
     #[error("音を出力できません")]
     OutputUnavailable(#[source] OsError),

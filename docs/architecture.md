@@ -562,7 +562,7 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 
 ### 音
 
-音は、すべて`Mixer`が44100Hzのステレオの`f32`に混ぜます。`Shared`が`Mixer`を持ち、`Dx`のスレッドと、
+音は、すべて`Mixer`がステレオの`f32`に混ぜます。周波数は`Shared::samples_per_sec`で、既定値は44100Hzです。`Shared`が`Mixer`を持ち、`Dx`のスレッドと、
 音を出力するスレッドの両方から使います。`Shared::mixer`のロックを持ったまま、待つ処理、ファイルの読み込み、
 利用者のコールバックの呼び出し、長い標本の複製と解放をしません。出力が途切れるためです。
 
@@ -587,8 +587,14 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 - 音程と長さの変更: 読み込むときに、`Dx::create_sound`が`change_pitch`を呼び、計算した標本に置き換えます。
 - 標本を追加しながら鳴らす音: `Mixer::add_player`で作る`SamplePlayer`を使います。位置の移動やループがある音には、
   `SampleSource`を使います。
-- 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundConfig::backend`に設定します。
-  機器の探し直しと、機器がない間の再生位置の更新は、`Shared::run`が共通に行います。
+- 新しい出力方式: `sound/backend/`に`Backend`の実装を加え、`SoundOutput`(`output.rs`)の列挙子から
+  `SoundConfig::create_backend`で作ります。開いた機器は`OutputStream`で表し、`demand`で、次に求めるフレームの数か、
+  待つこと、開き直すことを伝えます。`Shared::pump`が、それに合わせて混ぜた音を渡します。求める数によらず、いつも1/100秒ずつ
+  混ぜます。機器の探し直しと、機器がない間の再生位置の更新は、`Shared::run`が共通に行います。
+- 出力方式の切り替え: `Fallback`が、並んだ方式を順に試します。使っている途中の失敗でも、次に移ります。`Silent`は、時間に合わせて音を
+  受け取って捨て、先に試した方式があれば、約1秒で戻って、また最初から試させます。
+- サウンドキャプチャ(`capture.rs`): 音を出力するスレッドを終え、`capture_sound`が`Shared::capture`で、呼び出したスレッドで混ぜます。
+  ストリーム再生の音は、`SoundState::streams`に記録しておき、標本がそろうのを待ってから混ぜます。
 
 ストリーム再生では、`Mixer`が、混ぜるたびに、再生の予定`PlayPlan`(位置、ループ範囲、つないだ部分、周波数)を
 `SampleSource::plan`で`StreamSource`に伝えます。`StreamBuffer::run`を動かすスレッドが、その予定をたどって、約2秒先までの
@@ -667,6 +673,9 @@ DxLibの`SetUseLarge3DPositionSupport`に当たる設定は設けません。
 
 音の試験では、`dxrust::testing::ManualSoundOutput`を機器の代わりに使い、出力された標本を比べます。
 ストリーム再生の音では、`wait_stream_sound`で標本がそろうのを待ってから、次の音を受け取ります。
+
+各出力方式が機器に渡す内容は、`backend/`の単体試験で、COMのインターフェイスや`waveOut…`関数の偽物を使って調べます。
+`tests/sound_output.rs`は、本物の機器にも出力します。機器がなければ、選んだ方式の関数が失敗したことを確かめます。
 
 圧縮した音の試験データは、`common/sound_codec.rs`で、試験の実行時に作ります。ファイルとしては保存しません。
 

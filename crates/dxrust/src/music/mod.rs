@@ -186,10 +186,12 @@ impl Dx {
     ///
     /// # Errors
     ///
+    /// - [`DxBuilder::not_sound`](crate::DxBuilder::not_sound)の設定のときは[`SoundError::Disabled`](crate::SoundError::Disabled)。
     /// - ファイルを読めないときは[`FileError`](crate::FileError)。
     /// - MIDIファイルの内容を扱えないときは[`MidiError`](crate::MidiError)。
     /// - MIDIファイルではないときは、[`Dx::load_sound_mem`]と同じエラー。
     pub fn load_music_mem(&self, path: impl AsRef<Path>) -> Result<Music, Error> {
+        self.enter().sound.check_enabled()?;
         let path = path.as_ref();
         let mut file = self.file_read_open(path)?;
         let mut header = [0; MidiSong::SIGNATURE_LEN];
@@ -211,7 +213,7 @@ impl Dx {
     ///
     /// ファイルのエラーを除き、[`Dx::load_music_mem`]と同じです。
     pub fn load_music_mem_by_mem_image(&self, file_image: &[u8]) -> Result<Music, Error> {
-        self.enter();
+        self.enter().sound.check_enabled()?;
         let data = if MidiSong::is_midi(file_image) {
             MusicData::midi(file_image)?
         } else {
@@ -262,6 +264,9 @@ impl Dx {
     pub fn play_music_mem(&self, music: &Music, play_type: PlayType) -> Result<(), Error> {
         let inner = self.enter();
         let resource = music.0.get(inner)?;
+        if play_type == PlayType::Normal && matches!(resource.data, MusicData::Sound(_)) {
+            inner.sound.check_waitable()?;
+        }
         self.stop_playing_music()?;
         inner.music.playing.replace(Some(music.0.downgrade()));
         let looping = play_type == PlayType::Loop;

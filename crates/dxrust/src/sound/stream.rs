@@ -123,8 +123,7 @@ impl StreamThread {
         }
     }
 
-    #[cfg(feature = "testing")]
-    pub(super) fn buffer(&self) -> &StreamBuffer {
+    pub(super) fn buffer(&self) -> &Arc<StreamBuffer> {
         &self.buffer
     }
 }

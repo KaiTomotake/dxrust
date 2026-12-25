@@ -83,6 +83,7 @@ pub use sound::{
     PlayPlan,
     PlayType,
     PreparedStream,
+    RateConverter,
     ReverbBuffer,
     ReverbPreset,
     SampleDecoder,

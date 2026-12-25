@@ -57,7 +57,7 @@ impl SampleFormat {
     /// -1から1までを基準とする値を変換し、`bytes`に書き込みます。長さは`samples`に合わせてください。
     ///
     /// 整数の形式では、最も近い値に丸め、表せる範囲に収めます。
-    pub(crate) fn encode(self, samples: &[f32], bytes: &mut [u8]) {
+    pub fn encode(self, samples: &[f32], bytes: &mut [u8]) {
         for (&sample, bytes) in samples.iter().zip(bytes.chunks_exact_mut(self.bytes())) {
             self.write_f32(bytes, sample);
         }

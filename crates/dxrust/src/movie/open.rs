@@ -250,6 +250,10 @@ impl Inner {
         input: SoundInput,
         duration: u64,
     ) -> Result<Option<MovieSound>, Error> {
+        // 音の機能を使わない設定なら、音声なしで開く。
+        if self.sound.check_enabled().is_err() {
+            return Ok(None);
+        }
         self.sound.start()?;
         let shared = Arc::clone(&self.sound.shared);
         Ok(MovieSound::open(shared, file, input, duration)?)
