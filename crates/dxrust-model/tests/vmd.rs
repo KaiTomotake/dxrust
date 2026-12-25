@@ -1393,3 +1393,187 @@ fn 頂点のない表情の動きは使わない() {
     };
     assert_eq!(load(&pmd, &vmd).anim_sets()[0].anims.len(), 0);
 }
+
+#[test]
+fn 途中の値の制御点の曲線も正しく計算する() {
+    let curves: [Curve; 6] = [
+        [0, 90, 22, 127],
+        [25, 0, 127, 10],
+        [17, 127, 33, 90],
+        [9, 127, 16, 127],
+        [36, 5, 1, 0],
+        [127, 0, 0, 127],
+    ];
+    // 形式の定める曲線の上の点を、二分法で求める。
+    for curve in curves {
+        let vmd = motion(vec![
+            key("腕", 0),
+            VmdBone {
+                position: f(1.0, 0.0, 0.0),
+                curves: [curve; 4],
+                ..key("腕", 300)
+            },
+        ]);
+        let model = load(&one_bone(), &vmd);
+        let keys = vectors(key_set(
+            &model.anim_sets()[0].anims[0],
+            AnimTarget::Translate,
+        ));
+        assert_eq!(keys.len(), 301);
+        let [x1, y1, x2, y2] = curve.map(|value| f64::from(value) / 127.0);
+        let bezier = |p1: f64, p2: f64, t: f64| {
+            let s = 1.0 - t;
+            3.0 * s * s * t * p1 + 3.0 * s * t * t * p2 + t * t * t
+        };
+        for (frame, key) in keys.iter().enumerate() {
+            let rate = frame as f64 / 300.0;
+            let (mut low, mut high) = (0.0, 1.0);
+            for _ in 0..50 {
+                let middle = (low + high) / 2.0;
+                if bezier(x1, x2, middle) < rate {
+                    low = middle
+                } else {
+                    high = middle
+                }
+            }
+            assert_near(f64::from(key.x) - 1.0, bezier(y1, y2, low));
+        }
+    }
+}
+
+#[test]
+fn z軸だけが曲線で動く区間も分ける() {
+    let vmd = motion(vec![
+        key("腕", 0),
+        VmdBone {
+            position: f(0.0, 0.0, 1.0),
+            curves: [LINEAR, LINEAR, CURVE_A, LINEAR],
+            ..key("腕", 4)
+        },
+    ]);
+    let model = load(&one_bone(), &vmd);
+    assert_eq!(
+        times(key_set(
+            &model.anim_sets()[0].anims[0],
+            AnimTarget::Translate
+        ))
+        .len(),
+        5
+    );
+}
+
+#[test]
+fn 上限より小さい角度なら目標で止まる() {
+    // 上限は0.2*4=0.8。関節から目標への向きは、真下から0.5。
+    let (sin, cos) = 0.5_f64.sin_cos();
+    let offset = f(2.0 * sin as f32, 2.0 - 2.0 * cos as f32, 0.0);
+    let model = load(&joint_only("関節", 0.2), &goal(offset));
+    assert_rotation(rotations(&model, 2)[0], turn(Z, 0.5));
+}
+
+#[test]
+fn すべてのikとコマの分割を計算の量に数える() {
+    let error = ModelError::TooLarge {
+        reason: "IKの計算の量",
+    };
+    // 「ikの計算が多すぎる動きはエラーにする」の、ちょうど上限の動き。
+    let vmd = motion(vec![key("目標", 16383)]);
+    let mut pmd = chain("関節", 1.0, 2038);
+    assert_eq!(
+        try_load(&pmd, &[(&vmd, false)], &fps60()).unwrap_err(),
+        error
+    );
+    pmd.iks.push(pmd.iks[0].clone());
+    assert_eq!(
+        try_load(&pmd, &[(&vmd, false)], &LoadModelOptions::default()).unwrap_err(),
+        error
+    );
+
+    // 鎖のボーンが3個。1コマ当たりの手順は、3 * 1357と、位置を求める5個のボーンが4回ずつと、
+    // 最上位からターゲットまでの4個と、目標までの1個の、4096回。
+    let mut pmd = chain("関節", 1.0, 1357);
+    pmd.iks[0].target = 4;
+    pmd.iks[0].chain = vec![2, 1, 0];
+    let load = |frame| {
+        let vmd = motion(vec![
+            VmdBone {
+                position: f(0.0, 0.0, 1.0),
+                ..key("目標", 0)
+            },
+            VmdBone {
+                position: f(0.0, 0.0, 1.0),
+                ..key("目標", frame)
+            },
+        ]);
+        try_load(&pmd, &[(&vmd, false)], &LoadModelOptions::default())
+    };
+    assert_eq!(load(16383).unwrap().anim_sets()[0].max_time, 16383.0);
+    assert_eq!(load(16384).unwrap_err(), error);
+}
+
+#[test]
+fn 鎖の3つのボーンをすべて回す() {
+    let mut pmd = joint_only("関節", 0.05);
+    pmd.bones[4] = bone("指", 2, f(0.0, -1.0, 0.0));
+    pmd.iks[0] = PmdIk {
+        target: 4,
+        chain: vec![2, 1, 0],
+        ..pmd.iks[0].clone()
+    };
+    // 上限は、先端に近い順に、0.05 * 4の1倍、2倍、3倍。
+    let model = load(&pmd, &goal(f(1000.0, 0.0, 0.0)));
+    for (frame, angle) in [(3, 0.2), (2, 0.4), (1, 0.6)] {
+        assert_rotation(rotations(&model, frame)[0], turn(Z, angle));
+    }
+    pmd.iks[0].limit_angle = 1.0;
+    pmd.iks[0].iterations = 200;
+    let offset = f(2.0, 2.0, 1.0);
+    let model = load(&pmd, &goal(offset));
+    // 根元と関節から先端の「指」までの長さは3.75と1.7より小さく、2つの向きの成す角の正弦は0.78より大きい。
+    // 距離は、`REACH`と同じ計算で、2.3e-3より小さい。
+    let distance = (position(&model, "指", 0.0) - VectorD::from(offset)).size();
+    assert!(distance < REACH, "{distance}");
+}
+
+#[test]
+fn 向きの決まらない目標とターゲットでは回さない() {
+    // 目標が関節にある。
+    let model = load(&joint_only("関節", 1.0), &goal(f(0.0, 2.0, 0.0)));
+    assert_rotation(rotations(&model, 2)[0], [0.0, 0.0, 0.0, 1.0]);
+    // 先端が関節にある。
+    let mut pmd = joint_only("関節", 1.0);
+    pmd.bones[2].position = f(0.0, 2.0, 0.0);
+    let model = load(&pmd, &goal(f(3.0, 0.0, 0.0)));
+    assert_rotation(rotations(&model, 2)[0], [0.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn 符号が逆の回転で記録されたひざも同じように曲げる() {
+    let [x, y, z, w] = turn(X, -1.0);
+    let vmd = motion(vec![
+        VmdBone {
+            rotation: [-x, -y, -z, -w],
+            ..key("左ひざ", 0)
+        },
+        moved("目標", f(0.0, -7.0, 0.0)),
+    ]);
+    let model = load(&joint_only("左ひざ", 0.1), &vmd);
+    assert_rotation(rotations(&model, 2)[0], turn(X, -0.6));
+}
+
+#[test]
+fn すべての区間のキーの個数を合計する() {
+    let at = |x, frame| VmdBone {
+        position: f(x, 0.0, 0.0),
+        curves: [CURVE_A; 4],
+        ..key("腕", frame)
+    };
+    let vmd = motion(vec![at(0.0, 0), at(1.0, 1 << 23), at(0.0, 1 << 24)]);
+    // 1つの区間では上限の2の24乗個を超えない。合計は、最後のキーを加えて、1個だけ超える。
+    assert_eq!(
+        try_load(&one_bone(), &[(&vmd, false)], &LoadModelOptions::default()).unwrap_err(),
+        ModelError::TooLarge {
+            reason: "アニメーションのキーの個数"
+        }
+    );
+}
