@@ -750,6 +750,7 @@ mod tests {
         assert_eq!(full.axis(32767), 1000);
         assert_eq!(full.axis(-32766), 0);
         assert_eq!(full.axis(-32768), -1000);
+        // 原典のトリガーは255でも0になるが、スティックに合わせる。
         assert_eq!(full.trigger(254), 0);
         assert_eq!(full.trigger(255), 1000);
     }

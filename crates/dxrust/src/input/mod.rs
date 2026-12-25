@@ -400,7 +400,8 @@ impl Dx {
     ///
     /// # Errors
     ///
-    /// [`Dx::check_hit_key_all`]か[`Dx::process_message`]が失敗したときは、そのエラーを返します。
+    /// [`Dx::check_hit_key_all`]か[`Dx::process_message`]が失敗したときは、待つのをやめて、そのエラーを返します。
+    /// 状態を取得できないジョイパッドがあるときも、ほかに何も入力されていなければ失敗します。
     pub fn wait_key(&self) -> Result<Option<HitInput>, Error> {
         // ウィンドウを使わない設定では、入力がないまま待ち続けるため、先に確かめる。
         self.enter().input()?;

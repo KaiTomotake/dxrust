@@ -659,9 +659,12 @@ fn ウィンドウがなくなると検出し直せない() {
     assert!(!dx.process_message().unwrap());
     let destroyed = || Err(WindowError::Destroyed.into());
     assert_eq!(dx.re_setup_joypad(), destroyed());
-    assert_eq!(dx.set_use_xinput_flag(false), destroyed());
-    assert_eq!(dx.set_use_joypad_vibration_flag(false), destroyed());
-    assert_eq!(dx.set_joypad_not_direct_input_flag(true), destroyed());
+    // 設定も変わらないので、もう一度呼んでも失敗する。
+    for _ in 0..2 {
+        assert_eq!(dx.set_use_xinput_flag(false), destroyed());
+        assert_eq!(dx.set_use_joypad_vibration_flag(false), destroyed());
+        assert_eq!(dx.set_joypad_not_direct_input_flag(true), destroyed());
+    }
 }
 
 #[test]
@@ -717,8 +720,14 @@ fn 状態を取得できないとき() {
     let hit = HitInput::Pad(second, JoypadInput::BUTTON_2);
     assert_eq!(dx.check_hit_key_all(CheckInput::PAD), Ok(Some(hit)));
     assert_eq!(dx.joypad_input_state(second), Ok(JoypadInput::BUTTON_2));
+    // 検出し直しても、次に取得するまでは変わらない。
+    set(None, Some(E_FAIL));
+    device.lock().read_error = None;
+    dx.re_setup_joypad().unwrap();
+    assert_eq!(os_code(dx.joypad_input_state(second)), E_FAIL.0);
     // 取得できるようになると、元に戻る。
     set(None, None);
+    assert_eq!(dx.joypad_input_state(second), Ok(JoypadInput::BUTTON_2));
     assert_eq!(dx.joypad_input_state(first), Ok(JoypadInput::BUTTON_1));
 }
 
@@ -852,7 +861,8 @@ fn xinputの装置を振動させる() {
     joypads.plug_xinput(0);
     let dx = active(common::builder());
     let pad = Joypad::Pad1;
-    assert_eq!(joypads.take_speeds(0), []);
+    // 検出した後に、1回だけ止める。
+    assert_eq!(joypads.take_speeds(0), [(0, 0)]);
     // 期待値は、原典の`強さ * 10 * 65535 / 10000`による。
     dx.start_joypad_vibration(pad, 750, None, None).unwrap();
     assert_eq!(joypads.take_speeds(0), [(65535, 32767)]);
@@ -888,6 +898,7 @@ fn 指定した時間だけ振動させる() {
     let joypads = Joypads::install();
     joypads.plug_xinput(0);
     let dx = active(common::builder());
+    joypads.take_speeds(0);
     let time = Duration::from_millis(3500);
     let begin = Instant::now();
     dx.start_joypad_vibration(Joypad::Pad1, 100, Some(time), LEFT)
@@ -923,6 +934,7 @@ fn 非アクティブの間は振動を止める() {
     let joypads = Joypads::install();
     joypads.plug_xinput(0);
     let dx = active(common::builder());
+    joypads.take_speeds(0);
     dx.start_joypad_vibration(Joypad::Pad1, 1000, None, None)
         .unwrap();
     // 非アクティブでも動く設定では、止めない。
@@ -1133,7 +1145,7 @@ fn 検出し直しても振動を続ける() {
     joypads.plug_xinput(0);
     dx.re_setup_joypad().unwrap();
     assert_eq!(dx.joypad_num(), Ok(3));
-    assert_eq!(joypads.take_speeds(0), []);
+    assert_eq!(joypads.take_speeds(0), [(0, 0)]);
     assert_eq!(joypads.take_speeds(1), [(0, 0), (65535, 0)]);
     let events = device.lock().take_events();
     assert_eq!(events.last(), Some(&Event::Play(0, 10000)), "{events:?}");
@@ -1184,6 +1196,28 @@ fn 検出し直しても状態は変わらない() {
 }
 
 #[test]
+fn 標準の機能の装置を検出し直しても状態は変わらない() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    let set = |buttons| {
+        let state = JOYINFOEX {
+            dwButtons: buttons,
+            ..centered()
+        };
+        let device = (multimedia(0, 4), Some(state));
+        joypads.lock().multimedia.insert(2, device);
+    };
+    set(1);
+    let dx = start(common::builder().joypad_not_direct_input_flag(true));
+    set(2);
+    dx.re_setup_joypad().unwrap();
+    let pad = Joypad::Pad1;
+    assert_eq!(dx.joypad_input_state(pad), Ok(JoypadInput::BUTTON_1));
+    process(&dx);
+    assert_eq!(dx.joypad_input_state(pad), Ok(JoypadInput::BUTTON_2));
+}
+
+#[test]
 fn 振動を止められないと止め直す() {
     let _lock = common::lock();
     let joypads = Joypads::install();
@@ -1229,6 +1263,30 @@ fn 振動を止められないと止め直す() {
 }
 
 #[test]
+fn 振動を止められないまま手放しても止め直す() {
+    let _lock = common::lock();
+    let joypads = Joypads::install();
+    joypads.plug_xinput(0);
+    let set_error = |error| joypads.lock().xinput[0].as_mut().unwrap().vibration_error = error;
+    let dx = active(common::builder());
+    let start = || dx.start_joypad_vibration(Joypad::Pad1, 1000, None, None);
+    let stop = || dx.stop_joypad_vibration(Joypad::Pad1, None);
+    // 手放すときも失敗すると、検出した後に止める。
+    start().unwrap();
+    set_error(Some(E_FAIL));
+    stop().unwrap();
+    joypads.take_speeds(0);
+    dx.re_setup_joypad().unwrap();
+    assert_eq!(joypads.take_speeds(0), [(0, 0); 2]);
+    // 終了するときも、間隔を空けずに止め直す。
+    start().unwrap();
+    stop().unwrap();
+    joypads.take_speeds(0);
+    dx.end().unwrap();
+    assert_eq!(joypads.take_speeds(0), [(0, 0)]);
+}
+
+#[test]
 fn 振動の状態は1秒ごとに調べる() {
     let _lock = common::lock();
     let joypads = Joypads::install();
@@ -1266,7 +1324,8 @@ fn 振動を使わない設定() {
     start(Joypad::Pad2).unwrap();
     joypads.take_speeds(0);
     dx.set_use_joypad_vibration_flag(false).unwrap();
-    assert_eq!(joypads.take_speeds(0), [(0, 0)]);
+    // 手放すときと、検出した後に止める。
+    assert_eq!(joypads.take_speeds(0), [(0, 0); 2]);
     process(&dx);
     // 装置を占有しない。
     assert_eq!(device.lock().level, SHARED);
@@ -1276,7 +1335,7 @@ fn 振動を使わない設定() {
     // 使う設定に戻しても、前の振動は続けない。
     dx.set_use_joypad_vibration_flag(true).unwrap();
     process(&dx);
-    assert_eq!(joypads.take_speeds(0), []);
+    assert_eq!(joypads.take_speeds(0), [(0, 0)]);
     assert_eq!(device.lock().level, EXCLUSIVE);
     assert_eq!(device.lock().playing, [false; 2]);
     start(Joypad::Pad1).unwrap();

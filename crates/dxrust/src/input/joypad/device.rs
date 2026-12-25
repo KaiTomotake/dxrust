@@ -360,6 +360,8 @@ fn is_disconnected(error: &windows::core::Error) -> bool {
 
 impl Drop for XInputPad {
     fn drop(&mut self) {
+        // 止めるのに失敗したばかりでも、間隔を空けずにやり直す。
+        self.sent.get_mut().time = None;
         self.vibrate([0; 2], Instant::now());
     }
 }
@@ -718,7 +720,11 @@ pub(super) fn detect(
                     .push(Rc::new(Pad::new(Driver::XInput(XInputPad {
                         api: Rc::clone(api),
                         index,
-                        sent: Cell::default(),
+                        // 前の振動を止められていないことがあるので、初めに必ず1回設定する。
+                        sent: Cell::new(Sent {
+                            is_failed: true,
+                            ..Default::default()
+                        }),
                     })))),
                 Err(error) if is_disconnected(&error) => {}
                 Err(error) => {
