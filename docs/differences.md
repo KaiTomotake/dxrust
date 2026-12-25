@@ -1912,6 +1912,28 @@ DxLibの「ソフトウエア制御サウンド」に当たる機能です。
 | `GetStockDataLengthSoftSoundPlayer`の`SoundBufferStockSamples`は、標本が尽きた後や、再生を始める前の無音も数える | 追加した標本だけを数える | 残りの時間を正しく計算できるようにするため |
 | `CheckSoftSoundPlayerNoneData`は、一度も再生していないプレイヤーでは、標本がなくても「有効データがある」と返す | 標本がなければ`true`を返す | ヘッダーの説明に合わせるため |
 
+### MIDI
+
+DxLibの`…Music…`の関数に当たる機能です。DxLibの列は、既定の設定(`DX_MIDIMODE_MCI`)の動作です。
+
+| DxLib | dxrust | 理由 |
+|---|---|---|
+| `DeleteMusicMem`で解放する | 最後の`Music`を破棄すると、再生を止めて解放する | 解放漏れを防ぐため |
+| `InitMusicMem`は、すべての曲を解放する | 再生中の曲を止める。`Music`は使い続けられる | 使っているハンドルが無効にならないようにするため |
+| MCIかDirectMusicで演奏する。MCIでは、曲を一時ファイルに書き出す | 標準MIDIファイルを自分で読み、OSの既定の音源に`midiOut…`関数で送る。一時ファイルを作らない | どの設定でも音量を変えられ、時刻を正しく求められ、音源なしで試験できるようにするため |
+| `LoadMusicMem`は、どんなファイルでも成功し、`PlayMusicMem`が形式を調べる | 読み込むときに調べ、扱えなければ`Error`を返す | 誤りに早く気付けるようにするため |
+| MCIでファイルを開けないと、理由によらず、音声ファイルとして再生できるかを試す | 先頭の内容で決める。MIDIファイルが壊れているときや、音源がないときは、その`Error`を返す | 原因が分かるようにするため |
+| 音量を変えても、MIDIには効かない | 効く。`change_volume_sound_mem`と同じ計算で、チャンネルごとの音量に掛ける | MIDI以外の曲と、同じ値で同じように変わるようにするため |
+| `SetVolumeMusicMem`は、渡した曲によらず、`PlayMusic`の曲の音量を変えることがある。`StopMusicMem`、`CheckMusicMem`、`DeleteMusicMem`も、渡した曲によらず、演奏中の曲を扱う。`StopMusic`、`CheckMusic`、`SetVolumeMusic`も、`PlayMusicMem`の曲を扱うことがある | 渡した曲だけを扱う。`play_music`の曲の関数は、`play_music`で再生した曲だけを扱う | 誤りと考えられるため |
+| `SetVolumeMusic`で設定した音量は、次の`PlayMusic`に引き継がない | 引き継ぐ | 再生を始める前に設定できるようにするため |
+| `GetMusicPosition`は、MIDI以外の曲では正しい位置を返さない | 返す | どの曲も同じ扱いにするため |
+| `GetMusicMemPosition`は、`PlayMusic`で再生した曲がなければ、MIDIの演奏中でも失敗する。あれば、渡した曲によらず、演奏中のMIDIの位置を返す | 渡した曲の位置を返す | 誤りと考えられるため |
+| `PlayMusic`で音声ファイルを再生した後に、`PlayMusicMem`でMIDIを演奏すると、前の音声が止まらないことがある | 必ず止める | 同時に再生する曲を1つにするため |
+| 演奏を始めるときと、先頭に戻るときに、音源を初めの状態に戻す処理がない | GMシステムオンを送って、初めの状態に戻す | 前の曲やほかのソフトウェアの設定が残って、音色や音量が変わるのを防ぐため |
+| ウィンドウが非アクティブの間に`PlayMusicMem`を呼ぶと、アクティブになるまで戻らない | 待たない | 待つ場所を`process_message`だけにするため |
+| `SelectMidiMode`で、MCI、残響のあるDirectMusic、残響のないDirectMusicを選ぶ。変えると、すべての音を解放して、音の出力を初期化し直す | `select_midi_mode`で、残響の有無だけを選ぶ。次に再生を始める曲から使い、ほかの音に影響しない。音源が残響に対応していなければ、結果は変わらない | DirectMusicは旧式で、非推奨のため |
+| `ProcessMusicMem`を周期的に呼ぶ(通常は自動で呼ばれる) | 作らない。演奏するスレッドが処理する | 呼び忘れや、メインループの遅れで、演奏が乱れないようにするため |
+
 ## 動画
 
 ### 動画を開く処理
@@ -2064,6 +2086,7 @@ Ogg Theoraの動画の、映像と音声の復号についての違いです。
 | 機能 | DxLib | dxrust | 理由 |
 |---|---|---|---|
 | 描画 | Direct3D 11、Direct3D 9、ソフトウェア描画 | Direct3D 11。GPUがない環境ではWARP | プロジェクトの対象範囲に従うため |
+| MIDI | MCI、DirectMusic | 自分で読み、`midiOut…`関数で送る | 音量を変えられ、音源なしで試験できるようにするため |
 | 動画とMP3 | Media Foundation、DirectShow、ACM | Media FoundationとACM | DirectShowは旧式で、同じ形式をMedia Foundationで扱えるため |
 | 画像の読み込み | 組み込みの処理で読めなければ、壊れたファイルでもWICで読む | 組み込みの処理で読み、対応しない形式と機能だけWICで読む | 環境によって結果が変わるのを防ぐため |
 | シェーダーの定数 | レジスタ定数(`SetVSConstF`など、Direct3D 9だけで有効)と定数バッファ | 定数バッファ | Direct3D 11にレジスタ定数がないため |

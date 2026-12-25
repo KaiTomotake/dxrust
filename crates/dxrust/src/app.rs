@@ -14,6 +14,7 @@ use crate::{
     log::{LogConfig, LogState},
     log_draw::LogDrawState,
     movie::MovieState,
+    music::{MusicConfig, MusicState},
     network::NetworkState,
     sound::{SoundConfig, SoundState},
     system::SystemState,
@@ -34,6 +35,7 @@ pub struct DxBuilder {
     pub(crate) font: FontConfig,
     pub(crate) input: InputConfig,
     pub(crate) sound: SoundConfig,
+    pub(crate) music: MusicConfig,
     pub(crate) text_input: TextInputConfig,
 }
 
@@ -83,6 +85,7 @@ impl DxBuilder {
                 sound: SoundState::new(&self.sound),
                 image: ImageState::default(),
                 movie: MovieState::default(),
+                music: MusicState::new(&self.music),
                 input: InputState::new(&self.input),
                 network: NetworkState::default(),
                 system: SystemState::new(),
@@ -189,6 +192,7 @@ pub(crate) struct Inner {
     pub(crate) sound: SoundState,
     pub(crate) image: ImageState,
     pub(crate) movie: MovieState,
+    pub(crate) music: MusicState,
     pub(crate) input: InputState,
     pub(crate) network: NetworkState,
     pub(crate) system: SystemState,
@@ -215,6 +219,7 @@ impl Inner {
         self.release_window_hooks();
         self.release_input();
         self.release_text_input();
+        self.music.shut_down();
         self.sound.shut_down();
         self.network.shut_down();
         self.log_draw.release();

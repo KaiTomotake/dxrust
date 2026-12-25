@@ -17,7 +17,6 @@ use std::{
     fmt,
     ops::Range,
     sync::Arc,
-    time::Duration,
 };
 
 use dxrust_core::{
@@ -241,7 +240,8 @@ impl Sound {
     }
 
     /// 試験のために、予定した標本がすべてそろうのを待つ。時間を過ぎると`false`を返す。
-    pub(crate) fn wait_stream(&self, inner: &Inner, timeout: Duration) -> bool {
+    #[cfg(feature = "testing")]
+    pub(crate) fn wait_stream(&self, inner: &Inner, timeout: std::time::Duration) -> bool {
         match self.0.get(inner).map(|resource| &resource.data) {
             Ok(SoundData::Stream(stream)) => stream.buffer().wait_filled(timeout),
             _ => true,

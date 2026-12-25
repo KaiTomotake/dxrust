@@ -626,7 +626,7 @@ MIDI再生
 
 - 対象機能: `DeleteMusicMem`、`LoadMusicMem`、`LoadMusicMemByMemImage`、`PlayMusicMem`、`StopMusicMem`、`CheckMusicMem`など。全体は割り当て表の`u51-music`を参照
 - 原典: `DxSound.cpp`、`Windows/DxSoundWin.cpp`
-- 主なファイル: `crates/dxrust/src/music.rs`
+- 主なファイル: `crates/dxrust-core/src/midi/`、`crates/dxrust/src/music/`
 - 完了条件: 標準MIDIファイルの解析と時刻計算を試験する。MIDIとして読めないファイルは、原典と同じく通常の音声として再生する。OSの音源で再生し、ループと音量に対応する。実機での確認手順をPRに書く。
 
 ### u52-movie

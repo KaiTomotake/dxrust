@@ -114,6 +114,7 @@ impl StreamThread {
         }
     }
 
+    #[cfg(feature = "testing")]
     pub(super) fn buffer(&self) -> &StreamBuffer {
         &self.buffer
     }
